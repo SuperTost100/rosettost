@@ -6,10 +6,12 @@
 #define ID_MENU_EXIT 201
 
 static int g_created = 0;
+static int g_param_ok = 0;
 static int g_painted = 0;
 static int g_clicked = 0;
 static int g_destroyed = 0;
 static HWND g_edit = NULL;
+static uint32_t g_create_magic = 0x55AA1234u;
 
 static void write_str(HANDLE h, const char *s) {
     DWORD len = 0;
@@ -20,7 +22,11 @@ static void write_str(HANDLE h, const char *s) {
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        if (cs && cs->lpCreateParams && *(uint32_t *)cs->lpCreateParams == 0x55AA1234u) {
+            g_param_ok = 1;
+        }
         g_created = 1;
         CreateWindowExW(0, L"BUTTON", L"Click Me", WS_CHILD | WS_VISIBLE,
                         20, 60, 120, 32, hwnd, (HMENU)(uintptr_t)ID_BTN_CLICK, NULL, NULL);
@@ -29,6 +35,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         CreateWindowExW(0, L"STATIC", L"Native AppKit Label", WS_CHILD | WS_VISIBLE,
                         20, 20, 260, 24, hwnd, (HMENU)(uintptr_t)103, NULL, NULL);
         return 0;
+    }
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
@@ -78,7 +85,7 @@ void entry(void) {
     HWND hwnd = CreateWindowExW(
         0, L"RosettostGuiDemo", L"Rosettost Native Window",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        120, 120, 420, 240, NULL, NULL, hinst, NULL
+        120, 120, 420, 240, NULL, NULL, hinst, &g_create_magic
     );
     if (!hwnd) ExitProcess(2);
 
@@ -106,7 +113,7 @@ void entry(void) {
     }
 
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (g_created && g_painted && g_clicked == 1 && g_destroyed && text_ok) {
+    if (g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok) {
         write_str(out, "win32_gui=ok\n");
         ExitProcess(0);
     }

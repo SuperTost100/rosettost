@@ -1,12 +1,14 @@
 pub const GLUE_GUI_WINDOWING_C: &str = r#"
 #define RT_HANDLE_HWND_OFFSET  0x500000ULL
 #define RT_HANDLE_GDI_OFFSET   0x600000ULL
+#define RT_HANDLE_STOCK_OFFSET 0x680000ULL
 #define RT_HANDLE_MENU_OFFSET  0x700000ULL
 #define RT_MAX_WND_CLASSES 64
 #define RT_MAX_WINDOWS     128
 #define RT_MAX_GDI_OBJS    256
 #define RT_MAX_MENUS       64
 #define RT_MAX_MENU_ITEMS  64
+#define RT_MAX_TIMERS      32
 #define RT_MSG_QUEUE_CAP   256
 
 #define RT_WM_CREATE   0x0001u
@@ -17,6 +19,10 @@ pub const GLUE_GUI_WINDOWING_C: &str = r#"
 #define RT_WM_PAINT    0x000Fu
 #define RT_WM_CLOSE    0x0010u
 #define RT_WM_QUIT     0x0012u
+#define RT_WM_NCCREATE 0x0081u
+#define RT_WM_KEYDOWN  0x0100u
+#define RT_WM_KEYUP    0x0101u
+#define RT_WM_CHAR     0x0102u
 #define RT_WM_COMMAND  0x0111u
 #define RT_WM_TIMER    0x0113u
 
@@ -93,14 +99,28 @@ typedef struct {
     RtMenuItem items[RT_MAX_MENU_ITEMS];
 } RtMenu;
 
+typedef struct {
+    bool in_use;
+    uint64_t hwnd;
+    uint64_t timer_id;
+    uint64_t interval_ns;
+    uint64_t next_fire_ns;
+    uint64_t callback_va;
+} RtTimer;
+
 static RtWndClass g_wnd_classes[RT_MAX_WND_CLASSES];
 static RtWindow g_windows[RT_MAX_WINDOWS];
 static RtGdiObj g_gdi_objs[RT_MAX_GDI_OBJS];
+static RtGdiObj g_stock_objs[16];
+static bool g_stock_init = false;
 static RtMenu g_menus[RT_MAX_MENUS];
+static RtTimer g_timers[RT_MAX_TIMERS];
 static RtQueuedMsg g_msg_queue[RT_MSG_QUEUE_CAP];
-static int g_msg_head = 0, g_msg_tail = 0, g_msg_count = 0;
+static int g_msg_count = 0;
+static pthread_mutex_t g_msg_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool g_quit_posted = false;
 static int g_quit_code = 0;
+static uint64_t g_focused_hwnd = 0;
 static RtPaintDc g_active_dc;
 static bool g_in_paint = false;
 
@@ -113,23 +133,48 @@ static bool rt_gui_is_headless(void) {
 #endif
 }
 
-static void rt_gui_enqueue(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
-    if (g_msg_count >= RT_MSG_QUEUE_CAP) return;
-    g_msg_queue[g_msg_tail].hwnd = hwnd;
-    g_msg_queue[g_msg_tail].msg = msg;
-    g_msg_queue[g_msg_tail].wparam = wp;
-    g_msg_queue[g_msg_tail].lparam = lp;
-    g_msg_tail = (g_msg_tail + 1) % RT_MSG_QUEUE_CAP;
+static bool rt_gui_enqueue(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    pthread_mutex_lock(&g_msg_mu);
+    if (g_msg_count >= RT_MSG_QUEUE_CAP) {
+        pthread_mutex_unlock(&g_msg_mu);
+        return false;
+    }
+    g_msg_queue[g_msg_count].hwnd = hwnd;
+    g_msg_queue[g_msg_count].msg = msg;
+    g_msg_queue[g_msg_count].wparam = wp;
+    g_msg_queue[g_msg_count].lparam = lp;
     g_msg_count++;
+    pthread_mutex_unlock(&g_msg_mu);
+    return true;
 }
 
-static bool rt_gui_dequeue(RtQueuedMsg *out, bool remove) {
-    if (g_msg_count == 0) return false;
-    *out = g_msg_queue[g_msg_head];
+static bool rt_gui_msg_matches(const RtQueuedMsg *m, uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max) {
+    if (hwnd_filter != 0 && hwnd_filter != ~0ULL && m->hwnd != hwnd_filter) return false;
+    if (msg_min != 0 || msg_max != 0) {
+        if (m->msg < msg_min || m->msg > msg_max) return false;
+    }
+    return true;
+}
+
+static bool rt_gui_dequeue_filtered(RtQueuedMsg *out, uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max, bool remove) {
+    pthread_mutex_lock(&g_msg_mu);
+    int found = -1;
+    for (int i = 0; i < g_msg_count; i++) {
+        if (rt_gui_msg_matches(&g_msg_queue[i], hwnd_filter, msg_min, msg_max)) {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0) {
+        pthread_mutex_unlock(&g_msg_mu);
+        return false;
+    }
+    *out = g_msg_queue[found];
     if (remove) {
-        g_msg_head = (g_msg_head + 1) % RT_MSG_QUEUE_CAP;
+        for (int i = found; i + 1 < g_msg_count; i++) g_msg_queue[i] = g_msg_queue[i + 1];
         g_msg_count--;
     }
+    pthread_mutex_unlock(&g_msg_mu);
     return true;
 }
 
@@ -161,6 +206,7 @@ static uint64_t rt_win_destroy_window(uint64_t hwnd);
 
 static uint64_t rt_win_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     (void)wp; (void)lp;
+    if (msg == RT_WM_NCCREATE) return 1;
     if (msg == RT_WM_CLOSE) {
         rt_win_destroy_window(hwnd);
         return 0;
@@ -179,6 +225,52 @@ static uint64_t rt_gui_dispatch_to_window(RtWindow *w, uint32_t msg, uint64_t wp
     return rt_win_def_window_proc(w->hwnd, msg, wp, lp);
 }
 
+static void rt_gui_poll_timers(void) {
+    uint64_t now = rt_monotonic_ns();
+    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+        if (g_timers[i].in_use && now >= g_timers[i].next_fire_ns) {
+            g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
+            rt_gui_enqueue(g_timers[i].hwnd, RT_WM_TIMER, g_timers[i].timer_id, g_timers[i].callback_va);
+        }
+    }
+}
+
+static uint64_t rt_win_set_timer(uint64_t hwnd, uint64_t timer_id, uint32_t elapse_ms, uint64_t callback_va) {
+    uint64_t interval_ms = elapse_ms < 10u ? 10u : (uint64_t)elapse_ms;
+    uint64_t now = rt_monotonic_ns();
+    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+        if (g_timers[i].in_use && g_timers[i].hwnd == hwnd && g_timers[i].timer_id == timer_id && timer_id != 0) {
+            g_timers[i].interval_ns = interval_ms * 1000000ULL;
+            g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
+            g_timers[i].callback_va = callback_va;
+            return timer_id;
+        }
+    }
+    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+        if (!g_timers[i].in_use) {
+            uint64_t assigned = timer_id ? timer_id : (uint64_t)(i + 1);
+            g_timers[i].in_use = true;
+            g_timers[i].hwnd = hwnd;
+            g_timers[i].timer_id = assigned;
+            g_timers[i].interval_ns = interval_ms * 1000000ULL;
+            g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
+            g_timers[i].callback_va = callback_va;
+            return assigned;
+        }
+    }
+    return 0;
+}
+
+static uint64_t rt_win_kill_timer(uint64_t hwnd, uint64_t timer_id) {
+    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+        if (g_timers[i].in_use && g_timers[i].hwnd == hwnd && g_timers[i].timer_id == timer_id) {
+            g_timers[i].in_use = false;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 #ifdef __APPLE__
 static bool g_nsapp_ready = false;
 
@@ -190,6 +282,25 @@ static void rt_nsapp_ensure(void) {
         [app finishLaunching];
     }
     g_nsapp_ready = true;
+}
+
+static uint32_t rt_mac_keycode_to_vk(unsigned short kc, uint16_t ch) {
+    switch (kc) {
+    case 36: return 0x0Du; /* VK_RETURN */
+    case 48: return 0x09u; /* VK_TAB */
+    case 49: return 0x20u; /* VK_SPACE */
+    case 51: return 0x08u; /* VK_BACK */
+    case 53: return 0x1Bu; /* VK_ESCAPE */
+    case 123: return 0x25u; /* VK_LEFT */
+    case 124: return 0x27u; /* VK_RIGHT */
+    case 125: return 0x28u; /* VK_DOWN */
+    case 126: return 0x26u; /* VK_UP */
+    default:
+        if (ch >= 'a' && ch <= 'z') return (uint32_t)(ch - 'a' + 'A');
+        if (ch >= '0' && ch <= '9') return (uint32_t)ch;
+        if (ch >= 'A' && ch <= 'Z') return (uint32_t)ch;
+        return (uint32_t)ch;
+    }
 }
 
 @interface RtWindowDelegate : NSObject <NSWindowDelegate>
@@ -216,7 +327,14 @@ static void rt_nsapp_ensure(void) {
 - (void)onControlClicked:(id)sender {
     if ([sender respondsToSelector:@selector(tag)]) {
         NSInteger cid = [sender tag];
-        rt_gui_enqueue(self.hwnd, RT_WM_COMMAND, (uint64_t)(uint16_t)cid, 0);
+        uint64_t ctrl_hwnd = 0;
+        for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
+            if (g_windows[i].in_use && g_windows[i].ns_view == (__bridge void *)sender) {
+                ctrl_hwnd = g_windows[i].hwnd;
+                break;
+            }
+        }
+        rt_gui_enqueue(self.hwnd, RT_WM_COMMAND, (uint64_t)(uint16_t)cid, ctrl_hwnd);
     }
 }
 - (void)onMenuItemClicked:(NSMenuItem *)sender {
@@ -230,6 +348,22 @@ static void rt_nsapp_ensure(void) {
 
 @implementation RtContentView
 - (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)keyDown:(NSEvent *)event {
+    NSString *chars = [event characters];
+    uint16_t ch = ([chars length] > 0) ? [chars characterAtIndex:0] : 0;
+    uint32_t vk = rt_mac_keycode_to_vk([event keyCode], ch);
+    rt_gui_enqueue(self.hwnd, RT_WM_KEYDOWN, (uint64_t)vk, 1ULL);
+    if (ch >= 0x08u && ch != 0x7Fu && ch < 0xF700u) {
+        rt_gui_enqueue(self.hwnd, RT_WM_CHAR, (uint64_t)ch, 1ULL);
+    }
+}
+- (void)keyUp:(NSEvent *)event {
+    NSString *chars = [event characters];
+    uint16_t ch = ([chars length] > 0) ? [chars characterAtIndex:0] : 0;
+    uint32_t vk = rt_mac_keycode_to_vk([event keyCode], ch);
+    rt_gui_enqueue(self.hwnd, RT_WM_KEYUP, (uint64_t)vk, 0xC0000001ULL);
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     RtWindow *w = rt_gui_get_window(self.hwnd);
@@ -324,9 +458,10 @@ static uint64_t rt_win_register_class_w(const uint8_t *wc) {
 }
 
 static uint64_t rt_win_create_window_common(
-    const char *cls_name, const char *title, uint32_t style,
+    uint32_t ex_style, const char *cls_name, const char *title, uint32_t style,
     int32_t x, int32_t y, int32_t w, int32_t h,
-    uint64_t parent_hwnd, uint64_t hmenu_or_id
+    uint64_t parent_hwnd, uint64_t hmenu_or_id, uint64_t hinstance,
+    uint64_t lp_param, uint64_t raw_cls_ptr, uint64_t raw_title_ptr
 ) {
     if (!cls_name) return 0;
     if (x == (int32_t)0x80000000u) x = 100;
@@ -384,6 +519,7 @@ static uint64_t rt_win_create_window_common(
                                                             styleMask:mask
                                                               backing:NSBackingStoreBuffered
                                                                 defer:NO];
+                [nsw setReleasedWhenClosed:NO];
                 [nsw setTitle:nsTitle];
                 RtWindowDelegate *del = [[RtWindowDelegate alloc] init];
                 del.hwnd = win->hwnd;
@@ -391,6 +527,11 @@ static uint64_t rt_win_create_window_common(
                 RtContentView *cv = [[RtContentView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
                 cv.hwnd = win->hwnd;
                 [nsw setContentView:cv];
+                [nsw makeFirstResponder:cv];
+                if (win->visible) {
+                    [nsw makeKeyAndOrderFront:nil];
+                    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+                }
                 win->ns_window = (__bridge_retained void *)nsw;
                 win->ns_view = (__bridge_retained void *)cv;
                 win->ns_delegate = (__bridge_retained void *)del;
@@ -400,24 +541,27 @@ static uint64_t rt_win_create_window_common(
                     NSView *pview = (__bridge NSView *)parent->ns_view;
                     RtWindowDelegate *pdel = (__bridge RtWindowDelegate *)parent->ns_delegate;
                     NSRect rect = NSMakeRect(x, y, w, h);
+                    NSView *childView = nil;
                     if (is_btn) {
                         NSButton *btn = [NSButton buttonWithTitle:nsTitle target:pdel action:@selector(onControlClicked:)];
                         [btn setFrame:rect];
                         [btn setTag:(NSInteger)hmenu_or_id];
-                        [pview addSubview:btn];
-                        win->ns_view = (__bridge_retained void *)btn;
+                        childView = btn;
                     } else if (is_edit) {
                         NSTextField *tf = [[NSTextField alloc] initWithFrame:rect];
                         [tf setStringValue:nsTitle];
                         [tf setEditable:YES];
                         [tf setBezeled:YES];
-                        [pview addSubview:tf];
-                        win->ns_view = (__bridge_retained void *)tf;
+                        childView = tf;
                     } else if (is_static) {
                         NSTextField *lbl = [NSTextField labelWithString:nsTitle];
                         [lbl setFrame:rect];
-                        [pview addSubview:lbl];
-                        win->ns_view = (__bridge_retained void *)lbl;
+                        childView = lbl;
+                    }
+                    if (childView) {
+                        [childView setHidden:!win->visible];
+                        [pview addSubview:childView];
+                        win->ns_view = (__bridge_retained void *)childView;
                     }
                 }
             }
@@ -426,7 +570,27 @@ static uint64_t rt_win_create_window_common(
 #endif
 
     if (win->wndproc_va) {
-        int64_t r = (int64_t)rt_gui_dispatch_to_window(win, RT_WM_CREATE, 0, 0);
+        /* Marshal Win64 CREATESTRUCT (80 bytes) for WM_NCCREATE and WM_CREATE. */
+        uint8_t cs[80];
+        memset(cs, 0, sizeof(cs));
+        memcpy(cs + 0, &lp_param, 8);
+        memcpy(cs + 8, &hinstance, 8);
+        memcpy(cs + 16, &hmenu_or_id, 8);
+        memcpy(cs + 24, &parent_hwnd, 8);
+        memcpy(cs + 32, &h, 4);
+        memcpy(cs + 36, &w, 4);
+        memcpy(cs + 40, &y, 4);
+        memcpy(cs + 44, &x, 4);
+        memcpy(cs + 48, &style, 4);
+        memcpy(cs + 56, &raw_title_ptr, 8);
+        memcpy(cs + 64, &raw_cls_ptr, 8);
+        memcpy(cs + 72, &ex_style, 4);
+        uint64_t cs_ptr = (uint64_t)(uintptr_t)cs;
+        if (rt_gui_dispatch_to_window(win, RT_WM_NCCREATE, 0, cs_ptr) == 0) {
+            rt_win_destroy_window(win->hwnd);
+            return 0;
+        }
+        int64_t r = (int64_t)rt_gui_dispatch_to_window(win, RT_WM_CREATE, 0, cs_ptr);
         if (r == -1) {
             rt_win_destroy_window(win->hwnd);
             return 0;
@@ -436,9 +600,9 @@ static uint64_t rt_win_create_window_common(
 }
 
 static uint64_t rt_win_create_window_ex_a(
-    uint64_t cls_arg, const char *title, uint32_t style,
+    uint32_t ex_style, uint64_t cls_arg, const char *title, uint32_t style,
     int32_t x, int32_t y, int32_t w, int32_t h,
-    uint64_t parent, uint64_t hmenu
+    uint64_t parent, uint64_t hmenu, uint64_t hinst, uint64_t lp_param
 ) {
     const char *cls = NULL;
     if (cls_arg > 0 && cls_arg <= RT_MAX_WND_CLASSES) {
@@ -446,13 +610,13 @@ static uint64_t rt_win_create_window_ex_a(
     } else {
         cls = (const char*)(uintptr_t)cls_arg;
     }
-    return rt_win_create_window_common(cls, title, style, x, y, w, h, parent, hmenu);
+    return rt_win_create_window_common(ex_style, cls, title, style, x, y, w, h, parent, hmenu, hinst, lp_param, cls_arg, (uint64_t)(uintptr_t)title);
 }
 
 static uint64_t rt_win_create_window_ex_w(
-    uint64_t cls_arg, const uint16_t *wtitle, uint32_t style,
+    uint32_t ex_style, uint64_t cls_arg, const uint16_t *wtitle, uint32_t style,
     int32_t x, int32_t y, int32_t w, int32_t h,
-    uint64_t parent, uint64_t hmenu
+    uint64_t parent, uint64_t hmenu, uint64_t hinst, uint64_t lp_param
 ) {
     char cls_buf[128] = "";
     const char *cls = NULL;
@@ -463,7 +627,7 @@ static uint64_t rt_win_create_window_ex_w(
     }
     char title_buf[1024] = "";
     if (wtitle) rt_utf16_to_utf8(wtitle, title_buf, sizeof(title_buf));
-    return rt_win_create_window_common(cls, title_buf, style, x, y, w, h, parent, hmenu);
+    return rt_win_create_window_common(ex_style, cls, title_buf, style, x, y, w, h, parent, hmenu, hinst, lp_param, cls_arg, (uint64_t)(uintptr_t)wtitle);
 }
 
 static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
@@ -472,14 +636,17 @@ static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
     bool was = w->visible;
     w->visible = (cmd_show != 0);
 #ifdef __APPLE__
-    if (!rt_gui_is_headless() && w->ns_window) {
+    if (!rt_gui_is_headless()) {
         @autoreleasepool {
-            NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
-            if (cmd_show == 0) {
-                [nsw orderOut:nil];
-            } else {
-                [nsw makeKeyAndOrderFront:nil];
-                [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+            if (w->ns_window) {
+                NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
+                if (cmd_show == 0) [nsw orderOut:nil];
+                else {
+                    [nsw makeKeyAndOrderFront:nil];
+                    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+                }
+            } else if (w->ns_view) {
+                [(__bridge NSView *)w->ns_view setHidden:!w->visible];
             }
         }
     }
@@ -494,8 +661,7 @@ static uint64_t rt_win_update_window(uint64_t hwnd) {
 #ifdef __APPLE__
     if (!rt_gui_is_headless() && w->ns_view) {
         @autoreleasepool {
-            NSView *v = (__bridge NSView *)w->ns_view;
-            [v displayIfNeeded];
+            [(__bridge NSView *)w->ns_view displayIfNeeded];
         }
         return 1;
     }
@@ -511,6 +677,17 @@ static uint64_t rt_win_destroy_window(uint64_t hwnd) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
     if (w->wndproc_va) rt_gui_dispatch_to_window(w, RT_WM_DESTROY, 0, 0);
+    /* Recursively destroy child windows owned by this parent. */
+    for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
+        if (g_windows[i].in_use && g_windows[i].parent_hwnd == hwnd) {
+            rt_win_destroy_window(g_windows[i].hwnd);
+        }
+    }
+    /* Cancel any timers attached to this window. */
+    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+        if (g_timers[i].in_use && g_timers[i].hwnd == hwnd) g_timers[i].in_use = false;
+    }
+    if (g_focused_hwnd == hwnd) g_focused_hwnd = 0;
 #ifdef __APPLE__
     if (w->ns_window) {
         @autoreleasepool {
@@ -548,11 +725,12 @@ static void rt_gui_write_msg_struct(uint8_t *dst, uint64_t hwnd, uint32_t msg, u
     memcpy(dst + 24, &lp, 8);
 }
 
-static uint64_t rt_win_get_message(uint8_t *msg_buf) {
+static uint64_t rt_win_get_message(uint8_t *msg_buf, uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max) {
     if (!msg_buf) return (uint64_t)-1LL;
     for (;;) {
+        rt_gui_poll_timers();
         RtQueuedMsg qm;
-        if (rt_gui_dequeue(&qm, true)) {
+        if (rt_gui_dequeue_filtered(&qm, hwnd_filter, msg_min, msg_max, true)) {
             rt_gui_write_msg_struct(msg_buf, qm.hwnd, qm.msg, qm.wparam, qm.lparam);
             return (qm.msg == RT_WM_QUIT) ? 0ULL : 1ULL;
         }
@@ -565,7 +743,7 @@ static uint64_t rt_win_get_message(uint8_t *msg_buf) {
             rt_nsapp_ensure();
             @autoreleasepool {
                 NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                                 untilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]
+                                                 untilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]
                                                     inMode:NSDefaultRunLoopMode
                                                    dequeue:YES];
                 if (ev) {
@@ -576,7 +754,7 @@ static uint64_t rt_win_get_message(uint8_t *msg_buf) {
             continue;
         }
 #endif
-        /* Headless fallback: auto-close remaining visible windows if no messages remain, then quit cleanly. */
+        /* Headless fallback: auto-close remaining top-level windows if no messages remain, then quit cleanly. */
         bool closed_any = false;
         for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
             if (g_windows[i].in_use && g_windows[i].parent_hwnd == 0) {
@@ -592,8 +770,9 @@ static uint64_t rt_win_get_message(uint8_t *msg_buf) {
     }
 }
 
-static uint64_t rt_win_peek_message(uint8_t *msg_buf, uint32_t remove_flags) {
+static uint64_t rt_win_peek_message(uint8_t *msg_buf, uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max, uint32_t remove_flags) {
     if (!msg_buf) return 0;
+    rt_gui_poll_timers();
 #ifdef __APPLE__
     if (!rt_gui_is_headless()) {
         rt_nsapp_ensure();
@@ -610,7 +789,7 @@ static uint64_t rt_win_peek_message(uint8_t *msg_buf, uint32_t remove_flags) {
     }
 #endif
     RtQueuedMsg qm;
-    if (rt_gui_dequeue(&qm, (remove_flags & 1u) != 0)) {
+    if (rt_gui_dequeue_filtered(&qm, hwnd_filter, msg_min, msg_max, (remove_flags & 1u) != 0)) {
         rt_gui_write_msg_struct(msg_buf, qm.hwnd, qm.msg, qm.wparam, qm.lparam);
         return 1ULL;
     }
@@ -624,6 +803,9 @@ static uint64_t rt_win_dispatch_message(const uint8_t *msg_buf) {
     memcpy(&msg, msg_buf + 8, 4);
     memcpy(&wp, msg_buf + 16, 8);
     memcpy(&lp, msg_buf + 24, 8);
+    if (msg == RT_WM_TIMER && lp != 0) {
+        return rt_gui_call_wndproc(lp, hwnd, msg, wp, rt_monotonic_ns() / 1000000ULL);
+    }
     RtWindow *w = rt_gui_get_window(hwnd);
     return rt_gui_dispatch_to_window(w, msg, wp, lp);
 }
@@ -742,9 +924,13 @@ static uint64_t rt_win_move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t 
     if (!w) return 0;
     w->x = x; w->y = y; w->w = width; w->h = height;
 #ifdef __APPLE__
-    if (!rt_gui_is_headless() && w->ns_view && w->parent_hwnd != 0) {
+    if (!rt_gui_is_headless()) {
         @autoreleasepool {
-            [(__bridge NSView *)w->ns_view setFrame:NSMakeRect(x, y, width, height)];
+            if (w->ns_window) {
+                [(__bridge NSWindow *)w->ns_window setFrame:NSMakeRect(x, y, width, height) display:YES];
+            } else if (w->ns_view) {
+                [(__bridge NSView *)w->ns_view setFrame:NSMakeRect(x, y, width, height)];
+            }
         }
     }
 #endif
@@ -793,7 +979,37 @@ static uint64_t rt_win_enable_window(uint64_t hwnd, int32_t enable) {
     return prev_disabled ? 1ULL : 0ULL;
 }
 
+static uint64_t rt_win_set_focus(uint64_t hwnd) {
+    RtWindow *w = rt_gui_get_window(hwnd);
+    if (!w) return 0;
+    uint64_t prev = g_focused_hwnd;
+    g_focused_hwnd = hwnd;
+#ifdef __APPLE__
+    if (!rt_gui_is_headless() && w->ns_view) {
+        @autoreleasepool {
+            NSView *v = (__bridge NSView *)w->ns_view;
+            NSWindow *nsw = [v window];
+            if (nsw) [nsw makeFirstResponder:v];
+        }
+    }
+#endif
+    return prev;
+}
+
 /* --- GDI / CoreGraphics --- */
+static void rt_gui_ensure_stock_objs(void) {
+    if (g_stock_init) return;
+    g_stock_objs[0] = (RtGdiObj){ true, 1, 0x00FFFFFFu, 1 }; /* WHITE_BRUSH */
+    g_stock_objs[1] = (RtGdiObj){ true, 1, 0x00C0C0C0u, 1 }; /* LTGRAY_BRUSH */
+    g_stock_objs[2] = (RtGdiObj){ true, 1, 0x00808080u, 1 }; /* GRAY_BRUSH */
+    g_stock_objs[3] = (RtGdiObj){ true, 1, 0x00404040u, 1 }; /* DKGRAY_BRUSH */
+    g_stock_objs[4] = (RtGdiObj){ true, 1, 0x00000000u, 1 }; /* BLACK_BRUSH */
+    g_stock_objs[5] = (RtGdiObj){ true, 1, 0x00F0F0F0u, 1 }; /* NULL_BRUSH / default */
+    g_stock_objs[6] = (RtGdiObj){ true, 2, 0x00FFFFFFu, 1 }; /* WHITE_PEN */
+    g_stock_objs[7] = (RtGdiObj){ true, 2, 0x00000000u, 1 }; /* BLACK_PEN */
+    g_stock_init = true;
+}
+
 static uint64_t rt_win_alloc_gdi(int kind, uint32_t colorref, int width) {
     for (size_t i = 0; i < RT_MAX_GDI_OBJS; i++) {
         if (!g_gdi_objs[i].in_use) {
@@ -808,22 +1024,31 @@ static uint64_t rt_win_alloc_gdi(int kind, uint32_t colorref, int width) {
 }
 
 static RtGdiObj *rt_win_get_gdi(uint64_t h) {
+    rt_gui_ensure_stock_objs();
+    if (h >= RT_HANDLE_STOCK_OFFSET && h < RT_HANDLE_STOCK_OFFSET + 16) {
+        RtGdiObj *o = &g_stock_objs[h - RT_HANDLE_STOCK_OFFSET];
+        return o->in_use ? o : NULL;
+    }
     if (h < RT_HANDLE_GDI_OFFSET || h >= RT_HANDLE_GDI_OFFSET + RT_MAX_GDI_OBJS) return NULL;
     RtGdiObj *o = &g_gdi_objs[h - RT_HANDLE_GDI_OFFSET];
     return o->in_use ? o : NULL;
 }
 
 static uint64_t rt_win_get_stock_object(int32_t stock) {
-    switch (stock) {
-    case 0: return rt_win_alloc_gdi(1, 0x00FFFFFFu, 1); /* WHITE_BRUSH */
-    case 1: return rt_win_alloc_gdi(1, 0x00C0C0C0u, 1); /* LTGRAY_BRUSH */
-    case 2: return rt_win_alloc_gdi(1, 0x00808080u, 1); /* GRAY_BRUSH */
-    case 3: return rt_win_alloc_gdi(1, 0x00404040u, 1); /* DKGRAY_BRUSH */
-    case 4: return rt_win_alloc_gdi(1, 0x00000000u, 1); /* BLACK_BRUSH */
-    case 6: return rt_win_alloc_gdi(2, 0x00FFFFFFu, 1); /* WHITE_PEN */
-    case 7: return rt_win_alloc_gdi(2, 0x00000000u, 1); /* BLACK_PEN */
-    default: return rt_win_alloc_gdi(1, 0x00F0F0F0u, 1);
+    rt_gui_ensure_stock_objs();
+    if (stock >= 0 && stock <= 7 && g_stock_objs[stock].in_use) {
+        return RT_HANDLE_STOCK_OFFSET + (uint64_t)stock;
     }
+    return RT_HANDLE_STOCK_OFFSET + 5ULL;
+}
+
+static uint64_t rt_win_delete_gdi(uint64_t h) {
+    if (h >= RT_HANDLE_STOCK_OFFSET && h < RT_HANDLE_STOCK_OFFSET + 16) return 1; /* stock objects are immutable */
+    if (h < RT_HANDLE_GDI_OFFSET || h >= RT_HANDLE_GDI_OFFSET + RT_MAX_GDI_OBJS) return 0;
+    RtGdiObj *o = &g_gdi_objs[h - RT_HANDLE_GDI_OFFSET];
+    if (!o->in_use) return 0;
+    o->in_use = false;
+    return 1;
 }
 
 static uint64_t rt_win_begin_paint(uint64_t hwnd, uint8_t *ps) {
@@ -909,16 +1134,39 @@ static uint64_t rt_win_text_out_w(uint64_t hdc, int32_t x, int32_t y, const uint
     return rt_win_text_out_a(hdc, x, y, utf8, (int32_t)ulen);
 }
 
-static uint64_t rt_win_draw_text_a(uint64_t hdc, const char *s, int32_t len, const int32_t *rc) {
+static uint64_t rt_win_draw_text_a(uint64_t hdc, const char *s, int32_t len, int32_t *rc, uint32_t fmt) {
     if (!hdc || !s || !rc) return 0;
-    rt_win_text_out_a(hdc, rc[0], rc[1], s, len);
-    return 16; /* nominal line height in pixels */
+    int n = (len < 0) ? (int)strlen(s) : len;
+    int32_t w_est = n * 8;
+    int32_t h_est = 16;
+#ifdef __APPLE__
+    if (n > 0) {
+        @autoreleasepool {
+            NSString *ns = [[NSString alloc] initWithBytes:s length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+            if (ns) {
+                NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:13.0] };
+                NSSize sz = [ns sizeWithAttributes:attrs];
+                w_est = (int32_t)(sz.width + 0.99);
+                h_est = (int32_t)(sz.height + 0.99);
+            }
+        }
+    }
+#endif
+    if (fmt & 0x0400u) { /* DT_CALCRECT */
+        rc[2] = rc[0] + w_est;
+        rc[3] = rc[1] + h_est;
+        return (uint64_t)(uint32_t)h_est;
+    }
+    rt_win_text_out_a(hdc, rc[0], rc[1], s, n);
+    return (uint64_t)(uint32_t)h_est;
 }
 
-static uint64_t rt_win_draw_text_w(uint64_t hdc, const uint16_t *ws, int32_t len, const int32_t *rc) {
+static uint64_t rt_win_draw_text_w(uint64_t hdc, const uint16_t *ws, int32_t len, int32_t *rc, uint32_t fmt) {
     if (!hdc || !ws || !rc) return 0;
-    rt_win_text_out_w(hdc, rc[0], rc[1], ws, len);
-    return 16;
+    char utf8[2048];
+    size_t ulen = 0;
+    rt_utf16_to_utf8_n(ws, len, utf8, sizeof(utf8), &ulen);
+    return rt_win_draw_text_a(hdc, utf8, (int32_t)ulen, rc, fmt);
 }
 
 static uint64_t rt_win_rectangle(uint64_t hdc, int32_t l, int32_t t, int32_t r, int32_t b) {

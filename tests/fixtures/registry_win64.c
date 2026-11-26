@@ -74,6 +74,28 @@ void entry(void) {
         if (RegQueryValueExA(key, "TempVal", NULL, NULL, (BYTE*)&tmp, &check_cb) != ERROR_FILE_NOT_FOUND) ExitProcess(18);
 
         RegCloseKey(key);
+
+        /* Verify intermediate ancestor key exists and KEY_READ enforces write denial. */
+        HKEY parent_ro = NULL;
+        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\RosettostTest", 0, KEY_READ, &parent_ro) != ERROR_SUCCESS) ExitProcess(19);
+        DWORD denied_val = 1;
+        if (RegSetValueExA(parent_ro, "Nope", 0, REG_DWORD, (const BYTE*)&denied_val, sizeof(denied_val)) != ERROR_ACCESS_DENIED) ExitProcess(23);
+        RegCloseKey(parent_ro);
+
+        /* Deleting a key with a child subkey must fail, and deleting a leaf key must remove its values too. */
+        HKEY temp_k = NULL;
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\RosettostTest\\TempLeaf", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &temp_k, &disp) != ERROR_SUCCESS) ExitProcess(24);
+        DWORD tv = 777;
+        if (RegSetValueExA(temp_k, "Sticky", 0, REG_DWORD, (const BYTE*)&tv, sizeof(tv)) != ERROR_SUCCESS) ExitProcess(25);
+        RegCloseKey(temp_k);
+        if (RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\RosettostTest") != ERROR_ACCESS_DENIED) ExitProcess(26);
+        if (RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\RosettostTest\\TempLeaf") != ERROR_SUCCESS) ExitProcess(27);
+        if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\RosettostTest\\TempLeaf", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &temp_k, &disp) != ERROR_SUCCESS) ExitProcess(28);
+        DWORD tv_out = 0, tv_cb = sizeof(tv_out);
+        if (RegQueryValueExA(temp_k, "Sticky", NULL, NULL, (BYTE*)&tv_out, &tv_cb) != ERROR_FILE_NOT_FOUND) ExitProcess(29);
+        RegCloseKey(temp_k);
+        RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\RosettostTest\\TempLeaf");
+
         write_str(out, "reg_write=ok\n");
         ExitProcess(0);
     }
