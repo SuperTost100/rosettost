@@ -688,6 +688,8 @@ fn rx_sp(r: u32, is_64: bool) -> String {
 
 fn wx(r: u32, is_64: bool, val: &str, out: &mut Vec<String>) {
     if r == 31 {
+        // XZR discards the result, but the value is still computed: `LDAR WZR` is a real load.
+        out.push(format!("(void)({val});"));
         return;
     }
     if is_64 {
@@ -907,7 +909,10 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
     }
 
     // 4. B.cond / CBZ / CBNZ / TBZ / TBNZ
-    if let Some(t) = conditional_branch_target(rva, w) {
+    if (w & 0xFF00_0010) == 0x5400_0000
+        || (w & 0x7E00_0000) == 0x3400_0000
+        || (w & 0x7E00_0000) == 0x3600_0000
+    {
         let rt = w & 0x1F;
         let nz = (w & 0x0100_0000) != 0;
         let cmp = if nz { "!=" } else { "==" };
@@ -920,16 +925,12 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             let bit = ((w >> 31) << 5) | ((w >> 19) & 0x1F);
             format!("(({} >> {bit}) & 1ULL) {cmp} 0ULL", rx(rt, true))
         };
-        emit_cond_branch(ctx, rva, &cond, t, out);
-        return;
-    }
-    if (w & 0xFF00_0010) == 0x5400_0000
-        || (w & 0x7E00_0000) == 0x3400_0000
-        || (w & 0x7E00_0000) == 0x3600_0000
-    {
-        out.push(format!(
-            "rt_trap(\"ARM64 branch at RVA 0x{rva:x} leaves the address space\");"
-        ));
+        match conditional_branch_target(rva, w) {
+            Some(t) => emit_cond_branch(ctx, rva, &cond, t, out),
+            None => out.push(format!(
+                "if ({cond}) rt_trap(\"ARM64 branch at RVA 0x{rva:x} leaves the address space\");"
+            )),
+        }
         return;
     }
 
@@ -1826,6 +1827,36 @@ mod tests {
             assert!(
                 c.starts_with("if ("),
                 "0x{word:08x} must stay conditional: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_branches_leaving_the_address_space_trap_only_when_taken() {
+        // b.ne -0x2000 and cbz x3, -0x2000 from RVA 0x1000.
+        for word in [0x54FF_0001u32, 0xB4FF_0003] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(
+                c.starts_with("if (") && c.contains("leaves the address space"),
+                "0x{word:08x} lifted to: {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn loads_to_the_zero_register_still_load() {
+        for (word, load) in [
+            (0x88DF_FC3Fu32, "__atomic_load_n"), // ldar wzr, [x1]
+            (0xC8DF_FC3F, "__atomic_load_n"),    // ldar xzr, [x1]
+            (0xB940_003F, "rd32("),              // ldr wzr, [x1]
+            (0x3940_003F, "rd8("),               // ldrb wzr, [x1]
+        ] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(
+                c.contains(load) && !c.contains("c->x[31]"),
+                "0x{word:08x} lifted to: {c}"
             );
         }
     }
