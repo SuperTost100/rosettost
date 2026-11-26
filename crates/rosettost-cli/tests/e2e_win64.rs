@@ -513,3 +513,126 @@ fn end_to_end_multidll_and_rosettost_run() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn end_to_end_registry_persistence_win64() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_regdb_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("registry_win64.exe");
+    let src = repo_root().join("tests/fixtures/registry_win64.c");
+    if !compile_win64_fixture(&src, &exe, &["-ladvapi32"]) {
+        return;
+    }
+
+    let native_bin = tmp.join("registry_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let reg_dir = tmp.join("reg_store");
+    let write_run = Command::new(&native_bin)
+        .env("ROSETTOST_REG_DIR", &reg_dir)
+        .output()
+        .unwrap();
+    assert!(
+        write_run.status.success(),
+        "registry write failed {:?}: stderr={}",
+        write_run.status.code(),
+        String::from_utf8_lossy(&write_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&write_run.stdout).trim(),
+        "reg_write=ok"
+    );
+
+    // Second invocation verifies registry values persisted across processes.
+    let read_run = Command::new(&native_bin)
+        .env("ROSETTOST_REG_DIR", &reg_dir)
+        .arg("read")
+        .output()
+        .unwrap();
+    assert!(
+        read_run.status.success(),
+        "registry read failed {:?}: stderr={}",
+        read_run.status.code(),
+        String::from_utf8_lossy(&read_run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&read_run.stdout).trim(),
+        "reg_read=NativeMacPrefs:2026"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn end_to_end_win32_gui_app_win64() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_win32gui_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("win32_gui_app_win64.exe");
+    let src = repo_root().join("tests/fixtures/win32_gui_app_win64.c");
+    if !compile_win64_fixture(&src, &exe, &["-mwindows", "-luser32", "-lgdi32"]) {
+        return;
+    }
+
+    // Verify emit-only generates Objective-C (.m) source referencing AppKit + CoreGraphics.
+    let app_bundle = tmp.join("Win32GuiDemo.app");
+    let emit = Command::new(rosettost_bin())
+        .args(["convert", "--emit-only"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&app_bundle)
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "emit-only failed: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let emitted_m = app_bundle.join("Contents/RosettostSource/translated.m");
+    assert!(emitted_m.exists(), "expected translated.m for GUI app");
+    let m_src = fs::read_to_string(&emitted_m).unwrap();
+    assert!(m_src.contains("AppKit/AppKit.h") && m_src.contains("NSWindow"));
+
+    let native_bin = tmp.join("win32_gui_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let run = Command::new(&native_bin)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "win32 GUI app exited {:?}: stdout={}, stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "win32_gui=ok");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

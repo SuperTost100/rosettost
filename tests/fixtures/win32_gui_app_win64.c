@@ -1,0 +1,122 @@
+#include <stdint.h>
+#include <windows.h>
+
+#define ID_BTN_CLICK 101
+#define ID_EDIT_BOX  102
+#define ID_MENU_EXIT 201
+
+static int g_created = 0;
+static int g_param_ok = 0;
+static int g_painted = 0;
+static int g_clicked = 0;
+static int g_destroyed = 0;
+static HWND g_edit = NULL;
+static uint32_t g_create_magic = 0x55AA1234u;
+
+static void write_str(HANDLE h, const char *s) {
+    DWORD len = 0;
+    while (s[len]) len++;
+    DWORD w = 0;
+    WriteFile(h, s, len, &w, NULL);
+}
+
+static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
+        if (cs && cs->lpCreateParams && *(uint32_t *)cs->lpCreateParams == 0x55AA1234u) {
+            g_param_ok = 1;
+        }
+        g_created = 1;
+        CreateWindowExW(0, L"BUTTON", L"Click Me", WS_CHILD | WS_VISIBLE,
+                        20, 60, 120, 32, hwnd, (HMENU)(uintptr_t)ID_BTN_CLICK, NULL, NULL);
+        g_edit = CreateWindowExW(0, L"EDIT", L"Initial", WS_CHILD | WS_VISIBLE,
+                                 20, 100, 200, 28, hwnd, (HMENU)(uintptr_t)ID_EDIT_BOX, NULL, NULL);
+        CreateWindowExW(0, L"STATIC", L"Native AppKit Label", WS_CHILD | WS_VISIBLE,
+                        20, 20, 260, 24, hwnd, (HMENU)(uintptr_t)103, NULL, NULL);
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        HBRUSH bg = CreateSolidBrush(RGB(245, 248, 252));
+        FillRect(hdc, &rc, bg);
+        DeleteObject(bg);
+        SetTextColor(hdc, RGB(20, 30, 50));
+        TextOutW(hdc, 20, 145, L"Rosettost Native AppKit + CoreGraphics", 38);
+        Rectangle(hdc, 16, 140, 340, 175);
+        EndPaint(hwnd, &ps);
+        g_painted = 1;
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == ID_BTN_CLICK) {
+            g_clicked++;
+            SetWindowTextW(g_edit, L"Clicked!");
+            InvalidateRect(hwnd, NULL, TRUE);
+        } else if (LOWORD(wp) == ID_MENU_EXIT) {
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    case WM_DESTROY:
+        g_destroyed = 1;
+        PostQuitMessage(0);
+        return 0;
+    default:
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+void entry(void) {
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+
+    WNDCLASSEXW wc;
+    for (size_t i = 0; i < sizeof(wc); i++) ((unsigned char*)&wc)[i] = 0;
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hinst;
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    wc.lpszClassName = L"RosettostGuiDemo";
+    if (!RegisterClassExW(&wc)) ExitProcess(1);
+
+    HWND hwnd = CreateWindowExW(
+        0, L"RosettostGuiDemo", L"Rosettost Native Window",
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        120, 120, 420, 240, NULL, NULL, hinst, &g_create_magic
+    );
+    if (!hwnd) ExitProcess(2);
+
+    HMENU bar = CreateMenu();
+    HMENU file_menu = CreatePopupMenu();
+    AppendMenuW(file_menu, MF_STRING, ID_MENU_EXIT, L"Quit");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)file_menu, L"File");
+    SetMenu(hwnd, bar);
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    /* Simulate a button click and verify child edit control text update. */
+    SendMessageW(hwnd, WM_COMMAND, ID_BTN_CLICK, 0);
+
+    HWND edit_found = GetDlgItem(hwnd, ID_EDIT_BOX);
+    WCHAR text_buf[64];
+    int got = GetWindowTextW(edit_found, text_buf, 64);
+    int text_ok = (got == 8 && text_buf[0] == L'C' && text_buf[7] == L'!');
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok) {
+        write_str(out, "win32_gui=ok\n");
+        ExitProcess(0);
+    }
+    write_str(out, "win32_gui=fail\n");
+    ExitProcess(3);
+}

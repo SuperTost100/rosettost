@@ -61,6 +61,22 @@ jobs:
           file /tmp/rosettost-ci/MsgBoxWin64.app/Contents/MacOS/msgbox_win64 | grep "Mach-O 64-bit executable arm64"
           codesign --verify --deep --strict /tmp/rosettost-ci/MsgBoxWin64.app
           ROSETTOST_HEADLESS_MSGBOX=1 /tmp/rosettost-ci/MsgBoxWin64.app/Contents/MacOS/msgbox_win64 | grep "Hello native macOS from Windows x64!"
+
+          x86_64-w64-mingw32-gcc -O2 -nostdlib -e entry -mwindows tests/fixtures/win32_gui_app_win64.c -o /tmp/rosettost-ci/win32_gui_app_win64.exe -luser32 -lgdi32 -lkernel32
+          ./target/release/rosettost convert /tmp/rosettost-ci/win32_gui_app_win64.exe -o /tmp/rosettost-ci/Win32GuiApp.app
+          file /tmp/rosettost-ci/Win32GuiApp.app/Contents/MacOS/win32_gui_app_win64 | grep "Mach-O 64-bit executable arm64"
+          otool -L /tmp/rosettost-ci/Win32GuiApp.app/Contents/MacOS/win32_gui_app_win64 | grep "AppKit.framework"
+          otool -L /tmp/rosettost-ci/Win32GuiApp.app/Contents/MacOS/win32_gui_app_win64 | grep "CoreGraphics.framework"
+          codesign --verify --deep --strict /tmp/rosettost-ci/Win32GuiApp.app
+          ROSETTOST_HEADLESS_GUI=1 /tmp/rosettost-ci/Win32GuiApp.app/Contents/MacOS/win32_gui_app_win64 | grep "win32_gui=ok"
+
+          x86_64-w64-mingw32-gcc -O2 -nostdlib -e entry tests/fixtures/registry_win64.c -o /tmp/rosettost-ci/registry_win64.exe -ladvapi32 -lkernel32
+          ./target/release/rosettost convert /tmp/rosettost-ci/registry_win64.exe -o /tmp/rosettost-ci/RegistryApp.app
+          file /tmp/rosettost-ci/RegistryApp.app/Contents/MacOS/registry_win64 | grep "Mach-O 64-bit executable arm64"
+          otool -L /tmp/rosettost-ci/RegistryApp.app/Contents/MacOS/registry_win64 | grep "CoreFoundation.framework"
+          codesign --verify --deep --strict /tmp/rosettost-ci/RegistryApp.app
+          /tmp/rosettost-ci/RegistryApp.app/Contents/MacOS/registry_win64 | grep "reg_write=ok"
+          /tmp/rosettost-ci/RegistryApp.app/Contents/MacOS/registry_win64 read | grep "reg_read=NativeMacPrefs:2026"
       - name: Convert and run official Windows x64 sqlite3.exe as a signed Apple Silicon .app
         run: |
           curl -fsSL "https://www.sqlite.org/2026/sqlite-tools-win-x64-3540100.zip" -o /tmp/rosettost-ci/sqlite.zip
