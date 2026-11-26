@@ -1764,8 +1764,15 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type) {
     }
     size_t len = (size + page - 1) & ~(size_t)(page - 1);
     if (len == 0) len = page;
-    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0ULL; }
+    if (len > SIZE_MAX - granularity) { g_last_error = 8; return 0ULL; } /* ERROR_NOT_ENOUGH_MEMORY */
+    /* Like Windows, start every new region on a 64 KB boundary: map extra and trim both ends. */
+    void *raw = mmap(NULL, len + granularity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (raw == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0ULL; }
+    uintptr_t start = ((uintptr_t)raw + granularity - 1) & ~(granularity - 1);
+    if (start > (uintptr_t)raw) munmap(raw, start - (uintptr_t)raw);
+    uintptr_t tail = (uintptr_t)raw + len + granularity - (start + len);
+    if (tail > 0) munmap((void*)(start + len), tail);
+    void *p = (void*)start;
     pthread_mutex_lock(&g_vmaps_mu);
     for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
     pthread_mutex_unlock(&g_vmaps_mu);
