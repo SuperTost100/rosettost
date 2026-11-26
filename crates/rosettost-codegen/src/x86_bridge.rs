@@ -176,8 +176,9 @@ static uint32_t rt_x86_alloc(size_t n, bool zero) {
     uint32_t cur = RT_X86_HEAP_VA;
     while (cur < g_x86_heap_brk) {
         RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + cur);
-        /* Headers sit in guest-writable memory: stop at one whose size leaves the heap. */
-        if (h->size > g_x86_heap_brk - cur - 16u) break;
+        /* Headers sit in guest-writable memory: stop at one whose size leaves the heap. A corrupted
+           size can also leave cur less than a header below brk, where brk - cur - 16 would wrap. */
+        if (g_x86_heap_brk - cur < 16u || h->size > g_x86_heap_brk - cur - 16u) break;
         if (!h->in_use && h->size >= aligned) {
             h->in_use = 1;
             uint32_t va = cur + 16u;
@@ -235,7 +236,8 @@ static uint32_t rt_x86_realloc(uint32_t va, size_t n, bool zero) {
    address must have all `sz` bytes inside the arena, or the process traps. */
 static inline uint64_t rt_x86_buf(uint32_t va, uint64_t sz) {
     if (va == 0) return 0;
-    if (va < RT_X86_NULL_GUARD || sz > (uint64_t)RT_X86_ARENA_SIZE - va) rt_x86_oob(va, sz);
+    /* Check va first: for va past the arena end, ARENA_SIZE - va would wrap to a huge value. */
+    if (va < RT_X86_NULL_GUARD || va > RT_X86_ARENA_SIZE || sz > (uint64_t)RT_X86_ARENA_SIZE - va) rt_x86_oob(va, sz);
     return (uint64_t)(uintptr_t)(g_x86_mem + va);
 }
 

@@ -31,6 +31,26 @@ void WINAPI entry(void) {
 #elif CASE == 4
     /* Store through a near-NULL pointer. */
     *(volatile int *)0x100 = 1;
+#elif CASE == 6
+    /* WriteFile from an address above the arena: the size check must not wrap around. */
+    HANDLE f = CreateFileA("leak.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w = 0;
+    WriteFile(f, (void *)0x10000000, 0x1000, &w, NULL);
+    CloseHandle(f);
+#elif CASE == 7
+    /* A corrupted block size that leaves the free-list walk 8 bytes below the heap break: the
+     * walk must stop there instead of handing out a block past the break (and past the heap). */
+    HANDLE h = GetProcessHeap();
+    HeapAlloc(h, 0, 0x01000000);
+    char *p = (char *)HeapAlloc(h, 0, 32);
+    char *q = (char *)HeapAlloc(h, 0, 16);
+    ((volatile DWORD *)p)[-4] = (DWORD)(q + 8 - p); /* p's size: next header at break - 8 */
+    ((volatile DWORD *)q)[2] = 0x01800000;          /* fake header's size */
+    ((volatile DWORD *)q)[3] = 0;                   /* fake header's in_use */
+    unsigned n = 0x017FFF00;
+    char *r = (char *)HeapAlloc(h, HEAP_ZERO_MEMORY, n);
+    ws(!r || (unsigned)r + n <= 0x03800000u ? "heap_walk_ok\n" : "heap_walk_escaped\n");
+    ExitProcess(0);
 #elif CASE == 5
     /* HeapReAlloc trusting a corrupted block header whose size runs past the arena end. */
     HANDLE h = GetProcessHeap();

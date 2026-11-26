@@ -100,6 +100,7 @@ fn x86_api_arguments_stay_inside_the_guest_arena() {
         (2, "memset past the arena end"),
         (3, "unterminated string at the arena end"),
         (4, "near-NULL store"),
+        (6, "WriteFile from above the arena"),
     ];
     for (case, what) in cases {
         let bin = build_and_convert(
@@ -126,6 +127,16 @@ fn x86_api_arguments_stay_inside_the_guest_arena() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "realloc_ok");
+
+    let bin = build_and_convert(&src, &dir, "case7", &["-DCASE=7"], false);
+    let out = run_in(&bin, &dir);
+    assert!(
+        out.status.success(),
+        "HeapAlloc after a corrupted block size exited {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "heap_walk_ok");
     let _ = fs::remove_dir_all(&dir);
 }
 
