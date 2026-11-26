@@ -723,6 +723,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str(glue::GLUE_GUI_ALERTS_C);
     }
     if f.contains(&Feature::GuiWindowing) {
+        out.push_str(gui_glue::GUI_COORDS_C);
         out.push_str(gui_glue::GLUE_GUI_WINDOWING_C);
     }
     if f.contains(&Feature::Registry) {

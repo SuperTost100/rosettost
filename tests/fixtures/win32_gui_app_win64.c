@@ -4,6 +4,7 @@
 #define ID_BTN_CLICK 101
 #define ID_EDIT_BOX  102
 #define ID_MENU_EXIT 201
+#define WM_WORKER_DONE (WM_APP + 1)
 
 static int g_created = 0;
 static int g_param_ok = 0;
@@ -12,6 +13,25 @@ static int g_clicked = 0;
 static int g_destroyed = 0;
 static HWND g_edit = NULL;
 static uint32_t g_create_magic = 0x55AA1234u;
+static int g_worker_done = 0;
+static int g_worker_ok = 0;
+static int g_close_pending = 0;
+static const WCHAR k_worker_title[] = L"Rosettost Native Window (worker)";
+
+static int wide_equal(const WCHAR *a, const WCHAR *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Win32 window calls from a second thread. On macOS their AppKit part has to run on the main
+   thread; the UI thread keeps pumping messages meanwhile, as it must on Windows too. */
+static DWORD WINAPI worker(LPVOID arg) {
+    HWND hwnd = (HWND)arg;
+    SetWindowTextW(hwnd, k_worker_title);
+    InvalidateRect(hwnd, NULL, TRUE);
+    PostMessageW(hwnd, WM_WORKER_DONE, 0, 0);
+    return 0;
+}
 
 static void write_str(HANDLE h, const char *s) {
     DWORD len = 0;
@@ -60,6 +80,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
         }
         return 0;
+    case WM_WORKER_DONE: {
+        WCHAR title[64];
+        GetWindowTextW(hwnd, title, 64);
+        g_worker_ok = wide_equal(title, k_worker_title);
+        g_worker_done = 1;
+        if (g_close_pending) DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_CLOSE:
+        /* Close only once the worker has reported, so its calls are always checked. */
+        if (!g_worker_done) {
+            g_close_pending = 1;
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         g_destroyed = 1;
         PostQuitMessage(0);
@@ -106,6 +142,10 @@ void entry(void) {
     int got = GetWindowTextW(edit_found, text_buf, 64);
     int text_ok = (got == 8 && text_buf[0] == L'C' && text_buf[7] == L'!');
 
+    HANDLE th = CreateThread(NULL, 0, worker, hwnd, 0, NULL);
+    if (!th) ExitProcess(4);
+    CloseHandle(th);
+
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
@@ -113,7 +153,7 @@ void entry(void) {
     }
 
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok) {
+    if (g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
         write_str(out, "win32_gui=ok\n");
         ExitProcess(0);
     }
