@@ -1938,6 +1938,7 @@ static void *rt_thread_trampoline(void *p) {
     const size_t stack_size = 4 * 1024 * 1024;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+    fesetround(FE_TONEAREST); /* Windows starts threads with the default MXCSR (rt_mxcsr 0x1F80). */
 #ifdef RT_ARCH_ARM64
     cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.x[18] = rt_teb_base();
