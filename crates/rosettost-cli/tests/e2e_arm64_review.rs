@@ -69,11 +69,10 @@ fn toolchain(tmp: &Path, test: &str) -> Option<Toolchain> {
         return None;
     }
     let Some(lld_link) = find_lld_link() else {
-        // Not found anywhere: fails unless ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1.
         eprintln!(
             "{test} needs lld-link for Windows ARM64 (the `lld` package, or ROSETTOST_LLD_LINK)"
         );
-        common::require_tool("lld-link");
+        common::tool_missing("lld-link");
         return None;
     };
     let import_lib = tmp.join("kernel32_arm64.lib");
