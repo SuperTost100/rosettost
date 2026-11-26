@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -330,7 +332,7 @@ fn end_to_end_windows_arm64_executes_natively() {
     let inspect_out = String::from_utf8_lossy(&inspect.stdout);
     assert!(
         inspect_out.contains("ARM64 (AArch64) (supported)")
-            && inspect_out.contains("Status: READY"),
+            && inspect_out.lines().any(|l| l == "Status: READY"),
         "unexpected inspect output:\n{inspect_out}"
     );
 
@@ -365,11 +367,7 @@ fn end_to_end_windows_arm64_executes_natively() {
 
 #[test]
 fn end_to_end_windows_x86_32bit_executes_natively() {
-    if Command::new("i686-w64-mingw32-gcc")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
         return;
     }
 
@@ -400,7 +398,8 @@ fn end_to_end_windows_x86_32bit_executes_natively() {
     assert!(inspect.status.success());
     let inspect_out = String::from_utf8_lossy(&inspect.stdout);
     assert!(
-        inspect_out.contains("x86 (32-bit) (supported)") && inspect_out.contains("Status: READY"),
+        inspect_out.contains("x86 (32-bit) (supported)")
+            && inspect_out.lines().any(|l| l == "Status: READY"),
         "unexpected inspect output:\n{inspect_out}"
     );
 

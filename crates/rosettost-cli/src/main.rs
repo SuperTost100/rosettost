@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rosettost_codegen::{CompileTarget, build_output};
+use rosettost_codegen::{CompileTarget, UnsupportedSites, build_output, scan_unsupported_sites};
 use rosettost_ir::audit_pe_graph;
 use rosettost_lift::{
     LiftOptions, default_dll_search_dirs, discover_companion_dlls, lift_pe_with_dlls,
@@ -130,8 +130,44 @@ fn cmd_inspect(input: &Path, extra_dll_dirs: &[PathBuf], json: bool) -> Result<(
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
     let report = audit_pe_graph(main_exe_name, &pe, &dlls);
 
+    // Lift with stubs allowed so the instruction scan also runs for binaries that are
+    // blocked by their imports; the import verdict comes from `report` either way.
+    let sites = if report.architecture_supported {
+        lift_pe_with_dlls(
+            &pe,
+            main_exe_name,
+            &dlls,
+            &app_name_for(input),
+            LiftOptions { allow_stubs: true },
+        )
+        .map(|module| scan_unsupported_sites(&module))
+        .map_err(|e| e.to_string())
+    } else {
+        Err("architecture not supported".to_string())
+    };
+    let status = inspect_status(report.is_clean(), &sites);
+
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let mut value = serde_json::to_value(&report)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "unsupported_instructions".to_string(),
+                match &sites {
+                    Ok(s) => serde_json::json!({
+                        "total_sites": s.total_sites,
+                        "functions": s.functions,
+                        "by_mnemonic": s
+                            .by_mnemonic
+                            .iter()
+                            .map(|(m, n)| serde_json::json!({ "mnemonic": m, "count": n }))
+                            .collect::<Vec<_>>(),
+                    }),
+                    Err(e) => serde_json::json!({ "error": e }),
+                },
+            );
+            obj.insert("status".to_string(), serde_json::json!(status.code()));
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(());
     }
 
@@ -195,15 +231,67 @@ fn cmd_inspect(input: &Path, extra_dll_dirs: &[PathBuf], json: bool) -> Result<(
         }
     }
 
-    println!(
-        "\nStatus: {}",
-        if report.is_clean() {
-            "READY"
-        } else {
-            "BLOCKED"
-        }
-    );
+    match &sites {
+        Ok(s) if s.is_empty() => println!("\nUnsupported instructions: none"),
+        Ok(s) => println!(
+            "\nUnsupported instructions: {} sites in {} functions (top: {})",
+            s.total_sites,
+            s.functions,
+            s.top_summary(8)
+        ),
+        Err(e) => println!("\nUnsupported instructions: not scanned ({e})"),
+    }
+
+    println!("\nStatus: {}", status.describe());
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectStatus {
+    Ready,
+    ReadyWithTraps { sites: usize, functions: usize },
+    Blocked,
+}
+
+impl InspectStatus {
+    fn code(self) -> &'static str {
+        match self {
+            InspectStatus::Ready => "READY",
+            InspectStatus::ReadyWithTraps { .. } => "READY_WITH_UNSUPPORTED_INSTRUCTIONS",
+            InspectStatus::Blocked => "BLOCKED",
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            InspectStatus::Ready => "READY".to_string(),
+            InspectStatus::ReadyWithTraps { sites, functions } => format!(
+                "READY with {sites} unsupported instruction sites in {functions} functions; these crash if reached"
+            ),
+            InspectStatus::Blocked => "BLOCKED".to_string(),
+        }
+    }
+}
+
+fn inspect_status(imports_clean: bool, sites: &Result<UnsupportedSites, String>) -> InspectStatus {
+    match sites {
+        _ if !imports_clean => InspectStatus::Blocked,
+        Ok(s) if s.is_empty() => InspectStatus::Ready,
+        Ok(s) => InspectStatus::ReadyWithTraps {
+            sites: s.total_sites,
+            functions: s.functions,
+        },
+        // A binary we cannot lift is not ready, whatever its imports say.
+        Err(_) => InspectStatus::Blocked,
+    }
+}
+
+fn app_name_for(input: &Path) -> String {
+    input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("RosettostApp")
+        .to_string()
 }
 
 fn cmd_convert(
@@ -220,11 +308,7 @@ fn cmd_convert(
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
     let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
-    let app_name = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("RosettostApp")
-        .to_string();
+    let app_name = app_name_for(input);
 
     let module = lift_pe_with_dlls(
         &pe,
@@ -266,6 +350,15 @@ fn cmd_convert(
     if !result.frameworks.is_empty() {
         println!("Linked macOS frameworks: {}", result.frameworks.join(", "));
     }
+    let sites = scan_unsupported_sites(&module);
+    if !sites.is_empty() {
+        println!(
+            "Warning: {} unsupported instruction sites in {} functions compile to runtime traps; the app crashes if it reaches one (top: {})",
+            sites.total_sites,
+            sites.functions,
+            sites.top_summary(8)
+        );
+    }
     Ok(())
 }
 
@@ -281,11 +374,7 @@ fn cmd_run(
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
     let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
-    let app_name = input
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("RosettostApp")
-        .to_string();
+    let app_name = app_name_for(input);
 
     let module = lift_pe_with_dlls(
         &pe,

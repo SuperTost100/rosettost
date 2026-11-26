@@ -46,6 +46,134 @@ pub struct EmitResult {
     pub frameworks: Vec<&'static str>,
 }
 
+/// Lifted instructions the lifters could not translate. Each one compiles to an `rt_trap(...)`
+/// call, so the translated program crashes if execution reaches it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsupportedSites {
+    /// Number of `rt_trap` sites emitted for unsupported instructions or unresolved branch targets.
+    pub total_sites: usize,
+    /// Number of lifted functions containing at least one such site.
+    pub functions: usize,
+    /// Sites grouped by mnemonic (x64/x86) or encoding class (ARM64), most frequent first.
+    pub by_mnemonic: Vec<(String, usize)>,
+}
+
+impl UnsupportedSites {
+    pub fn is_empty(&self) -> bool {
+        self.total_sites == 0
+    }
+
+    /// Formats the `top` most frequent groups as `mnemonic ×count, ...`.
+    pub fn top_summary(&self, top: usize) -> String {
+        let mut parts: Vec<String> = self
+            .by_mnemonic
+            .iter()
+            .take(top)
+            .map(|(m, n)| format!("{m} ×{n}"))
+            .collect();
+        if self.by_mnemonic.len() > top {
+            parts.push(format!("{} more", self.by_mnemonic.len() - top));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Scans the lifted bodies for the `rt_trap` calls the lifters emit in place of instructions
+/// they cannot translate (and branches whose target they could not resolve). Traps the guest
+/// asked for itself (`int3`, `ud2`, `int 0x29`, ARM64 `BRK`) are not counted.
+pub fn scan_unsupported_sites(module: &TranslatedModule) -> UnsupportedSites {
+    scan_functions(&module.functions)
+}
+
+fn scan_functions(functions: &[rosettost_ir::LiftedFunction]) -> UnsupportedSites {
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut report = UnsupportedSites::default();
+    for f in functions {
+        let mut in_fn = 0usize;
+        for stmt in &f.body_statements {
+            for (pos, _) in stmt.match_indices("rt_trap(\"") {
+                let msg = &stmt[pos + "rt_trap(\"".len()..];
+                let msg = msg.split("\")").next().unwrap_or(msg);
+                if let Some(group) = classify_trap_message(msg) {
+                    *counts.entry(group).or_default() += 1;
+                    in_fn += 1;
+                }
+            }
+        }
+        if in_fn > 0 {
+            report.functions += 1;
+            report.total_sites += in_fn;
+        }
+    }
+    report.by_mnemonic = counts.into_iter().collect();
+    report
+        .by_mnemonic
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    report
+}
+
+/// Maps one `rt_trap` message to the group it is reported under, or `None` when the trap
+/// is not a translation gap. The message prefixes match the ones in `rosettost-lift`.
+fn classify_trap_message(msg: &str) -> Option<String> {
+    for prefix in [
+        "unimplemented x64 instruction at RVA ",
+        "unsupported x86 instruction at RVA ",
+    ] {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            let instr = rest.split_once(": ").map(|(_, i)| i).unwrap_or("");
+            return Some(x86_mnemonic(instr));
+        }
+    }
+    if let Some(rest) = msg.strip_prefix("unsupported ARM64 instruction 0x") {
+        let hex = rest.split_whitespace().next().unwrap_or("");
+        let word = u32::from_str_radix(hex, 16).unwrap_or(0);
+        return Some(arm64_encoding_class(word).to_string());
+    }
+    if msg.starts_with("ARM64 unsupported dp2") {
+        return Some("ARM64 data-processing (2 source)".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported dp3") {
+        return Some("ARM64 data-processing (3 source)".to_string());
+    }
+    if msg.starts_with("unsupported 8/16-bit div/idiv") {
+        return Some("div/idiv (8/16-bit)".to_string());
+    }
+    if msg.contains("unresolved") && (msg.contains("target") || msg.starts_with("ARM64 unresolved"))
+    {
+        return Some("(unresolved branch target)".to_string());
+    }
+    None
+}
+
+fn x86_mnemonic(instr: &str) -> String {
+    const PREFIXES: [&str; 8] = [
+        "lock", "rep", "repe", "repne", "repz", "repnz", "xacquire", "xrelease",
+    ];
+    let mut words = instr.split_whitespace();
+    match words.next() {
+        Some(first) if PREFIXES.contains(&first) => match words.next() {
+            Some(second) => format!("{first} {second}"),
+            None => first.to_string(),
+        },
+        Some(first) => first.to_string(),
+        None => "(unknown)".to_string(),
+    }
+}
+
+/// Top-level AArch64 encoding group (bits 28:25), used because ARM64 trap messages carry the
+/// raw instruction word rather than a mnemonic.
+fn arm64_encoding_class(word: u32) -> &'static str {
+    let op0 = (word >> 25) & 0xF;
+    match op0 {
+        0b1000 | 0b1001 => "ARM64 data-processing (immediate)",
+        0b1010 | 0b1011 => "ARM64 branch/exception/system",
+        0b0101 | 0b1101 => "ARM64 data-processing (register)",
+        0b0111 | 0b1111 => "ARM64 SIMD/FP data-processing",
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => "ARM64 load/store",
+        _ => "ARM64 reserved/SME/SVE",
+    }
+}
+
 /// Generates a single self-contained C file (used for `--emit-only` inspection).
 pub fn emit_c_source(module: &TranslatedModule) -> String {
     let mut out = String::with_capacity(64 * 1024);
@@ -1197,4 +1325,73 @@ fn escape_c_str(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_ir::LiftedFunction;
+
+    fn lifted(rva: u32, body: &[&str]) -> LiftedFunction {
+        LiftedFunction {
+            rva,
+            name: format!("fn_{rva:x}"),
+            body_statements: body.iter().map(|s| s.to_string()).collect(),
+            label_rvas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scan_counts_translation_gaps_but_not_guest_traps() {
+        let functions = vec![
+            lifted(
+                0x1000,
+                &[
+                    "c->rax = 1;",
+                    "rt_trap(\"unimplemented x64 instruction at RVA 0x1004: vmovdqu ymm0,[rax]\");",
+                    "rt_trap(\"unimplemented x64 instruction at RVA 0x1008: lock cmpxchg16b [rcx]\");",
+                    "if (c->zf) rt_trap(\"unresolved conditional branch target 0x9000\");",
+                ],
+            ),
+            lifted(
+                0x2000,
+                &[
+                    // Guest-requested traps are intentional and are not counted.
+                    "rt_trap(\"guest trap at RVA 0x2000: int3\");",
+                    "rt_trap(\"guest int 0x29\");",
+                    "rt_trap(\"ARM64 BRK at RVA 0x2004\");",
+                ],
+            ),
+            lifted(
+                0x3000,
+                &[
+                    "rt_trap(\"unsupported ARM64 instruction 0x1e602820 at RVA 0x3000\");",
+                    "rt_trap(\"unimplemented x64 instruction at RVA 0x3004: vmovdqu ymm1,[rdx]\");",
+                ],
+            ),
+        ];
+        let sites = scan_functions(&functions);
+        assert_eq!(sites.total_sites, 5);
+        assert_eq!(sites.functions, 2);
+        assert_eq!(
+            sites.by_mnemonic,
+            vec![
+                ("vmovdqu".to_string(), 2),
+                ("(unresolved branch target)".to_string(), 1),
+                ("ARM64 SIMD/FP data-processing".to_string(), 1),
+                ("lock cmpxchg16b".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            sites.top_summary(2),
+            "vmovdqu ×2, (unresolved branch target) ×1, 2 more"
+        );
+    }
+
+    #[test]
+    fn scan_of_clean_code_is_empty() {
+        let sites = scan_functions(&[lifted(0x1000, &["c->rax = 0;", "return;"])]);
+        assert!(sites.is_empty());
+        assert_eq!(sites.functions, 0);
+    }
 }
