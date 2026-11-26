@@ -167,11 +167,15 @@ fn decode_function_arm64(
     // once decoding finishes, unless they turned out to form a jump table anchor or base.
     let mut address_taken: Vec<(u32, u32)> = Vec::new();
     let mut jump_table_addr_insns: BTreeSet<u32> = BTreeSet::new();
+    // Run start -> (index register, entry count) proven by the `CMP; B.LS/B.LO` whose taken edge
+    // is the only known way into it, for jump tables placed behind such a branch.
+    let mut entry_bounds: BTreeMap<u32, (u32, u64)> = BTreeMap::new();
 
     queue.push_back(fn_rva);
     visited.insert(fn_rva);
 
     while let Some(mut cur) = queue.pop_front() {
+        let entry_bound = entry_bounds.get(&cur).copied();
         let mut recent_adrp: [Option<u32>; 32] = [None; 32];
         // The straight-line run decoded so far, for jump table pattern matching at `BR`.
         let mut run: Vec<(u32, u32)> = Vec::new();
@@ -232,6 +236,8 @@ fn decode_function_arm64(
                         callees.push(t);
                     } else if visited.insert(t) {
                         queue.push_back(t);
+                    } else {
+                        entry_bounds.remove(&t);
                     }
                 }
                 if is_bl {
@@ -241,15 +247,22 @@ fn decode_function_arm64(
                 break;
             }
             if let Some(t) = conditional_branch_target(cur, w) {
-                if is_exec_rva(pe, t) && visited.insert(t) {
-                    queue.push_back(t);
+                if is_exec_rva(pe, t) {
+                    if visited.insert(t) {
+                        queue.push_back(t);
+                        if let Some(bound) = taken_branch_bound(&run) {
+                            entry_bounds.insert(t, bound);
+                        }
+                    } else {
+                        entry_bounds.remove(&t);
+                    }
                 }
                 cur = next;
                 continue;
             }
             // BR Xn: a jump table dispatch when the preceding code matches the pattern.
             if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
-                if let Some(table) = recover_jump_table_arm64(pe, &run) {
+                if let Some(table) = recover_jump_table_arm64(pe, &run, entry_bound) {
                     jump_table_addr_insns.extend(table.address_insns);
                     for &t in &table.targets {
                         if visited.insert(t) {
@@ -382,9 +395,34 @@ fn resolve_address_def(run: &[(u32, u32)], before: usize, reg: u32) -> Option<(u
     None
 }
 
+/// `(register, count)` when `run` ends in `CMP Rn, #imm` + `B.LS`/`B.LO`: on the taken edge `Rn`
+/// is below `count`. Clang emits this when the default case is the likely fall-through.
+fn taken_branch_bound(run: &[(u32, u32)]) -> Option<(u32, u64)> {
+    let [.., (_, cmp), (_, bcond)] = run else {
+        return None;
+    };
+    if (bcond & 0xFF00_0010) != 0x5400_0000 || (cmp & 0x7F00_001F) != 0x7100_001F {
+        return None;
+    }
+    let shift = if (cmp & 0x0040_0000) != 0 { 12 } else { 0 };
+    let imm = u64::from((cmp >> 10) & 0xFFF) << shift;
+    let rn = (cmp >> 5) & 0x1F;
+    match bcond & 0xF {
+        9 => Some((rn, imm + 1)), // B.LS
+        3 => Some((rn, imm)),     // B.LO
+        _ => None,
+    }
+}
+
 /// Number of table entries, from the `CMP Widx, #imm` + `B.HI`/`B.HS` range check guarding the
-/// lookup. `MOV` copies of the index register are followed.
-fn jump_table_bound(run: &[(u32, u32)], load_idx: usize, index_reg: u32) -> Option<u64> {
+/// lookup, or from `entry_bound` (see [`taken_branch_bound`]) when the run starts after the check.
+/// `MOV` copies of the index register are followed.
+fn jump_table_bound(
+    run: &[(u32, u32)],
+    load_idx: usize,
+    index_reg: u32,
+    entry_bound: Option<(u32, u64)>,
+) -> Option<u64> {
     let mut regs: BTreeSet<u32> = BTreeSet::from([index_reg]);
     let mut pending_cond: Option<u32> = None;
     for i in (0..load_idx).rev() {
@@ -422,7 +460,9 @@ fn jump_table_bound(run: &[(u32, u32)], load_idx: usize, index_reg: u32) -> Opti
             return None;
         }
     }
-    None
+    entry_bound
+        .filter(|(reg, _)| pending_cond.is_none() && regs.contains(reg))
+        .map(|(_, count)| count)
 }
 
 /// Value of an extended-register operand before its shift (UXTB ... SXTX).
@@ -470,7 +510,11 @@ fn copied_before(run: &[(u32, u32)], at: usize, reg: u32, regs: &BTreeSet<u32>) 
 ///   add   xT, xAnc, xEnt, lsl #2       (or wEnt, sxtw #2)
 ///   br    xT
 /// ```
-fn recover_jump_table_arm64(pe: &PeFile, run: &[(u32, u32)]) -> Option<JumpTable> {
+fn recover_jump_table_arm64(
+    pe: &PeFile,
+    run: &[(u32, u32)],
+    entry_bound: Option<(u32, u64)>,
+) -> Option<JumpTable> {
     let br_idx = run.len().checked_sub(1)?;
     let target_reg = (run[br_idx].1 >> 5) & 0x1F;
 
@@ -513,7 +557,7 @@ fn recover_jump_table_arm64(pe: &PeFile, run: &[(u32, u32)]) -> Option<JumpTable
     let index_reg = (load_w >> 16) & 0x1F;
     let (table, table_insn) = resolve_address_def(run, load_idx, table_reg)?;
 
-    let count = jump_table_bound(run, load_idx, index_reg)?;
+    let count = jump_table_bound(run, load_idx, index_reg, entry_bound)?;
     if count == 0 || count > 4096 {
         return None;
     }

@@ -267,12 +267,44 @@ __attribute__((noinline)) static i32 offset_switch(i32 x) {
     default: return 0;
     }
 }
+/* The default case is marked likely, so clang falls through into it and reaches the table
+ * through a taken `cmp w0, #23; b.ls dispatch` instead of `b.hi default`. */
+__attribute__((noinline)) static u32 likely_default_switch(i32 x) {
+    switch (__builtin_expect(x, 1000)) {
+    case 0: bump(0x10000); return 3;
+    case 1: return (u32)g_state * 5u;
+    case 2: bump(0x20000); return 11;
+    case 3: return (u32)g_state + 17u;
+    case 4: bump(0x40000); return 29;
+    case 5: return (u32)g_state ^ 0xA5u;
+    case 6: bump(0x80000); return 41;
+    case 7: return (u32)g_state - 3u;
+    case 8: bump(0x100000); return 53;
+    case 9: return (u32)g_state | 0x800u;
+    case 10: bump(0x200000); return 67;
+    case 11: return (u32)g_state & 0x3Fu;
+    case 12: bump(0x400000); return 79;
+    case 13: return (u32)g_state * 9u;
+    case 14: bump(0x800000); return 97;
+    case 15: return (u32)g_state >> 3;
+    case 16: bump(0x1000000); return 101;
+    case 17: return (u32)g_state + 999u;
+    case 18: bump(0x2000000); return 113;
+    case 19: return (u32)g_state * 3u + 1u;
+    case 20: bump(0x4000000); return 127;
+    case 21: return 0u - (u32)g_state;
+    case 22: bump(0x8000000); return 131;
+    case 23: return (u32)g_state << 1;
+    default: bump(0x10000000); return 7;
+    }
+}
 __attribute__((noinline)) static void test_switch(void) {
     g_state = 5;
-    i64 acc = 0;
-    for (i32 i = -2; i < 30; i++) acc = acc * 3 + big_switch(i);
-    for (i32 i = 95; i < 115; i++) acc = acc * 5 + offset_switch(i);
-    put_kv("switch_acc", (u64)acc);
+    u64 acc = 0;
+    for (i32 i = -2; i < 30; i++) acc = acc * 3 + (u64)big_switch(i);
+    for (i32 i = 95; i < 115; i++) acc = acc * 5 + (u64)offset_switch(i);
+    for (i32 i = -3; i < 28; i++) acc = acc * 7 + likely_default_switch(i);
+    put_kv("switch_acc", acc);
     put_kv("switch_state", (u64)(u32)g_state);
 }
 
