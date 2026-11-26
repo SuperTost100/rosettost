@@ -11,11 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum Feature {
     StdIoHandles,
     FileIo,
+    FileMapping,
+    Console,
     Heap,
     ProcessEnv,
+    Locale,
     GuiAlerts,
     Registry,
     SyncPrimitives,
+    Threading,
+    DynamicLoader,
 }
 
 impl Feature {
@@ -96,9 +101,9 @@ impl CompatibilityReport {
 pub struct LiftedFunction {
     pub rva: u32,
     pub name: String,
-    /// Statements forming the body of `static void fn_<rva>(CpuState *c)`.
+    /// Statements forming the body of `void fn_<rva>(CpuState *c)`.
     pub body_statements: Vec<String>,
-    /// Internal instruction RVAs that may be targeted by indirect jumps or branches.
+    /// Internal instruction RVAs that may be targeted by branches or local switch tables.
     pub label_rvas: Vec<u32>,
 }
 
@@ -142,6 +147,30 @@ fn normalize_dll(dll_lower: &str) -> &str {
     }
 }
 
+macro_rules! direct {
+    ($id:expr, $eq:expr, $sym:expr) => {
+        Some(ApiSpec {
+            canonical_id: $id,
+            kind: LoweringKind::DirectInline,
+            feature: None,
+            macos_equivalent: $eq,
+            lowering_symbol: $sym,
+        })
+    };
+}
+
+macro_rules! glue {
+    ($id:expr, $feat:expr, $eq:expr, $sym:expr) => {
+        Some(ApiSpec {
+            canonical_id: $id,
+            kind: LoweringKind::MinimalGlue,
+            feature: Some($feat),
+            macos_equivalent: $eq,
+            lowering_symbol: $sym,
+        })
+    };
+}
+
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let ImportSymbol::ByName(name) = symbol else {
         return None;
@@ -149,502 +178,933 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
 
     match (dll, name.as_str()) {
-        // --- Direct inline kernel32 / process / time ---
-        ("kernel32.dll", "ExitProcess") => Some(ApiSpec {
-            canonical_id: "kernel32!ExitProcess",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "_exit(code)",
-            lowering_symbol: "rt_api_exit_process",
-        }),
-        ("kernel32.dll", "TerminateProcess") => Some(ApiSpec {
-            canonical_id: "kernel32!TerminateProcess",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "_exit(code)",
-            lowering_symbol: "rt_api_terminate_process",
-        }),
-        ("kernel32.dll", "Sleep") => Some(ApiSpec {
-            canonical_id: "kernel32!Sleep",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "usleep(ms * 1000)",
-            lowering_symbol: "rt_api_sleep",
-        }),
-        ("kernel32.dll", "GetTickCount") => Some(ApiSpec {
-            canonical_id: "kernel32!GetTickCount",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6",
-            lowering_symbol: "rt_api_get_tick_count",
-        }),
-        ("kernel32.dll", "GetTickCount64") => Some(ApiSpec {
-            canonical_id: "kernel32!GetTickCount64",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6",
-            lowering_symbol: "rt_api_get_tick_count64",
-        }),
-        ("kernel32.dll", "GetCurrentProcessId") => Some(ApiSpec {
-            canonical_id: "kernel32!GetCurrentProcessId",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "getpid()",
-            lowering_symbol: "rt_api_get_current_process_id",
-        }),
-        ("kernel32.dll", "GetCurrentThreadId") => Some(ApiSpec {
-            canonical_id: "kernel32!GetCurrentThreadId",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "pthread_threadid_np()",
-            lowering_symbol: "rt_api_get_current_thread_id",
-        }),
-        ("kernel32.dll", "GetCurrentProcess") => Some(ApiSpec {
-            canonical_id: "kernel32!GetCurrentProcess",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "pseudo-handle (-1)",
-            lowering_symbol: "rt_api_get_current_process",
-        }),
-        ("kernel32.dll", "GetLastError") => Some(ApiSpec {
-            canonical_id: "kernel32!GetLastError",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "thread-local last error",
-            lowering_symbol: "rt_api_get_last_error",
-        }),
-        ("kernel32.dll", "SetLastError") => Some(ApiSpec {
-            canonical_id: "kernel32!SetLastError",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "thread-local last error",
-            lowering_symbol: "rt_api_set_last_error",
-        }),
-        ("kernel32.dll", "IsDebuggerPresent") => Some(ApiSpec {
-            canonical_id: "kernel32!IsDebuggerPresent",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "return 0",
-            lowering_symbol: "rt_api_return_zero",
-        }),
-        ("kernel32.dll", "IsProcessorFeaturePresent") => Some(ApiSpec {
-            canonical_id: "kernel32!IsProcessorFeaturePresent",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "return 0",
-            lowering_symbol: "rt_api_return_zero",
-        }),
-        ("kernel32.dll", "QueryPerformanceCounter") => Some(ApiSpec {
-            canonical_id: "kernel32!QueryPerformanceCounter",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "clock_gettime_nsec_np(CLOCK_UPTIME_RAW)",
-            lowering_symbol: "rt_api_query_performance_counter",
-        }),
-        ("kernel32.dll", "QueryPerformanceFrequency") => Some(ApiSpec {
-            canonical_id: "kernel32!QueryPerformanceFrequency",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "1_000_000_000 Hz",
-            lowering_symbol: "rt_api_query_performance_frequency",
-        }),
-        ("kernel32.dll", "GetSystemTimeAsFileTime") => Some(ApiSpec {
-            canonical_id: "kernel32!GetSystemTimeAsFileTime",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "gettimeofday() -> 100ns FILETIME",
-            lowering_symbol: "rt_api_get_system_time_as_file_time",
-        }),
+        // --- Direct inline kernel32 / process / time / SEH / pointers ---
+        ("kernel32.dll", "ExitProcess") => {
+            direct!("kernel32!ExitProcess", "_exit(code)", "rt_api_exit_process")
+        }
+        ("kernel32.dll", "TerminateProcess") => direct!(
+            "kernel32!TerminateProcess",
+            "_exit(code) for self handle",
+            "rt_api_terminate_process"
+        ),
+        ("kernel32.dll", "Sleep") => direct!("kernel32!Sleep", "nanosleep", "rt_api_sleep"),
+        ("kernel32.dll", "GetTickCount") => direct!(
+            "kernel32!GetTickCount",
+            "clock_gettime_nsec_np / 1e6",
+            "rt_api_get_tick_count"
+        ),
+        ("kernel32.dll", "GetTickCount64") => direct!(
+            "kernel32!GetTickCount64",
+            "clock_gettime_nsec_np / 1e6",
+            "rt_api_get_tick_count64"
+        ),
+        ("kernel32.dll", "GetCurrentProcessId") => direct!(
+            "kernel32!GetCurrentProcessId",
+            "getpid()",
+            "rt_api_get_current_process_id"
+        ),
+        ("kernel32.dll", "GetCurrentThreadId") => direct!(
+            "kernel32!GetCurrentThreadId",
+            "pthread_threadid_np()",
+            "rt_api_get_current_thread_id"
+        ),
+        ("kernel32.dll", "GetCurrentProcess") => direct!(
+            "kernel32!GetCurrentProcess",
+            "pseudo-handle (-1)",
+            "rt_api_get_current_process"
+        ),
+        ("kernel32.dll", "GetCurrentThread") => direct!(
+            "kernel32!GetCurrentThread",
+            "pseudo-handle (-2)",
+            "rt_api_get_current_thread"
+        ),
+        ("kernel32.dll", "GetLastError") => direct!(
+            "kernel32!GetLastError",
+            "thread-local last error",
+            "rt_api_get_last_error"
+        ),
+        ("kernel32.dll", "SetLastError") => direct!(
+            "kernel32!SetLastError",
+            "thread-local last error",
+            "rt_api_set_last_error"
+        ),
+        ("kernel32.dll", "IsDebuggerPresent") => direct!(
+            "kernel32!IsDebuggerPresent",
+            "return 0",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "IsThreadAFiber") => {
+            direct!("kernel32!IsThreadAFiber", "return 0", "rt_api_return_zero")
+        }
+        ("kernel32.dll", "IsProcessorFeaturePresent") => direct!(
+            "kernel32!IsProcessorFeaturePresent",
+            "SSE2 feature flags",
+            "rt_api_is_processor_feature_present"
+        ),
+        ("kernel32.dll", "AreFileApisANSI") => direct!(
+            "kernel32!AreFileApisANSI",
+            "return 1 (UTF-8/ANSI)",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "EncodePointer" | "DecodePointer") => direct!(
+            "kernel32!EncodePointer",
+            "identity pointer transform",
+            "rt_api_encode_pointer"
+        ),
+        ("kernel32.dll", "SetUnhandledExceptionFilter") => direct!(
+            "kernel32!SetUnhandledExceptionFilter",
+            "return previous filter (NULL)",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "UnhandledExceptionFilter") => direct!(
+            "kernel32!UnhandledExceptionFilter",
+            "return EXCEPTION_CONTINUE_SEARCH",
+            "rt_api_return_zero"
+        ),
+        (
+            "kernel32.dll",
+            "RtlCaptureContext" | "RtlVirtualUnwind" | "RtlUnwind" | "RtlUnwindEx",
+        ) => direct!(
+            "kernel32!RtlUnwind",
+            "no-op SEH unwind stub",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "RtlLookupFunctionEntry" | "RtlPcToFileHeader") => direct!(
+            "kernel32!RtlLookupFunctionEntry",
+            "return NULL",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "RaiseException") => direct!(
+            "kernel32!RaiseException",
+            "trap on unhandled guest exception",
+            "rt_api_raise_exception"
+        ),
+        ("kernel32.dll", "DebugBreak") => {
+            direct!("kernel32!DebugBreak", "no-op", "rt_api_return_zero")
+        }
+        ("kernel32.dll", "OutputDebugStringA") => direct!(
+            "kernel32!OutputDebugStringA",
+            "fputs to stderr",
+            "rt_api_output_debug_a"
+        ),
+        ("kernel32.dll", "OutputDebugStringW") => glue!(
+            "kernel32!OutputDebugStringW",
+            Feature::Locale,
+            "UTF-16->UTF-8 stderr",
+            "rt_api_output_debug_w"
+        ),
+        ("kernel32.dll", "QueryPerformanceCounter") => direct!(
+            "kernel32!QueryPerformanceCounter",
+            "clock_gettime_nsec_np",
+            "rt_api_query_performance_counter"
+        ),
+        ("kernel32.dll", "QueryPerformanceFrequency") => direct!(
+            "kernel32!QueryPerformanceFrequency",
+            "1_000_000_000 Hz",
+            "rt_api_query_performance_frequency"
+        ),
+        ("kernel32.dll", "GetSystemTimeAsFileTime" | "GetSystemTimePreciseAsFileTime") => direct!(
+            "kernel32!GetSystemTimeAsFileTime",
+            "gettimeofday -> FILETIME",
+            "rt_api_get_system_time_as_file_time"
+        ),
+        ("kernel32.dll", "GetSystemTime") => direct!(
+            "kernel32!GetSystemTime",
+            "gmtime_r -> SYSTEMTIME",
+            "rt_api_get_system_time"
+        ),
+        ("kernel32.dll", "SystemTimeToFileTime") => direct!(
+            "kernel32!SystemTimeToFileTime",
+            "timegm -> FILETIME",
+            "rt_api_system_time_to_file_time"
+        ),
+        ("kernel32.dll", "FileTimeToSystemTime") => direct!(
+            "kernel32!FileTimeToSystemTime",
+            "FILETIME -> gmtime_r",
+            "rt_api_file_time_to_system_time"
+        ),
+        ("kernel32.dll", "SystemTimeToTzSpecificLocalTime") => direct!(
+            "kernel32!SystemTimeToTzSpecificLocalTime",
+            "localtime_r",
+            "rt_api_system_time_to_local"
+        ),
+        ("kernel32.dll", "GetTimeZoneInformation") => direct!(
+            "kernel32!GetTimeZoneInformation",
+            "localtime_r tz offset",
+            "rt_api_get_tz_info"
+        ),
+        ("kernel32.dll", "GetSystemInfo") => direct!(
+            "kernel32!GetSystemInfo",
+            "sysconf page/cpu count",
+            "rt_api_get_system_info"
+        ),
 
-        // --- StdIO & File I/O ---
-        ("kernel32.dll", "GetStdHandle") => Some(ApiSpec {
-            canonical_id: "kernel32!GetStdHandle",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::StdIoHandles),
-            macos_equivalent: "STDIN_FILENO / STDOUT_FILENO / STDERR_FILENO",
-            lowering_symbol: "rt_api_get_std_handle",
-        }),
-        ("kernel32.dll", "WriteFile") => Some(ApiSpec {
-            canonical_id: "kernel32!WriteFile",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "write(fd, buf, len)",
-            lowering_symbol: "rt_api_write_file",
-        }),
-        ("kernel32.dll", "ReadFile") => Some(ApiSpec {
-            canonical_id: "kernel32!ReadFile",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "read(fd, buf, len)",
-            lowering_symbol: "rt_api_read_file",
-        }),
-        ("kernel32.dll", "WriteConsoleA") => Some(ApiSpec {
-            canonical_id: "kernel32!WriteConsoleA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "write(fd, buf, len)",
-            lowering_symbol: "rt_api_write_file",
-        }),
-        ("kernel32.dll", "CreateFileA") => Some(ApiSpec {
-            canonical_id: "kernel32!CreateFileA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "open(mapped_macos_path, flags, 0644)",
-            lowering_symbol: "rt_api_create_file_a",
-        }),
-        ("kernel32.dll", "CreateFileW") => Some(ApiSpec {
-            canonical_id: "kernel32!CreateFileW",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "UTF-16->UTF-8 + open(mapped_macos_path, flags, 0644)",
-            lowering_symbol: "rt_api_create_file_w",
-        }),
-        ("kernel32.dll", "CloseHandle") => Some(ApiSpec {
-            canonical_id: "kernel32!CloseHandle",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "close(fd)",
-            lowering_symbol: "rt_api_close_handle",
-        }),
-        ("kernel32.dll", "GetFileSize") => Some(ApiSpec {
-            canonical_id: "kernel32!GetFileSize",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "fstat(fd).st_size",
-            lowering_symbol: "rt_api_get_file_size",
-        }),
-        ("kernel32.dll", "GetFileSizeEx") => Some(ApiSpec {
-            canonical_id: "kernel32!GetFileSizeEx",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "fstat(fd).st_size",
-            lowering_symbol: "rt_api_get_file_size_ex",
-        }),
-        ("kernel32.dll", "SetFilePointer") => Some(ApiSpec {
-            canonical_id: "kernel32!SetFilePointer",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "lseek(fd, offset, whence)",
-            lowering_symbol: "rt_api_set_file_pointer",
-        }),
-        ("kernel32.dll", "DeleteFileA") => Some(ApiSpec {
-            canonical_id: "kernel32!DeleteFileA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "unlink(mapped_macos_path)",
-            lowering_symbol: "rt_api_delete_file_a",
-        }),
-        ("kernel32.dll", "CreateDirectoryA") => Some(ApiSpec {
-            canonical_id: "kernel32!CreateDirectoryA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "mkdir(mapped_macos_path, 0755)",
-            lowering_symbol: "rt_api_create_directory_a",
-        }),
-        ("kernel32.dll", "FlushFileBuffers") => Some(ApiSpec {
-            canonical_id: "kernel32!FlushFileBuffers",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "fsync(fd)",
-            lowering_symbol: "rt_api_flush_file_buffers",
-        }),
-        ("kernel32.dll", "GetFileType") => Some(ApiSpec {
-            canonical_id: "kernel32!GetFileType",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::FileIo),
-            macos_equivalent: "fstat(fd) -> FILE_TYPE_*",
-            lowering_symbol: "rt_api_get_file_type",
-        }),
+        // --- StdIO & Console ---
+        ("kernel32.dll", "GetStdHandle") => glue!(
+            "kernel32!GetStdHandle",
+            Feature::StdIoHandles,
+            "STDIN/STDOUT/STDERR",
+            "rt_api_get_std_handle"
+        ),
+        ("kernel32.dll", "SetStdHandle") => glue!(
+            "kernel32!SetStdHandle",
+            Feature::StdIoHandles,
+            "update std handle table",
+            "rt_api_set_std_handle"
+        ),
+        ("kernel32.dll", "GetConsoleMode") => glue!(
+            "kernel32!GetConsoleMode",
+            Feature::Console,
+            "isatty(fd) console mode",
+            "rt_api_get_console_mode"
+        ),
+        ("kernel32.dll", "SetConsoleMode") => glue!(
+            "kernel32!SetConsoleMode",
+            Feature::Console,
+            "return isatty(fd)",
+            "rt_api_set_console_mode"
+        ),
+        ("kernel32.dll", "SetConsoleCtrlHandler") => glue!(
+            "kernel32!SetConsoleCtrlHandler",
+            Feature::Console,
+            "signal handler stub",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "GetConsoleScreenBufferInfo") => glue!(
+            "kernel32!GetConsoleScreenBufferInfo",
+            Feature::Console,
+            "ioctl TIOCGWINSZ",
+            "rt_api_get_console_sbi"
+        ),
+        ("kernel32.dll", "GetConsoleOutputCP") => direct!(
+            "kernel32!GetConsoleOutputCP",
+            "CP_UTF8 (65001)",
+            "rt_api_get_utf8_cp"
+        ),
+        ("kernel32.dll", "WriteConsoleA") => glue!(
+            "kernel32!WriteConsoleA",
+            Feature::FileIo,
+            "write(fd, buf, len)",
+            "rt_api_write_file"
+        ),
+        ("kernel32.dll", "WriteConsoleW") => glue!(
+            "kernel32!WriteConsoleW",
+            Feature::Console,
+            "UTF-16->UTF-8 write(fd)",
+            "rt_api_write_console_w"
+        ),
+        ("kernel32.dll", "ReadConsoleW") => glue!(
+            "kernel32!ReadConsoleW",
+            Feature::Console,
+            "read(fd) UTF-8->UTF-16",
+            "rt_api_read_console_w"
+        ),
+
+        // --- File I/O & Directory ---
+        ("kernel32.dll", "WriteFile") => glue!(
+            "kernel32!WriteFile",
+            Feature::FileIo,
+            "write(fd, buf, len)",
+            "rt_api_write_file"
+        ),
+        ("kernel32.dll", "ReadFile") => glue!(
+            "kernel32!ReadFile",
+            Feature::FileIo,
+            "read(fd, buf, len)",
+            "rt_api_read_file"
+        ),
+        ("kernel32.dll", "CreateFileA") => glue!(
+            "kernel32!CreateFileA",
+            Feature::FileIo,
+            "open(mapped_macos_path)",
+            "rt_api_create_file_a"
+        ),
+        ("kernel32.dll", "CreateFileW") => glue!(
+            "kernel32!CreateFileW",
+            Feature::FileIo,
+            "UTF-16->UTF-8 open(mapped_macos_path)",
+            "rt_api_create_file_w"
+        ),
+        ("kernel32.dll", "CloseHandle") => glue!(
+            "kernel32!CloseHandle",
+            Feature::FileIo,
+            "close(fd)",
+            "rt_api_close_handle"
+        ),
+        ("kernel32.dll", "DuplicateHandle") => glue!(
+            "kernel32!DuplicateHandle",
+            Feature::FileIo,
+            "dup(fd)",
+            "rt_api_duplicate_handle"
+        ),
+        ("kernel32.dll", "CreatePipe") => glue!(
+            "kernel32!CreatePipe",
+            Feature::FileIo,
+            "pipe()",
+            "rt_api_create_pipe"
+        ),
+        ("kernel32.dll", "PeekNamedPipe") => glue!(
+            "kernel32!PeekNamedPipe",
+            Feature::FileIo,
+            "ioctl FIONREAD",
+            "rt_api_peek_named_pipe"
+        ),
+        ("kernel32.dll", "GetFileSize") => glue!(
+            "kernel32!GetFileSize",
+            Feature::FileIo,
+            "fstat(fd).st_size",
+            "rt_api_get_file_size"
+        ),
+        ("kernel32.dll", "GetFileSizeEx") => glue!(
+            "kernel32!GetFileSizeEx",
+            Feature::FileIo,
+            "fstat(fd).st_size",
+            "rt_api_get_file_size_ex"
+        ),
+        ("kernel32.dll", "SetFilePointer") => glue!(
+            "kernel32!SetFilePointer",
+            Feature::FileIo,
+            "lseek(fd)",
+            "rt_api_set_file_pointer"
+        ),
+        ("kernel32.dll", "SetFilePointerEx") => glue!(
+            "kernel32!SetFilePointerEx",
+            Feature::FileIo,
+            "lseek(fd, off64)",
+            "rt_api_set_file_pointer_ex"
+        ),
+        ("kernel32.dll", "SetEndOfFile") => glue!(
+            "kernel32!SetEndOfFile",
+            Feature::FileIo,
+            "ftruncate(fd, lseek(CUR))",
+            "rt_api_set_end_of_file"
+        ),
+        ("kernel32.dll", "SetFileTime") => glue!(
+            "kernel32!SetFileTime",
+            Feature::FileIo,
+            "futimens(fd)",
+            "rt_api_set_file_time"
+        ),
+        ("kernel32.dll", "DeleteFileA") => glue!(
+            "kernel32!DeleteFileA",
+            Feature::FileIo,
+            "unlink(mapped_path)",
+            "rt_api_delete_file_a"
+        ),
+        ("kernel32.dll", "DeleteFileW") => glue!(
+            "kernel32!DeleteFileW",
+            Feature::FileIo,
+            "UTF-16 unlink(mapped_path)",
+            "rt_api_delete_file_w"
+        ),
+        ("kernel32.dll", "CreateDirectoryA") => glue!(
+            "kernel32!CreateDirectoryA",
+            Feature::FileIo,
+            "mkdir(mapped_path)",
+            "rt_api_create_directory_a"
+        ),
+        ("kernel32.dll", "CreateDirectoryW") => glue!(
+            "kernel32!CreateDirectoryW",
+            Feature::FileIo,
+            "UTF-16 mkdir(mapped_path)",
+            "rt_api_create_directory_w"
+        ),
+        ("kernel32.dll", "FlushFileBuffers") => glue!(
+            "kernel32!FlushFileBuffers",
+            Feature::FileIo,
+            "fsync(fd)",
+            "rt_api_flush_file_buffers"
+        ),
+        ("kernel32.dll", "GetFileType") => glue!(
+            "kernel32!GetFileType",
+            Feature::FileIo,
+            "fstat -> FILE_TYPE_*",
+            "rt_api_get_file_type"
+        ),
+        ("kernel32.dll", "GetFileAttributesW") => glue!(
+            "kernel32!GetFileAttributesW",
+            Feature::FileIo,
+            "stat -> FILE_ATTRIBUTE_*",
+            "rt_api_get_file_attributes_w"
+        ),
+        ("kernel32.dll", "GetFileAttributesExW") => glue!(
+            "kernel32!GetFileAttributesExW",
+            Feature::FileIo,
+            "stat -> WIN32_FILE_ATTRIBUTE_DATA",
+            "rt_api_get_file_attributes_ex_w"
+        ),
+        ("kernel32.dll", "SetFileAttributesW") => glue!(
+            "kernel32!SetFileAttributesW",
+            Feature::FileIo,
+            "chmod/return 1",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "GetFileInformationByHandle") => glue!(
+            "kernel32!GetFileInformationByHandle",
+            Feature::FileIo,
+            "fstat -> BY_HANDLE_FILE_INFORMATION",
+            "rt_api_get_file_info_by_handle"
+        ),
+        ("kernel32.dll", "GetFullPathNameW") => glue!(
+            "kernel32!GetFullPathNameW",
+            Feature::FileIo,
+            "realpath/abspath UTF-16",
+            "rt_api_get_full_path_name_w"
+        ),
+        ("kernel32.dll", "GetTempPathW") => glue!(
+            "kernel32!GetTempPathW",
+            Feature::FileIo,
+            "$TMPDIR / /tmp UTF-16",
+            "rt_api_get_temp_path_w"
+        ),
+        ("kernel32.dll", "GetDriveTypeW") => direct!(
+            "kernel32!GetDriveTypeW",
+            "DRIVE_FIXED (3)",
+            "rt_api_get_drive_type"
+        ),
+        ("kernel32.dll", "LockFileEx") => glue!(
+            "kernel32!LockFileEx",
+            Feature::FileIo,
+            "fcntl F_SETLK",
+            "rt_api_lock_file_ex"
+        ),
+        ("kernel32.dll", "UnlockFileEx") => glue!(
+            "kernel32!UnlockFileEx",
+            Feature::FileIo,
+            "fcntl F_UNLCK",
+            "rt_api_unlock_file_ex"
+        ),
+        ("kernel32.dll", "GetOverlappedResult") => glue!(
+            "kernel32!GetOverlappedResult",
+            Feature::FileIo,
+            "synchronous I/O result",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "FindFirstFileW") => glue!(
+            "kernel32!FindFirstFileW",
+            Feature::FileIo,
+            "opendir/readdir glob",
+            "rt_api_find_first_file_w"
+        ),
+        ("kernel32.dll", "FindFirstFileExW") => glue!(
+            "kernel32!FindFirstFileExW",
+            Feature::FileIo,
+            "opendir/readdir glob",
+            "rt_api_find_first_file_ex_w"
+        ),
+        ("kernel32.dll", "FindNextFileW") => glue!(
+            "kernel32!FindNextFileW",
+            Feature::FileIo,
+            "readdir next match",
+            "rt_api_find_next_file_w"
+        ),
+        ("kernel32.dll", "FindClose") => glue!(
+            "kernel32!FindClose",
+            Feature::FileIo,
+            "closedir",
+            "rt_api_find_close"
+        ),
+
+        // --- File Mapping ---
+        ("kernel32.dll", "CreateFileMappingW") => glue!(
+            "kernel32!CreateFileMappingW",
+            Feature::FileMapping,
+            "file mapping descriptor",
+            "rt_api_create_file_mapping_w"
+        ),
+        ("kernel32.dll", "MapViewOfFile") => glue!(
+            "kernel32!MapViewOfFile",
+            Feature::FileMapping,
+            "mmap(fd)",
+            "rt_api_map_view_of_file"
+        ),
+        ("kernel32.dll", "UnmapViewOfFile") => glue!(
+            "kernel32!UnmapViewOfFile",
+            Feature::FileMapping,
+            "munmap",
+            "rt_api_unmap_view_of_file"
+        ),
+        ("kernel32.dll", "FlushViewOfFile") => glue!(
+            "kernel32!FlushViewOfFile",
+            Feature::FileMapping,
+            "msync",
+            "rt_api_flush_view_of_file"
+        ),
 
         // --- Heap & Virtual Memory ---
-        ("kernel32.dll", "GetProcessHeap") => Some(ApiSpec {
-            canonical_id: "kernel32!GetProcessHeap",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Heap),
-            macos_equivalent: "process heap sentinel",
-            lowering_symbol: "rt_api_get_process_heap",
-        }),
-        ("kernel32.dll", "HeapAlloc") => Some(ApiSpec {
-            canonical_id: "kernel32!HeapAlloc",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Heap),
-            macos_equivalent: "malloc / calloc",
-            lowering_symbol: "rt_api_heap_alloc",
-        }),
-        ("kernel32.dll", "HeapReAlloc") => Some(ApiSpec {
-            canonical_id: "kernel32!HeapReAlloc",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Heap),
-            macos_equivalent: "realloc",
-            lowering_symbol: "rt_api_heap_realloc",
-        }),
-        ("kernel32.dll", "HeapFree") => Some(ApiSpec {
-            canonical_id: "kernel32!HeapFree",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Heap),
-            macos_equivalent: "free",
-            lowering_symbol: "rt_api_heap_free",
-        }),
-        ("kernel32.dll", "VirtualAlloc") => Some(ApiSpec {
-            canonical_id: "kernel32!VirtualAlloc",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Heap),
-            macos_equivalent: "mmap(MAP_ANON | MAP_PRIVATE)",
-            lowering_symbol: "rt_api_virtual_alloc",
-        }),
-        ("kernel32.dll", "VirtualFree") => Some(ApiSpec {
-            canonical_id: "kernel32!VirtualFree",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Heap),
-            macos_equivalent: "munmap",
-            lowering_symbol: "rt_api_virtual_free",
-        }),
-        ("kernel32.dll", "VirtualProtect") => Some(ApiSpec {
-            canonical_id: "kernel32!VirtualProtect",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "mprotect / no-op on translated code",
-            lowering_symbol: "rt_api_return_one",
-        }),
+        ("kernel32.dll", "GetProcessHeap") => glue!(
+            "kernel32!GetProcessHeap",
+            Feature::Heap,
+            "process heap sentinel",
+            "rt_api_get_process_heap"
+        ),
+        ("kernel32.dll", "HeapCreate") => glue!(
+            "kernel32!HeapCreate",
+            Feature::Heap,
+            "heap sentinel",
+            "rt_api_get_process_heap"
+        ),
+        ("kernel32.dll", "HeapDestroy") => glue!(
+            "kernel32!HeapDestroy",
+            Feature::Heap,
+            "return 1",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "HeapCompact") => glue!(
+            "kernel32!HeapCompact",
+            Feature::Heap,
+            "return 0",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "HeapValidate") => glue!(
+            "kernel32!HeapValidate",
+            Feature::Heap,
+            "return 1",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "HeapAlloc") => glue!(
+            "kernel32!HeapAlloc",
+            Feature::Heap,
+            "tracked malloc / calloc",
+            "rt_api_heap_alloc"
+        ),
+        ("kernel32.dll", "HeapReAlloc") => glue!(
+            "kernel32!HeapReAlloc",
+            Feature::Heap,
+            "tracked realloc",
+            "rt_api_heap_realloc"
+        ),
+        ("kernel32.dll", "HeapFree") => glue!(
+            "kernel32!HeapFree",
+            Feature::Heap,
+            "tracked free",
+            "rt_api_heap_free"
+        ),
+        ("kernel32.dll", "HeapSize") => glue!(
+            "kernel32!HeapSize",
+            Feature::Heap,
+            "tracked allocation size",
+            "rt_api_heap_size"
+        ),
+        ("kernel32.dll", "LocalFree") => glue!(
+            "kernel32!LocalFree",
+            Feature::Heap,
+            "free(ptr); return NULL",
+            "rt_api_local_free"
+        ),
+        ("kernel32.dll", "VirtualAlloc") => glue!(
+            "kernel32!VirtualAlloc",
+            Feature::Heap,
+            "mmap(MAP_ANON | MAP_PRIVATE)",
+            "rt_api_virtual_alloc"
+        ),
+        ("kernel32.dll", "VirtualFree") => glue!(
+            "kernel32!VirtualFree",
+            Feature::Heap,
+            "munmap",
+            "rt_api_virtual_free"
+        ),
+        ("kernel32.dll", "VirtualProtect") => direct!(
+            "kernel32!VirtualProtect",
+            "mprotect / no-op on translated code",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "VirtualQuery") => glue!(
+            "kernel32!VirtualQuery",
+            Feature::Heap,
+            "MEMORY_BASIC_INFORMATION",
+            "rt_api_virtual_query"
+        ),
 
         // --- Process & Environment ---
-        ("kernel32.dll", "GetCommandLineA") => Some(ApiSpec {
-            canonical_id: "kernel32!GetCommandLineA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::ProcessEnv),
-            macos_equivalent: "joined argv string",
-            lowering_symbol: "rt_api_get_command_line_a",
-        }),
-        ("kernel32.dll", "GetEnvironmentVariableA") => Some(ApiSpec {
-            canonical_id: "kernel32!GetEnvironmentVariableA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::ProcessEnv),
-            macos_equivalent: "getenv(name)",
-            lowering_symbol: "rt_api_get_environment_variable_a",
-        }),
-        ("kernel32.dll", "GetCurrentDirectoryA") => Some(ApiSpec {
-            canonical_id: "kernel32!GetCurrentDirectoryA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::ProcessEnv),
-            macos_equivalent: "getcwd(buf, len)",
-            lowering_symbol: "rt_api_get_current_directory_a",
-        }),
-        ("kernel32.dll", "SetCurrentDirectoryA") => Some(ApiSpec {
-            canonical_id: "kernel32!SetCurrentDirectoryA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::ProcessEnv),
-            macos_equivalent: "chdir(mapped_path)",
-            lowering_symbol: "rt_api_set_current_directory_a",
-        }),
-        ("kernel32.dll", "GetModuleHandleA" | "GetModuleHandleW") => Some(ApiSpec {
-            canonical_id: "kernel32!GetModuleHandle",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::ProcessEnv),
-            macos_equivalent: "g_image_base",
-            lowering_symbol: "rt_api_get_module_handle",
-        }),
+        ("kernel32.dll", "GetCommandLineA") => glue!(
+            "kernel32!GetCommandLineA",
+            Feature::ProcessEnv,
+            "Windows-quoted argv",
+            "rt_api_get_command_line_a"
+        ),
+        ("kernel32.dll", "GetCommandLineW") => glue!(
+            "kernel32!GetCommandLineW",
+            Feature::ProcessEnv,
+            "UTF-16 Windows-quoted argv",
+            "rt_api_get_command_line_w"
+        ),
+        ("kernel32.dll", "GetStartupInfoW") => glue!(
+            "kernel32!GetStartupInfoW",
+            Feature::ProcessEnv,
+            "zeroed STARTUPINFOW",
+            "rt_api_get_startup_info_w"
+        ),
+        ("kernel32.dll", "GetEnvironmentVariableA") => glue!(
+            "kernel32!GetEnvironmentVariableA",
+            Feature::ProcessEnv,
+            "getenv(name)",
+            "rt_api_get_environment_variable_a"
+        ),
+        ("kernel32.dll", "SetEnvironmentVariableW") => glue!(
+            "kernel32!SetEnvironmentVariableW",
+            Feature::ProcessEnv,
+            "setenv/unsetenv",
+            "rt_api_set_environment_variable_w"
+        ),
+        ("kernel32.dll", "GetEnvironmentStringsW") => glue!(
+            "kernel32!GetEnvironmentStringsW",
+            Feature::ProcessEnv,
+            "environ -> double-NUL UTF-16 block",
+            "rt_api_get_env_strings_w"
+        ),
+        ("kernel32.dll", "FreeEnvironmentStringsW") => glue!(
+            "kernel32!FreeEnvironmentStringsW",
+            Feature::ProcessEnv,
+            "free(env_block)",
+            "rt_api_free_env_strings_w"
+        ),
+        ("kernel32.dll", "GetCurrentDirectoryA") => glue!(
+            "kernel32!GetCurrentDirectoryA",
+            Feature::ProcessEnv,
+            "getcwd(buf, len)",
+            "rt_api_get_current_directory_a"
+        ),
+        ("kernel32.dll", "GetCurrentDirectoryW") => glue!(
+            "kernel32!GetCurrentDirectoryW",
+            Feature::ProcessEnv,
+            "getcwd -> UTF-16",
+            "rt_api_get_current_directory_w"
+        ),
+        ("kernel32.dll", "SetCurrentDirectoryA") => glue!(
+            "kernel32!SetCurrentDirectoryA",
+            Feature::ProcessEnv,
+            "chdir(mapped_path)",
+            "rt_api_set_current_directory_a"
+        ),
+        ("kernel32.dll", "SetCurrentDirectoryW") => glue!(
+            "kernel32!SetCurrentDirectoryW",
+            Feature::ProcessEnv,
+            "UTF-16 chdir(mapped_path)",
+            "rt_api_set_current_directory_w"
+        ),
+        ("kernel32.dll", "GetModuleHandleA" | "GetModuleHandleW") => glue!(
+            "kernel32!GetModuleHandle",
+            Feature::ProcessEnv,
+            "g_image_base",
+            "rt_api_get_module_handle"
+        ),
+        ("kernel32.dll", "GetModuleHandleExW") => glue!(
+            "kernel32!GetModuleHandleExW",
+            Feature::ProcessEnv,
+            "g_image_base out param",
+            "rt_api_get_module_handle_ex_w"
+        ),
+        ("kernel32.dll", "GetModuleFileNameW") => glue!(
+            "kernel32!GetModuleFileNameW",
+            Feature::ProcessEnv,
+            "executable path UTF-16",
+            "rt_api_get_module_file_name_w"
+        ),
+        ("kernel32.dll", "CreateProcessW") => glue!(
+            "kernel32!CreateProcessW",
+            Feature::ProcessEnv,
+            "posix_spawn / unsupported error",
+            "rt_api_create_process_w"
+        ),
+        ("kernel32.dll", "GetExitCodeProcess") => glue!(
+            "kernel32!GetExitCodeProcess",
+            Feature::ProcessEnv,
+            "process exit status",
+            "rt_api_get_exit_code_process"
+        ),
+        ("kernel32.dll", "FormatMessageW") => glue!(
+            "kernel32!FormatMessageW",
+            Feature::Locale,
+            "strerror -> UTF-16",
+            "rt_api_format_message_w"
+        ),
 
-        // --- Sync primitives ---
+        // --- Sync, TLS/FLS & Threading ---
         (
             "kernel32.dll",
             "InitializeCriticalSection"
             | "InitializeCriticalSectionAndSpinCount"
             | "InitializeCriticalSectionEx",
-        ) => Some(ApiSpec {
-            canonical_id: "kernel32!InitializeCriticalSection",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::SyncPrimitives),
-            macos_equivalent: "pthread_mutex_init (recursive)",
-            lowering_symbol: "rt_api_init_critical_section",
-        }),
-        ("kernel32.dll", "EnterCriticalSection") => Some(ApiSpec {
-            canonical_id: "kernel32!EnterCriticalSection",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::SyncPrimitives),
-            macos_equivalent: "pthread_mutex_lock",
-            lowering_symbol: "rt_api_enter_critical_section",
-        }),
-        ("kernel32.dll", "LeaveCriticalSection") => Some(ApiSpec {
-            canonical_id: "kernel32!LeaveCriticalSection",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::SyncPrimitives),
-            macos_equivalent: "pthread_mutex_unlock",
-            lowering_symbol: "rt_api_leave_critical_section",
-        }),
-        ("kernel32.dll", "DeleteCriticalSection") => Some(ApiSpec {
-            canonical_id: "kernel32!DeleteCriticalSection",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::SyncPrimitives),
-            macos_equivalent: "pthread_mutex_destroy",
-            lowering_symbol: "rt_api_delete_critical_section",
-        }),
+        ) => {
+            glue!(
+                "kernel32!InitializeCriticalSection",
+                Feature::SyncPrimitives,
+                "pthread_mutex_init (recursive)",
+                "rt_api_init_critical_section"
+            )
+        }
+        ("kernel32.dll", "EnterCriticalSection") => glue!(
+            "kernel32!EnterCriticalSection",
+            Feature::SyncPrimitives,
+            "pthread_mutex_lock",
+            "rt_api_enter_critical_section"
+        ),
+        ("kernel32.dll", "TryEnterCriticalSection") => glue!(
+            "kernel32!TryEnterCriticalSection",
+            Feature::SyncPrimitives,
+            "pthread_mutex_trylock",
+            "rt_api_try_enter_critical_section"
+        ),
+        ("kernel32.dll", "LeaveCriticalSection") => glue!(
+            "kernel32!LeaveCriticalSection",
+            Feature::SyncPrimitives,
+            "pthread_mutex_unlock",
+            "rt_api_leave_critical_section"
+        ),
+        ("kernel32.dll", "DeleteCriticalSection") => glue!(
+            "kernel32!DeleteCriticalSection",
+            Feature::SyncPrimitives,
+            "pthread_mutex_destroy",
+            "rt_api_delete_critical_section"
+        ),
+        ("kernel32.dll", "InitializeSRWLock") => glue!(
+            "kernel32!InitializeSRWLock",
+            Feature::SyncPrimitives,
+            "zero SRWLOCK slot",
+            "rt_api_init_srw_lock"
+        ),
+        ("kernel32.dll", "AcquireSRWLockExclusive") => glue!(
+            "kernel32!AcquireSRWLockExclusive",
+            Feature::SyncPrimitives,
+            "pthread_mutex_lock",
+            "rt_api_acquire_srw_exclusive"
+        ),
+        ("kernel32.dll", "TryAcquireSRWLockExclusive") => glue!(
+            "kernel32!TryAcquireSRWLockExclusive",
+            Feature::SyncPrimitives,
+            "pthread_mutex_trylock",
+            "rt_api_try_acquire_srw_exclusive"
+        ),
+        ("kernel32.dll", "ReleaseSRWLockExclusive") => glue!(
+            "kernel32!ReleaseSRWLockExclusive",
+            Feature::SyncPrimitives,
+            "pthread_mutex_unlock",
+            "rt_api_release_srw_exclusive"
+        ),
+        ("kernel32.dll", "InitializeSListHead") => glue!(
+            "kernel32!InitializeSListHead",
+            Feature::SyncPrimitives,
+            "zero SLIST_HEADER",
+            "rt_api_init_slist_head"
+        ),
+        ("kernel32.dll", "InterlockedPushEntrySList") => glue!(
+            "kernel32!InterlockedPushEntrySList",
+            Feature::SyncPrimitives,
+            "atomic push onto SLIST",
+            "rt_api_push_slist"
+        ),
+        ("kernel32.dll", "InterlockedFlushSList") => glue!(
+            "kernel32!InterlockedFlushSList",
+            Feature::SyncPrimitives,
+            "atomic flush SLIST",
+            "rt_api_flush_slist"
+        ),
+        ("kernel32.dll", "TlsAlloc" | "FlsAlloc") => glue!(
+            "kernel32!TlsAlloc",
+            Feature::Threading,
+            "allocate TLS/FLS slot",
+            "rt_api_tls_alloc"
+        ),
+        ("kernel32.dll", "TlsFree" | "FlsFree") => glue!(
+            "kernel32!TlsFree",
+            Feature::Threading,
+            "free TLS/FLS slot",
+            "rt_api_tls_free"
+        ),
+        ("kernel32.dll", "TlsGetValue" | "FlsGetValue") => glue!(
+            "kernel32!TlsGetValue",
+            Feature::Threading,
+            "read TLS/FLS slot",
+            "rt_api_tls_get_value"
+        ),
+        ("kernel32.dll", "TlsSetValue" | "FlsSetValue") => glue!(
+            "kernel32!TlsSetValue",
+            Feature::Threading,
+            "write TLS/FLS slot",
+            "rt_api_tls_set_value"
+        ),
+        ("kernel32.dll", "CreateThread") => glue!(
+            "kernel32!CreateThread",
+            Feature::Threading,
+            "pthread_create",
+            "rt_api_create_thread"
+        ),
+        ("kernel32.dll", "ExitThread") => glue!(
+            "kernel32!ExitThread",
+            Feature::Threading,
+            "pthread_exit",
+            "rt_api_exit_thread"
+        ),
+        ("kernel32.dll", "ResumeThread") => glue!(
+            "kernel32!ResumeThread",
+            Feature::Threading,
+            "return 0",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "FreeLibraryAndExitThread") => glue!(
+            "kernel32!FreeLibraryAndExitThread",
+            Feature::Threading,
+            "pthread_exit",
+            "rt_api_exit_thread"
+        ),
+        ("kernel32.dll", "WaitForSingleObject" | "WaitForSingleObjectEx") => glue!(
+            "kernel32!WaitForSingleObject",
+            Feature::Threading,
+            "pthread_join / WAIT_OBJECT_0",
+            "rt_api_wait_for_single_object"
+        ),
+
+        // --- Locale & Codepages ---
+        ("kernel32.dll", "MultiByteToWideChar") => glue!(
+            "kernel32!MultiByteToWideChar",
+            Feature::Locale,
+            "UTF-8/Latin1 -> UTF-16LE",
+            "rt_api_mb_to_wc"
+        ),
+        ("kernel32.dll", "WideCharToMultiByte") => glue!(
+            "kernel32!WideCharToMultiByte",
+            Feature::Locale,
+            "UTF-16LE -> UTF-8",
+            "rt_api_wc_to_mb"
+        ),
+        ("kernel32.dll", "GetACP" | "GetOEMCP") => {
+            direct!("kernel32!GetACP", "CP_UTF8 (65001)", "rt_api_get_utf8_cp")
+        }
+        ("kernel32.dll", "IsValidCodePage") => {
+            direct!("kernel32!IsValidCodePage", "return 1", "rt_api_return_one")
+        }
+        ("kernel32.dll", "GetCPInfo") => glue!(
+            "kernel32!GetCPInfo",
+            Feature::Locale,
+            "CPINFO for UTF-8/single-byte",
+            "rt_api_get_cp_info"
+        ),
+        ("kernel32.dll", "IsDBCSLeadByteEx") => direct!(
+            "kernel32!IsDBCSLeadByteEx",
+            "return 0",
+            "rt_api_return_zero"
+        ),
+        ("kernel32.dll", "GetStringTypeW") => glue!(
+            "kernel32!GetStringTypeW",
+            Feature::Locale,
+            "ctype classification",
+            "rt_api_get_string_type_w"
+        ),
+        ("kernel32.dll", "CompareStringW") => glue!(
+            "kernel32!CompareStringW",
+            Feature::Locale,
+            "UTF-16 comparison",
+            "rt_api_compare_string_w"
+        ),
+        ("kernel32.dll", "LCMapStringW") => glue!(
+            "kernel32!LCMapStringW",
+            Feature::Locale,
+            "case/sort map UTF-16",
+            "rt_api_lc_map_string_w"
+        ),
+        ("kernel32.dll", "GetLocaleInfoW") => glue!(
+            "kernel32!GetLocaleInfoW",
+            Feature::Locale,
+            "POSIX C/en-US locale info",
+            "rt_api_get_locale_info_w"
+        ),
+        ("kernel32.dll", "IsValidLocale") => {
+            direct!("kernel32!IsValidLocale", "return 1", "rt_api_return_one")
+        }
+        ("kernel32.dll", "GetUserDefaultLCID") => direct!(
+            "kernel32!GetUserDefaultLCID",
+            "0x0409 (en-US)",
+            "rt_api_get_default_lcid"
+        ),
+        ("kernel32.dll", "EnumSystemLocalesW") => direct!(
+            "kernel32!EnumSystemLocalesW",
+            "return 1",
+            "rt_api_return_one"
+        ),
+        ("kernel32.dll", "GetDateFormatW") => glue!(
+            "kernel32!GetDateFormatW",
+            Feature::Locale,
+            "strftime date UTF-16",
+            "rt_api_get_date_format_w"
+        ),
+        ("kernel32.dll", "GetTimeFormatW") => glue!(
+            "kernel32!GetTimeFormatW",
+            Feature::Locale,
+            "strftime time UTF-16",
+            "rt_api_get_time_format_w"
+        ),
+
+        // --- Dynamic loader (`LoadLibrary` / `GetProcAddress`) ---
+        ("kernel32.dll", "LoadLibraryA") => glue!(
+            "kernel32!LoadLibraryA",
+            Feature::DynamicLoader,
+            "builtin kernel32 handle or NULL",
+            "rt_api_load_library_a"
+        ),
+        ("kernel32.dll", "LoadLibraryW" | "LoadLibraryExW") => glue!(
+            "kernel32!LoadLibraryW",
+            Feature::DynamicLoader,
+            "builtin kernel32 handle or NULL",
+            "rt_api_load_library_w"
+        ),
+        ("kernel32.dll", "GetProcAddress") => glue!(
+            "kernel32!GetProcAddress",
+            Feature::DynamicLoader,
+            "lookup lowered API sentinel",
+            "rt_api_get_proc_address"
+        ),
+        ("kernel32.dll", "FreeLibrary") => glue!(
+            "kernel32!FreeLibrary",
+            Feature::DynamicLoader,
+            "return 1",
+            "rt_api_return_one"
+        ),
 
         // --- String helpers ---
-        ("kernel32.dll", "lstrlenA") => Some(ApiSpec {
-            canonical_id: "kernel32!lstrlenA",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strlen(s)",
-            lowering_symbol: "rt_api_crt_strlen",
-        }),
-        ("kernel32.dll", "lstrcmpA") => Some(ApiSpec {
-            canonical_id: "kernel32!lstrcmpA",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strcmp(a, b)",
-            lowering_symbol: "rt_api_crt_strcmp",
-        }),
-        ("kernel32.dll", "lstrcpyA") => Some(ApiSpec {
-            canonical_id: "kernel32!lstrcpyA",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strcpy(dst, src)",
-            lowering_symbol: "rt_api_crt_strcpy",
-        }),
+        ("kernel32.dll", "lstrlenA") => {
+            direct!("kernel32!lstrlenA", "strlen(s)", "rt_api_crt_strlen")
+        }
+        ("kernel32.dll", "lstrcmpA") => {
+            direct!("kernel32!lstrcmpA", "strcmp(a, b)", "rt_api_crt_strcmp")
+        }
+        ("kernel32.dll", "lstrcpyA") => {
+            direct!("kernel32!lstrcpyA", "strcpy(dst, src)", "rt_api_crt_strcpy")
+        }
 
         // --- GUI alerts (user32 -> AppKit / CoreFoundation) ---
-        ("user32.dll", "MessageBoxA") => Some(ApiSpec {
-            canonical_id: "user32!MessageBoxA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::GuiAlerts),
-            macos_equivalent: "CFUserNotificationDisplayAlert / NSAlert",
-            lowering_symbol: "rt_api_message_box_a",
-        }),
-        ("user32.dll", "MessageBoxW") => Some(ApiSpec {
-            canonical_id: "user32!MessageBoxW",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::GuiAlerts),
-            macos_equivalent: "UTF-16->CFString + CFUserNotificationDisplayAlert / NSAlert",
-            lowering_symbol: "rt_api_message_box_w",
-        }),
+        ("user32.dll", "MessageBoxA") => glue!(
+            "user32!MessageBoxA",
+            Feature::GuiAlerts,
+            "CFUserNotificationDisplayAlert",
+            "rt_api_message_box_a"
+        ),
+        ("user32.dll", "MessageBoxW") => glue!(
+            "user32!MessageBoxW",
+            Feature::GuiAlerts,
+            "UTF-16->CFString + CFUserNotificationDisplayAlert",
+            "rt_api_message_box_w"
+        ),
 
         // --- C Runtime (direct libc lowering) ---
-        ("crt", "malloc") => Some(ApiSpec {
-            canonical_id: "crt!malloc",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "malloc(n)",
-            lowering_symbol: "rt_api_crt_malloc",
-        }),
-        ("crt", "calloc") => Some(ApiSpec {
-            canonical_id: "crt!calloc",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "calloc(nmemb, size)",
-            lowering_symbol: "rt_api_crt_calloc",
-        }),
-        ("crt", "realloc") => Some(ApiSpec {
-            canonical_id: "crt!realloc",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "realloc(ptr, size)",
-            lowering_symbol: "rt_api_crt_realloc",
-        }),
-        ("crt", "free") => Some(ApiSpec {
-            canonical_id: "crt!free",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "free(ptr)",
-            lowering_symbol: "rt_api_crt_free",
-        }),
-        ("crt", "memcpy") => Some(ApiSpec {
-            canonical_id: "crt!memcpy",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "memcpy(dst, src, n)",
-            lowering_symbol: "rt_api_crt_memcpy",
-        }),
-        ("crt", "memmove") => Some(ApiSpec {
-            canonical_id: "crt!memmove",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "memmove(dst, src, n)",
-            lowering_symbol: "rt_api_crt_memmove",
-        }),
-        ("crt", "memset") => Some(ApiSpec {
-            canonical_id: "crt!memset",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "memset(dst, c, n)",
-            lowering_symbol: "rt_api_crt_memset",
-        }),
-        ("crt", "memcmp") => Some(ApiSpec {
-            canonical_id: "crt!memcmp",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "memcmp(a, b, n)",
-            lowering_symbol: "rt_api_crt_memcmp",
-        }),
-        ("crt", "strlen") => Some(ApiSpec {
-            canonical_id: "crt!strlen",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strlen(s)",
-            lowering_symbol: "rt_api_crt_strlen",
-        }),
-        ("crt", "strcmp") => Some(ApiSpec {
-            canonical_id: "crt!strcmp",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strcmp(a, b)",
-            lowering_symbol: "rt_api_crt_strcmp",
-        }),
-        ("crt", "strncmp") => Some(ApiSpec {
-            canonical_id: "crt!strncmp",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strncmp(a, b, n)",
-            lowering_symbol: "rt_api_crt_strncmp",
-        }),
-        ("crt", "strcpy") => Some(ApiSpec {
-            canonical_id: "crt!strcpy",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "strcpy(dst, src)",
-            lowering_symbol: "rt_api_crt_strcpy",
-        }),
-        ("crt", "puts") => Some(ApiSpec {
-            canonical_id: "crt!puts",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "puts(s)",
-            lowering_symbol: "rt_api_crt_puts",
-        }),
-        ("crt", "putchar") => Some(ApiSpec {
-            canonical_id: "crt!putchar",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "putchar(c)",
-            lowering_symbol: "rt_api_crt_putchar",
-        }),
-        ("crt", "atoi") => Some(ApiSpec {
-            canonical_id: "crt!atoi",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "atoi(s)",
-            lowering_symbol: "rt_api_crt_atoi",
-        }),
-        ("crt", "exit") => Some(ApiSpec {
-            canonical_id: "crt!exit",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "exit(code)",
-            lowering_symbol: "rt_api_crt_exit",
-        }),
-        ("crt", "_exit") => Some(ApiSpec {
-            canonical_id: "crt!_exit",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "_exit(code)",
-            lowering_symbol: "rt_api_exit_process",
-        }),
-        ("crt", "abort") => Some(ApiSpec {
-            canonical_id: "crt!abort",
-            kind: LoweringKind::DirectInline,
-            feature: None,
-            macos_equivalent: "abort()",
-            lowering_symbol: "rt_api_crt_abort",
-        }),
+        ("crt", "malloc") => direct!("crt!malloc", "malloc(n)", "rt_api_crt_malloc"),
+        ("crt", "calloc") => direct!("crt!calloc", "calloc(nmemb, size)", "rt_api_crt_calloc"),
+        ("crt", "realloc") => direct!("crt!realloc", "realloc(ptr, size)", "rt_api_crt_realloc"),
+        ("crt", "free") => direct!("crt!free", "free(ptr)", "rt_api_crt_free"),
+        ("crt", "memcpy") => direct!("crt!memcpy", "memcpy(dst, src, n)", "rt_api_crt_memcpy"),
+        ("crt", "memmove") => direct!("crt!memmove", "memmove(dst, src, n)", "rt_api_crt_memmove"),
+        ("crt", "memset") => direct!("crt!memset", "memset(dst, c, n)", "rt_api_crt_memset"),
+        ("crt", "memcmp") => direct!("crt!memcmp", "memcmp(a, b, n)", "rt_api_crt_memcmp"),
+        ("crt", "strlen") => direct!("crt!strlen", "strlen(s)", "rt_api_crt_strlen"),
+        ("crt", "strcmp") => direct!("crt!strcmp", "strcmp(a, b)", "rt_api_crt_strcmp"),
+        ("crt", "strncmp") => direct!("crt!strncmp", "strncmp(a, b, n)", "rt_api_crt_strncmp"),
+        ("crt", "strcpy") => direct!("crt!strcpy", "strcpy(dst, src)", "rt_api_crt_strcpy"),
+        ("crt", "puts") => direct!("crt!puts", "puts(s)", "rt_api_crt_puts"),
+        ("crt", "putchar") => direct!("crt!putchar", "putchar(c)", "rt_api_crt_putchar"),
+        ("crt", "atoi") => direct!("crt!atoi", "atoi(s)", "rt_api_crt_atoi"),
+        ("crt", "exit") => direct!("crt!exit", "exit(code)", "rt_api_crt_exit"),
+        ("crt", "_exit") => direct!("crt!_exit", "_exit(code)", "rt_api_exit_process"),
+        ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
 
         _ => None,
     }
@@ -667,9 +1127,18 @@ pub fn audit_pe(pe: &PeFile) -> CompatibilityReport {
         }
     }
 
-    // FileIo uses StdIoHandles when stdout/stderr/stdin handles are passed to WriteFile/ReadFile.
-    if required_features.contains(&Feature::FileIo) {
+    if required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileMapping)
+    {
         required_features.insert(Feature::StdIoHandles);
+        required_features.insert(Feature::FileIo);
+    }
+    if required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::ProcessEnv)
+    {
+        required_features.insert(Feature::Locale);
     }
 
     let entry_point_executable = pe.entry_point_rva != 0
