@@ -756,10 +756,17 @@ static uint64_t rt_win_create_window_common(
                 RtGuiRect f = rt_gui_frame_from_win(rt_gui_screen_area(), x, y, w, h);
                 NSRect content = [NSWindow contentRectForFrameRect:NSMakeRect(f.x, f.y, f.w, f.h)
                                                          styleMask:mask];
+                /* Windows coordinates are relative to the primary screen. Without an explicit
+                   screen, AppKit first places the window on the screen with keyboard focus, and
+                   when that is a second display, the frame read back below (GetWindowRect) is
+                   wrong until AppKit moves the window to where it belongs. */
+                NSScreen *primary = [[NSScreen screens] firstObject];
                 NSWindow *nsw = [[NSWindow alloc] initWithContentRect:content
                                                             styleMask:mask
                                                               backing:NSBackingStoreBuffered
-                                                                defer:NO];
+                                                                defer:NO
+                                                               screen:primary];
+                [nsw setFrame:NSMakeRect(f.x, f.y, f.w, f.h) display:NO];
                 [nsw setReleasedWhenClosed:NO];
                 [nsw setTitle:nsTitle];
                 RtWindowDelegate *del = [[RtWindowDelegate alloc] init];
