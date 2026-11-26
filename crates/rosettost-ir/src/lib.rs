@@ -65,6 +65,10 @@ pub struct CompatibilityReport {
     pub subsystem: Subsystem,
     pub is_dll: bool,
     pub is_dotnet: bool,
+    pub relocs_stripped: bool,
+    pub has_tls: bool,
+    pub has_delay_imports: bool,
+    pub entry_point_executable: bool,
     pub entry_point_rva: u32,
     pub total_imports: usize,
     pub supported_imports: usize,
@@ -76,7 +80,14 @@ pub struct CompatibilityReport {
 
 impl CompatibilityReport {
     pub fn is_clean(&self) -> bool {
-        self.architecture_supported && !self.is_dotnet && self.unsupported_imports.is_empty()
+        self.architecture_supported
+            && !self.is_dotnet
+            && !self.is_dll
+            && self.entry_point_executable
+            && !self.relocs_stripped
+            && !self.has_tls
+            && !self.has_delay_imports
+            && self.unsupported_imports.is_empty()
     }
 }
 
@@ -507,36 +518,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             lowering_symbol: "rt_api_message_box_w",
         }),
 
-        // --- Registry (advapi32 -> macOS Preferences plist / CFPreferences) ---
-        ("advapi32.dll", "RegOpenKeyExA") => Some(ApiSpec {
-            canonical_id: "advapi32!RegOpenKeyExA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Registry),
-            macos_equivalent: "CFPreferences / ~/Library/Preferences plist domain",
-            lowering_symbol: "rt_api_reg_open_key_ex_a",
-        }),
-        ("advapi32.dll", "RegQueryValueExA") => Some(ApiSpec {
-            canonical_id: "advapi32!RegQueryValueExA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Registry),
-            macos_equivalent: "CFPreferencesCopyAppValue",
-            lowering_symbol: "rt_api_reg_query_value_ex_a",
-        }),
-        ("advapi32.dll", "RegSetValueExA") => Some(ApiSpec {
-            canonical_id: "advapi32!RegSetValueExA",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Registry),
-            macos_equivalent: "CFPreferencesSetAppValue + Synchronize",
-            lowering_symbol: "rt_api_reg_set_value_ex_a",
-        }),
-        ("advapi32.dll", "RegCloseKey") => Some(ApiSpec {
-            canonical_id: "advapi32!RegCloseKey",
-            kind: LoweringKind::MinimalGlue,
-            feature: Some(Feature::Registry),
-            macos_equivalent: "release registry key handle",
-            lowering_symbol: "rt_api_reg_close_key",
-        }),
-
         // --- C Runtime (direct libc lowering) ---
         ("crt", "malloc") => Some(ApiSpec {
             canonical_id: "crt!malloc",
@@ -643,8 +624,15 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             macos_equivalent: "atoi(s)",
             lowering_symbol: "rt_api_crt_atoi",
         }),
-        ("crt", "exit" | "_exit") => Some(ApiSpec {
+        ("crt", "exit") => Some(ApiSpec {
             canonical_id: "crt!exit",
+            kind: LoweringKind::DirectInline,
+            feature: None,
+            macos_equivalent: "exit(code)",
+            lowering_symbol: "rt_api_crt_exit",
+        }),
+        ("crt", "_exit") => Some(ApiSpec {
+            canonical_id: "crt!_exit",
             kind: LoweringKind::DirectInline,
             feature: None,
             macos_equivalent: "_exit(code)",
@@ -684,12 +672,21 @@ pub fn audit_pe(pe: &PeFile) -> CompatibilityReport {
         required_features.insert(Feature::StdIoHandles);
     }
 
+    let entry_point_executable = pe.entry_point_rva != 0
+        && pe
+            .section_containing_rva(pe.entry_point_rva)
+            .is_some_and(|s| s.executable && pe.rva_to_offset(pe.entry_point_rva).is_some());
+
     CompatibilityReport {
         architecture: pe.architecture,
         architecture_supported: matches!(pe.architecture, Architecture::X64),
         subsystem: pe.subsystem,
         is_dll: pe.is_dll,
         is_dotnet: pe.is_dotnet,
+        relocs_stripped: pe.relocs_stripped,
+        has_tls: pe.has_tls,
+        has_delay_imports: pe.has_delay_imports,
+        entry_point_executable,
         entry_point_rva: pe.entry_point_rva,
         total_imports: pe.imports.len(),
         supported_imports: supported_details.len(),

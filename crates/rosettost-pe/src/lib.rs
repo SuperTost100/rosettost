@@ -150,6 +150,9 @@ pub struct PeFile {
     pub raw: Vec<u8>,
     pub architecture: Architecture,
     pub is_dll: bool,
+    pub relocs_stripped: bool,
+    pub has_tls: bool,
+    pub has_delay_imports: bool,
     pub subsystem: Subsystem,
     pub image_base: u64,
     pub entry_point_rva: u32,
@@ -191,6 +194,7 @@ impl PeFile {
         let num_sections = read_u16(&bytes, coff_offset + 2, "NumberOfSections")? as usize;
         let opt_header_size = read_u16(&bytes, coff_offset + 16, "SizeOfOptionalHeader")? as usize;
         let characteristics = read_u16(&bytes, coff_offset + 18, "Characteristics")?;
+        let relocs_stripped = (characteristics & 0x0001) != 0;
         let is_dll = (characteristics & 0x2000) != 0;
 
         let opt_offset = coff_offset + 20;
@@ -287,6 +291,8 @@ impl PeFile {
                 .filter(|d| d.rva != 0 && d.size != 0)
         };
 
+        let has_tls = dir(9).is_some();
+        let has_delay_imports = dir(13).is_some();
         let is_dotnet = dir(14).is_some();
         let imports = parse_imports(&bytes, &sections, dir(1), is_pe32_plus)?;
         let exports = parse_exports(&bytes, &sections, dir(0))?;
@@ -298,6 +304,27 @@ impl PeFile {
             warnings.push(PackerWarning {
                 kind: "dotnet_clr".to_string(),
                 detail: "PE contains a .NET CLR header (managed IL assembly, deferred beyond v1)"
+                    .to_string(),
+            });
+        }
+        if relocs_stripped {
+            warnings.push(PackerWarning {
+                kind: "relocs_stripped".to_string(),
+                detail: "PE has IMAGE_FILE_RELOCS_STRIPPED set and cannot be safely relocated"
+                    .to_string(),
+            });
+        }
+        if has_tls {
+            warnings.push(PackerWarning {
+                kind: "tls_directory".to_string(),
+                detail: "PE contains a TLS directory (static TLS / callbacks not yet supported)"
+                    .to_string(),
+            });
+        }
+        if has_delay_imports {
+            warnings.push(PackerWarning {
+                kind: "delay_imports".to_string(),
+                detail: "PE contains a delay-load import directory (not yet audited or lowered)"
                     .to_string(),
             });
         }
@@ -341,6 +368,9 @@ impl PeFile {
             raw: bytes,
             architecture,
             is_dll,
+            relocs_stripped,
+            has_tls,
+            has_delay_imports,
             subsystem,
             image_base,
             entry_point_rva,
@@ -436,15 +466,26 @@ fn parse_imports(
         return Ok(Vec::new());
     };
     let Some(mut desc_off) = rva_to_offset_in(sections, dir.rva) else {
-        return Ok(Vec::new());
+        return Err(PeError::InvalidMapping(format!(
+            "import directory RVA 0x{:x} does not map into any section",
+            dir.rva
+        )));
     };
+    let desc_end = desc_off.checked_add(dir.size as usize).ok_or_else(|| {
+        PeError::InvalidMapping("import directory size overflows offset".to_string())
+    })?;
+    if desc_end > bytes.len() {
+        return Err(PeError::Truncated {
+            context: "import directory table",
+        });
+    }
 
     let mut out = Vec::new();
     let entry_size = if is_pe32_plus { 8 } else { 4 };
     let ordinal_flag: u64 = if is_pe32_plus { 1u64 << 63 } else { 1u64 << 31 };
 
     loop {
-        if desc_off + 20 > bytes.len() {
+        if desc_off + 20 > desc_end {
             break;
         }
         let orig_first_thunk = read_u32(bytes, desc_off, "ImportDesc.OriginalFirstThunk")?;
@@ -454,7 +495,11 @@ fn parse_imports(
             break;
         }
 
-        let dll_name = read_cstr_rva(bytes, sections, name_rva).unwrap_or_default();
+        let dll_name = read_cstr_rva(bytes, sections, name_rva).ok_or_else(|| {
+            PeError::InvalidMapping(format!(
+                "import descriptor DLL name RVA 0x{name_rva:x} is unmappable"
+            ))
+        })?;
         let dll_lower = dll_name.to_ascii_lowercase();
         let lookup_rva = if orig_first_thunk != 0 {
             orig_first_thunk
@@ -462,38 +507,48 @@ fn parse_imports(
             first_thunk
         };
 
-        if let Some(mut thunk_off) = rva_to_offset_in(sections, lookup_rva) {
-            let mut idx: u32 = 0;
-            loop {
-                if thunk_off + entry_size > bytes.len() {
-                    break;
-                }
-                let val = if is_pe32_plus {
-                    read_u64(bytes, thunk_off, "ImportThunk64")?
-                } else {
-                    u64::from(read_u32(bytes, thunk_off, "ImportThunk32")?)
-                };
-                if val == 0 {
-                    break;
-                }
-                let symbol = if (val & ordinal_flag) != 0 {
-                    ImportSymbol::ByOrdinal((val & 0xFFFF) as u16)
-                } else {
-                    let hint_name_rva = (val & 0x7FFF_FFFF) as u32;
-                    let sym_name = read_cstr_rva(bytes, sections, hint_name_rva.saturating_add(2))
-                        .unwrap_or_else(|| format!("unknown_rva_0x{hint_name_rva:x}"));
-                    ImportSymbol::ByName(sym_name)
-                };
-                let iat_rva = first_thunk.saturating_add(idx * entry_size as u32);
-                out.push(ImportEntry {
-                    dll_name: dll_name.clone(),
-                    dll_lower: dll_lower.clone(),
-                    symbol,
-                    iat_rva,
+        let Some(mut thunk_off) = rva_to_offset_in(sections, lookup_rva) else {
+            return Err(PeError::InvalidMapping(format!(
+                "import thunk table RVA 0x{lookup_rva:x} for '{dll_name}' is unmappable"
+            )));
+        };
+
+        let mut idx: u32 = 0;
+        loop {
+            if thunk_off + entry_size > bytes.len() {
+                return Err(PeError::Truncated {
+                    context: "import thunk table",
                 });
-                thunk_off += entry_size;
-                idx += 1;
             }
+            let val = if is_pe32_plus {
+                read_u64(bytes, thunk_off, "ImportThunk64")?
+            } else {
+                u64::from(read_u32(bytes, thunk_off, "ImportThunk32")?)
+            };
+            if val == 0 {
+                break;
+            }
+            let symbol = if (val & ordinal_flag) != 0 {
+                ImportSymbol::ByOrdinal((val & 0xFFFF) as u16)
+            } else {
+                let hint_name_rva = (val & 0x7FFF_FFFF) as u32;
+                let sym_name = read_cstr_rva(bytes, sections, hint_name_rva.saturating_add(2))
+                    .ok_or_else(|| {
+                        PeError::InvalidMapping(format!(
+                            "import hint/name RVA 0x{hint_name_rva:x} for '{dll_name}' is unmappable"
+                        ))
+                    })?;
+                ImportSymbol::ByName(sym_name)
+            };
+            let iat_rva = first_thunk.saturating_add(idx * entry_size as u32);
+            out.push(ImportEntry {
+                dll_name: dll_name.clone(),
+                dll_lower: dll_lower.clone(),
+                symbol,
+                iat_rva,
+            });
+            thunk_off += entry_size;
+            idx += 1;
         }
 
         desc_off += 20;

@@ -258,3 +258,65 @@ fn unsupported_import_blocks_by_default_and_works_with_allow_stubs() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn review_regression_suite_and_xml_plist_escaping() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_reg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Test XML escaping in Info.plist with '&' in filename.
+    let xml_exe = tmp.join("Sales & Finance.exe");
+    let hello_src = repo_root().join("tests/fixtures/hello_win64.c");
+    if !compile_win64_fixture(&hello_src, &xml_exe, &[]) {
+        return;
+    }
+    let xml_app = tmp.join("Sales & Finance.app");
+    let emit = Command::new(rosettost_bin())
+        .args(["convert", "--emit-only"])
+        .arg(&xml_exe)
+        .arg("-o")
+        .arg(&xml_app)
+        .output()
+        .unwrap();
+    assert!(emit.status.success());
+    let plist = fs::read_to_string(xml_app.join("Contents/Info.plist")).unwrap();
+    assert!(
+        plist.contains("<string>Sales &amp; Finance</string>"),
+        "plist not XML-escaped: {plist}"
+    );
+
+    // Run runtime regression fixture (TerminateProcess, imul overflow, file sharing, Win32 errno, VirtualFree).
+    let reg_exe = tmp.join("review_regressions_win64.exe");
+    let reg_src = repo_root().join("tests/fixtures/review_regressions_win64.c");
+    assert!(compile_win64_fixture(&reg_src, &reg_exe, &[]));
+
+    let native_bin = tmp.join("review_regressions");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&reg_exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let share_file = tmp.join("share_test.txt");
+    let run = Command::new(&native_bin)
+        .env("ROSETTOST_SHARE_FILE", &share_file)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "regression fixture exited {:?}: stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("review_regressions=ok"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

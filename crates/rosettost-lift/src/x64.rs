@@ -149,10 +149,10 @@ fn decode_function(
             }
             insns.insert(cur_rva, instr);
 
-            // Detect LEA references to code pointers (for callbacks and vtables).
+            // Detect LEA references to code pointers (including leaf functions without .pdata).
             if instr.mnemonic() == Mnemonic::Lea
                 && let Some(target_rva) = rip_relative_rva(pe, &instr)
-                && pdata_ranges.contains_key(&target_rva)
+                && is_exec_rva(pe, target_rva)
             {
                 callees.push(target_rva);
             }
@@ -565,19 +565,48 @@ fn lift_instruction(
             write_op(pe, instr, 0, &format!("({cond}) ? 1ULL : 0ULL"), out);
         }
 
+        // --- Counter-based branches (loop / loope / loopne / jrcxz / jecxz) ---
+        Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne => {
+            if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
+                let is_32 = matches!(
+                    instr.code(),
+                    iced_x86::Code::Loop_rel8_64_ECX
+                        | iced_x86::Code::Loope_rel8_64_ECX
+                        | iced_x86::Code::Loopne_rel8_64_ECX
+                );
+                let (dec_stmt, nz_expr) = if is_32 {
+                    (
+                        "c->rcx = (uint64_t)((uint32_t)c->rcx - 1u);",
+                        "((uint32_t)c->rcx != 0u)",
+                    )
+                } else {
+                    ("c->rcx -= 1ULL;", "(c->rcx != 0ULL)")
+                };
+                let cond = match m {
+                    Mnemonic::Loope => format!("({nz_expr} && c->zf)"),
+                    Mnemonic::Loopne => format!("({nz_expr} && !c->zf)"),
+                    _ => nz_expr.to_string(),
+                };
+                out.push(dec_stmt.to_string());
+                emit_cond_branch(target_rva, &cond, fn_insns, known_funcs, out);
+            }
+        }
+        Mnemonic::Jrcxz | Mnemonic::Jecxz => {
+            if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
+                let cond = if m == Mnemonic::Jecxz {
+                    "((uint32_t)c->rcx == 0u)"
+                } else {
+                    "(c->rcx == 0ULL)"
+                };
+                emit_cond_branch(target_rva, cond, fn_insns, known_funcs, out);
+            }
+        }
+
         // --- Control flow ---
         _ if instr.flow_control() == FlowControl::ConditionalBranch => {
             let cond = cond_expr(instr.condition_code());
             if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
-                if fn_insns.contains_key(&target_rva) {
-                    out.push(format!("if ({cond}) goto L_{target_rva:x};"));
-                } else if known_funcs.contains(&target_rva) {
-                    out.push(format!("if ({cond}) {{ fn_{target_rva:x}(c); return; }}"));
-                } else {
-                    out.push(format!(
-                        "if ({cond}) rt_trap(\"unresolved conditional branch target 0x{target_rva:x}\");"
-                    ));
-                }
+                emit_cond_branch(target_rva, cond, fn_insns, known_funcs, out);
             }
         }
         Mnemonic::Jmp => {
@@ -587,10 +616,7 @@ fn lift_instruction(
                         out.push(format!("goto L_{target_rva:x};"));
                     } else if let Some(imp) = iat_thunks.get(&target_rva) {
                         // Tail jump to an IAT thunk: pop guest return address first so Win64 stack args align.
-                        out.push(format!(
-                            "c->rsp += 8; {}(c); return; /* tail {}!{} */",
-                            imp.lowering_symbol, imp.dll, imp.symbol
-                        ));
+                        out.push(format!("c->rsp += 8; {}(c); return;", imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
                         out.push(format!("fn_{target_rva:x}(c); return;"));
                     } else {
@@ -603,10 +629,7 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!(
-                        "c->rsp += 8; {}(c); return; /* direct IAT tail {}!{} */",
-                        imp.lowering_symbol, imp.dll, imp.symbol
-                    ));
+                    out.push(format!("c->rsp += 8; {}(c); return;", imp.lowering_symbol));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
@@ -620,11 +643,8 @@ fn lift_instruction(
             if instr.op0_kind() == OpKind::NearBranch64 {
                 if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
                     if let Some(imp) = iat_thunks.get(&target_rva) {
-                        // Direct call to an IAT thunk -> lower directly to the macOS API call!
-                        out.push(format!(
-                            "{}(c); /* lowered {}!{} -> {} */",
-                            imp.lowering_symbol, imp.dll, imp.symbol, imp.macos_equivalent
-                        ));
+                        // Direct call to an IAT thunk -> lower directly to the macOS API call.
+                        out.push(format!("{}(c);", imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
                         out.push(format!(
                             "c->rsp -= 8; wr64(c->rsp, g_image_base + 0x{next_rva:x}ULL); fn_{target_rva:x}(c);"
@@ -639,10 +659,7 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!(
-                        "{}(c); /* direct IAT {}!{} -> {} */",
-                        imp.lowering_symbol, imp.dll, imp.symbol, imp.macos_equivalent
-                    ));
+                    out.push(format!("{}(c);", imp.lowering_symbol));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
@@ -833,10 +850,51 @@ fn lift_instruction(
     Ok(())
 }
 
+fn emit_cond_branch(
+    target_rva: u32,
+    cond: &str,
+    fn_insns: &BTreeMap<u32, Instruction>,
+    known_funcs: &BTreeSet<u32>,
+    out: &mut Vec<String>,
+) {
+    if fn_insns.contains_key(&target_rva) {
+        out.push(format!("if ({cond}) goto L_{target_rva:x};"));
+    } else if known_funcs.contains(&target_rva) {
+        out.push(format!("if ({cond}) {{ fn_{target_rva:x}(c); return; }}"));
+    } else {
+        out.push(format!(
+            "if ({cond}) rt_trap(\"unresolved conditional branch target 0x{target_rva:x}\");"
+        ));
+    }
+}
+
 fn is_string_op(instr: &Instruction) -> bool {
-    // Distinguish SSE2 movsd (xmm) from string movsd (no explicit operands or memory-to-memory).
+    // Distinguish SSE2 movsd (xmm) from string movsd (implicit MemorySegDI / MemorySegSI operands).
     instr.op_count() == 0
-        || (instr.op0_kind() == OpKind::Memory && instr.op1_kind() == OpKind::Memory)
+        || matches!(
+            instr.op0_kind(),
+            OpKind::MemorySegDI
+                | OpKind::MemorySegSI
+                | OpKind::MemoryESDI
+                | OpKind::MemoryESEDI
+                | OpKind::MemoryESRDI
+                | OpKind::MemorySegRDI
+                | OpKind::MemorySegRSI
+                | OpKind::MemorySegEDI
+                | OpKind::MemorySegESI
+        )
+        || matches!(
+            instr.op1_kind(),
+            OpKind::MemorySegDI
+                | OpKind::MemorySegSI
+                | OpKind::MemoryESDI
+                | OpKind::MemoryESEDI
+                | OpKind::MemoryESRDI
+                | OpKind::MemorySegRDI
+                | OpKind::MemorySegRSI
+                | OpKind::MemorySegEDI
+                | OpKind::MemorySegESI
+        )
 }
 
 fn is_cmov(m: Mnemonic) -> bool {
@@ -987,19 +1045,37 @@ fn emit_imul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
                 )),
             }
         }
-        2 => {
-            let a = sign_extend_expr(&read_op(pe, instr, 0), bits);
-            let b = sign_extend_expr(&read_op(pe, instr, 1), bits);
-            out.push(format!("{{ int64_t _p = (int64_t)({a}) * (int64_t)({b});"));
-            write_op(pe, instr, 0, "(uint64_t)_p", out);
-            out.push("}".to_string());
-        }
-        3 => {
-            let a = sign_extend_expr(&read_op(pe, instr, 1), bits);
-            let b = sign_extend_expr(&read_op(pe, instr, 2), bits);
-            out.push(format!("{{ int64_t _p = (int64_t)({a}) * (int64_t)({b});"));
-            write_op(pe, instr, 0, "(uint64_t)_p", out);
-            out.push("}".to_string());
+        2 | 3 => {
+            let (a_op, b_op) = if instr.op_count() == 2 {
+                (0, 1)
+            } else {
+                (1, 2)
+            };
+            let a = sign_extend_expr(&read_op(pe, instr, a_op), bits);
+            let b = sign_extend_expr(&read_op(pe, instr, b_op), bits);
+            match bits {
+                64 => {
+                    out.push(format!(
+                        "{{ __int128 _p = (__int128)(int64_t)({a}) * (__int128)(int64_t)({b}); int64_t _t = (int64_t)_p; c->cf = c->of = (_p != (__int128)_t);"
+                    ));
+                    write_op(pe, instr, 0, "(uint64_t)_t", out);
+                    out.push("}".to_string());
+                }
+                32 => {
+                    out.push(format!(
+                        "{{ int64_t _p = (int64_t)({a}) * (int64_t)({b}); int32_t _t = (int32_t)_p; c->cf = c->of = (_p != (int64_t)_t);"
+                    ));
+                    write_op(pe, instr, 0, "(uint64_t)(uint32_t)_t", out);
+                    out.push("}".to_string());
+                }
+                _ => {
+                    out.push(format!(
+                        "{{ int32_t _p = (int32_t)({a}) * (int32_t)({b}); int16_t _t = (int16_t)_p; c->cf = c->of = (_p != (int32_t)_t);"
+                    ));
+                    write_op(pe, instr, 0, "(uint64_t)(uint16_t)_t", out);
+                    out.push("}".to_string());
+                }
+            }
         }
         _ => {}
     }

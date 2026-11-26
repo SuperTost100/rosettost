@@ -3,7 +3,7 @@ pub mod x64;
 use rosettost_ir::{
     CompatibilityReport, Feature, ResolvedImport, TranslatedModule, audit_pe, lookup_api,
 };
-use rosettost_pe::{Architecture, PeError, PeFile};
+use rosettost_pe::{Architecture, PeError, PeFile, RelocationKind};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
@@ -15,6 +15,26 @@ pub enum LiftError {
     UnsupportedArchitecture(&'static str),
     #[error(".NET managed assemblies are deferred beyond v1")]
     DotNetUnsupported,
+    #[error(
+        "standalone DLL conversion is not yet supported (multi-DLL linking is planned in 0.1.0-alpha)"
+    )]
+    DllUnsupported,
+    #[error("PE entry point RVA 0x{0:x} is missing or not inside an executable section")]
+    InvalidEntryPoint(u32),
+    #[error("PE has IMAGE_FILE_RELOCS_STRIPPED and cannot be safely mapped at a relocated base")]
+    RelocsStrippedUnsupported,
+    #[error("PE uses a TLS directory (static TLS / callbacks are not yet supported)")]
+    TlsUnsupported,
+    #[error("PE uses delay-loaded imports (not yet audited or lowered)")]
+    DelayImportsUnsupported,
+    #[error(
+        "PE contains an out-of-bounds image fixup at RVA 0x{rva:x} (width {width}, image size 0x{image_size:x})"
+    )]
+    InvalidFixup {
+        rva: u32,
+        width: usize,
+        image_size: usize,
+    },
     #[error(
         "binary has {0} unsupported Windows imports (re-run with --allow-stubs to generate logging stubs)"
     )]
@@ -83,10 +103,57 @@ pub fn lift_pe(
     if report.is_dotnet {
         return Err(LiftError::DotNetUnsupported);
     }
+    if report.is_dll {
+        return Err(LiftError::DllUnsupported);
+    }
+    if !report.entry_point_executable {
+        return Err(LiftError::InvalidEntryPoint(pe.entry_point_rva));
+    }
+    if report.relocs_stripped {
+        return Err(LiftError::RelocsStrippedUnsupported);
+    }
+    if report.has_tls {
+        return Err(LiftError::TlsUnsupported);
+    }
+    if report.has_delay_imports {
+        return Err(LiftError::DelayImportsUnsupported);
+    }
     if !options.allow_stubs && !report.unsupported_imports.is_empty() {
         return Err(LiftError::UnsupportedImports(
             report.unsupported_imports.len(),
         ));
+    }
+
+    let virtual_image = pe.build_virtual_image()?;
+    let image_size = virtual_image.len();
+
+    // Validate all relocations and IAT fixup targets fit within the mapped image.
+    for reloc in &pe.relocations {
+        let width = match reloc.kind {
+            RelocationKind::Dir64 => 8,
+            RelocationKind::HighLow => 4,
+            _ => continue,
+        };
+        let end = (reloc.rva as usize).checked_add(width);
+        if end.is_none_or(|e| e > image_size) {
+            return Err(LiftError::InvalidFixup {
+                rva: reloc.rva,
+                width,
+                image_size,
+            });
+        }
+    }
+
+    let iat_width = if pe.architecture.is_64bit() { 8 } else { 4 };
+    for imp in &pe.imports {
+        let end = (imp.iat_rva as usize).checked_add(iat_width);
+        if end.is_none_or(|e| e > image_size) {
+            return Err(LiftError::InvalidFixup {
+                rva: imp.iat_rva,
+                width: iat_width,
+                image_size,
+            });
+        }
     }
 
     let (iat_lowerings, required_features) = build_iat_lowerings(pe, &report, options.allow_stubs);
@@ -98,7 +165,6 @@ pub fn lift_pe(
     };
 
     let functions = lifter.lift(pe, app_name, &iat_lowerings)?;
-    let virtual_image = pe.build_virtual_image()?;
 
     Ok(TranslatedModule {
         app_name: app_name.to_string(),
