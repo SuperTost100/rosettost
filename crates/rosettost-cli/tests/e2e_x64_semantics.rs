@@ -24,8 +24,8 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Builds `src` as a Win64 exe and lifts it to a host binary. Returns `None` when mingw is missing.
-fn lift_fixture(src: &Path, dir: &Path) -> Option<PathBuf> {
+/// Builds `src` as a Win64 exe. Returns `None` when mingw is missing.
+fn build_win64(src: &Path, dir: &Path) -> Option<PathBuf> {
     let exe = dir.join("fixture.exe");
     let status = Command::new("x86_64-w64-mingw32-gcc")
         .args(["-O2", "-nostdlib", "-e", "entry"])
@@ -36,7 +36,12 @@ fn lift_fixture(src: &Path, dir: &Path) -> Option<PathBuf> {
         .status()
         .ok()?;
     assert!(status.success(), "failed to compile {}", src.display());
+    Some(exe)
+}
 
+/// Builds `src` as a Win64 exe and lifts it to a host binary. Returns `None` when mingw is missing.
+fn lift_fixture(src: &Path, dir: &Path) -> Option<PathBuf> {
+    let exe = build_win64(src, dir)?;
     let lifted = dir.join("fixture_lifted");
     let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
         .args(["convert", "--host-binary"])
@@ -61,6 +66,12 @@ fn run(bin: &Path) -> Output {
 fn lifted_x64_semantics_match_the_real_cpu() {
     if !cfg!(target_arch = "x86_64") {
         eprintln!("skipping: the reference run needs an x86-64 host");
+        return;
+    }
+    // The fixture's roundsd, pmovsxdq and pinsrb cases run natively as SSE4.1 instructions.
+    #[cfg(target_arch = "x86_64")]
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        eprintln!("skipping: the native reference run needs SSE4.1, which this CPU lacks");
         return;
     }
     let dir = scratch_dir("x64sem");
@@ -127,5 +138,49 @@ fn unmodelled_register_traps_instead_of_writing_rax() {
         "stderr={stderr}"
     );
     assert!(!stdout.contains('7'), "rax was overwritten: {stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `lock bts/btr/btc` must update only the byte holding the bit: a 32- or 64-bit atomic on an
+/// unaligned address can fault on arm64 when it crosses a 16-byte boundary, which an x86-64
+/// host never shows, so this checks the generated C.
+#[test]
+fn lock_bit_ops_use_byte_atomics() {
+    let dir = scratch_dir("x64sem_lockbt");
+    let src = repo_root().join("tests/fixtures/x64sem_cases.c");
+    let Some(exe) = build_win64(&src, &dir) else {
+        eprintln!("skipping: x86_64-w64-mingw32-gcc not installed");
+        return;
+    };
+    let app = dir.join("Fixture.app");
+    let emit = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--emit-only"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&app)
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "emit-only failed: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let c = fs::read_to_string(app.join("Contents/RosettostSource/translated.c")).unwrap();
+    for f in [
+        "__atomic_fetch_or",
+        "__atomic_fetch_and",
+        "__atomic_fetch_xor",
+    ] {
+        assert!(
+            c.contains(&format!("{f}((uint8_t*)(uintptr_t)(_ea + (_b >> 3))")),
+            "no byte-wide {f} for lock bt*"
+        );
+        for w in [16, 32, 64] {
+            assert!(
+                !c.contains(&format!("{f}((uint{w}_t*)(uintptr_t)_ea")),
+                "lock bt* uses a {w}-bit {f}"
+            );
+        }
+    }
     let _ = fs::remove_dir_all(&dir);
 }

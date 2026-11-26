@@ -13,6 +13,7 @@ static void emit(const char *buf, int n) {
     WriteFile(out, buf, n, &w, NULL);
 }
 #else
+#include <pthread.h>
 #include <unistd.h>
 static void emit(const char *buf, int n) { (void)!write(1, buf, n); }
 #endif
@@ -99,6 +100,15 @@ __attribute__((noinline)) static u64 push_rsp_itself(void) {
     return r;
 }
 
+/* A 16-bit pop moves rsp by 2, like the 16-bit push before it. Result: rsp delta << 16 | ax. */
+__attribute__((noinline)) static u64 pushw_popw(void) {
+    u64 r;
+    __asm__ volatile("mov %%rsp, %%rcx\n xor %%eax, %%eax\n pushw $0x1234\n popw %%ax\n mov %%rsp, %%rdx\n"
+                     " sub %%rcx, %%rdx\n mov %%rcx, %%rsp\n shl $16, %%rdx\n or %%rdx, %%rax\n mov %%rax, %0"
+                     : "=r"(r)::"rax", "rcx", "rdx", "memory");
+    return r;
+}
+
 /* ---- 6. bt/bts/btr/btc on memory address a bit string ---- */
 /* Result: CF | dword0 << 8 | dword1 << 32 (dwords read back after the instruction). */
 #define BT_CASE(fn, insn, off)                                                              \
@@ -171,6 +181,44 @@ __attribute__((noinline)) static u64 addsd_bits(void) {
     return r;
 }
 
+/* Same sum with immediate operands, so the lifted C hands clang constants it could fold. */
+__attribute__((noinline)) static u64 addsd_imm_bits(void) {
+    u64 r;
+    __asm__ volatile("movabs $0x3FF0000000000000, %%rax\n movq %%rax, %%xmm0\n movabs $0x3C30000000000000, %%rax\n"
+                     " movq %%rax, %%xmm1\n addsd %%xmm1, %%xmm0\n movq %%xmm0, %0"
+                     : "=r"(r)::"rax", "xmm0", "xmm1");
+    return r;
+}
+
+/* A new thread starts with the default MXCSR (0x1F80) whatever its creator set. Linux threads
+   inherit the creator's MXCSR, so the native build resets it to match Windows. */
+static u64 thread_out[2];
+#ifdef _WIN32
+static DWORD WINAPI mxcsr_worker(LPVOID p) {
+    (void)p;
+    thread_out[0] = get_mxcsr() & 0xFFC0;
+    thread_out[1] = addsd_bits();
+    return 0;
+}
+static void run_mxcsr_thread(void) {
+    HANDLE h = CreateThread(NULL, 0, mxcsr_worker, NULL, 0, NULL);
+    WaitForSingleObject(h, INFINITE);
+    CloseHandle(h);
+}
+#else
+static void *mxcsr_worker(void *p) {
+    set_mxcsr(0x1F80);
+    thread_out[0] = get_mxcsr() & 0xFFC0;
+    thread_out[1] = addsd_bits();
+    return p;
+}
+static void run_mxcsr_thread(void) {
+    pthread_t t;
+    pthread_create(&t, NULL, mxcsr_worker, NULL);
+    pthread_join(t, NULL);
+}
+#endif
+
 /* ---- 9. SSE gaps found in sqlite3.exe, plus a few x87 instructions ---- */
 static const double pd_a[2] = {2.7, -3.9};
 static const double pd_big[2] = {1e10, 0.0};
@@ -236,7 +284,7 @@ static void put_xmm(const char *name, void (*fn)(const void *, const void *, u64
 }
 
 /* The MSVC CRT fmod fallback: x87 fprem loop. Returns the remainder bits; *sw gets the
-   status word (TOP and C2) seen by the final fnstsw. */
+   status word (TOP, C2 and the invalid-operation flag) seen by the final fnstsw. */
 __attribute__((noinline)) static u64 x87_fmod(const double *x, const double *y, u64 *sw) {
     double rem, junk;
     unsigned short s;
@@ -246,10 +294,28 @@ __attribute__((noinline)) static u64 x87_fmod(const double *x, const double *y, 
                      : "=m"(rem), "=m"(junk), "=m"(s)
                      : "r"(x), "r"(y)
                      : "rax", "cc", "memory");
-    *sw = s & 0x3C00;
+    *sw = s & 0x3C01;
     u64 bits;
     __builtin_memcpy(&bits, &rem, 8);
     return bits;
+}
+
+/* The x87 stack outlives a call: the caller loads 1.25 and the callee stores it. */
+__asm__(".text\n.p2align 4\nx87_store_top:\n fstpl (%rcx)\n ret\n");
+__attribute__((noinline)) static u64 x87_across_call(void) {
+    static const double v = 1.25;
+    u64 d = 0;
+    __asm__ volatile("mov %0, %%rcx\n fldl (%1)\n call x87_store_top" ::"r"(&d), "r"(&v) : "rcx", "memory");
+    return d;
+}
+
+/* fstp m32 rounds with the x87 control word (round to nearest), not with MXCSR.RC.
+   1 + 2^-30 is between two floats: nearest gives 1.0f, round-up the next float. */
+__attribute__((noinline)) static u64 x87_fstps_bits(void) {
+    static const double v = 1.0 + 0x1p-30;
+    unsigned f;
+    __asm__ volatile("fldl (%1)\n fstps %0" : "=m"(f) : "r"(&v) : "memory");
+    return f;
 }
 
 static void run(void) {
@@ -335,6 +401,16 @@ static void run(void) {
         for (const char *s = mode_names[m]; *s; s++) name[p++] = *s;
         name[p] = 0;
         put_hex(name, addsd_bits());
+        p = 0;
+        for (const char *s = "addsd_imm."; *s; s++) name[p++] = *s;
+        for (const char *s = mode_names[m]; *s; s++) name[p++] = *s;
+        name[p] = 0;
+        put_hex(name, addsd_imm_bits());
+        p = 0;
+        for (const char *s = "x87_fstps."; *s; s++) name[p++] = *s;
+        for (const char *s = mode_names[m]; *s; s++) name[p++] = *s;
+        name[p] = 0;
+        put_hex(name, x87_fstps_bits());
         static const double halves[2] = {-2.5, 0.0};
         p = 0;
         for (const char *s = "roundsd_mxcsr."; *s; s++) name[p++] = *s;
@@ -342,7 +418,15 @@ static void run(void) {
         name[p] = 0;
         put_xmm(name, x_roundsd_mxcsr, pd_a, halves);
     }
+    set_mxcsr(0x5F80);
+    run_mxcsr_thread();
+    put_hex("thread.stmxcsr", thread_out[0]);
+    put_hex("thread.addsd", thread_out[1]);
+    put_hex("thread.parent_addsd", addsd_bits());
     set_mxcsr(0x1F80);
+
+    put_hex("pushw_popw", pushw_popw());
+    put_hex("x87_across_call", x87_across_call());
 
     put_xmm("cvttpd2dq", x_cvttpd2dq, pd_a, pd_b);
     put_xmm("cvttpd2dq_big_nan", x_cvttpd2dq, pd_big, pd_b);
@@ -391,10 +475,10 @@ static void run(void) {
     put_xmm("pmovsxdq_mem", x_pmovsxdq_mem, pd_a, sx);
     put_xmm("pinsrb", x_pinsrb, pd_a, sx);
 
-    static const double fx[] = {1e300, -7.5, 10.0, 5.0};
-    static const double fy[] = {3.0, 2.0, 2.5, 0.0};
-    static const char *const fnames[] = {"x87_fmod(1e300,3)", "x87_fmod(-7.5,2)", "x87_fmod(10,2.5)", "x87_fmod(5,0)"};
-    for (int i = 0; i < 4; i++) {
+    static const double fx[] = {1e300, -7.5, 10.0, 5.0, __builtin_inf(), __builtin_nan("5"), 2.0, -__builtin_nan("5"), __builtin_nan("5"), __builtin_inf(), __builtin_nan("5")};
+    static const double fy[] = {3.0, 2.0, 2.5, 0.0, 2.0, 2.0, -__builtin_nan("7"), 2.0, __builtin_nan("9"), __builtin_nan("7"), 0.0};
+    static const char *const fnames[] = {"x87_fmod(1e300,3)", "x87_fmod(-7.5,2)", "x87_fmod(10,2.5)", "x87_fmod(5,0)", "x87_fmod(inf,2)", "x87_fmod(nan5,2)", "x87_fmod(2,-nan7)", "x87_fmod(-nan5,2)", "x87_fmod(nan5,nan9)", "x87_fmod(inf,nan7)", "x87_fmod(nan5,0)"};
+    for (int i = 0; i < 11; i++) {
         u64 sw;
         u64 v = x87_fmod(&fx[i], &fy[i], &sw);
         put_hex(fnames[i], v);

@@ -390,15 +390,6 @@ fn lift_function(
     body.push(format!(
         "const uint64_t _mod_base = g_image_base + 0x{rva_offset:x}ULL; (void)_mod_base;"
     ));
-    // The Win64 ABI treats the x87 stack as volatile across calls, so a function-local
-    // register stack models it fully. Values are kept as doubles (Windows runs x87 at 53-bit
-    // precision, and fld m80 traps).
-    if insns.values().any(|i| is_modelled_x87(i.mnemonic())) {
-        body.push(
-            "double _x87[8] = {0}; unsigned _x87_top = 0; uint16_t _x87_sw = 0; (void)_x87; (void)_x87_top; (void)_x87_sw;"
-                .to_string(),
-        );
-    }
 
     // Ensure execution enters at fn_rva even if a basic block exists at a lower RVA.
     if let Some(&first_rva) = label_rvas.first()
@@ -524,7 +515,12 @@ fn lift_instruction(
             ));
         }
         Mnemonic::Pop => {
-            out.push("{ uint64_t _v = rd64(c->rsp); c->rsp += 8;".to_string());
+            // A 16-bit pop reads 2 bytes and moves rsp by 2, like the 16-bit push.
+            let size = instr.stack_pointer_increment();
+            let bits = size * 8;
+            out.push(format!(
+                "{{ uint64_t _v = rd{bits}(c->rsp); c->rsp += {size};"
+            ));
             write_op(pe, instr, 0, "_v", out);
             out.push("}".to_string());
         }
@@ -1765,7 +1761,7 @@ fn lift_instruction(
                 },
             };
             out.push(format!(
-                "{{ double _v = {val}; _x87_top = (_x87_top - 1) & 7; _x87[_x87_top] = _v; }}"
+                "{{ double _v = {val}; rt_x87_top = (rt_x87_top - 1) & 7; rt_x87[rt_x87_top] = _v; }}"
             ));
         }
         Mnemonic::Fstp => {
@@ -1773,7 +1769,7 @@ fn lift_instruction(
                 OpKind::Register => format!("{} = _v;", st_expr(instr.op0_register())),
                 _ => match instr.memory_size() {
                     MemorySize::Float32 => format!(
-                        "float _f = (float)_v; memcpy((void*)(uintptr_t)({}), &_f, 4);",
+                        "float _f = rt_x87_to_f32(_v); memcpy((void*)(uintptr_t)({}), &_f, 4);",
                         mem_addr_expr(pe, instr)
                     ),
                     MemorySize::Float64 => format!(
@@ -1789,29 +1785,21 @@ fn lift_instruction(
                 },
             };
             out.push(format!(
-                "{{ double _v = _x87[_x87_top]; {store} _x87_top = (_x87_top + 1) & 7; }}"
+                "{{ double _v = rt_x87[rt_x87_top]; {store} rt_x87_top = (rt_x87_top + 1) & 7; }}"
             ));
         }
-        Mnemonic::Fprem => {
-            // fmod gives the exact remainder fprem converges to, so C2 (incomplete) is always 0.
-            // shortcut: C0/C1/C3 (low quotient bits) are cleared, not computed; compute them if
-            // a guest reads them.
-            out.push(
-                "{ double _a = _x87[_x87_top], _b = _x87[(_x87_top + 1) & 7], _r; if (_b == 0.0 || __builtin_isinf(_a)) { uint64_t _n = 0xFFF8000000000000ULL; memcpy(&_r, &_n, 8); } else { _r = __builtin_fmod(_a, _b); } _x87[_x87_top] = _r; _x87_sw &= (uint16_t)~0x4700u; }"
-                    .to_string(),
-            );
-        }
+        Mnemonic::Fprem => out.push("rt_x87_fprem();".to_string()),
         Mnemonic::Fnstsw => {
             write_op(
                 pe,
                 instr,
                 0,
-                "(uint64_t)((_x87_sw & ~0x3800u) | ((_x87_top & 7u) << 11))",
+                "(uint64_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11))",
                 out,
             );
         }
         Mnemonic::Fnclex => {
-            out.push("_x87_sw &= 0x7F00u;".to_string());
+            out.push("rt_x87_sw &= 0x7F00u;".to_string());
         }
 
         Mnemonic::Int => {
@@ -1896,19 +1884,24 @@ fn emit_bit_test_mem(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
             "{{ uint64_t _ea = {base}; unsigned _b = (unsigned)(({idx}) & {mask}ULL);"
         ));
     }
-    out.push(format!("uint{bits}_t _bit = (uint{bits}_t)(1ULL << _b);"));
     // Each RMW form is `_v <op> <operand>`, which maps directly onto an __atomic_fetch_* call.
     let (op, atomic_fn, operand) = match m {
-        Mnemonic::Bts => ("|", "__atomic_fetch_or", "_bit".to_string()),
-        Mnemonic::Btr => ("&", "__atomic_fetch_and", format!("(uint{bits}_t)~_bit")),
-        _ => ("^", "__atomic_fetch_xor", "_bit".to_string()),
+        Mnemonic::Bts => ("|", "__atomic_fetch_or", "_bit"),
+        Mnemonic::Btr => ("&", "__atomic_fetch_and", "~_bit"),
+        _ => ("^", "__atomic_fetch_xor", "_bit"),
     };
+    if instr.has_lock_prefix() && m != Mnemonic::Bt {
+        // Only the byte holding the bit is updated atomically: a word-sized atomic on an
+        // unaligned address can fault on arm64 when it crosses a 16-byte boundary.
+        out.push(format!(
+            "uint8_t _bit = (uint8_t)(1u << (_b & 7)); uint8_t _v = {atomic_fn}((uint8_t*)(uintptr_t)(_ea + (_b >> 3)), (uint8_t)({operand}), __ATOMIC_SEQ_CST);"
+        ));
+        out.push("c->cf = (uint8_t)((_v >> (_b & 7)) & 1u); }".to_string());
+        return;
+    }
+    out.push(format!("uint{bits}_t _bit = (uint{bits}_t)(1ULL << _b);"));
     if m == Mnemonic::Bt {
         out.push(format!("uint{bits}_t _v = rd{bits}(_ea);"));
-    } else if instr.has_lock_prefix() {
-        out.push(format!(
-            "uint{bits}_t _v = {atomic_fn}((uint{bits}_t*)(uintptr_t)_ea, {operand}, __ATOMIC_SEQ_CST);"
-        ));
     } else {
         out.push(format!(
             "uint{bits}_t _v = rd{bits}(_ea); wr{bits}(_ea, (uint{bits}_t)(_v {op} {operand}));"
@@ -1924,10 +1917,10 @@ fn is_modelled_x87(m: Mnemonic) -> bool {
     )
 }
 
-/// The function-local x87 slot for ST(i).
+/// The per-thread x87 slot for ST(i).
 fn st_expr(reg: Register) -> String {
     let i = reg as usize - Register::ST0 as usize;
-    format!("_x87[(_x87_top + {i}) & 7]")
+    format!("rt_x87[(rt_x87_top + {i}) & 7]")
 }
 
 fn emit_cond_branch(
