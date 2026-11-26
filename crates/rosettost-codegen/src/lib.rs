@@ -1,4 +1,5 @@
 mod apis;
+mod arm64_glue;
 mod glue;
 mod gui_glue;
 mod registry_glue;
@@ -195,6 +196,15 @@ fn compile_chunked_binary(
             compile_jobs.push((c_path, o_path, opt_flag));
         }
 
+        // An ARM64 guest that writes FPCR can change the rounding mode at run time. Without
+        // -frounding-math clang folds FP expressions on constants as round-to-nearest.
+        let rounding_math = module.architecture == Architecture::Arm64
+            && module.functions.iter().any(|f| {
+                f.body_statements
+                    .iter()
+                    .any(|s| s.contains("rt_a64_set_fpcr("))
+            });
+
         // Compile TUs with a work-stealing pool capped at 4 workers to stay well within RAM limits.
         let max_workers = thread::available_parallelism()
             .map(|n| n.get().clamp(1, 4))
@@ -223,6 +233,9 @@ fn compile_chunked_binary(
                             .arg("-Wno-unused-variable");
                         if c_path.extension().is_some_and(|e| e == "m") {
                             cmd.arg("-fobjc-arc");
+                        }
+                        if rounding_math {
+                            cmd.arg("-frounding-math");
                         }
                         if macos_arm64 {
                             cmd.arg("-arch")
@@ -317,6 +330,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("#include <pthread.h>\n");
     out.push_str("#include <signal.h>\n");
     out.push_str("#include <execinfo.h>\n");
+    if module.architecture == Architecture::Arm64 {
+        out.push_str("#include <fenv.h>\n");
+    }
     if module.required_features.contains(&Feature::FileIo)
         || module.required_features.contains(&Feature::StdIoHandles)
         || module.required_features.contains(&Feature::ProcessEnv)
@@ -345,6 +361,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     out.push('\n');
 
     out.push_str(glue::CPU_AND_HELPERS_H);
+    if module.architecture == Architecture::Arm64 {
+        out.push_str(arm64_glue::ARM64_HELPERS_H);
+    }
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_HEADER_H);
     }
@@ -421,6 +440,9 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     )
     .unwrap();
     out.push_str(glue::CORE_RUNTIME_C);
+    if module.architecture == Architecture::Arm64 {
+        out.push_str(arm64_glue::ARM64_STATE_C);
+    }
 
     // Emit per-module metadata and base relocation table.
     out.push_str("typedef struct { uint32_t rva_offset; uint64_t preferred_base; } RtModMeta;\n");
