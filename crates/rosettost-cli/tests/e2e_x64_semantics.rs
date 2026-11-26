@@ -4,6 +4,8 @@
 //! and also built natively and run on this x86-64 host. The real CPU's output is the reference:
 //! every line must match.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -24,8 +26,12 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Builds `src` as a Win64 exe. Returns `None` when mingw is missing.
+/// Builds `src` as a Win64 exe. Returns `None` when mingw is missing and
+/// ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_win64(src: &Path, dir: &Path) -> Option<PathBuf> {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return None;
+    }
     let exe = dir.join("fixture.exe");
     let status = Command::new("x86_64-w64-mingw32-gcc")
         .args(["-O2", "-nostdlib", "-e", "entry"])
@@ -34,7 +40,7 @@ fn build_win64(src: &Path, dir: &Path) -> Option<PathBuf> {
         .arg(&exe)
         .arg("-lkernel32")
         .status()
-        .ok()?;
+        .unwrap();
     assert!(status.success(), "failed to compile {}", src.display());
     Some(exe)
 }

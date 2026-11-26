@@ -118,6 +118,9 @@ fn scan_functions(functions: &[rosettost_ir::LiftedFunction]) -> UnsupportedSite
 fn classify_trap_message(msg: &str) -> Option<String> {
     for prefix in [
         "unimplemented x64 instruction at RVA ",
+        "unsupported register at RVA ",
+        "unsupported x87 load at RVA ",
+        "unsupported x87 store at RVA ",
         "unsupported x86 instruction at RVA ",
     ] {
         if let Some(rest) = msg.strip_prefix(prefix) {
@@ -125,10 +128,26 @@ fn classify_trap_message(msg: &str) -> Option<String> {
             return Some(x86_mnemonic(instr));
         }
     }
-    if let Some(rest) = msg.strip_prefix("unsupported ARM64 instruction 0x") {
-        let hex = rest.split_whitespace().next().unwrap_or("");
-        let word = u32::from_str_radix(hex, 16).unwrap_or(0);
-        return Some(arm64_encoding_class(word).to_string());
+    for prefix in [
+        "unsupported ARM64 instruction 0x",
+        "unsupported ARM64 SIMD/FP instruction 0x",
+    ] {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            let hex = rest.split_whitespace().next().unwrap_or("");
+            let word = u32::from_str_radix(hex, 16).unwrap_or(0);
+            return Some(arm64_encoding_class(word).to_string());
+        }
+    }
+    if msg.starts_with("ARM64 unsupported dp1") {
+        return Some("ARM64 data-processing (1 source)".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported atomic")
+        || msg.starts_with("ARM64 unsupported exclusive/atomic")
+    {
+        return Some("ARM64 atomic/exclusive".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported system register access") {
+        return Some("ARM64 system register access".to_string());
     }
     if msg.starts_with("ARM64 unsupported dp2") {
         return Some("ARM64 data-processing (2 source)".to_string());
@@ -1518,5 +1537,42 @@ mod tests {
         let sites = scan_functions(&[lifted(0x1000, &["c->rax = 0;", "return;"])]);
         assert!(sites.is_empty());
         assert_eq!(sites.functions, 0);
+    }
+
+    #[test]
+    fn classify_counts_every_lifter_gap_message() {
+        // One message per lifter trap that marks a translation gap; each must be counted.
+        for (msg, group) in [
+            (
+                "unsupported register at RVA 0x1000: vpermq ymm0,ymm1,1Bh",
+                "vpermq",
+            ),
+            (
+                "unsupported x87 load at RVA 0x1000: fld tbyte ptr [rax]",
+                "fld",
+            ),
+            (
+                "unsupported x87 store at RVA 0x1000: fstp tbyte ptr [rax]",
+                "fstp",
+            ),
+            (
+                "unsupported ARM64 SIMD/FP instruction 0x4ea11c20 at 0x1000",
+                "ARM64 SIMD/FP data-processing",
+            ),
+            (
+                "ARM64 unsupported dp1 opcode=9 at 0x1000",
+                "ARM64 data-processing (1 source)",
+            ),
+            (
+                "ARM64 unsupported exclusive/atomic 0x1000",
+                "ARM64 atomic/exclusive",
+            ),
+            (
+                "ARM64 unsupported system register access 0x1000",
+                "ARM64 system register access",
+            ),
+        ] {
+            assert_eq!(classify_trap_message(msg).as_deref(), Some(group), "{msg}");
+        }
     }
 }

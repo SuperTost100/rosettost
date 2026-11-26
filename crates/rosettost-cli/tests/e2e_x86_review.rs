@@ -2,6 +2,8 @@
 //! stdcall argument pops for shared adapters, and the SSE/x87/string instructions the lifter
 //! supports. Each fixture is compiled with i686-w64-mingw32-gcc, converted with
 //! `--host-binary` and run.
+
+mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -90,7 +92,7 @@ fn assert_trap(out: &Output, what: &str) {
 
 #[test]
 fn x86_api_arguments_stay_inside_the_guest_arena() {
-    if !have("i686-w64-mingw32-gcc", "--version") {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
         return;
     }
     let dir = scratch("bounds");
@@ -142,7 +144,7 @@ fn x86_api_arguments_stay_inside_the_guest_arena() {
 
 #[test]
 fn x86_shared_adapters_pop_stdcall_arguments() {
-    if !have("i686-w64-mingw32-gcc", "--version") {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
         return;
     }
     let dir = scratch("stdcall");
@@ -159,7 +161,7 @@ fn x86_shared_adapters_pop_stdcall_arguments() {
 
 #[test]
 fn x86_stdcall_stub_with_unknown_arguments_traps() {
-    if !have("i686-w64-mingw32-gcc", "--version") {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
         return;
     }
     let dir = scratch("stub");
@@ -187,7 +189,7 @@ lahf=71111 cwd=655350 cpuid=1 rdtsc=1 fisttp=-2 fcom_st0=640";
 
 #[test]
 fn x86_float_string_and_int64_code_matches_native() {
-    if !have("i686-w64-mingw32-gcc", "--version") {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
         return;
     }
     let dir = scratch("fpu");

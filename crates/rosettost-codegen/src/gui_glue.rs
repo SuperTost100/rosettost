@@ -477,6 +477,10 @@ static void rt_nsapp_ensure(void) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        /* Win32 controls draw with the light system colors (black text, white window), and
+           guests paint their own light backgrounds. Dark mode would draw white label and
+           button text on those backgrounds. */
+        [app setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
         g_app_delegate = [[RtAppDelegate alloc] init];
         [app setDelegate:g_app_delegate];
         [app setMainMenu:rt_gui_new_menu_bar()];

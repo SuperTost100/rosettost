@@ -40,6 +40,24 @@ static void write_str(HANDLE h, const char *s) {
     WriteFile(h, s, len, &w, NULL);
 }
 
+static void write_int(HANDLE h, LONG v) {
+    char buf[16];
+    int i = 15;
+    unsigned long u = v < 0 ? 0ul - (unsigned long)v : (unsigned long)v;
+    buf[i] = 0;
+    do { buf[--i] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) buf[--i] = '-';
+    write_str(h, buf + i);
+}
+
+static void write_rect(HANDLE h, const char *label, const RECT *r) {
+    write_str(h, label);
+    write_int(h, r->left); write_str(h, ",");
+    write_int(h, r->top); write_str(h, ",");
+    write_int(h, r->right); write_str(h, ",");
+    write_int(h, r->bottom);
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -141,6 +159,7 @@ void entry(void) {
     GetClientRect(hwnd, &cr);
     int rect_ok = wr.left == 120 && wr.top == 120 && wr.right == 540 && wr.bottom == 360
         && cr.right > 0 && cr.right <= 420 && cr.bottom > 0 && cr.bottom < 240;
+    RECT wr_start = wr;
     MoveWindow(hwnd, 120, 120, 420, 240, TRUE);
     GetWindowRect(hwnd, &wr);
     rect_ok = rect_ok && wr.left == 120 && wr.top == 120 && wr.right == 540 && wr.bottom == 360;
@@ -164,7 +183,14 @@ void entry(void) {
     }
 
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (!rect_ok) write_str(out, "win32_gui_rect=fail\n");
+    if (!rect_ok) {
+        /* The values, so an intermittent failure on a real Mac can be diagnosed. */
+        write_str(out, "win32_gui_rect=fail");
+        write_rect(out, " start=", &wr_start);
+        write_rect(out, " client=", &cr);
+        write_rect(out, " moved=", &wr);
+        write_str(out, "\n");
+    }
     if (rect_ok && g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
         write_str(out, "win32_gui=ok\n");
         ExitProcess(0);

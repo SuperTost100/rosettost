@@ -5,6 +5,8 @@
 //! Needs clang (with the AArch64 target) and lld-link. Set `ROSETTOST_LLD_LINK` to point at
 //! lld-link if it is not on PATH.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -54,24 +56,26 @@ fn find_lld_link() -> Option<PathBuf> {
         .find(|c| runs(&c.to_string_lossy(), "--version"))
 }
 
-/// The ARM64 cross toolchain, or `None` (with a loud message) when it is not installed.
+/// The ARM64 cross toolchain.
 struct Toolchain {
     lld_link: PathBuf,
     import_lib: PathBuf,
 }
 
+/// Finds the toolchain. A missing one fails the test, unless ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1
+/// makes this return `None`.
 fn toolchain(tmp: &Path, test: &str) -> Option<Toolchain> {
-    let lld_link = find_lld_link();
-    if !runs("clang", "--version") || lld_link.is_none() {
-        eprintln!(
-            "\n**********************************************************************\n\
-             SKIPPING {test}: needs clang and lld-link for Windows ARM64\n\
-             (install the `lld` package, or set ROSETTOST_LLD_LINK).\n\
-             **********************************************************************\n"
-        );
+    if !common::require_tool("clang") {
         return None;
     }
-    let lld_link = lld_link.unwrap();
+    let Some(lld_link) = find_lld_link() else {
+        // Not found anywhere: fails unless ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1.
+        eprintln!(
+            "{test} needs lld-link for Windows ARM64 (the `lld` package, or ROSETTOST_LLD_LINK)"
+        );
+        common::require_tool("lld-link");
+        return None;
+    };
     let import_lib = tmp.join("kernel32_arm64.lib");
     let lib = Command::new(&lld_link)
         .arg("/lib")
