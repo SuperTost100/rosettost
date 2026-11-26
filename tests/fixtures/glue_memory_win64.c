@@ -12,7 +12,7 @@ static char first_bytes(HANDLE f, DWORD index) {
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
 
-    HANDLE f = CreateFileA("C:\\map.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE f = CreateFileA("map.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     DWORD w = 0;
     WriteFile(f, "AAAA", 4, &w, NULL);
     /* Writes through a FILE_MAP_ALL_ACCESS view reach the file. */

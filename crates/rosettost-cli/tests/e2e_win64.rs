@@ -150,11 +150,11 @@ fn end_to_end_file_heap_and_indirect_calls() {
         String::from_utf8_lossy(&conv.stderr)
     );
 
-    // The guest sees Windows paths only; C:\ lives in drive_c under HOME.
-    let test_file = tmp.join("Library/Application Support/file_heap_win64/drive_c/roundtrip.txt");
+    // A relative path lands in the host working directory.
+    let test_file = tmp.join("roundtrip.txt");
     let run = Command::new(&native_bin)
-        .env("ROSETTOST_TEST_FILE", "C:\\roundtrip.txt")
-        .env("HOME", &tmp)
+        .env("ROSETTOST_TEST_FILE", "roundtrip.txt")
+        .current_dir(&tmp)
         .output()
         .unwrap();
     assert!(
@@ -314,8 +314,8 @@ fn review_regression_suite_and_xml_plist_escaping() {
     );
 
     let run = Command::new(&native_bin)
-        .env("ROSETTOST_SHARE_FILE", "C:\\share_test.txt")
-        .env("HOME", &tmp)
+        .env("ROSETTOST_SHARE_FILE", "share_test.txt")
+        .current_dir(&tmp)
         .output()
         .unwrap();
     assert!(

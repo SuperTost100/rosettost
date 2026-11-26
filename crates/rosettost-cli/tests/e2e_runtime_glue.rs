@@ -64,11 +64,9 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
     Some(bin)
 }
 
-/// The host folder that backs C:\ for an app, given the HOME the app ran with.
-fn drive_c(home: &Path, app: &str) -> PathBuf {
-    home.join("Library/Application Support")
-        .join(app)
-        .join("drive_c")
+/// The Windows form of a host path: C:\ is the host root.
+fn win_path(host: &Path) -> String {
+    format!("C:{}", host.display()).replace('/', "\\")
 }
 
 fn assert_all_checks_passed(out: &Output, done_marker: &str) {
@@ -86,81 +84,53 @@ fn assert_all_checks_passed(out: &Output, done_marker: &str) {
     );
 }
 
-fn files_named(root: &Path, prefix: &str, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            files_named(&path, prefix, found);
-        } else if entry.file_name().to_string_lossy().starts_with(prefix) {
-            found.push(path);
-        }
-    }
-}
-
 #[test]
-fn paths_stay_in_drive_c_and_look_like_windows() {
+fn paths_are_the_host_file_system() {
     let tmp = fresh_dir("paths");
     let Some(bin) = build_fixture(&tmp, "glue_paths_win64", &[]) else {
         return;
     };
+    let tmp = fs::canonicalize(&tmp).unwrap();
     fs::write(tmp.join("glue_data.txt"), "beside-exe").unwrap();
-    let home = tmp.join("home");
     let cwd = tmp.join("cwd");
-    fs::create_dir_all(&home).unwrap();
+    let temp = tmp.join("temp");
     fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(&temp).unwrap();
+    let exe = fs::canonicalize(&bin).unwrap();
 
     let out = Command::new(&bin)
-        .env("HOME", &home)
+        .env("TMPDIR", &temp)
+        .env("RT_TEST_ROOT", win_path(&tmp))
+        .env("RT_TEST_CWD", win_path(&cwd))
+        .env("RT_TEST_EXE", win_path(&exe))
+        .env("RT_TEST_TEMP", win_path(&temp))
         .current_dir(&cwd)
         .output()
         .unwrap();
     assert_all_checks_passed(&out, "glue_paths=ok");
 
-    let c = drive_c(&home, "glue_paths_win64");
+    // Every file landed where its Windows path says, on the host file system.
     for name in [
-        "esc_abs.txt",
-        "esc_rootrel.txt",
-        "esc_drive_rel.txt",
-        "esc_prefix.txt",
-        "esc_mixed.txt",
-        "esc_rel.txt",
-        "esc_after_dir.txt",
-        "esc_users.txt",
-        "esc_chain.txt",
-        "rootrel.txt",
-        "sub/inner.txt",
-        "sub/rel.txt",
-        "Windows/Temp/t.txt",
+        "cwd/rel.txt",
+        "up.txt",
+        "abs.txt",
+        "fwd.txt",
+        "posix.txt",
+        "dotdot_abs.txt",
+        "new.txt",
+        "sub/in_sub.txt",
+        "temp/t.txt",
+        "cwd/log.txt",
+        "cwd/data.txt",
+        "cwd/fresh.txt",
     ] {
         assert!(
-            c.join(name).is_file(),
-            "C:\\{name} is not in {}",
-            c.display()
+            tmp.join(name).is_file(),
+            "{name} missing in {}",
+            tmp.display()
         );
     }
-    // Nothing an escape attempt created may live outside drive_c.
-    let mut escaped = Vec::new();
-    files_named(&tmp, "esc_", &mut escaped);
-    escaped.retain(|p| !p.starts_with(&c));
-    assert!(escaped.is_empty(), "files outside drive_c: {escaped:?}");
-    assert_eq!(
-        fs::read_dir(&cwd).unwrap().count(),
-        0,
-        "host cwd was written"
-    );
-    assert!(!tmp.join("new.txt").exists(), "install folder was written");
-    assert!(
-        !tmp.join("newdir").exists(),
-        "folder created in the install folder"
-    );
-    assert!(
-        tmp.join("glue_data.txt").is_file(),
-        "file deleted from the install folder"
-    );
-    assert!(!c.join("sub/NUL").exists(), "NUL created a file");
+    assert!(!cwd.join("NUL").exists(), "NUL created a file");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -214,11 +184,8 @@ fn file_locks_survive_closes_and_wait_like_windows() {
     let Some(bin) = build_fixture(&tmp, "glue_locks_win64", &[]) else {
         return;
     };
-    let home = tmp.join("home");
-    fs::create_dir_all(&home).unwrap();
-
     let mut holder = Command::new(&bin)
-        .env("HOME", &home)
+        .current_dir(&tmp)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -228,7 +195,7 @@ fn file_locks_survive_closes_and_wait_like_windows() {
 
     let mut prober = Command::new(&bin)
         .arg("probe")
-        .env("HOME", &home)
+        .current_dir(&tmp)
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -264,9 +231,7 @@ fn file_mapping_views_and_virtual_alloc_addresses() {
     let Some(bin) = build_fixture(&tmp, "glue_memory_win64", &[]) else {
         return;
     };
-    let home = tmp.join("home");
-    fs::create_dir_all(&home).unwrap();
-    let out = Command::new(&bin).env("HOME", &home).output().unwrap();
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
     assert_all_checks_passed(&out, "glue_memory=ok");
     let _ = fs::remove_dir_all(&tmp);
 }

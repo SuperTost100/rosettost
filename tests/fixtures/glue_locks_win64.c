@@ -34,10 +34,10 @@ static DWORD WINAPI waiter(LPVOID p) {
 }
 
 static void hold(void) {
-    HANDLE h1 = open_shared("C:\\db.bin", OPEN_ALWAYS);
+    HANDLE h1 = open_shared("db.bin", OPEN_ALWAYS);
     check("hold_lock", lock_range(h1, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0));
     /* Closing another handle to the same file must not drop h1's lock. */
-    HANDLE h2 = open_shared("C:\\db.bin", OPEN_EXISTING);
+    HANDLE h2 = open_shared("db.bin", OPEN_EXISTING);
     check("close_other_handle", CloseHandle(h2));
     /* The closed handle is gone even though its descriptor stays open for h1's lock. */
     char c1;
@@ -51,22 +51,22 @@ static void hold(void) {
 
     /* Closing a handle whose lock overlaps another handle's releases only the bytes no other
        handle locks: A holds 0-99, B holds 50-149, so after closing A only 0-49 is free. */
-    HANDLE a = open_shared("C:\\overlap.bin", OPEN_ALWAYS);
-    HANDLE b = open_shared("C:\\overlap.bin", OPEN_EXISTING);
+    HANDLE a = open_shared("overlap.bin", OPEN_ALWAYS);
+    HANDLE b = open_shared("overlap.bin", OPEN_EXISTING);
     check("overlap_lock_a", lock_range(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0));
     check("overlap_lock_b", lock_range(b, LOCKFILE_FAIL_IMMEDIATELY, 50, 100, 0));
     check("overlap_close_a", CloseHandle(a));
 
     /* The usual whole-file lock passes MAXDWORD for both halves of the length. */
-    HANDLE f = open_shared("C:\\whole.bin", OPEN_ALWAYS);
+    HANDLE f = open_shared("whole.bin", OPEN_ALWAYS);
     BOOL whole = lock_range(f, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD);
     check_num("whole_file_lock", whole, whole ? 0 : GetLastError());
     check("whole_file_unlock", unlock_range(f, 0, MAXDWORD, MAXDWORD));
     CloseHandle(f);
 
     /* Without LOCKFILE_FAIL_IMMEDIATELY, a lock held by another handle in this process is waited for. */
-    HANDLE w1 = open_shared("C:\\wait.bin", OPEN_ALWAYS);
-    g_waiter_handle = open_shared("C:\\wait.bin", OPEN_EXISTING);
+    HANDLE w1 = open_shared("wait.bin", OPEN_ALWAYS);
+    g_waiter_handle = open_shared("wait.bin", OPEN_EXISTING);
     check("wait_first_lock", lock_range(w1, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0));
     HANDLE t = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
     Sleep(300);
@@ -94,13 +94,13 @@ static DWORD WINAPI blocked_locker(LPVOID p) {
 }
 
 static void probe(void) {
-    g_probe_handle = open_shared("C:\\db.bin", OPEN_EXISTING);
+    g_probe_handle = open_shared("db.bin", OPEN_EXISTING);
     SetLastError(0);
     BOOL got = lock_range(g_probe_handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0);
     check_num("probe_sees_lock", !got && GetLastError() == ERROR_LOCK_VIOLATION, got ? 1 : GetLastError());
     if (got) unlock_range(g_probe_handle, 0, 100, 0);
 
-    HANDLE ov = open_shared("C:\\overlap.bin", OPEN_EXISTING);
+    HANDLE ov = open_shared("overlap.bin", OPEN_EXISTING);
     BOOL freed = lock_range(ov, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 50, 0);
     check_num("overlap_uncovered_bytes_unlocked", freed, freed ? 0 : GetLastError());
     if (freed) unlock_range(ov, 0, 50, 0);
@@ -114,7 +114,7 @@ static void probe(void) {
     HANDLE t = CreateThread(NULL, 0, blocked_locker, NULL, 0, NULL);
     Sleep(300);
     ULONGLONG t0 = GetTickCount64();
-    HANDLE o = CreateFileA("C:\\other.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE o = CreateFileA("other.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CloseHandle(o);
     ULONGLONG ms = GetTickCount64() - t0;
     check_num("close_not_blocked", ms < 1000, ms);
