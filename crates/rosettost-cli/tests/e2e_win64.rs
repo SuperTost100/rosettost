@@ -1,0 +1,260 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn rosettost_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rosettost"))
+}
+
+fn compile_win64_fixture(src: &Path, out_exe: &Path, extra_flags: &[&str]) -> bool {
+    let Ok(status) = Command::new("x86_64-w64-mingw32-gcc")
+        .arg("-O2")
+        .arg("-nostdlib")
+        .arg("-e")
+        .arg("entry")
+        .arg(src)
+        .arg("-o")
+        .arg(out_exe)
+        .args(extra_flags)
+        .arg("-lkernel32")
+        .status()
+    else {
+        return false;
+    };
+    assert!(
+        status.success(),
+        "failed to compile Win64 fixture {}",
+        src.display()
+    );
+    true
+}
+
+#[test]
+fn end_to_end_hello_win64_executes_natively() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_hello_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("hello_win64.exe");
+    let src = repo_root().join("tests/fixtures/hello_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        eprintln!("skipping e2e test: x86_64-w64-mingw32-gcc not installed");
+        return;
+    }
+
+    // 1. Inspect reports READY and no GUI glue.
+    let inspect = Command::new(rosettost_bin())
+        .args(["inspect", "--json"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(inspect.status.success(), "{:?}", inspect);
+    let report: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(report["architecture"], "x64");
+    assert_eq!(report["unsupported_imports"].as_array().unwrap().len(), 0);
+
+    // 2. Emit-only generates .app bundle skeleton with Info.plist and no unused GUI glue.
+    let app_bundle = tmp.join("HelloWin64.app");
+    let emit = Command::new(rosettost_bin())
+        .args(["convert", "--emit-only"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&app_bundle)
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "emit-only failed: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    assert!(app_bundle.join("Contents/Info.plist").exists());
+    let gen_c =
+        fs::read_to_string(app_bundle.join("Contents/RosettostSource/translated.c")).unwrap();
+    assert!(
+        !gen_c.contains("rt_win_message_box_a"),
+        "console binary should not include unused GUI glue"
+    );
+
+    // 3. Compile host-native translated executable and run it.
+    let native_bin = tmp.join("hello_translated");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert --host-binary failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "translated binary exited with {:?}: stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("Hello from Windows x64 via Rosettost!"),
+        "stdout={stdout}"
+    );
+    assert!(stdout.contains("fib(10)=55"), "stdout={stdout}");
+    assert!(stdout.contains("timer=ok"), "stdout={stdout}");
+    assert!(stdout.contains("pid=ok"), "stdout={stdout}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn end_to_end_file_heap_and_indirect_calls() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_file_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("file_heap_win64.exe");
+    let src = repo_root().join("tests/fixtures/file_heap_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    let native_bin = tmp.join("file_heap_translated");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let test_file = tmp.join("roundtrip.txt");
+    let run = Command::new(&native_bin)
+        .env("ROSETTOST_TEST_FILE", &test_file)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "translated binary exited {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(stdout.contains("file_heap_indirect=ok"), "stdout={stdout}");
+    assert!(
+        !test_file.exists(),
+        "DeleteFileA should have removed the temp file"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn end_to_end_msgbox_win64_gui_lowering() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_gui_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("msgbox_win64.exe");
+    let src = repo_root().join("tests/fixtures/msgbox_win64.c");
+    if !compile_win64_fixture(&src, &exe, &["-mwindows", "-luser32"]) {
+        return;
+    }
+
+    let native_bin = tmp.join("msgbox_translated");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let run = Command::new(&native_bin)
+        .env("ROSETTOST_HEADLESS_MSGBOX", "1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "msgbox binary exited {:?}: stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        stdout.contains("[MessageBox] Rosettost GUI: Hello native macOS from Windows x64!"),
+        "stdout={stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn unsupported_import_blocks_by_default_and_works_with_allow_stubs() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_stub_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("unsupported_win64.exe");
+    let src = repo_root().join("tests/fixtures/unsupported_import_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    // Default conversion must refuse unsupported imports clearly.
+    let native_bin = tmp.join("stubbed_bin");
+    let blocked = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        !blocked.status.success(),
+        "expected failure without --allow-stubs"
+    );
+
+    // With --allow-stubs it builds, logs the stub to stderr, and runs to completion.
+    let allowed = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary", "--allow-stubs"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        allowed.status.success(),
+        "allow-stubs failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("after_stub=ok"));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("Beep"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}

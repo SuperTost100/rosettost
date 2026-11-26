@@ -1,0 +1,18 @@
+[package]
+name = "rosettost-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rosettost"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rosettost-codegen.workspace = true
+rosettost-ir.workspace = true
+rosettost-lift.workspace = true
+rosettost-pe.workspace = true
+serde_json.workspace = true
