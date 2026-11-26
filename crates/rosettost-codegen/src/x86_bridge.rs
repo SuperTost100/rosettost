@@ -68,7 +68,7 @@ static inline void rt_x87_push(long double v) { g_x87.top = (g_x87.top - 1u) & 7
 static inline long double rt_x87_pop(void) { long double v = g_x87.st[g_x87.top]; g_x87.top = (g_x87.top + 1u) & 7u; return v; }
 static inline uint16_t rt_x87_cw(void) { return (uint16_t)(g_x87.cw_x ^ 0x037Fu); }
 static inline void rt_x87_set_cw(uint16_t cw) { g_x87.cw_x = (uint16_t)(cw ^ 0x037Fu); }
-static inline uint16_t rt_x87_sw(void) { return (uint16_t)(g_x87.cc | ((g_x87.top & 7u) << 11)); }
+static inline uint16_t rt_x86_fpu_sw(void) { return (uint16_t)(g_x87.cc | ((g_x87.top & 7u) << 11)); }
 static inline void rt_x87_init(void) { g_x87.top = 0; g_x87.cc = 0; g_x87.cw_x = 0; }
 /* Rounds to an integer with the control word's rounding mode (FIST, FRNDINT). */
 static inline long double rt_x87_round(long double v) {

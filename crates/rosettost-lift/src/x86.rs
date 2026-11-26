@@ -1505,10 +1505,10 @@ fn lift_fp_x86(
         Mnemonic::Fnstsw | Mnemonic::Fstsw => {
             if instr.op0_kind() == OpKind::Register {
                 let mut w = Vec::new();
-                write_reg_x86(instr.op0_register(), "rt_x87_sw()", &mut w);
+                write_reg_x86(instr.op0_register(), "rt_x86_fpu_sw()", &mut w);
                 w.join(" ")
             } else {
-                format!("wr16_x86({}, rt_x87_sw());", addr())
+                format!("wr16_x86({}, rt_x86_fpu_sw());", addr())
             }
         }
         Mnemonic::Fnstcw | Mnemonic::Fstcw => format!("wr16_x86({}, rt_x87_cw());", addr()),
