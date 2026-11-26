@@ -1387,13 +1387,23 @@ static size_t rt_quote_win_arg(const char *arg, char *dst) {
 }
 
 static void rt_init_cmdline(int argc, char **argv) {
-    if (argc > 0 && argv[0]) snprintf(g_exe_path, sizeof(g_exe_path), "%s", argv[0]);
+    const char *guest_exe = getenv("ROSETTOST_GUEST_EXE_PATH");
+    const char *arg0 = (guest_exe && *guest_exe) ? guest_exe : ((argc > 0 && argv[0]) ? argv[0] : "rosettost_app");
+    snprintf(g_exe_path, sizeof(g_exe_path), "%s", arg0);
     size_t total = 1;
-    for (int i = 0; i < argc; i++) { if (i > 0) total++; total += rt_quote_win_arg(argv[i], NULL); }
+    for (int i = 0; i < argc; i++) {
+        const char *a = (i == 0) ? arg0 : argv[i];
+        if (i > 0) total++;
+        total += rt_quote_win_arg(a, NULL);
+    }
     g_cmdline_a = (char *)malloc(total);
     if (!g_cmdline_a) return;
     size_t pos = 0;
-    for (int i = 0; i < argc; i++) { if (i > 0) g_cmdline_a[pos++] = ' '; pos += rt_quote_win_arg(argv[i], g_cmdline_a + pos); }
+    for (int i = 0; i < argc; i++) {
+        const char *a = (i == 0) ? arg0 : argv[i];
+        if (i > 0) g_cmdline_a[pos++] = ' ';
+        pos += rt_quote_win_arg(a, g_cmdline_a + pos);
+    }
     g_cmdline_a[pos] = '\0';
     size_t wlen = rt_utf8_to_utf16_n(g_cmdline_a, -1, NULL, 0);
     g_cmdline_w = (uint16_t*)calloc(wlen + 1, sizeof(uint16_t));
@@ -1471,15 +1481,34 @@ static uint64_t rt_win_set_cwd_w(const uint16_t *wdir) {
     return rt_win_set_cwd_a(utf8);
 }
 
+static uint64_t rt_win_get_module_handle_a(const char *name) {
+    if (!name) return g_image_base;
+    return rt_find_loaded_module(name);
+}
+
+static uint64_t rt_win_get_module_handle_w(const uint16_t *wname) {
+    if (!wname) return g_image_base;
+    char utf8[512];
+    if (!rt_utf16_to_utf8(wname, utf8, sizeof(utf8))) return 0;
+    return rt_find_loaded_module(utf8);
+}
+
 static uint64_t rt_win_get_module_handle_ex_w(uint32_t flags, const uint16_t *name, uint64_t *out) {
-    if (!out) return 0;
-    if ((flags & 4u) || !name) { *out = g_image_base; return 1; }
-    char utf8[256];
-    if (rt_utf16_to_utf8(name, utf8, sizeof(utf8)) && strcasestr(utf8, "kernel32")) {
-        *out = 0x4B45524E454C3332ULL;
-        return 1;
+    if (!out) { g_last_error = 87; return 0; }
+    if (flags & 4u) { /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+        uint64_t addr = (uint64_t)(uintptr_t)name;
+        uint64_t h = rt_find_module_by_address(addr);
+        if (h != 0) { *out = h; return 1; }
+        *out = 0; g_last_error = 126; return 0;
+    }
+    if (!name) { *out = g_image_base; return 1; }
+    char utf8[512];
+    if (rt_utf16_to_utf8(name, utf8, sizeof(utf8))) {
+        uint64_t h = rt_find_loaded_module(utf8);
+        if (h != 0) { *out = h; return 1; }
     }
     *out = 0;
+    g_last_error = 126;
     return 0;
 }
 
@@ -1912,28 +1941,48 @@ static uint64_t rt_win_wait_single(uint64_t h, uint32_t ms) {
 "#;
 
 pub const GLUE_DYNAMIC_LOADER_C: &str = r#"
-#define RT_KERNEL32_MOD_HANDLE 0x4B45524E454C3332ULL
-
 static uint64_t rt_win_load_library_a(const char *name) {
     if (!name) return 0;
-    if (strcasestr(name, "kernel32") || strcasestr(name, "kernelbase") || strcasestr(name, "api-ms-win-core")) {
-        return RT_KERNEL32_MOD_HANDLE;
-    }
-    return 0;
+    return rt_find_loaded_module(name);
 }
 
 static uint64_t rt_win_load_library_w(const uint16_t *wname) {
+    if (!wname) return 0;
     char utf8[512];
     if (!rt_utf16_to_utf8(wname, utf8, sizeof(utf8))) return 0;
-    return rt_win_load_library_a(utf8);
+    return rt_find_loaded_module(utf8);
 }
 
 static uint64_t rt_win_get_proc_address(uint64_t hmod, const char *name) {
-    if (!name || ((uintptr_t)name < 0x10000)) return 0;
-    if (hmod != RT_KERNEL32_MOD_HANDLE && hmod != g_image_base) return 0;
-    for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
-        if (strcmp(g_api_name_table[i].name, name) == 0) {
-            return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
+    if (!name) return 0;
+    if (hmod == RT_KERNEL32_MOD_HANDLE) {
+        if ((uintptr_t)name < 0x10000) return 0;
+        for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
+            if (strcmp(g_api_name_table[i].name, name) == 0) {
+                return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
+            }
+        }
+        return 0;
+    }
+    if (hmod >= g_image_base && hmod < g_image_base + g_pe_image_size) {
+        uint32_t mod_off = (uint32_t)(hmod - g_image_base);
+        bool by_ord = ((uintptr_t)name < 0x10000);
+        uint32_t ord = by_ord ? (uint32_t)(uintptr_t)name : 0u;
+        for (size_t i = 0; g_dll_exports[i].target_rva != 0; i++) {
+            if (g_dll_exports[i].mod_offset != mod_off) continue;
+            if (by_ord) {
+                if (g_dll_exports[i].ordinal == ord) return g_image_base + g_dll_exports[i].target_rva;
+            } else if (g_dll_exports[i].name && strcmp(g_dll_exports[i].name, name) == 0) {
+                return g_image_base + g_dll_exports[i].target_rva;
+            }
+        }
+        /* Fallback: if main image queried for a known lowered API by name. */
+        if (mod_off == 0 && !by_ord) {
+            for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
+                if (strcmp(g_api_name_table[i].name, name) == 0) {
+                    return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
+                }
+            }
         }
     }
     return 0;

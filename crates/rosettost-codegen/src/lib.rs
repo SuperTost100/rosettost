@@ -385,18 +385,47 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     .unwrap();
     out.push_str(glue::CORE_RUNTIME_C);
 
-    // Emit relocation table.
-    out.push_str("typedef struct { uint32_t rva; uint8_t kind; } RtReloc;\n");
-    out.push_str("static const RtReloc g_relocs[] = {\n");
-    for r in &module.relocations {
-        let kind = match r.kind {
-            RelocationKind::Dir64 => 10,
-            RelocationKind::HighLow => 3,
-            _ => continue,
-        };
-        writeln!(out, "    {{ 0x{:x}u, {} }},", r.rva, kind).unwrap();
+    // Emit per-module metadata and base relocation table.
+    out.push_str("typedef struct { uint32_t rva_offset; uint64_t preferred_base; } RtModMeta;\n");
+    out.push_str("static const RtModMeta g_mod_meta[] = {\n");
+    if module.loaded_modules.is_empty() {
+        writeln!(out, "    {{ 0u, 0x{:x}ULL }},", module.image_base).unwrap();
+    } else {
+        for m in &module.loaded_modules {
+            writeln!(
+                out,
+                "    {{ 0x{:x}u, 0x{:x}ULL }},",
+                m.rva_offset, m.preferred_base
+            )
+            .unwrap();
+        }
     }
-    out.push_str("    { 0u, 0 }\n};\n\n");
+    out.push_str("    { 0u, 0ULL }\n};\n\n");
+
+    out.push_str("typedef struct { uint32_t rva; uint8_t kind; uint16_t mod_idx; } RtReloc;\n");
+    out.push_str("static const RtReloc g_relocs[] = {\n");
+    if module.loaded_modules.is_empty() {
+        for r in &module.relocations {
+            let kind = match r.kind {
+                RelocationKind::Dir64 => 10,
+                RelocationKind::HighLow => 3,
+                _ => continue,
+            };
+            writeln!(out, "    {{ 0x{:x}u, {}, 0u }},", r.rva, kind).unwrap();
+        }
+    } else {
+        for (mod_idx, m) in module.loaded_modules.iter().enumerate() {
+            for r in &m.relocations {
+                let kind = match r.kind {
+                    RelocationKind::Dir64 => 10,
+                    RelocationKind::HighLow => 3,
+                    _ => continue,
+                };
+                writeln!(out, "    {{ 0x{:x}u, {}, {}u }},", r.rva, kind, mod_idx).unwrap();
+            }
+        }
+    }
+    out.push_str("    { 0u, 0, 0u }\n};\n\n");
 
     // Emit ASLR-safe sentinel table BEFORE API lowerings so GetProcAddress can return sentinels!
     let sentinel_count = module.iat_lowerings.len().max(1);
@@ -412,7 +441,57 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     )
     .unwrap();
 
-    // Emit name->sentinel lookup table for GetProcAddress if DynamicLoader is needed.
+    // Emit loaded module table and helpers when DynamicLoader or ProcessEnv is needed.
+    if module.required_features.contains(&Feature::DynamicLoader)
+        || module.required_features.contains(&Feature::ProcessEnv)
+    {
+        out.push_str("#define RT_KERNEL32_MOD_HANDLE 0x4B45524E454C3332ULL\n");
+        out.push_str("typedef struct { const char *name; uint32_t rva_offset; uint32_t image_size; } RtLoadedMod;\n");
+        out.push_str("static const RtLoadedMod g_loaded_modules[] = {\n");
+        for m in &module.loaded_modules {
+            writeln!(
+                out,
+                "    {{ \"{}\", 0x{:x}u, 0x{:x}u }},",
+                escape_c_str(&m.name),
+                m.rva_offset,
+                m.image_size
+            )
+            .unwrap();
+        }
+        out.push_str("    { NULL, 0u, 0u }\n};\n");
+        out.push_str(
+            "static uint64_t rt_find_loaded_module(const char *name) {\n\
+    if (!name || !*name) return g_image_base;\n\
+    const char *base = name;\n\
+    for (const char *p = name; *p; p++) if (*p == '/' || *p == '\\\\') base = p + 1;\n\
+    size_t blen = strlen(base);\n\
+    for (size_t i = 0; g_loaded_modules[i].name != NULL; i++) {\n\
+        const char *m = g_loaded_modules[i].name;\n\
+        if (strcasecmp(base, m) == 0) return g_image_base + g_loaded_modules[i].rva_offset;\n\
+        size_t mlen = strlen(m);\n\
+        if (mlen > 4 && strcasecmp(m + mlen - 4, \".dll\") == 0 && blen == mlen - 4 && strncasecmp(base, m, blen) == 0) {\n\
+            return g_image_base + g_loaded_modules[i].rva_offset;\n\
+        }\n\
+    }\n\
+    if (strcasecmp(base, \"kernel32\") == 0 || strcasecmp(base, \"kernel32.dll\") == 0\n\
+        || strcasecmp(base, \"kernelbase\") == 0 || strcasecmp(base, \"kernelbase.dll\") == 0\n\
+        || strncasecmp(base, \"api-ms-win-core-\", 16) == 0) return RT_KERNEL32_MOD_HANDLE;\n\
+    return 0;\n\
+}\n\
+static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
+    if (addr < g_image_base || addr >= g_image_base + g_pe_image_size) return 0;\n\
+    uint32_t rel = (uint32_t)(addr - g_image_base);\n\
+    for (size_t i = 0; g_loaded_modules[i].name != NULL; i++) {\n\
+        uint32_t start = g_loaded_modules[i].rva_offset;\n\
+        uint32_t end = start + g_loaded_modules[i].image_size;\n\
+        if (rel >= start && rel < end) return g_image_base + start;\n\
+    }\n\
+    return 0;\n\
+}\n\n",
+        );
+    }
+
+    // Emit name->sentinel and companion DLL export lookup tables for GetProcAddress if DynamicLoader is needed.
     if module.required_features.contains(&Feature::DynamicLoader) {
         out.push_str("typedef struct { const char *name; size_t idx; } RtApiNameEntry;\n");
         out.push_str("static const RtApiNameEntry g_api_name_table[] = {\n");
@@ -421,7 +500,25 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
                 writeln!(out, "    {{ \"{}\", {idx} }},", escape_c_str(&imp.symbol)).unwrap();
             }
         }
-        out.push_str("    { NULL, 0 }\n};\n\n");
+        out.push_str("    { NULL, 0 }\n};\n");
+
+        out.push_str("typedef struct { uint32_t mod_offset; const char *name; uint32_t ordinal; uint32_t target_rva; } RtDllExport;\n");
+        out.push_str("static const RtDllExport g_dll_exports[] = {\n");
+        for m in &module.loaded_modules {
+            for exp in &m.exports {
+                let name_lit = match &exp.name {
+                    Some(n) => format!("\"{}\"", escape_c_str(n)),
+                    None => "NULL".to_string(),
+                };
+                writeln!(
+                    out,
+                    "    {{ 0x{:x}u, {}, {}u, 0x{:x}u }},",
+                    m.rva_offset, name_lit, exp.ordinal, exp.target_rva
+                )
+                .unwrap();
+            }
+        }
+        out.push_str("    { 0u, NULL, 0u, 0u }\n};\n\n");
     }
 
     // Emit selective minimal per-feature native glue.
@@ -469,6 +566,50 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     }
     if f.contains(&Feature::DynamicLoader) {
         out.push_str(glue::GLUE_DYNAMIC_LOADER_C);
+    }
+
+    // Emit DLL detach finalizer called on normal return, ExitProcess, and CRT exit.
+    let dll_inits: Vec<(u32, u32, &str)> = module
+        .loaded_modules
+        .iter()
+        .filter_map(|m| {
+            m.dll_main_rva
+                .map(|rva| (m.rva_offset, rva, m.name.as_str()))
+        })
+        .collect();
+    out.push_str("static int g_dll_init_count = 0;\n");
+    out.push_str("static bool g_dll_detaching = false;\n");
+    if dll_inits.is_empty() {
+        out.push_str("static void rt_detach_dlls(void) {}\n\n");
+    } else {
+        out.push_str(
+            "typedef struct { uint32_t mod_offset; void (*fn)(CpuState *); } RtDllInit;\n",
+        );
+        out.push_str("static const RtDllInit g_dll_inits[] = {\n");
+        for &(mod_off, rva, _) in &dll_inits {
+            writeln!(out, "    {{ 0x{mod_off:x}u, fn_{rva:x} }},").unwrap();
+        }
+        out.push_str("};\n");
+        out.push_str(
+            "static void rt_detach_dlls(void) {\n\
+    if (g_dll_detaching || g_dll_init_count <= 0) return;\n\
+    g_dll_detaching = true;\n\
+    const size_t stack_size = 256 * 1024;\n\
+    void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n\
+    if (stk == MAP_FAILED) return;\n\
+    CpuState dc;\n\
+    for (int i = g_dll_init_count - 1; i >= 0; i--) {\n\
+        memset(&dc, 0, sizeof(dc));\n\
+        dc.rsp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;\n\
+        dc.rcx = g_image_base + g_dll_inits[i].mod_offset;\n\
+        dc.rdx = 0ULL; /* DLL_PROCESS_DETACH */\n\
+        dc.r8 = 1ULL;  /* process terminating */\n\
+        dc.rsp -= 32; dc.rsp -= 8; wr64(dc.rsp, 0ULL);\n\
+        g_dll_inits[i].fn(&dc);\n\
+    }\n\
+    munmap(stk, stack_size);\n\
+}\n\n",
+        );
     }
 
     // Emit each distinct imported lowering symbol once.
@@ -556,9 +697,13 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("    if (img == MAP_FAILED) { perror(\"mmap image\"); return 1; }\n");
     out.push_str("    memcpy(img, g_pe_image_bytes, g_pe_image_size);\n");
     out.push_str("    g_image_base = (uint64_t)(uintptr_t)img;\n");
-    out.push_str("    int64_t reloc_delta = (int64_t)(g_image_base - g_pe_preferred_base);\n");
     out.push_str("    for (size_t i = 0; g_relocs[i].kind != 0; i++) {\n");
-    out.push_str("        uint64_t addr = g_image_base + g_relocs[i].rva;\n");
+    out.push_str("        uint16_t m = g_relocs[i].mod_idx;\n");
+    out.push_str("        uint64_t mod_base = g_image_base + g_mod_meta[m].rva_offset;\n");
+    out.push_str(
+        "        int64_t reloc_delta = (int64_t)(mod_base - g_mod_meta[m].preferred_base);\n",
+    );
+    out.push_str("        uint64_t addr = mod_base + g_relocs[i].rva;\n");
     out.push_str("        if (g_relocs[i].kind == 10) wr64(addr, (uint64_t)((int64_t)rd64(addr) + reloc_delta));\n");
     out.push_str("        else if (g_relocs[i].kind == 3) wr32(addr, (uint32_t)((int32_t)rd32(addr) + (int32_t)reloc_delta));\n");
     out.push_str("    }\n");
@@ -567,6 +712,13 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         writeln!(
             out,
             "    wr64(g_image_base + 0x{iat_rva:x}ULL, (uint64_t)(uintptr_t)&g_api_sentinels[{idx}]);"
+        )
+        .unwrap();
+    }
+    for (&iat_rva, &target_rva) in &module.iat_patches {
+        writeln!(
+            out,
+            "    wr64(g_image_base + 0x{iat_rva:x}ULL, g_image_base + 0x{target_rva:x}ULL);"
         )
         .unwrap();
     }
@@ -579,18 +731,46 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("    CpuState cpu;\n");
     out.push_str("    memset(&cpu, 0, sizeof(cpu));\n");
     out.push_str("    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n");
+
+    // Initialize statically linked companion DLLs in topological order (`DllMain(..., DLL_PROCESS_ATTACH, (LPVOID)1)`).
+    for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
+        writeln!(
+            out,
+            "    cpu.rcx = g_image_base + 0x{mod_off:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 1ULL;"
+        )
+        .unwrap();
+        out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
+        writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
+        out.push_str("    cpu.rsp += 32;\n");
+        writeln!(
+            out,
+            "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
+            escape_c_str(dll_name)
+        )
+        .unwrap();
+        writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
+    }
+    out.push_str("    cpu.rax = 0; cpu.rcx = 0; cpu.rdx = 0; cpu.r8 = 0; cpu.r9 = 0;\n");
     out.push_str("    cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
     writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
-    out.push_str("    return (int)(uint32_t)cpu.rax;\n}\n");
+    out.push_str("    int exit_code = (int)(uint32_t)cpu.rax;\n");
+    out.push_str("    rt_detach_dlls();\n");
+    out.push_str("    return exit_code;\n}\n");
     out
 }
 
 fn make_scratch_dir() -> Result<PathBuf, std::io::Error> {
     let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for attempt in 0..1000u32 {
         let dir = std::env::temp_dir().join(format!("rosettost-build-{pid}-{seq}-{attempt}"));
-        match fs::create_dir(&dir) {
+        match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

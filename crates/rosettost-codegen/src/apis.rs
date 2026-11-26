@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 pub fn emit_known_api_fn(out: &mut String, sym: &str) {
     let body = match sym {
-        "rt_api_exit_process" => "_exit((int)(uint32_t)c->rcx);",
-        "rt_api_crt_exit" => "exit((int)(uint32_t)c->rcx);",
+        "rt_api_exit_process" => "rt_detach_dlls(); _exit((int)(uint32_t)c->rcx);",
+        "rt_api_crt_exit" => "rt_detach_dlls(); exit((int)(uint32_t)c->rcx);",
         "rt_api_terminate_process" => {
             "if (c->rcx == ~0ULL) { _exit((int)(uint32_t)c->rdx); } g_last_error = 6; c->rax = 0;"
         }
@@ -215,7 +215,12 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_set_current_directory_w" => {
             "c->rax = rt_win_set_cwd_w((const uint16_t*)(uintptr_t)c->rcx);"
         }
-        "rt_api_get_module_handle" => "c->rax = (c->rcx == 0) ? g_image_base : 0;",
+        "rt_api_get_module_handle_a" => {
+            "c->rax = rt_win_get_module_handle_a((const char*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_get_module_handle_w" => {
+            "c->rax = rt_win_get_module_handle_w((const uint16_t*)(uintptr_t)c->rcx);"
+        }
         "rt_api_get_module_handle_ex_w" => {
             "c->rax = rt_win_get_module_handle_ex_w((uint32_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint64_t*)(uintptr_t)c->r8);"
         }

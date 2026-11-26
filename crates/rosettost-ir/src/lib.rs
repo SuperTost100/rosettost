@@ -80,6 +80,7 @@ pub struct CompatibilityReport {
     pub unsupported_imports: Vec<AuditedImport>,
     pub supported_details: Vec<AuditedImport>,
     pub required_features: BTreeSet<Feature>,
+    pub companion_dlls: Vec<String>,
     pub warnings: Vec<PackerWarning>,
 }
 
@@ -107,6 +108,30 @@ pub struct LiftedFunction {
     pub label_rvas: Vec<u32>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ModuleExport {
+    pub name: Option<String>,
+    pub ordinal: u32,
+    /// Combined RVA inside `TranslatedModule::virtual_image`.
+    pub target_rva: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedModule {
+    /// Lowercase module filename (for example `"helper.dll"` or `"app.exe"`).
+    pub name: String,
+    /// Byte offset of this PE inside `TranslatedModule::virtual_image` (0 for the main `.exe`).
+    pub rva_offset: u32,
+    /// Virtual image size (`SizeOfImage`) of this PE module.
+    pub image_size: u32,
+    pub preferred_base: u64,
+    /// Combined RVA of `DllMain` for companion DLLs (None for the main `.exe` or DLLs with no entry).
+    pub dll_main_rva: Option<u32>,
+    /// Base relocations relative to this module (add `rva_offset` at runtime).
+    pub relocations: Vec<Relocation>,
+    pub exports: Vec<ModuleExport>,
+}
+
 /// Complete lifted translation unit emitted by `rosettost-lift` and consumed by `rosettost-codegen`.
 #[derive(Debug, Clone)]
 pub struct TranslatedModule {
@@ -117,9 +142,12 @@ pub struct TranslatedModule {
     pub entry_point_rva: u32,
     pub virtual_image: Vec<u8>,
     pub relocations: Vec<Relocation>,
+    pub loaded_modules: Vec<LoadedModule>,
     pub functions: Vec<LiftedFunction>,
-    /// Maps each PE IAT slot RVA to its resolved lowering symbol (or stub symbol when `--allow-stubs`).
+    /// Maps each combined PE IAT slot RVA to its resolved native API lowering (or stub).
     pub iat_lowerings: BTreeMap<u32, ResolvedImport>,
+    /// Maps each combined PE IAT slot RVA to a target combined RVA inside a statically linked companion DLL.
+    pub iat_patches: BTreeMap<u32, u32>,
     pub required_features: BTreeSet<Feature>,
     pub report: CompatibilityReport,
 }
@@ -783,11 +811,17 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "UTF-16 chdir(mapped_path)",
             "rt_api_set_current_directory_w"
         ),
-        ("kernel32.dll", "GetModuleHandleA" | "GetModuleHandleW") => glue!(
-            "kernel32!GetModuleHandle",
+        ("kernel32.dll", "GetModuleHandleA") => glue!(
+            "kernel32!GetModuleHandleA",
             Feature::ProcessEnv,
-            "g_image_base",
-            "rt_api_get_module_handle"
+            "lookup loaded module handle",
+            "rt_api_get_module_handle_a"
+        ),
+        ("kernel32.dll", "GetModuleHandleW") => glue!(
+            "kernel32!GetModuleHandleW",
+            Feature::ProcessEnv,
+            "UTF-16 lookup loaded module handle",
+            "rt_api_get_module_handle_w"
         ),
         ("kernel32.dll", "GetModuleHandleExW") => glue!(
             "kernel32!GetModuleHandleExW",
@@ -1111,20 +1145,52 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
 }
 
 pub fn audit_pe(pe: &PeFile) -> CompatibilityReport {
+    audit_pe_graph(None, pe, &[])
+}
+
+pub fn audit_pe_with_dlls(pe: &PeFile, companion_dlls: &[(String, PeFile)]) -> CompatibilityReport {
+    audit_pe_graph(None, pe, companion_dlls)
+}
+
+pub fn audit_pe_graph(
+    main_exe_name: Option<&str>,
+    pe: &PeFile,
+    companion_dlls: &[(String, PeFile)],
+) -> CompatibilityReport {
     let mut supported_details = Vec::new();
     let mut unsupported_imports = Vec::new();
     let mut required_features = BTreeSet::new();
+    let mut warnings = pe.warnings.clone();
+    let mut dll_names = Vec::with_capacity(companion_dlls.len());
 
-    for imp in &pe.imports {
-        let audited = audit_import(imp);
-        if audited.supported {
-            if let Some(feat) = audited.required_feature {
-                required_features.insert(feat);
+    let mut dll_map: BTreeMap<String, &PeFile> = BTreeMap::new();
+    if let Some(exe_name) = main_exe_name {
+        dll_map.insert(exe_name.to_ascii_lowercase(), pe);
+    }
+    for (name, dll) in companion_dlls {
+        let lower = name.to_ascii_lowercase();
+        dll_names.push(name.clone());
+        dll_map.insert(lower, dll);
+        warnings.extend(dll.warnings.iter().cloned());
+    }
+
+    let mut audit_module_imports = |module_pe: &PeFile| {
+        for imp in &module_pe.imports {
+            let audited = audit_import_with_dlls(imp, &dll_map, 0);
+            if audited.supported {
+                if let Some(feat) = audited.required_feature {
+                    required_features.insert(feat);
+                }
+                supported_details.push(audited);
+            } else {
+                unsupported_imports.push(audited);
             }
-            supported_details.push(audited);
-        } else {
-            unsupported_imports.push(audited);
         }
+    };
+
+    audit_module_imports(pe);
+    for (_, dll) in companion_dlls {
+        audit_module_imports(dll);
     }
 
     if required_features.contains(&Feature::FileIo)
@@ -1146,29 +1212,68 @@ pub fn audit_pe(pe: &PeFile) -> CompatibilityReport {
             .section_containing_rva(pe.entry_point_rva)
             .is_some_and(|s| s.executable && pe.rva_to_offset(pe.entry_point_rva).is_some());
 
+    let any_dotnet = pe.is_dotnet || companion_dlls.iter().any(|(_, d)| d.is_dotnet);
+    let any_relocs_stripped =
+        pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
+    let any_tls = pe.has_tls || companion_dlls.iter().any(|(_, d)| d.has_tls);
+    let any_delay = pe.has_delay_imports || companion_dlls.iter().any(|(_, d)| d.has_delay_imports);
+    let total_imports = supported_details.len() + unsupported_imports.len();
+
     CompatibilityReport {
         architecture: pe.architecture,
         architecture_supported: matches!(pe.architecture, Architecture::X64),
         subsystem: pe.subsystem,
         is_dll: pe.is_dll,
-        is_dotnet: pe.is_dotnet,
-        relocs_stripped: pe.relocs_stripped,
-        has_tls: pe.has_tls,
-        has_delay_imports: pe.has_delay_imports,
+        is_dotnet: any_dotnet,
+        relocs_stripped: any_relocs_stripped,
+        has_tls: any_tls,
+        has_delay_imports: any_delay,
         entry_point_executable,
         entry_point_rva: pe.entry_point_rva,
-        total_imports: pe.imports.len(),
+        total_imports,
         supported_imports: supported_details.len(),
         unsupported_imports,
         supported_details,
         required_features,
-        warnings: pe.warnings.clone(),
+        companion_dlls: dll_names,
+        warnings,
     }
 }
 
-fn audit_import(imp: &ImportEntry) -> AuditedImport {
+fn find_export<'a>(
+    dll: &'a PeFile,
+    symbol: &ImportSymbol,
+) -> Option<&'a rosettost_pe::ExportEntry> {
+    match symbol {
+        ImportSymbol::ByName(name) => dll
+            .exports
+            .iter()
+            .find(|e| e.name.as_deref() == Some(name.as_str())),
+        ImportSymbol::ByOrdinal(ord) => dll.exports.iter().find(|e| e.ordinal == u32::from(*ord)),
+    }
+}
+
+fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
+    let (dll_part, sym_part) = fwd.split_once('.')?;
+    let mut dll_lower = dll_part.to_ascii_lowercase();
+    if !dll_lower.ends_with(".dll") {
+        dll_lower.push_str(".dll");
+    }
+    let sym = if let Some(ord_str) = sym_part.strip_prefix('#') {
+        ImportSymbol::ByOrdinal(ord_str.parse::<u16>().ok()?)
+    } else {
+        ImportSymbol::ByName(sym_part.to_string())
+    };
+    Some((dll_lower, sym))
+}
+
+fn audit_import_with_dlls(
+    imp: &ImportEntry,
+    dll_map: &BTreeMap<String, &PeFile>,
+    depth: usize,
+) -> AuditedImport {
     if let Some(spec) = lookup_api(&imp.dll_lower, &imp.symbol) {
-        AuditedImport {
+        return AuditedImport {
             dll: imp.dll_name.clone(),
             symbol: imp.symbol.display(),
             iat_rva: imp.iat_rva,
@@ -1176,17 +1281,54 @@ fn audit_import(imp: &ImportEntry) -> AuditedImport {
             lowering: Some(spec.kind),
             macos_equivalent: Some(spec.macos_equivalent.to_string()),
             required_feature: spec.feature,
+        };
+    }
+
+    if depth < 8
+        && let Some(dll) = dll_map.get(&imp.dll_lower)
+        && let Some(exp) = find_export(dll, &imp.symbol)
+    {
+        if let Some(fwd) = &exp.forwarder {
+            if let Some((fwd_dll, fwd_sym)) = parse_forwarder(fwd) {
+                let fwd_imp = ImportEntry {
+                    dll_name: fwd_dll.clone(),
+                    dll_lower: fwd_dll,
+                    symbol: fwd_sym,
+                    iat_rva: imp.iat_rva,
+                };
+                let mut resolved = audit_import_with_dlls(&fwd_imp, dll_map, depth + 1);
+                resolved.dll = imp.dll_name.clone();
+                resolved.symbol = imp.symbol.display();
+                if let Some(eq) = resolved.macos_equivalent.as_mut() {
+                    *eq = format!("forwarded to {fwd} ({eq})");
+                }
+                return resolved;
+            }
+        } else {
+            return AuditedImport {
+                dll: imp.dll_name.clone(),
+                symbol: imp.symbol.display(),
+                iat_rva: imp.iat_rva,
+                supported: true,
+                lowering: Some(LoweringKind::DirectInline),
+                macos_equivalent: Some(format!(
+                    "static link to {}!{}",
+                    imp.dll_name,
+                    imp.symbol.display()
+                )),
+                required_feature: None,
+            };
         }
-    } else {
-        AuditedImport {
-            dll: imp.dll_name.clone(),
-            symbol: imp.symbol.display(),
-            iat_rva: imp.iat_rva,
-            supported: false,
-            lowering: None,
-            macos_equivalent: None,
-            required_feature: None,
-        }
+    }
+
+    AuditedImport {
+        dll: imp.dll_name.clone(),
+        symbol: imp.symbol.display(),
+        iat_rva: imp.iat_rva,
+        supported: false,
+        lowering: None,
+        macos_equivalent: None,
+        required_feature: None,
     }
 }
 
