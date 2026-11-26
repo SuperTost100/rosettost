@@ -1,4 +1,6 @@
+pub mod arm64;
 pub mod x64;
+pub mod x86;
 
 use rosettost_ir::{
     Feature, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule, audit_pe_graph,
@@ -77,44 +79,6 @@ pub trait Lifter {
         app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     ) -> Result<Vec<rosettost_ir::LiftedFunction>, LiftError>;
-}
-
-/// Scaffold for Windows ARM64 lifting (Milestone 0.3.0-alpha).
-pub struct Arm64Lifter;
-
-impl Lifter for Arm64Lifter {
-    fn architecture(&self) -> Architecture {
-        Architecture::Arm64
-    }
-
-    fn lift(
-        &self,
-        _pe: &PeFile,
-        _rva_offset: u32,
-        _app_name: &str,
-        _iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    ) -> Result<Vec<rosettost_ir::LiftedFunction>, LiftError> {
-        Err(LiftError::UnsupportedArchitecture("ARM64 (AArch64)"))
-    }
-}
-
-/// Scaffold for Windows x86 32-bit lifting (Milestone 0.4.0-alpha).
-pub struct X86Lifter;
-
-impl Lifter for X86Lifter {
-    fn architecture(&self) -> Architecture {
-        Architecture::X86
-    }
-
-    fn lift(
-        &self,
-        _pe: &PeFile,
-        _rva_offset: u32,
-        _app_name: &str,
-        _iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    ) -> Result<Vec<rosettost_ir::LiftedFunction>, LiftError> {
-        Err(LiftError::UnsupportedArchitecture("x86 (32-bit)"))
-    }
 }
 
 /// Recursively discovers companion DLLs imported by `main_pe` (and transitively by its DLLs
@@ -320,8 +284,8 @@ pub fn lift_pe_with_dlls(
 
     let lifter: Box<dyn Lifter> = match pe.architecture {
         Architecture::X64 => Box::new(x64::X64Lifter),
-        Architecture::Arm64 => Box::new(Arm64Lifter),
-        Architecture::X86 => Box::new(X86Lifter),
+        Architecture::Arm64 => Box::new(arm64::Arm64Lifter),
+        Architecture::X86 => Box::new(x86::X86Lifter),
     };
 
     let mut all_functions = Vec::new();

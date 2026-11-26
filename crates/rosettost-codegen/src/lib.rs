@@ -2,9 +2,10 @@ mod apis;
 mod glue;
 mod gui_glue;
 mod registry_glue;
+mod x86_bridge;
 
 use rosettost_ir::{Feature, TranslatedModule};
-use rosettost_pe::{RelocationKind, Subsystem};
+use rosettost_pe::{Architecture, RelocationKind, Subsystem};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
@@ -339,6 +340,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     out.push('\n');
 
     out.push_str(glue::CPU_AND_HELPERS_H);
+    if module.architecture == Architecture::X86 {
+        out.push_str(x86_bridge::X86_HEADER_H);
+    }
 
     out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);\n");
     out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target);\n");
@@ -357,6 +361,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     for imp in module.iat_lowerings.values() {
         if emitted.insert(imp.lowering_symbol.clone()) {
             writeln!(out, "void {}(CpuState *c);", imp.lowering_symbol).unwrap();
+            if module.architecture == Architecture::X86 {
+                writeln!(out, "void x86_{}(CpuState *c);", imp.lowering_symbol).unwrap();
+            }
         }
     }
     // Forward declare all lifted guest functions.
@@ -645,6 +652,10 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         );
     }
 
+    if module.architecture == Architecture::X86 {
+        out.push_str(x86_bridge::X86_RUNTIME_C);
+    }
+
     // Emit each distinct imported lowering symbol once.
     let mut emitted: BTreeSet<String> = BTreeSet::new();
     for imp in module.iat_lowerings.values() {
@@ -663,58 +674,186 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         } else {
             apis::emit_known_api_fn(&mut out, &imp.lowering_symbol);
         }
+        if module.architecture == Architecture::X86 {
+            x86_bridge::emit_x86_api_wrapper(&mut out, &imp.lowering_symbol, imp.is_stub);
+        }
     }
 
-    // Indirect call and tail dispatchers.
-    out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n");
-    out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
-    out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
-    out.push_str("        switch (target - sent_base) {\n");
-    for (idx, imp) in module.iat_lowerings.values().enumerate() {
-        writeln!(
-            out,
-            "        case {idx}ULL: {}(c); return;",
-            imp.lowering_symbol
-        )
-        .unwrap();
-    }
-    out.push_str(
-        "        default: rt_trap(\"unknown indirect API sentinel\");\n        }\n    }\n",
-    );
-    out.push_str("    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n");
-    out.push_str("        rt_trap(\"indirect call target outside guest image\");\n    }\n");
-    out.push_str("    uint64_t rva = target - g_image_base;\n");
-    out.push_str("    c->rsp -= 8; wr64(c->rsp, ret_va);\n");
-    out.push_str("    switch (rva) {\n");
-    for f in &module.functions {
-        writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
-    }
-    out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect call target RVA 0x%llx (caller ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(ret_va - g_image_base)); _exit(125); }\n    }\n}\n\n");
+    // Indirect call and tail dispatchers (architecture-aware).
+    match module.architecture {
+        Architecture::X64 => {
+            out.push_str(
+                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n",
+            );
+            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
+            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
+            out.push_str("        switch (target - sent_base) {\n");
+            for (idx, imp) in module.iat_lowerings.values().enumerate() {
+                writeln!(
+                    out,
+                    "        case {idx}ULL: {}(c); return;",
+                    imp.lowering_symbol
+                )
+                .unwrap();
+            }
+            out.push_str(
+                "        default: rt_trap(\"unknown indirect API sentinel\");\n        }\n    }\n",
+            );
+            out.push_str(
+                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
+            );
+            out.push_str("        rt_trap(\"indirect call target outside guest image\");\n    }\n");
+            out.push_str("    uint64_t rva = target - g_image_base;\n");
+            out.push_str("    c->rsp -= 8; wr64(c->rsp, ret_va);\n");
+            out.push_str("    switch (rva) {\n");
+            for f in &module.functions {
+                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
+            }
+            out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect call target RVA 0x%llx (caller ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(ret_va - g_image_base)); _exit(125); }\n    }\n}\n\n");
 
-    out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
-    out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
-    out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
-    out.push_str("        c->rsp += 8;\n");
-    out.push_str("        switch (target - sent_base) {\n");
-    for (idx, imp) in module.iat_lowerings.values().enumerate() {
-        writeln!(
-            out,
-            "        case {idx}ULL: {}(c); return;",
-            imp.lowering_symbol
-        )
-        .unwrap();
+            out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
+            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
+            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
+            out.push_str("        c->rsp += 8;\n");
+            out.push_str("        switch (target - sent_base) {\n");
+            for (idx, imp) in module.iat_lowerings.values().enumerate() {
+                writeln!(
+                    out,
+                    "        case {idx}ULL: {}(c); return;",
+                    imp.lowering_symbol
+                )
+                .unwrap();
+            }
+            out.push_str("        default: rt_trap(\"unknown indirect tail API sentinel\");\n        }\n    }\n");
+            out.push_str(
+                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
+            );
+            out.push_str("        fprintf(stderr, \"[rosettost trap] indirect tail jump target 0x%llx outside guest image (ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n    }\n");
+            out.push_str("    uint64_t rva = target - g_image_base;\n");
+            out.push_str("    switch (rva) {\n");
+            for f in &module.functions {
+                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
+            }
+            out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect tail jump target RVA 0x%llx (ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125); }\n    }\n}\n\n");
+        }
+        Architecture::Arm64 => {
+            out.push_str(
+                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n",
+            );
+            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
+            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
+            out.push_str("        switch (target - sent_base) {\n");
+            for (idx, imp) in module.iat_lowerings.values().enumerate() {
+                writeln!(
+                    out,
+                    "        case {idx}ULL: rt_arm64_call_api(c, {}); return;",
+                    imp.lowering_symbol
+                )
+                .unwrap();
+            }
+            out.push_str("        default: rt_trap(\"unknown ARM64 indirect API sentinel\");\n        }\n    }\n");
+            out.push_str(
+                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
+            );
+            out.push_str(
+                "        rt_trap(\"ARM64 indirect call target outside guest image\");\n    }\n",
+            );
+            out.push_str("    c->x[30] = ret_va;\n");
+            out.push_str("    uint64_t rva = target - g_image_base;\n");
+            out.push_str("    switch (rva) {\n");
+            for f in &module.functions {
+                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
+            }
+            out.push_str(
+                "    default: rt_trap(\"ARM64 unresolved indirect call target\");\n    }\n}\n\n",
+            );
+
+            out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
+            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
+            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
+            out.push_str("        switch (target - sent_base) {\n");
+            for (idx, imp) in module.iat_lowerings.values().enumerate() {
+                writeln!(
+                    out,
+                    "        case {idx}ULL: rt_arm64_call_api(c, {}); return;",
+                    imp.lowering_symbol
+                )
+                .unwrap();
+            }
+            out.push_str("        default: rt_trap(\"unknown ARM64 indirect tail API sentinel\");\n        }\n    }\n");
+            out.push_str(
+                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
+            );
+            out.push_str(
+                "        rt_trap(\"ARM64 indirect tail target outside guest image\");\n    }\n",
+            );
+            out.push_str("    uint64_t rva = target - g_image_base;\n");
+            out.push_str("    switch (rva) {\n");
+            for f in &module.functions {
+                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
+            }
+            out.push_str(
+                "    default: rt_trap(\"ARM64 unresolved indirect tail target\");\n    }\n}\n\n",
+            );
+        }
+        Architecture::X86 => {
+            out.push_str(
+                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n",
+            );
+            out.push_str("    uint32_t t32 = (uint32_t)target;\n");
+            out.push_str("    if (g_api_sentinel_count > 0 && t32 >= RT_X86_SENTINEL_VA && t32 < RT_X86_SENTINEL_VA + (uint32_t)g_api_sentinel_count) {\n");
+            out.push_str("        switch (t32 - RT_X86_SENTINEL_VA) {\n");
+            for (idx, imp) in module.iat_lowerings.values().enumerate() {
+                writeln!(
+                    out,
+                    "        case {idx}u: x86_{}(c); return;",
+                    imp.lowering_symbol
+                )
+                .unwrap();
+            }
+            out.push_str("        default: rt_trap(\"unknown x86 indirect API sentinel\");\n        }\n    }\n");
+            out.push_str("    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n");
+            out.push_str(
+                "        rt_trap(\"x86 indirect call target outside guest image\");\n    }\n",
+            );
+            out.push_str("    uint32_t rva = t32 - g_x86_img_va;\n");
+            out.push_str("    c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, (uint32_t)ret_va);\n");
+            out.push_str("    switch (rva) {\n");
+            for f in &module.functions {
+                writeln!(out, "    case 0x{:x}u: {}(c); return;", f.rva, f.name).unwrap();
+            }
+            out.push_str(
+                "    default: rt_trap(\"x86 unresolved indirect call target\");\n    }\n}\n\n",
+            );
+
+            out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
+            out.push_str("    uint32_t t32 = (uint32_t)target;\n");
+            out.push_str("    if (g_api_sentinel_count > 0 && t32 >= RT_X86_SENTINEL_VA && t32 < RT_X86_SENTINEL_VA + (uint32_t)g_api_sentinel_count) {\n");
+            out.push_str("        c->rsp = (uint32_t)(c->rsp + 4u);\n");
+            out.push_str("        switch (t32 - RT_X86_SENTINEL_VA) {\n");
+            for (idx, imp) in module.iat_lowerings.values().enumerate() {
+                writeln!(
+                    out,
+                    "        case {idx}u: x86_{}(c); return;",
+                    imp.lowering_symbol
+                )
+                .unwrap();
+            }
+            out.push_str("        default: rt_trap(\"unknown x86 indirect tail API sentinel\");\n        }\n    }\n");
+            out.push_str("    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n");
+            out.push_str(
+                "        rt_trap(\"x86 indirect tail target outside guest image\");\n    }\n",
+            );
+            out.push_str("    uint32_t rva = t32 - g_x86_img_va;\n");
+            out.push_str("    switch (rva) {\n");
+            for f in &module.functions {
+                writeln!(out, "    case 0x{:x}u: {}(c); return;", f.rva, f.name).unwrap();
+            }
+            out.push_str(
+                "    default: rt_trap(\"x86 unresolved indirect tail target\");\n    }\n}\n\n",
+            );
+        }
     }
-    out.push_str(
-        "        default: rt_trap(\"unknown indirect tail API sentinel\");\n        }\n    }\n",
-    );
-    out.push_str("    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n");
-    out.push_str("        fprintf(stderr, \"[rosettost trap] indirect tail jump target 0x%llx outside guest image (ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n    }\n");
-    out.push_str("    uint64_t rva = target - g_image_base;\n");
-    out.push_str("    switch (rva) {\n");
-    for f in &module.functions {
-        writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
-    }
-    out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect tail jump target RVA 0x%llx (ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125); }\n    }\n}\n\n");
 
     // Native entry point `main`.
     out.push_str("int main(int argc, char **argv) {\n");
@@ -724,6 +863,64 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     } else {
         out.push_str("    (void)argc; (void)argv;\n");
     }
+
+    if module.architecture == Architecture::X86 {
+        out.push_str("    g_x86_mem = (uint8_t*)mmap(NULL, RT_X86_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n");
+        out.push_str(
+            "    if (g_x86_mem == MAP_FAILED) { perror(\"mmap x86 arena\"); return 1; }\n",
+        );
+        out.push_str("    if ((uint64_t)g_x86_img_va + g_pe_image_size > RT_X86_HEAP_VA) { fprintf(stderr, \"x86 image too large for arena\\n\"); return 1; }\n");
+        out.push_str("    memcpy(g_x86_mem + g_x86_img_va, g_pe_image_bytes, g_pe_image_size);\n");
+        out.push_str("    g_image_base = (uint64_t)(uintptr_t)(g_x86_mem + g_x86_img_va);\n");
+        out.push_str("    wr32_x86(RT_X86_TEB_VA + 0x18u, RT_X86_TEB_VA);\n");
+        if module.required_features.contains(&Feature::ProcessEnv) {
+            out.push_str("    if (g_cmdline_a) { size_t n = strlen(g_cmdline_a) + 1; if (n > 4096) n = 4096; memcpy(g_x86_mem + RT_X86_CMDLINE_A_VA, g_cmdline_a, n); }\n");
+            out.push_str("    if (g_cmdline_w) { size_t n = 0; while (n < 2047 && g_cmdline_w[n]) n++; memcpy(g_x86_mem + RT_X86_CMDLINE_W_VA, g_cmdline_w, (n + 1) * 2); }\n");
+        }
+        out.push_str("    for (size_t i = 0; g_relocs[i].kind != 0; i++) {\n");
+        out.push_str("        uint16_t m = g_relocs[i].mod_idx;\n");
+        out.push_str("        uint32_t mod_va = g_x86_img_va + g_mod_meta[m].rva_offset;\n");
+        out.push_str("        int32_t reloc_delta = (int32_t)(mod_va - (uint32_t)g_mod_meta[m].preferred_base);\n");
+        out.push_str("        uint32_t addr = mod_va + g_relocs[i].rva;\n");
+        out.push_str("        if (g_relocs[i].kind == 3) wr32_x86(addr, (uint32_t)((int32_t)rd32_x86(addr) + reloc_delta));\n");
+        out.push_str("    }\n");
+        for (idx, (&iat_rva, _)) in module.iat_lowerings.iter().enumerate() {
+            writeln!(
+                out,
+                "    wr32_x86(g_x86_img_va + 0x{iat_rva:x}u, RT_X86_SENTINEL_VA + {idx}u);"
+            )
+            .unwrap();
+        }
+        for (&iat_rva, &target_rva) in &module.iat_patches {
+            writeln!(
+                out,
+                "    wr32_x86(g_x86_img_va + 0x{iat_rva:x}u, g_x86_img_va + 0x{target_rva:x}u);"
+            )
+            .unwrap();
+        }
+        out.push_str("    CpuState cpu; memset(&cpu, 0, sizeof(cpu));\n");
+        out.push_str("    cpu.rsp = RT_X86_STACK_TOP;\n");
+        for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
+            writeln!(
+                out,
+                "    cpu.rsp = (uint32_t)(cpu.rsp - 16u); wr32_x86((uint32_t)cpu.rsp, 0u); wr32_x86((uint32_t)cpu.rsp + 4u, g_x86_img_va + 0x{mod_off:x}u); wr32_x86((uint32_t)cpu.rsp + 8u, 1u); wr32_x86((uint32_t)cpu.rsp + 12u, 1u);"
+            )
+            .unwrap();
+            writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
+            writeln!(
+                out,
+                "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); return 1; }}",
+                escape_c_str(dll_name)
+            )
+            .unwrap();
+            writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
+        }
+        out.push_str("    cpu.rsp = (uint32_t)(cpu.rsp - 4u); wr32_x86((uint32_t)cpu.rsp, 0u);\n");
+        writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
+        out.push_str("    return (int)(uint32_t)cpu.rax;\n}\n");
+        return out;
+    }
+
     out.push_str(
         "    void *img = mmap(NULL, g_pe_image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n",
     );
@@ -763,6 +960,35 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     out.push_str("    if (stack == MAP_FAILED) { perror(\"mmap stack\"); return 1; }\n");
     out.push_str("    CpuState cpu;\n");
     out.push_str("    memset(&cpu, 0, sizeof(cpu));\n");
+
+    if module.architecture == Architecture::Arm64 {
+        out.push_str(
+            "    cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n",
+        );
+        out.push_str("    cpu.x[18] = rt_teb_base();\n");
+        for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
+            writeln!(
+                out,
+                "    cpu.x[0] = g_image_base + 0x{mod_off:x}ULL; cpu.x[1] = 1ULL; cpu.x[2] = 1ULL; cpu.x[30] = 0ULL;"
+            )
+            .unwrap();
+            writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
+            writeln!(
+                out,
+                "    if ((uint32_t)cpu.x[0] == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
+                escape_c_str(dll_name)
+            )
+            .unwrap();
+            writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
+        }
+        out.push_str("    cpu.x[0] = 0; cpu.x[1] = 0; cpu.x[2] = 0; cpu.x[30] = 0;\n");
+        writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
+        out.push_str("    int exit_code = (int)(uint32_t)cpu.x[0];\n");
+        out.push_str("    rt_detach_dlls();\n");
+        out.push_str("    return exit_code;\n}\n");
+        return out;
+    }
+
     out.push_str("    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n");
 
     // Initialize statically linked companion DLLs in topological order (`DllMain(..., DLL_PROCESS_ATTACH, (LPVOID)1)`).

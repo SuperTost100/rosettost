@@ -1649,7 +1649,10 @@ pub fn audit_pe_graph(
 
     CompatibilityReport {
         architecture: pe.architecture,
-        architecture_supported: matches!(pe.architecture, Architecture::X64),
+        architecture_supported: matches!(
+            pe.architecture,
+            Architecture::X64 | Architecture::Arm64 | Architecture::X86
+        ),
         subsystem: pe.subsystem,
         is_dll: pe.is_dll,
         is_dotnet: any_dotnet,
