@@ -61,3 +61,14 @@ jobs:
           file /tmp/rosettost-ci/MsgBoxWin64.app/Contents/MacOS/msgbox_win64 | grep "Mach-O 64-bit executable arm64"
           codesign --verify --deep --strict /tmp/rosettost-ci/MsgBoxWin64.app
           ROSETTOST_HEADLESS_MSGBOX=1 /tmp/rosettost-ci/MsgBoxWin64.app/Contents/MacOS/msgbox_win64 | grep "Hello native macOS from Windows x64!"
+      - name: Convert and run official Windows x64 sqlite3.exe as a signed Apple Silicon .app
+        run: |
+          SQLITE_URL=$(curl -sL https://www.sqlite.org/download.html | grep -oE '202[0-9]/sqlite-tools-win-x64-[0-9]+\.zip' | head -n 1)
+          curl -sL "https://www.sqlite.org/$SQLITE_URL" -o /tmp/rosettost-ci/sqlite.zip
+          unzip -q /tmp/rosettost-ci/sqlite.zip -d /tmp/rosettost-ci/sqlite
+          ROSETTOST_OPT_LEVEL=0 ./target/release/rosettost convert /tmp/rosettost-ci/sqlite/sqlite3.exe -o /tmp/rosettost-ci/SQLite3.app
+          file /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3 | grep "Mach-O 64-bit executable arm64"
+          otool -L /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3
+          codesign --verify --deep --strict /tmp/rosettost-ci/SQLite3.app
+          /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3 ":memory:" "SELECT 'rosettost-' || sqlite_version();" | grep "rosettost-"
+          /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3 /tmp/rosettost-ci/ci.db "CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('arm64-native'); SELECT v FROM t;" | grep "arm64-native"

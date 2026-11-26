@@ -131,6 +131,7 @@ pub struct Relocation {
 pub struct RuntimeFunction {
     pub begin_rva: u32,
     pub end_rva: u32,
+    pub unwind_rva: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -689,8 +690,13 @@ fn parse_pdata(
             while off + 12 <= end_off {
                 let begin_rva = read_u32(bytes, off, "RUNTIME_FUNCTION.BeginAddress")?;
                 let end_rva = read_u32(bytes, off + 4, "RUNTIME_FUNCTION.EndAddress")?;
+                let unwind_rva = read_u32(bytes, off + 8, "RUNTIME_FUNCTION.UnwindInfoAddress")?;
                 if begin_rva != 0 && end_rva > begin_rva {
-                    funcs.push(RuntimeFunction { begin_rva, end_rva });
+                    funcs.push(RuntimeFunction {
+                        begin_rva,
+                        end_rva,
+                        unwind_rva,
+                    });
                 }
                 off += 12;
             }
@@ -709,7 +715,11 @@ fn parse_pdata(
                     } else {
                         begin_rva
                     };
-                    funcs.push(RuntimeFunction { begin_rva, end_rva });
+                    funcs.push(RuntimeFunction {
+                        begin_rva,
+                        end_rva,
+                        unwind_rva: unwind,
+                    });
                 }
                 off += 8;
             }

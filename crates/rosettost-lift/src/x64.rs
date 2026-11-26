@@ -19,11 +19,25 @@ impl Lifter for X64Lifter {
         _app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     ) -> Result<Vec<LiftedFunction>, LiftError> {
-        let pdata_ranges: BTreeMap<u32, u32> = pe
-            .runtime_functions
-            .iter()
-            .map(|rf| (rf.begin_rva, rf.end_rva))
-            .collect();
+        // Merge chained x64 .pdata fragments (UNW_FLAG_CHAININFO = 0x4) into their root function.
+        let mut pdata_ranges: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut root_pdata_starts: Vec<u32> = Vec::new();
+        let mut sorted_rfs = pe.runtime_functions.clone();
+        sorted_rfs.sort_by_key(|rf| rf.begin_rva);
+        let mut last_root: Option<u32> = None;
+        for rf in &sorted_rfs {
+            let is_chained = is_chained_unwind_info(pe, rf.unwind_rva);
+            if is_chained && let Some(root) = last_root {
+                let entry = pdata_ranges.entry(root).or_insert(rf.end_rva);
+                if rf.end_rva > *entry {
+                    *entry = rf.end_rva;
+                }
+            } else {
+                pdata_ranges.insert(rf.begin_rva, rf.end_rva);
+                root_pdata_starts.push(rf.begin_rva);
+                last_root = Some(rf.begin_rva);
+            }
+        }
 
         // Collect all initial function entry points.
         let mut func_queue: VecDeque<u32> = VecDeque::new();
@@ -41,26 +55,41 @@ impl Lifter for X64Lifter {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
             }
         }
-        for rf in &pe.runtime_functions {
-            enqueue(rf.begin_rva, &mut func_queue, &mut known_funcs);
+        for begin_rva in root_pdata_starts {
+            enqueue(begin_rva, &mut func_queue, &mut known_funcs);
+        }
+        // Discover function pointers stored in .rdata/.data via DIR64 relocations (vtables, CRT init tables).
+        for reloc in &pe.relocations {
+            if reloc.kind == rosettost_pe::RelocationKind::Dir64
+                && let Some(bytes) = pe.read_bytes_at_rva(reloc.rva, 8)
+            {
+                let va = u64::from_le_bytes(bytes.try_into().unwrap());
+                if let Some(target_rva) = va_to_rva(pe, va)
+                    && is_exec_rva(pe, target_rva)
+                    && !is_strictly_inside_pdata(&pdata_ranges, target_rva)
+                {
+                    enqueue(target_rva, &mut func_queue, &mut known_funcs);
+                }
+            }
         }
 
-        // First pass: discover all reachable functions and their decoded instructions.
-        let mut decoded_funcs: BTreeMap<u32, BTreeMap<u32, Instruction>> = BTreeMap::new();
+        // First pass: discover all reachable functions and their decoded instructions + local switch targets.
+        let mut decoded_funcs: BTreeMap<u32, (BTreeMap<u32, Instruction>, BTreeSet<u32>)> =
+            BTreeMap::new();
         while let Some(fn_rva) = func_queue.pop_front() {
             let fn_end = pdata_ranges.get(&fn_rva).copied();
-            let (insns, discovered_callees) =
+            let (insns, local_switch_targets, discovered_callees) =
                 decode_function(pe, fn_rva, fn_end, &known_funcs, &pdata_ranges);
             for callee in discovered_callees {
                 enqueue(callee, &mut func_queue, &mut known_funcs);
             }
-            decoded_funcs.insert(fn_rva, insns);
+            decoded_funcs.insert(fn_rva, (insns, local_switch_targets));
         }
 
         // Identify direct IAT thunk functions (`jmp qword ptr [rip + iat_rva]`) so direct calls
         // to them can be lowered cleanly inline at the call site.
         let mut iat_thunks: BTreeMap<u32, &ResolvedImport> = BTreeMap::new();
-        for (&fn_rva, insns) in &decoded_funcs {
+        for (&fn_rva, (insns, _)) in &decoded_funcs {
             if let Some(first) = insns.get(&fn_rva)
                 && first.mnemonic() == Mnemonic::Jmp
                 && first.op0_kind() == OpKind::Memory
@@ -73,12 +102,40 @@ impl Lifter for X64Lifter {
 
         // Second pass: lift every discovered function into C statements.
         let mut lifted = Vec::with_capacity(decoded_funcs.len());
-        for (fn_rva, insns) in &decoded_funcs {
-            let func = lift_function(pe, *fn_rva, insns, &known_funcs, iat_lowerings, &iat_thunks)?;
+        for (fn_rva, (insns, local_switch_targets)) in &decoded_funcs {
+            let func = lift_function(
+                pe,
+                *fn_rva,
+                insns,
+                local_switch_targets,
+                &known_funcs,
+                iat_lowerings,
+                &iat_thunks,
+            )?;
             lifted.push(func);
         }
 
         Ok(lifted)
+    }
+}
+
+fn is_chained_unwind_info(pe: &PeFile, unwind_rva: u32) -> bool {
+    if (unwind_rva & 1) != 0 {
+        return true;
+    }
+    if let Some(b) = pe.read_bytes_at_rva(unwind_rva, 1) {
+        let flags = b[0] >> 3;
+        (flags & 0x4) != 0
+    } else {
+        false
+    }
+}
+
+fn is_strictly_inside_pdata(pdata_ranges: &BTreeMap<u32, u32>, rva: u32) -> bool {
+    if let Some((&begin, &end)) = pdata_ranges.range(..=rva).next_back() {
+        rva > begin && rva < end
+    } else {
+        false
     }
 }
 
@@ -106,16 +163,19 @@ fn decode_function(
     fn_end: Option<u32>,
     known_funcs: &BTreeSet<u32>,
     pdata_ranges: &BTreeMap<u32, u32>,
-) -> (BTreeMap<u32, Instruction>, Vec<u32>) {
+) -> (BTreeMap<u32, Instruction>, BTreeSet<u32>, Vec<u32>) {
     let mut insns: BTreeMap<u32, Instruction> = BTreeMap::new();
     let mut block_queue: VecDeque<u32> = VecDeque::new();
     let mut visited_blocks: BTreeSet<u32> = BTreeSet::new();
+    let mut local_switch_targets: BTreeSet<u32> = BTreeSet::new();
     let mut callees: Vec<u32> = Vec::new();
+    let mut table_candidates: Vec<u32> = Vec::new();
 
     block_queue.push_back(fn_rva);
     visited_blocks.insert(fn_rva);
 
-    let max_insns = 32_768usize;
+    let max_insns = 65_536usize;
+    let bound_end = fn_end.unwrap_or_else(|| fn_rva.saturating_add(0x4000));
 
     while let Some(mut cur_rva) = block_queue.pop_front() {
         while insns.len() < max_insns {
@@ -149,12 +209,25 @@ fn decode_function(
             }
             insns.insert(cur_rva, instr);
 
-            // Detect LEA references to code pointers (including leaf functions without .pdata).
+            // Detect LEA references to code pointers (including leaf functions without .pdata)
+            // and collect switch-table candidates.
             if instr.mnemonic() == Mnemonic::Lea
                 && let Some(target_rva) = rip_relative_rva(pe, &instr)
-                && is_exec_rva(pe, target_rva)
             {
-                callees.push(target_rva);
+                if is_exec_rva(pe, target_rva)
+                    && !is_strictly_inside_pdata(pdata_ranges, target_rva)
+                    && fn_end.is_none_or(|end| target_rva < fn_rva || target_rva >= end)
+                {
+                    callees.push(target_rva);
+                }
+                table_candidates.push(target_rva);
+            }
+            if instr.memory_index_scale() >= 4
+                && instr.memory_displacement64() != 0
+                && let Ok(disp_rva) = u32::try_from(instr.memory_displacement64())
+                && pe.rva_to_offset(disp_rva).is_some()
+            {
+                table_candidates.push(disp_rva);
             }
 
             let next_rva = cur_rva.saturating_add(instr.len() as u32);
@@ -201,10 +274,23 @@ fn decode_function(
                     }
                     break;
                 }
-                FlowControl::Return
-                | FlowControl::IndirectBranch
-                | FlowControl::Exception
-                | FlowControl::Interrupt => {
+                FlowControl::IndirectBranch => {
+                    let is_iat_tail = instr.op0_kind() == OpKind::Memory
+                        && rip_relative_rva(pe, &instr)
+                            .is_some_and(|r| pe.import_by_iat_rva(r).is_some());
+                    if !is_iat_tail {
+                        for &cand_rva in table_candidates.iter().rev() {
+                            for t in recover_jump_table(pe, cand_rva, fn_rva, bound_end) {
+                                local_switch_targets.insert(t);
+                                if visited_blocks.insert(t) {
+                                    block_queue.push_back(t);
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
                     break;
                 }
                 FlowControl::IndirectCall => {
@@ -217,13 +303,76 @@ fn decode_function(
         }
     }
 
-    (insns, callees)
+    (insns, local_switch_targets, callees)
+}
+
+fn recover_jump_table(pe: &PeFile, table_rva: u32, fn_rva: u32, fn_end: u32) -> Vec<u32> {
+    let Some(off) = pe.rva_to_offset(table_rva) else {
+        return Vec::new();
+    };
+    let in_fn = |rva: u32| rva >= fn_rva && rva < fn_end && is_exec_rva(pe, rva);
+
+    // Mode 1: MSVC 32-bit RVA table (`image_base + entry_u32`).
+    let mut msvc = Vec::new();
+    let mut pos = off;
+    while pos + 4 <= pe.raw.len() && msvc.len() < 1024 {
+        let v = u32::from_le_bytes(pe.raw[pos..pos + 4].try_into().unwrap());
+        if in_fn(v) {
+            msvc.push(v);
+            pos += 4;
+        } else {
+            break;
+        }
+    }
+    if msvc.len() >= 2 {
+        return msvc;
+    }
+
+    // Mode 2: GCC/MinGW table-relative signed 32-bit offsets (`table_rva + entry_i32`).
+    let mut gcc = Vec::new();
+    pos = off;
+    while pos + 4 <= pe.raw.len() && gcc.len() < 1024 {
+        let rel = i32::from_le_bytes(pe.raw[pos..pos + 4].try_into().unwrap());
+        let target = (i64::from(table_rva) + i64::from(rel))
+            .try_into()
+            .ok()
+            .filter(|&r| in_fn(r));
+        if let Some(t) = target {
+            gcc.push(t);
+            pos += 4;
+        } else {
+            break;
+        }
+    }
+    if gcc.len() >= 2 {
+        return gcc;
+    }
+
+    // Mode 3: Absolute 64-bit VA table (`entry_u64 - image_base`).
+    let mut abs = Vec::new();
+    pos = off;
+    while pos + 8 <= pe.raw.len() && abs.len() < 1024 {
+        let va = u64::from_le_bytes(pe.raw[pos..pos + 8].try_into().unwrap());
+        let target = va_to_rva(pe, va).filter(|&r| in_fn(r));
+        if let Some(t) = target {
+            abs.push(t);
+            pos += 8;
+        } else {
+            break;
+        }
+    }
+    if abs.len() >= 2 {
+        return abs;
+    }
+
+    Vec::new()
 }
 
 fn lift_function(
     pe: &PeFile,
     fn_rva: u32,
     insns: &BTreeMap<u32, Instruction>,
+    local_switch_targets: &BTreeSet<u32>,
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
@@ -239,12 +388,13 @@ fn lift_function(
     }
 
     for (&rva, instr) in insns {
-        body.push(format!("L_{rva:x}: ; /* {instr} */"));
+        body.push(format!("L_{rva:x}: ;"));
         lift_instruction(
             pe,
             rva,
             instr,
             insns,
+            local_switch_targets,
             known_funcs,
             iat_lowerings,
             iat_thunks,
@@ -266,6 +416,7 @@ fn lift_instruction(
     rva: u32,
     instr: &Instruction,
     fn_insns: &BTreeMap<u32, Instruction>,
+    local_switch_targets: &BTreeSet<u32>,
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
@@ -633,10 +784,10 @@ fn lift_instruction(
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
-                out.push(format!("rt_tail_indirect(c, {target}); return;"));
+                emit_indirect_jmp(&target, local_switch_targets, fn_insns, out);
             } else {
                 let target = read_op(pe, instr, 0);
-                out.push(format!("rt_tail_indirect(c, {target}); return;"));
+                emit_indirect_jmp(&target, local_switch_targets, fn_insns, out);
             }
         }
         Mnemonic::Call => {
@@ -701,7 +852,15 @@ fn lift_instruction(
                 ));
             }
         }
-        Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu => {
+        Mnemonic::Movaps
+        | Mnemonic::Movups
+        | Mnemonic::Movapd
+        | Mnemonic::Movupd
+        | Mnemonic::Movdqa
+        | Mnemonic::Movdqu
+        | Mnemonic::Movntdq
+        | Mnemonic::Movntps
+        | Mnemonic::Movntpd => {
             if instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Register {
                 let d = xmm_index(instr.op0_register());
                 let s = xmm_index(instr.op1_register());
@@ -831,7 +990,560 @@ fn lift_instruction(
             ));
         }
         Mnemonic::Cpuid => {
-            out.push("c->rax = 0; c->rbx = 0; c->rcx = 0; c->rdx = 0;".to_string());
+            // Report basic x86-64 + SSE2 so MSVC/GCC CRT picks standard SSE2 paths (no AVX/AVX2).
+            out.push(
+                "if ((uint32_t)c->rax == 0u) { c->rax = 1; c->rbx = 0x756e6547ULL; c->rdx = 0x49656e69ULL; c->rcx = 0x6c65746eULL; } else if ((uint32_t)c->rax == 1u) { c->rax = 0x000306A9ULL; c->rbx = 0; c->rcx = 0x00000201ULL; c->rdx = 0x078BFBFFULL; } else { c->rax = 0; c->rbx = 0; c->rcx = 0; c->rdx = 0; }"
+                    .to_string(),
+            );
+        }
+        Mnemonic::Xgetbv => {
+            out.push("c->rax = 3ULL; c->rdx = 0ULL;".to_string());
+        }
+        Mnemonic::Pause
+        | Mnemonic::Mfence
+        | Mnemonic::Sfence
+        | Mnemonic::Lfence
+        | Mnemonic::Prefetcht0
+        | Mnemonic::Prefetcht1
+        | Mnemonic::Prefetcht2
+        | Mnemonic::Prefetchnta
+        | Mnemonic::Prefetchw
+        | Mnemonic::Clflush => {}
+        Mnemonic::Clc => out.push("c->cf = 0;".to_string()),
+        Mnemonic::Stc => out.push("c->cf = 1;".to_string()),
+        Mnemonic::Cmc => out.push("c->cf ^= 1;".to_string()),
+        Mnemonic::Cwd => {
+            out.push(
+                "c->rdx = (c->rdx & ~0xFFFFULL) | (((int16_t)(c->rax & 0xFFFF) < 0) ? 0xFFFFULL : 0ULL);"
+                    .to_string(),
+            );
+        }
+        Mnemonic::Stmxcsr => {
+            write_op(pe, instr, 0, "0x1F80ULL", out);
+        }
+        Mnemonic::Ldmxcsr => {}
+        Mnemonic::Popcnt => {
+            let bits = op_bit_width(instr, 1);
+            let src = read_op(pe, instr, 1);
+            out.push(format!(
+                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (uint64_t)__builtin_popcountll(_v); c->zf = (_v == 0); c->cf = c->of = c->sf = c->pf = 0;",
+                mask_for_bits(bits)
+            ));
+            write_op(pe, instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Tzcnt => {
+            let bits = op_bit_width(instr, 1);
+            let src = read_op(pe, instr, 1);
+            out.push(format!(
+                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)__builtin_ctzll(_v); c->cf = (_v == 0); c->zf = (_r == 0);",
+                mask_for_bits(bits)
+            ));
+            write_op(pe, instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Lzcnt => {
+            let bits = op_bit_width(instr, 1);
+            let src = read_op(pe, instr, 1);
+            out.push(format!(
+                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)(__builtin_clzll(_v) - (64 - {bits})); c->cf = (_v == 0); c->zf = (_r == 0);",
+                mask_for_bits(bits)
+            ));
+            write_op(pe, instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Shld => {
+            let bits = op_bit_width(instr, 0);
+            let dst = read_op(pe, instr, 0);
+            let src = read_op(pe, instr, 1);
+            let cnt = read_op(pe, instr, 2);
+            out.push(format!(
+                "{{ uint64_t _r = rt_shld{bits}(c, {dst}, {src}, {cnt});"
+            ));
+            write_op(pe, instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Shrd => {
+            let bits = op_bit_width(instr, 0);
+            let dst = read_op(pe, instr, 0);
+            let src = read_op(pe, instr, 1);
+            let cnt = read_op(pe, instr, 2);
+            out.push(format!(
+                "{{ uint64_t _r = rt_shrd{bits}(c, {dst}, {src}, {cnt});"
+            ));
+            write_op(pe, instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Cmpsb => {
+            if instr.has_repe_prefix() {
+                out.push(
+                    "while (c->rcx != 0) { (void)rt_sub8(c, rd8(c->rsi), rd8(c->rdi)); int64_t _d = c->df ? -1 : 1; c->rsi += _d; c->rdi += _d; c->rcx--; if (!c->zf) break; }"
+                        .to_string(),
+                );
+            } else if instr.has_repne_prefix() {
+                out.push(
+                    "while (c->rcx != 0) { (void)rt_sub8(c, rd8(c->rsi), rd8(c->rdi)); int64_t _d = c->df ? -1 : 1; c->rsi += _d; c->rdi += _d; c->rcx--; if (c->zf) break; }"
+                        .to_string(),
+                );
+            } else {
+                out.push(
+                    "{ (void)rt_sub8(c, rd8(c->rsi), rd8(c->rdi)); int64_t _d = c->df ? -1 : 1; c->rsi += _d; c->rdi += _d; }"
+                        .to_string(),
+                );
+            }
+        }
+        Mnemonic::Movd => {
+            if is_xmm(instr.op0_register()) {
+                let d = xmm_index(instr.op0_register());
+                let src = read_op(pe, instr, 1);
+                out.push(format!(
+                    "{{ uint32_t _w = (uint32_t)({src}); memset(c->xmm[{d}], 0, 16); memcpy(c->xmm[{d}], &_w, 4); }}"
+                ));
+            } else {
+                let s = xmm_index(instr.op1_register());
+                out.push(format!("{{ uint32_t _w; memcpy(&_w, c->xmm[{s}], 4);"));
+                write_op(pe, instr, 0, "(uint64_t)_w", out);
+                out.push("}".to_string());
+            }
+        }
+        Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss => {
+            let op = match m {
+                Mnemonic::Addss => "+",
+                Mnemonic::Subss => "-",
+                Mnemonic::Mulss => "*",
+                _ => "/",
+            };
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f32(pe, instr, 1);
+            out.push(format!(
+                "{{ float _a; memcpy(&_a, c->xmm[{d}], 4); float _r = _a {op} ({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
+            ));
+        }
+        Mnemonic::Sqrtsd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f64(pe, instr, 1);
+            out.push(format!(
+                "{{ double _r = __builtin_sqrt({rhs}); memcpy(c->xmm[{d}], &_r, 8); }}"
+            ));
+        }
+        Mnemonic::Sqrtss => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f32(pe, instr, 1);
+            out.push(format!(
+                "{{ float _r = __builtin_sqrtf({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
+            ));
+        }
+        Mnemonic::Minsd | Mnemonic::Maxsd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f64(pe, instr, 1);
+            let cmp = if m == Mnemonic::Minsd { "<" } else { ">" };
+            out.push(format!(
+                "{{ double _a = rt_xmm_f64(c->xmm[{d}]), _b = ({rhs}); double _r = (_a {cmp} _b) ? _a : _b; memcpy(c->xmm[{d}], &_r, 8); }}"
+            ));
+        }
+        Mnemonic::Minss | Mnemonic::Maxss => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f32(pe, instr, 1);
+            let cmp = if m == Mnemonic::Minss { "<" } else { ">" };
+            out.push(format!(
+                "{{ float _a = rt_xmm_f32(c->xmm[{d}]), _b = ({rhs}); float _r = (_a {cmp} _b) ? _a : _b; memcpy(c->xmm[{d}], &_r, 4); }}"
+            ));
+        }
+        Mnemonic::Ucomiss | Mnemonic::Comiss => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f32(pe, instr, 1);
+            out.push(format!(
+                "rt_ucomisd(c, (double)rt_xmm_f32(c->xmm[{d}]), (double)({rhs}));"
+            ));
+        }
+        Mnemonic::Cvtsi2ss => {
+            let d = xmm_index(instr.op0_register());
+            let bits = op_bit_width(instr, 1);
+            let src = read_op(pe, instr, 1);
+            let cast = if bits == 32 {
+                format!("(float)(int32_t)(uint32_t)({src})")
+            } else {
+                format!("(float)(int64_t)({src})")
+            };
+            out.push(format!(
+                "{{ float _r = {cast}; memcpy(c->xmm[{d}], &_r, 4); }}"
+            ));
+        }
+        Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => {
+            let rhs = read_xmm_f32(pe, instr, 1);
+            out.push(format!("{{ int64_t _r = (int64_t)({rhs});"));
+            write_op(pe, instr, 0, "(uint64_t)_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Cvtsd2si => {
+            let rhs = read_xmm_f64(pe, instr, 1);
+            out.push(format!("{{ int64_t _r = (int64_t)({rhs});"));
+            write_op(pe, instr, 0, "(uint64_t)_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Cvtss2sd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f32(pe, instr, 1);
+            out.push(format!(
+                "{{ double _r = (double)({rhs}); memcpy(c->xmm[{d}], &_r, 8); }}"
+            ));
+        }
+        Mnemonic::Cvtsd2ss => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = read_xmm_f64(pe, instr, 1);
+            out.push(format!(
+                "{{ float _r = (float)({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
+            ));
+        }
+        Mnemonic::Pand | Mnemonic::Andps | Mnemonic::Andpd => {
+            emit_xmm_bitwise(pe, instr, "&=", out);
+        }
+        Mnemonic::Por | Mnemonic::Orps | Mnemonic::Orpd => {
+            emit_xmm_bitwise(pe, instr, "|=", out);
+        }
+        Mnemonic::Pandn | Mnemonic::Andnps | Mnemonic::Andnpd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) c->xmm[{d}][_i] = (~c->xmm[{d}][_i]) & _b[_i]; }}"
+            ));
+        }
+        Mnemonic::Pcmpeqb => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) c->xmm[{d}][_i] = (c->xmm[{d}][_i] == _b[_i]) ? 0xFF : 0; }}"
+            ));
+        }
+        Mnemonic::Pcmpeqw => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} rt_xmm_pcmpeqw(c->xmm[{d}], _b); }}"
+            ));
+        }
+        Mnemonic::Pcmpeqd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} rt_xmm_pcmpeqd(c->xmm[{d}], _b); }}"
+            ));
+        }
+        Mnemonic::Pcmpgtb => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) c->xmm[{d}][_i] = ((int8_t)c->xmm[{d}][_i] > (int8_t)_b[_i]) ? 0xFF : 0; }}"
+            ));
+        }
+        Mnemonic::Pmovmskb => {
+            let s = xmm_index(instr.op1_register());
+            out.push(format!("{{ uint32_t _m = rt_xmm_pmovmskb(c->xmm[{s}]);"));
+            write_op(pe, instr, 0, "(uint64_t)_m", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Pshufd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let imm = instr.immediate8();
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} rt_xmm_pshufd(c->xmm[{d}], _b, 0x{imm:02x}); }}"
+            ));
+        }
+        Mnemonic::Punpcklbw => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} for (int _i = 0; _i < 8; _i++) {{ _r[2*_i] = c->xmm[{d}][_i]; _r[2*_i+1] = _b[_i]; }} memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpcklwd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} for (int _i = 0; _i < 4; _i++) {{ memcpy(_r+4*_i, c->xmm[{d}]+2*_i, 2); memcpy(_r+4*_i+2, _b+2*_i, 2); }} memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpckldq | Mnemonic::Unpcklps => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} memcpy(_r, c->xmm[{d}], 4); memcpy(_r+4, _b, 4); memcpy(_r+8, c->xmm[{d}]+4, 4); memcpy(_r+12, _b+4, 4); memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpcklqdq | Mnemonic::Unpcklpd | Mnemonic::Movlhps => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} memcpy(c->xmm[{d}]+8, _b, 8); }}"
+            ));
+        }
+        Mnemonic::Movhlps => {
+            let d = xmm_index(instr.op0_register());
+            let s = xmm_index(instr.op1_register());
+            out.push(format!("memcpy(c->xmm[{d}], c->xmm[{s}]+8, 8);"));
+        }
+        Mnemonic::Pslldq => {
+            let d = xmm_index(instr.op0_register());
+            let cnt = (instr.immediate8() as usize).min(16);
+            out.push(format!(
+                "{{ uint8_t _r[16] = {{0}}; if ({cnt} < 16) memcpy(_r + {cnt}, c->xmm[{d}], 16 - {cnt}); memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Psrldq => {
+            let d = xmm_index(instr.op0_register());
+            let cnt = (instr.immediate8() as usize).min(16);
+            out.push(format!(
+                "{{ uint8_t _r[16] = {{0}}; if ({cnt} < 16) memcpy(_r, c->xmm[{d}] + {cnt}, 16 - {cnt}); memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Pminub => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) if (_b[_i] < c->xmm[{d}][_i]) c->xmm[{d}][_i] = _b[_i]; }}"
+            ));
+        }
+        Mnemonic::Pmaxub => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) if (_b[_i] > c->xmm[{d}][_i]) c->xmm[{d}][_i] = _b[_i]; }}"
+            ));
+        }
+        Mnemonic::Paddb | Mnemonic::Psubb => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let op = if m == Mnemonic::Paddb { "+=" } else { "-=" };
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) c->xmm[{d}][_i] {op} _b[_i]; }}"
+            ));
+        }
+        Mnemonic::Paddd | Mnemonic::Psubd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let op = if m == Mnemonic::Paddd { "+" } else { "-" };
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} uint32_t _x[4], _y[4]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 4; _i++) _x[_i] = _x[_i] {op} _y[_i]; memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Paddq | Mnemonic::Psubq => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let op = if m == Mnemonic::Paddq { "+" } else { "-" };
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} uint64_t _x[2], _y[2]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 2; _i++) _x[_i] = _x[_i] {op} _y[_i]; memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Movnti => {
+            let src = read_op(pe, instr, 1);
+            write_op(pe, instr, 0, &src, out);
+        }
+        Mnemonic::Movhpd | Mnemonic::Movhps => {
+            if is_xmm(instr.op0_register()) {
+                let d = xmm_index(instr.op0_register());
+                let addr = mem_addr_expr(pe, instr);
+                out.push(format!(
+                    "memcpy(c->xmm[{d}] + 8, (const void*)(uintptr_t)({addr}), 8);"
+                ));
+            } else {
+                let s = xmm_index(instr.op1_register());
+                let addr = mem_addr_expr(pe, instr);
+                out.push(format!(
+                    "memcpy((void*)(uintptr_t)({addr}), c->xmm[{s}] + 8, 8);"
+                ));
+            }
+        }
+        Mnemonic::Movlpd | Mnemonic::Movlps => {
+            if is_xmm(instr.op0_register()) {
+                let d = xmm_index(instr.op0_register());
+                let addr = mem_addr_expr(pe, instr);
+                out.push(format!(
+                    "memcpy(c->xmm[{d}], (const void*)(uintptr_t)({addr}), 8);"
+                ));
+            } else {
+                let s = xmm_index(instr.op1_register());
+                let addr = mem_addr_expr(pe, instr);
+                out.push(format!(
+                    "memcpy((void*)(uintptr_t)({addr}), c->xmm[{s}], 8);"
+                ));
+            }
+        }
+        Mnemonic::Pshuflw => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let imm = instr.immediate8();
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} rt_xmm_pshuflw(c->xmm[{d}], _b, 0x{imm:02x}); }}"
+            ));
+        }
+        Mnemonic::Pshufhw => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let imm = instr.immediate8();
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} rt_xmm_pshufhw(c->xmm[{d}], _b, 0x{imm:02x}); }}"
+            ));
+        }
+        Mnemonic::Packuswb => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} rt_xmm_packuswb(c->xmm[{d}], _b); }}"
+            ));
+        }
+        Mnemonic::Cvtps2pd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = if instr.op1_kind() == OpKind::Register {
+                let s = xmm_index(instr.op1_register());
+                format!("memcpy(_f, c->xmm[{s}], 8);")
+            } else {
+                let addr = mem_addr_expr(pe, instr);
+                format!("memcpy(_f, (const void*)(uintptr_t)({addr}), 8);")
+            };
+            out.push(format!(
+                "{{ float _f[2]; {rhs} double _r[2] = {{ (double)_f[0], (double)_f[1] }}; memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Cvtpd2ps => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} double _a[2]; memcpy(_a, _b, 16); float _r[4] = {{ (float)_a[0], (float)_a[1], 0.0f, 0.0f }}; memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Cvtdq2pd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = if instr.op1_kind() == OpKind::Register {
+                let s = xmm_index(instr.op1_register());
+                format!("memcpy(_i, c->xmm[{s}], 8);")
+            } else {
+                let addr = mem_addr_expr(pe, instr);
+                format!("memcpy(_i, (const void*)(uintptr_t)({addr}), 8);")
+            };
+            out.push(format!(
+                "{{ int32_t _i[2]; {rhs} double _r[2] = {{ (double)_i[0], (double)_i[1] }}; memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Cvtdq2ps => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} int32_t _i[4]; memcpy(_i, _b, 16); float _r[4] = {{ (float)_i[0], (float)_i[1], (float)_i[2], (float)_i[3] }}; memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Pinsrw => {
+            let d = xmm_index(instr.op0_register());
+            let src = read_op(pe, instr, 1);
+            let lane = (instr.immediate8() & 7) as usize * 2;
+            out.push(format!(
+                "{{ uint16_t _w = (uint16_t)({src}); memcpy(c->xmm[{d}] + {lane}, &_w, 2); }}"
+            ));
+        }
+        Mnemonic::Pextrw => {
+            let s = xmm_index(instr.op1_register());
+            let lane = (instr.immediate8() & 7) as usize * 2;
+            out.push(format!(
+                "{{ uint16_t _w; memcpy(&_w, c->xmm[{s}] + {lane}, 2);"
+            ));
+            write_op(pe, instr, 0, "(uint64_t)_w", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Pmaxsd | Mnemonic::Pminsd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let cmp = if m == Mnemonic::Pmaxsd { ">" } else { "<" };
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} int32_t _x[4], _y[4]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 4; _i++) if (_y[_i] {cmp} _x[_i]) _x[_i] = _y[_i]; memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Paddw | Mnemonic::Psubw => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let op = if m == Mnemonic::Paddw { "+" } else { "-" };
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} uint16_t _x[8], _y[8]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 8; _i++) _x[_i] = (uint16_t)(_x[_i] {op} _y[_i]); memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Psllq | Mnemonic::Psrlq => {
+            let d = xmm_index(instr.op0_register());
+            let cnt = if instr.op1_kind() == OpKind::Register {
+                let s = xmm_index(instr.op1_register());
+                format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
+            } else {
+                read_op(pe, instr, 1)
+            };
+            let op = if m == Mnemonic::Psllq { "<<" } else { ">>" };
+            out.push(format!(
+                "{{ uint64_t _sh = ({cnt}); uint64_t _x[2]; memcpy(_x, c->xmm[{d}], 16); for (int _i = 0; _i < 2; _i++) _x[_i] = (_sh >= 64) ? 0ULL : (_x[_i] {op} _sh); memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Pslld | Mnemonic::Psrld => {
+            let d = xmm_index(instr.op0_register());
+            let cnt = if instr.op1_kind() == OpKind::Register {
+                let s = xmm_index(instr.op1_register());
+                format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
+            } else {
+                read_op(pe, instr, 1)
+            };
+            let op = if m == Mnemonic::Pslld { "<<" } else { ">>" };
+            out.push(format!(
+                "{{ uint64_t _sh = ({cnt}); uint32_t _x[4]; memcpy(_x, c->xmm[{d}], 16); for (int _i = 0; _i < 4; _i++) _x[_i] = (_sh >= 32) ? 0u : (_x[_i] {op} _sh); memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Psrad => {
+            let d = xmm_index(instr.op0_register());
+            let cnt = if instr.op1_kind() == OpKind::Register {
+                let s = xmm_index(instr.op1_register());
+                format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
+            } else {
+                read_op(pe, instr, 1)
+            };
+            out.push(format!(
+                "{{ uint64_t _sh = ({cnt}); int32_t _x[4]; memcpy(_x, c->xmm[{d}], 16); for (int _i = 0; _i < 4; _i++) _x[_i] = (_sh >= 32) ? (_x[_i] < 0 ? -1 : 0) : (_x[_i] >> _sh); memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Shufpd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let imm = instr.immediate8();
+            let lo_off = ((imm & 1) as usize) * 8;
+            let hi_off = (((imm >> 1) & 1) as usize) * 8;
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} memcpy(_r, c->xmm[{d}] + {lo_off}, 8); memcpy(_r + 8, _b + {hi_off}, 8); memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpckhbw => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} for (int _i = 0; _i < 8; _i++) {{ _r[2*_i] = c->xmm[{d}][8+_i]; _r[2*_i+1] = _b[8+_i]; }} memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpckhwd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} for (int _i = 0; _i < 4; _i++) {{ memcpy(_r+4*_i, c->xmm[{d}]+8+2*_i, 2); memcpy(_r+4*_i+2, _b+8+2*_i, 2); }} memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpckhdq | Mnemonic::Unpckhps => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} memcpy(_r, c->xmm[{d}]+8, 4); memcpy(_r+4, _b+8, 4); memcpy(_r+8, c->xmm[{d}]+12, 4); memcpy(_r+12, _b+12, 4); memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Punpckhqdq | Mnemonic::Unpckhpd => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16], _r[16]; {rhs} memcpy(_r, c->xmm[{d}]+8, 8); memcpy(_r+8, _b+8, 8); memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Int => {
+            let n = instr.immediate8();
+            out.push(format!("rt_trap(\"guest int 0x{n:02x}\");"));
         }
         Mnemonic::Rdtsc => {
             out.push("{ uint64_t _t = rt_monotonic_ns(); c->rax = _t & 0xFFFFFFFFULL; c->rdx = _t >> 32; }".to_string());
@@ -947,6 +1659,59 @@ fn is_xmm(reg: Register) -> bool {
 
 fn xmm_index(reg: Register) -> usize {
     reg.number()
+}
+
+fn emit_indirect_jmp(
+    target: &str,
+    local_switch_targets: &BTreeSet<u32>,
+    fn_insns: &BTreeMap<u32, Instruction>,
+    out: &mut Vec<String>,
+) {
+    let valid_locals: Vec<u32> = local_switch_targets
+        .iter()
+        .copied()
+        .filter(|r| fn_insns.contains_key(r))
+        .collect();
+    if valid_locals.is_empty() {
+        out.push(format!("rt_tail_indirect(c, {target}); return;"));
+        return;
+    }
+    out.push(format!("{{ uint64_t _jt = {target};"));
+    out.push("if (_jt >= g_image_base && _jt < g_image_base + g_pe_image_size) {".to_string());
+    out.push("switch (_jt - g_image_base) {".to_string());
+    for r in valid_locals {
+        out.push(format!("case 0x{r:x}ULL: goto L_{r:x};"));
+    }
+    out.push("default: break; } }".to_string());
+    out.push("rt_tail_indirect(c, _jt); return; }".to_string());
+}
+
+fn read_xmm_f32(pe: &PeFile, instr: &Instruction, op: u32) -> String {
+    if instr.op_kind(op) == OpKind::Register {
+        let s = xmm_index(instr.op_register(op));
+        format!("rt_xmm_f32(c->xmm[{s}])")
+    } else {
+        let addr = mem_addr_expr(pe, instr);
+        format!("rt_rd_f32({addr})")
+    }
+}
+
+fn load_xmm_16(pe: &PeFile, instr: &Instruction, op: u32) -> String {
+    if instr.op_kind(op) == OpKind::Register {
+        let s = xmm_index(instr.op_register(op));
+        format!("memcpy(_b, c->xmm[{s}], 16);")
+    } else {
+        let addr = mem_addr_expr(pe, instr);
+        format!("memcpy(_b, (const void*)(uintptr_t)({addr}), 16);")
+    }
+}
+
+fn emit_xmm_bitwise(pe: &PeFile, instr: &Instruction, op: &str, out: &mut Vec<String>) {
+    let d = xmm_index(instr.op0_register());
+    let rhs = load_xmm_16(pe, instr, 1);
+    out.push(format!(
+        "{{ uint8_t _b[16]; {rhs} for (int _i = 0; _i < 16; _i++) c->xmm[{d}][_i] {op} _b[_i]; }}"
+    ));
 }
 
 fn read_xmm_f64(pe: &PeFile, instr: &Instruction, op: u32) -> String {

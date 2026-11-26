@@ -320,3 +320,41 @@ fn review_regression_suite_and_xml_plist_escaping() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn end_to_end_switch_jump_table_win64() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_switch_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("switch_table_win64.exe");
+    let src = repo_root().join("tests/fixtures/switch_table_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    let native_bin = tmp.join("switch_table_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "switch_table binary exited {:?}: stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stdout).contains("switch_table=584"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
