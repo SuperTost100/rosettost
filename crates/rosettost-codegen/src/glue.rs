@@ -298,6 +298,10 @@ static uint8_t g_peb_buf[1024];
 static uint8_t g_proc_params_buf[1024];
 static _Thread_local uint8_t g_static_tls_slot[4096];
 static _Thread_local uint64_t g_static_tls_ptrs[16];
+/* Undoes process-wide host changes (the terminal mode set by SetConsoleMode) before the process
+   ends through a path that skips atexit: ExitProcess, TerminateProcess and fatal signals. */
+static void (*volatile g_rt_exit_hook)(void) = NULL;
+static void rt_run_exit_hook(void) { void (*fn)(void) = g_rt_exit_hook; if (fn) fn(); }
 
 static uint32_t rt_errno_to_win32(int err) {
     switch (err) {
@@ -344,6 +348,7 @@ void rt_trap(const char *msg) {
 }
 
 static void rt_segv_handler(int sig, siginfo_t *info, void *uap) {
+    rt_run_exit_hook();
     (void)uap;
     fprintf(stderr, "[rosettost signal %d] fault_addr=%p image_base=0x%llx\n",
             sig, info ? info->si_addr : NULL, (unsigned long long)g_image_base);
@@ -593,9 +598,11 @@ static bool rt_win_full_path(const char *in, char *out, size_t out_cap) {
     }
     size_t in_len = strlen(in);
     bool trailing_sep = in_len > 0 && rt_is_path_sep(in[in_len - 1]);
-    if (len == 2 || trailing_sep) buf[len++] = '\\';
+    /* The loop can leave len at sizeof(buf) - 1, so check room for the separator and the terminator. */
+    size_t final_len = len + ((len == 2 || trailing_sep) ? 1 : 0);
+    if (final_len >= sizeof(buf) || final_len >= out_cap) { g_last_error = 206; return false; }
+    if (final_len > len) buf[len++] = '\\';
     buf[len] = '\0';
-    if (len >= out_cap) { g_last_error = 206; return false; }
     memcpy(out, buf, len + 1);
     return true;
 }
@@ -703,6 +710,16 @@ pub const GLUE_FILE_IO_C: &str = r#"
 #define RT_INVALID_HANDLE (~0ULL)
 #define RT_HANDLE_FD_OFFSET 0x1000ULL
 #define RT_MAX_OPEN_FILES 256
+#define RT_MAX_HANDLE_FD 0x100000
+
+/* Descriptors whose guest handle was closed but which stay open because closing them would drop
+   the locks other handles hold on the same file (see rt_close_fd). Their handles decode to -1. */
+static uint8_t g_fd_retired[RT_MAX_HANDLE_FD / 8];
+static void rt_set_fd_retired(int fd, bool retired) {
+    uint8_t bit = (uint8_t)(1u << (fd & 7));
+    if (retired) __atomic_fetch_or(&g_fd_retired[fd >> 3], bit, __ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g_fd_retired[fd >> 3], (uint8_t)~bit, __ATOMIC_RELEASE);
+}
 
 static uint64_t g_std_handles[3] = {
     RT_HANDLE_FD_OFFSET + 0,
@@ -731,15 +748,6 @@ static bool rt_file_has_locks_locked(dev_t dev, ino_t ino) {
     return false;
 }
 
-/* Caller holds g_file_locks_mu. */
-static bool rt_range_locked_locked(dev_t dev, ino_t ino, uint64_t start, uint64_t end) {
-    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
-        if (g_file_locks[i].in_use && g_file_locks[i].dev == dev && g_file_locks[i].ino == ino
-            && g_file_locks[i].start < end && start < g_file_locks[i].end) return true;
-    }
-    return false;
-}
-
 /* Fill the POSIX range for a Windows lock. A range past the largest off_t, such as the common
    whole-file lock of length MAXDWORD:MAXDWORD, becomes l_len = 0, which POSIX reads as "to the end". */
 static void rt_set_lock_range(struct flock *fl, uint64_t start, uint64_t len) {
@@ -748,11 +756,37 @@ static void rt_set_lock_range(struct flock *fl, uint64_t start, uint64_t len) {
     fl->l_len = (len == 0 || len > (uint64_t)INT64_MAX - start) ? 0 : (off_t)len;
 }
 
+/* Release the kernel lock on the parts of [start, end) that no remaining lock record covers.
+   POSIX keeps one lock state per process and file, so bytes another handle still locks stay
+   locked. Caller holds g_file_locks_mu. */
+static void rt_unlock_uncovered_locked(int fd, dev_t dev, ino_t ino, uint64_t start, uint64_t end) {
+    uint64_t cur = start;
+    while (cur < end) {
+        /* Skip past records covering cur, then find where the next one starts. */
+        uint64_t next = end;
+        bool covered = false;
+        for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
+            const RtFileLock *l = &g_file_locks[i];
+            if (!l->in_use || l->dev != dev || l->ino != ino || l->end <= cur || l->start >= end) continue;
+            if (l->start <= cur) { cur = l->end; covered = true; break; }
+            if (l->start < next) next = l->start;
+        }
+        if (covered) continue;
+        struct flock fl; memset(&fl, 0, sizeof(fl));
+        fl.l_type = F_UNLCK;
+        rt_set_lock_range(&fl, cur, next - cur);
+        fcntl(fd, F_SETLK, &fl);
+        cur = next;
+    }
+}
+
 /* Close the parked descriptors of a file once it has no locks left. Caller holds g_file_locks_mu. */
 static void rt_close_parked_locked(dev_t dev, ino_t ino) {
     if (rt_file_has_locks_locked(dev, ino)) return;
     for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
         if (g_pending_closes[i].in_use && g_pending_closes[i].dev == dev && g_pending_closes[i].ino == ino) {
+            /* Clear the mark first: once closed, the number can be reused by another thread's open. */
+            if (g_pending_closes[i].fd < RT_MAX_HANDLE_FD) rt_set_fd_retired(g_pending_closes[i].fd, false);
             close(g_pending_closes[i].fd);
             g_pending_closes[i].in_use = false;
         }
@@ -770,21 +804,17 @@ static int rt_close_fd(int fd) {
         if (!g_file_locks[i].in_use || g_file_locks[i].fd != fd) continue;
         g_file_locks[i].in_use = false;
         released = true;
-        if (!rt_range_locked_locked(st.st_dev, st.st_ino, g_file_locks[i].start, g_file_locks[i].end)) {
-            struct flock fl; memset(&fl, 0, sizeof(fl));
-            fl.l_type = F_UNLCK;
-            rt_set_lock_range(&fl, g_file_locks[i].start, g_file_locks[i].end - g_file_locks[i].start);
-            fcntl(fd, F_SETLK, &fl);
-        }
+        rt_unlock_uncovered_locked(fd, st.st_dev, st.st_ino, g_file_locks[i].start, g_file_locks[i].end);
     }
     if (released) pthread_cond_broadcast(&g_file_locks_cv);
     int rc = 0;
     bool parked = false;
-    if (rt_file_has_locks_locked(st.st_dev, st.st_ino)) {
+    if (fd < RT_MAX_HANDLE_FD && rt_file_has_locks_locked(st.st_dev, st.st_ino)) {
         for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
             if (!g_pending_closes[i].in_use) {
                 g_pending_closes[i].in_use = true; g_pending_closes[i].fd = fd;
                 g_pending_closes[i].dev = st.st_dev; g_pending_closes[i].ino = st.st_ino;
+                rt_set_fd_retired(fd, true); /* the handle is closed even though the fd stays open */
                 parked = true;
                 break;
             }
@@ -800,10 +830,13 @@ static int rt_close_fd(int fd) {
 }
 
 /* The Windows console moves to a new line on "\r\n", a POSIX terminal on "\n" (its driver adds the
-   "\r"), so console reads and writes on a terminal translate between the two. */
+   "\r"), so console reads and writes on a terminal translate between the two. That covers the
+   standard handles, CONIN$/CONOUT$ (/dev/tty) and duplicates of either. The answer for fds 0-2 is
+   cached because they are used for nearly every console write. */
 static int8_t g_std_fd_is_tty[3] = { -1, -1, -1 };
-static bool rt_std_fd_is_tty(int fd) {
-    if (fd < 0 || fd > 2) return false;
+static bool rt_fd_is_tty(int fd) {
+    if (fd < 0) return false;
+    if (fd > 2) return isatty(fd) != 0;
     if (g_std_fd_is_tty[fd] < 0) g_std_fd_is_tty[fd] = isatty(fd) ? 1 : 0;
     return g_std_fd_is_tty[fd] == 1;
 }
@@ -833,41 +866,30 @@ static bool rt_write_all(int fd, const char *buf, size_t len) {
 }
 
 /* Write to a terminal without doubled carriage returns. The terminal driver already turns "\n"
-   into "\r\n", so a "\r" is dropped when a "\n" follows it or when it comes right after a "\n"
-   (the cursor is at the start of a line either way). The CRT writes the console one character at a
-   time, in the order "\n", "\r", so this state carries over between writes, and a "\r" that ends a
-   write is held back until the next one shows whether a "\n" follows. */
+   into "\r\n", so a "\r" is dropped when the next byte of the same write is "\n" or when it comes
+   right after a "\n" (the cursor is at the start of a line either way). The CRT writes the console
+   one character at a time, in the order "\n", "\r", so the "after a newline" state carries over
+   between writes. Any other "\r", such as one ending a progress line, is written at once. */
 static pthread_mutex_t g_tty_out_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_tty_state_fd = -1;     /* the terminal the two flags below describe */
-static bool g_tty_held_cr = false;  /* a "\r" not written yet */
+static int g_tty_state_fd = -1;     /* the terminal the flag below describes */
 static bool g_tty_after_lf = false; /* the last byte written was "\n" */
 
 static bool rt_tty_write(int fd, const char *buf, size_t len) {
-    char *tmp = (char*)malloc(len + 2);
+    char *tmp = (char*)malloc(len + 1);
     if (!tmp) { errno = ENOMEM; return false; }
     pthread_mutex_lock(&g_tty_out_mu);
-    bool ok = true;
     if (g_tty_state_fd != fd) {
-        if (g_tty_state_fd >= 0 && g_tty_held_cr) ok = rt_write_all(g_tty_state_fd, "\r", 1);
         g_tty_state_fd = fd;
-        g_tty_held_cr = false;
         g_tty_after_lf = false;
     }
     size_t j = 0;
     for (size_t i = 0; i < len; i++) {
         char ch = buf[i];
-        if (g_tty_held_cr) {
-            g_tty_held_cr = false;
-            if (ch != '\n') { tmp[j++] = '\r'; g_tty_after_lf = false; }
-        }
-        if (ch == '\r') {
-            if (!g_tty_after_lf) g_tty_held_cr = true;
-            continue;
-        }
+        if (ch == '\r' && (g_tty_after_lf || (i + 1 < len && buf[i + 1] == '\n'))) continue;
         tmp[j++] = ch;
         g_tty_after_lf = (ch == '\n');
     }
-    if (ok) ok = rt_write_all(fd, tmp, j);
+    bool ok = rt_write_all(fd, tmp, j);
     pthread_mutex_unlock(&g_tty_out_mu);
     free(tmp);
     return ok;
@@ -887,8 +909,10 @@ static bool rt_try_close_typed_handle(uint64_t h) {
 }
 
 static int rt_handle_to_fd(uint64_t h) {
-    if (h == RT_INVALID_HANDLE || h < RT_HANDLE_FD_OFFSET || h >= RT_HANDLE_FD_OFFSET + 0x100000ULL) return -1;
-    return (int)(h - RT_HANDLE_FD_OFFSET);
+    if (h == RT_INVALID_HANDLE || h < RT_HANDLE_FD_OFFSET || h >= RT_HANDLE_FD_OFFSET + RT_MAX_HANDLE_FD) return -1;
+    int fd = (int)(h - RT_HANDLE_FD_OFFSET);
+    if (__atomic_load_n(&g_fd_retired[fd >> 3], __ATOMIC_ACQUIRE) & (1u << (fd & 7))) return -1;
+    return fd;
 }
 
 static uint64_t rt_win_set_file_time(uint64_t h, const uint64_t *atime_ft, const uint64_t *mtime_ft) {
@@ -997,7 +1021,20 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
         }
     }
 
-    int fd = open(mapped, flags, 0644);
+    int fd;
+    if (disposition == 2 || disposition == 4) {
+        /* CREATE_ALWAYS and OPEN_ALWAYS: O_EXCL tells atomically whether this call created the
+           file, even when another process creates it at the same time. */
+        for (;;) {
+            fd = open(mapped, (flags & ~O_TRUNC) | O_EXCL, 0644);
+            if (fd >= 0 || errno != EEXIST) { existed = false; break; }
+            fd = open(mapped, flags & ~O_CREAT, 0644);
+            if (fd >= 0 || errno != ENOENT) { existed = true; break; }
+            /* Deleted between the two calls: try creating it again. */
+        }
+    } else {
+        fd = open(mapped, flags, 0644);
+    }
     if (fd < 0) {
         int saved = errno;
         pthread_mutex_unlock(&g_open_files_mu);
@@ -1037,9 +1074,12 @@ static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uin
         memcpy(&off_lo, (const uint8_t*)ov + 16, 4);
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
-        n = pwrite(fd, buf, (size_t)len, off);
+        /* A handle with FILE_APPEND_DATA but not FILE_WRITE_DATA (opened with O_APPEND) always
+           writes at the end on Windows, whatever the offset. pwrite ignores O_APPEND on Darwin. */
+        int fl = fcntl(fd, F_GETFL);
+        n = (fl >= 0 && (fl & O_APPEND)) ? write(fd, buf, (size_t)len) : pwrite(fd, buf, (size_t)len, off);
         if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
-    } else if (rt_std_fd_is_tty(fd)) {
+    } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_write(fd, (const char*)buf, (size_t)len) ? (ssize_t)len : -1;
     } else {
         n = write(fd, buf, (size_t)len);
@@ -1060,7 +1100,7 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
         n = pread(fd, buf, (size_t)len, off);
         if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
-    } else if (rt_std_fd_is_tty(fd)) {
+    } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_read_line(fd, (char*)buf, (size_t)len);
     } else {
         n = read(fd, buf, (size_t)len);
@@ -1172,7 +1212,7 @@ static uint64_t rt_win_set_end_of_file(uint64_t h) {
 
 static uint64_t rt_win_delete_file_a(const char *path) {
     char mapped[2048];
-    if (!rt_map_win_path(path, mapped, sizeof(mapped))) return 0;
+    if (!rt_map_win_path_ex(path, mapped, sizeof(mapped), true)) return 0;
     if (unlink(mapped) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1185,7 +1225,7 @@ static uint64_t rt_win_delete_file_w(const uint16_t *wpath) {
 
 static uint64_t rt_win_create_directory_a(const char *path) {
     char mapped[2048];
-    if (!rt_map_win_path(path, mapped, sizeof(mapped))) return 0;
+    if (!rt_map_win_path_ex(path, mapped, sizeof(mapped), true)) return 0;
     if (mkdir(mapped, 0755) != 0) { g_last_error = (errno == EEXIST) ? 183u : rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1374,12 +1414,7 @@ static uint64_t rt_win_unlock_file_ex(uint64_t h, uint32_t len_lo, uint32_t len_
             break;
         }
     }
-    if (!rt_range_locked_locked(st.st_dev, st.st_ino, start, end)) {
-        struct flock fl; memset(&fl, 0, sizeof(fl));
-        fl.l_type = F_UNLCK;
-        rt_set_lock_range(&fl, start, len);
-        fcntl(fd, F_SETLK, &fl);
-    }
+    rt_unlock_uncovered_locked(fd, st.st_dev, st.st_ino, start, end);
     pthread_cond_broadcast(&g_file_locks_cv);
     rt_close_parked_locked(st.st_dev, st.st_ino);
     pthread_mutex_unlock(&g_file_locks_mu);
@@ -1586,24 +1621,92 @@ static uint64_t rt_win_flush_view_of_file(void *addr, size_t len) {
 "#;
 
 pub const GLUE_CONSOLE_C: &str = r#"
+#include <termios.h>
+
+/* SetConsoleMode on a terminal changes its termios flags: ENABLE_PROCESSED_INPUT is ISIG,
+   ENABLE_LINE_INPUT is ICANON and ENABLE_ECHO_INPUT is ECHO. The terminal's original settings
+   are restored when the process ends. */
+#define RT_CONSOLE_INPUT_BITS 0x3FFu  /* every defined input mode flag */
+#define RT_CONSOLE_OUTPUT_BITS 0x1Fu  /* every defined output mode flag */
+static pthread_mutex_t g_tty_mode_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_tty_restore_fd = -1;
+static struct termios g_tty_orig;
+
+static void rt_tty_restore(void) {
+    if (g_tty_restore_fd >= 0) tcsetattr(g_tty_restore_fd, TCSANOW, &g_tty_orig);
+}
+
+static void rt_tty_restore_on_signal(int sig) {
+    rt_tty_restore();
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+/* Save the terminal's settings once, before the first change. Caller holds g_tty_mode_mu. */
+static void rt_tty_save_locked(int fd) {
+    if (g_tty_restore_fd >= 0) return;
+    int keep = fcntl(fd, F_DUPFD_CLOEXEC, 3); /* survives CloseHandle of the handle passed in */
+    if (keep < 0 || tcgetattr(keep, &g_tty_orig) != 0) { if (keep >= 0) close(keep); return; }
+    g_tty_restore_fd = keep;
+    g_rt_exit_hook = rt_tty_restore;
+    atexit(rt_tty_restore);
+    const int sigs[] = { SIGINT, SIGTERM, SIGHUP, SIGQUIT };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+        struct sigaction old;
+        if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_DFL) signal(sigs[i], rt_tty_restore_on_signal);
+    }
+}
+
+static bool rt_console_is_input(int fd) {
+    int fl = fcntl(fd, F_GETFL);
+    return (fd == 0) || (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY);
+}
+
 static uint64_t rt_win_get_console_mode(uint64_t h, uint32_t *mode_out) {
     /* A terminal is the console. Reporting it lets the CRT and apps read and write it through
        ReadConsoleW/WriteConsoleW, which handle Unicode and line input like conhost. Pipes and
        files are not consoles. */
     int fd = rt_handle_to_fd(h);
     if (fd < 0 || !isatty(fd)) { g_last_error = 6; return 0; }
-    int fl = fcntl(fd, F_GETFL);
-    bool input = (fd == 0) || (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY);
-    /* Input: processed, line and echo input, insert and quick-edit, extended flags.
-       Output: processed output, wrap at end of line, virtual terminal sequences. */
-    if (mode_out) *mode_out = input ? 0x1E7u : 0x7u;
+    uint32_t mode = 0x7u; /* output: processed output, wrap at end of line, VT sequences */
+    if (rt_console_is_input(fd)) {
+        /* Input: insert and quick-edit, extended flags, auto position, plus what termios says. */
+        mode = 0x1E0u;
+        struct termios t;
+        if (tcgetattr(fd, &t) == 0) {
+            if (t.c_lflag & ISIG) mode |= 0x1u;
+            if (t.c_lflag & ICANON) mode |= 0x2u;
+            if (t.c_lflag & ECHO) mode |= 0x4u;
+        }
+    }
+    if (mode_out) *mode_out = mode;
     return 1;
 }
 
 static uint64_t rt_win_set_console_mode(uint64_t h, uint32_t mode) {
-    (void)mode;
     int fd = rt_handle_to_fd(h);
-    return (fd >= 0 && isatty(fd)) ? 1ULL : 0ULL;
+    if (fd < 0 || !isatty(fd)) { g_last_error = 6; return 0; }
+    if (!rt_console_is_input(fd)) {
+        if (mode & ~RT_CONSOLE_OUTPUT_BITS) { g_last_error = 87; return 0; }
+        return 1; /* the terminal already processes output and VT sequences */
+    }
+    /* Like conhost, echo needs line input. Window, mouse, insert, quick-edit and VT input flags
+       are accepted: a terminal already sends VT input and the rest only affect conhost's UI. */
+    if ((mode & ~RT_CONSOLE_INPUT_BITS) || ((mode & 0x4u) && !(mode & 0x2u))) { g_last_error = 87; return 0; }
+    pthread_mutex_lock(&g_tty_mode_mu);
+    struct termios t;
+    bool ok = tcgetattr(fd, &t) == 0;
+    if (ok) {
+        rt_tty_save_locked(fd);
+        t.c_lflag = (t.c_lflag & ~(tcflag_t)(ISIG | ICANON | ECHO))
+            | ((mode & 0x1u) ? ISIG : 0) | ((mode & 0x2u) ? ICANON : 0) | ((mode & 0x4u) ? ECHO : 0);
+        if (!(mode & 0x2u)) { t.c_cc[VMIN] = 1; t.c_cc[VTIME] = 0; } /* return each key as it comes */
+        ok = tcsetattr(fd, TCSANOW, &t) == 0;
+    }
+    int err = errno;
+    pthread_mutex_unlock(&g_tty_mode_mu);
+    if (!ok) { g_last_error = rt_errno_to_win32(err); return 0; }
+    return 1;
 }
 
 static uint64_t rt_win_get_console_sbi(uint64_t h, void *buf) {
@@ -1641,10 +1744,28 @@ static uint64_t rt_win_write_console_w(uint64_t h, const uint16_t *wbuf, uint32_
     return 1;
 }
 
+/* UTF-16 units of the last console read that did not fit the caller's buffer, such as the second
+   half of a surrogate pair read with a one-WCHAR buffer. The next read on that descriptor gets them first. */
+static pthread_mutex_t g_con_pending_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_con_pending_fd = -1;
+static uint16_t g_con_pending[8];
+static size_t g_con_pending_len = 0;
+
 static uint64_t rt_win_read_console_w(uint64_t h, uint16_t *wbuf, uint32_t max_chars, uint32_t *read_out) {
     int fd = rt_handle_to_fd(h);
     if (fd < 0) { g_last_error = 6; return 0; }
     if (!wbuf || max_chars == 0) { g_last_error = 87; return 0; }
+    pthread_mutex_lock(&g_con_pending_mu);
+    if (g_con_pending_len > 0 && g_con_pending_fd == fd) {
+        size_t k = g_con_pending_len < max_chars ? g_con_pending_len : max_chars;
+        memcpy(wbuf, g_con_pending, k * 2);
+        memmove(g_con_pending, g_con_pending + k, (g_con_pending_len - k) * 2);
+        g_con_pending_len -= k;
+        pthread_mutex_unlock(&g_con_pending_mu);
+        if (read_out) *read_out = (uint32_t)k;
+        return 1;
+    }
+    pthread_mutex_unlock(&g_con_pending_mu);
     /* Room for a UTF-8 sequence cut at the end of the buffer to be completed below. */
     char *tmp = (char*)malloc((size_t)max_chars + 4);
     if (!tmp) { g_last_error = 8; return 0; }
@@ -1669,9 +1790,24 @@ static uint64_t rt_win_read_console_w(uint64_t h, uint16_t *wbuf, uint32_t max_c
             n += m;
         }
     }
-    size_t wlen = rt_utf8_to_utf16_n(tmp, (int)n, wbuf, max_chars);
+    /* At most one UTF-16 unit per byte, so n units always hold the whole conversion. */
+    uint16_t *wtmp = (uint16_t*)malloc(((size_t)n + 1) * 2);
+    if (!wtmp) { free(tmp); g_last_error = 8; return 0; }
+    size_t wlen = rt_utf8_to_utf16_n(tmp, (int)n, wtmp, (size_t)n + 1);
     free(tmp);
-    if (read_out) *read_out = (uint32_t)(wlen < max_chars ? wlen : max_chars);
+    size_t k = wlen < max_chars ? wlen : max_chars;
+    memcpy(wbuf, wtmp, k * 2);
+    if (wlen > k) {
+        pthread_mutex_lock(&g_con_pending_mu);
+        size_t rest = wlen - k;
+        if (rest > sizeof(g_con_pending) / 2) rest = sizeof(g_con_pending) / 2;
+        memcpy(g_con_pending, wtmp + k, rest * 2);
+        g_con_pending_len = rest;
+        g_con_pending_fd = fd;
+        pthread_mutex_unlock(&g_con_pending_mu);
+    }
+    free(wtmp);
+    if (read_out) *read_out = (uint32_t)k;
     return 1;
 }
 "#;

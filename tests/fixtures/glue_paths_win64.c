@@ -87,6 +87,20 @@ void entry(void) {
     SetLastError(0);
     HANDLE w = CreateFileW(beside, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     check_num("install_folder_read_only", w == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+    /* Deleting a file there or making a folder there is refused the same way. */
+    k = last + 1;
+    for (int i = 0; data_name[i]; i++) beside[k++] = data_name[i];
+    beside[k] = 0;
+    SetLastError(0);
+    BOOL del = DeleteFileW(beside);
+    check_num("install_folder_delete_denied", !del && GetLastError() == ERROR_ACCESS_DENIED, del ? 1 : GetLastError());
+    const WCHAR *dir_name = L"newdir";
+    k = last + 1;
+    for (int i = 0; dir_name[i]; i++) beside[k++] = dir_name[i];
+    beside[k] = 0;
+    SetLastError(0);
+    BOOL md = CreateDirectoryW(beside, NULL);
+    check_num("install_folder_mkdir_denied", !md && GetLastError() == ERROR_ACCESS_DENIED, md ? 1 : GetLastError());
     check("cmdline_argv0", wstarts(GetCommandLineW(), L"\"C:\\Program Files\\glue_paths_win64\\glue_paths_win64.exe\""));
 
     /* The current directory is a Windows path and relative paths resolve against it. */
@@ -147,6 +161,34 @@ void entry(void) {
     h = CreateFileA("C:\\fresh.txt", GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, 0, NULL);
     check_num("open_always_new_clears_error", h != INVALID_HANDLE_VALUE && GetLastError() == 0, GetLastError());
     CloseHandle(h);
+    /* An overlapped write on an append-only handle still appends, as on Windows. */
+    h = CreateFileA("C:\\log.txt", FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    OVERLAPPED ov;
+    zero(&ov, sizeof(ov));
+    ok = WriteFile(h, "y", 1, &wr, &ov);
+    CloseHandle(h);
+    read_all("C:\\log.txt", buf, sizeof(buf));
+    check("append_only_overlapped_appends", ok && seq(buf, "123xy"));
+
+    /* A path that fills the whole normalization buffer, with a trailing separator, fails with
+       ERROR_FILENAME_EXCED_RANGE instead of writing past the buffer; one just short of it works. */
+    {
+        static char longp[2100];
+        char *p = longp; const char *head = "C:\\";
+        while (*head) *p++ = *head++;
+        for (int i = 0; i < 2044; i++) *p++ = 'a';
+        *p++ = '\\'; *p = 0;
+        SetLastError(0);
+        h = CreateFileA(longp, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        check_num("long_path_trailing_sep_fails", h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILENAME_EXCED_RANGE, GetLastError());
+        static WCHAR wlong[2100], wfull[2100];
+        WCHAR *q = wlong; *q++ = 'C'; *q++ = ':'; *q++ = '\\';
+        for (int i = 0; i < 2042; i++) *q++ = 'a';
+        *q++ = '\\'; *q = 0;
+        DWORD len = GetFullPathNameW(wlong, 2100, wfull, NULL);
+        check_num("long_path_just_fits", len == 2046 && wfull[2045] == '\\' && wfull[2046] == 0, len);
+    }
+
     /* NUL is the null device in any folder, not a file. */
     h = CreateFileA("C:\\sub\\NUL", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     check("nul_device", h != INVALID_HANDLE_VALUE && WriteFile(h, "gone", 4, &wr, NULL) && wr == 4);

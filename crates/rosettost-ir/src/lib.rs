@@ -395,7 +395,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "SetConsoleMode") => glue!(
             "kernel32!SetConsoleMode",
             Feature::Console,
-            "return isatty(fd)",
+            "termios ISIG/ICANON/ECHO",
             "rt_api_set_console_mode"
         ),
         ("kernel32.dll", "SetConsoleCtrlHandler") => glue!(

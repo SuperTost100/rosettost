@@ -39,6 +39,23 @@ static void hold(void) {
     /* Closing another handle to the same file must not drop h1's lock. */
     HANDLE h2 = open_shared("C:\\db.bin", OPEN_EXISTING);
     check("close_other_handle", CloseHandle(h2));
+    /* The closed handle is gone even though its descriptor stays open for h1's lock. */
+    char c1;
+    DWORD n1 = 0;
+    SetLastError(0);
+    BOOL rd = ReadFile(h2, &c1, 1, &n1, NULL);
+    check_num("closed_handle_unusable", !rd && GetLastError() == ERROR_INVALID_HANDLE, rd ? 1 : GetLastError());
+    SetLastError(0);
+    BOOL again = CloseHandle(h2);
+    check_num("double_close_fails", !again && GetLastError() == ERROR_INVALID_HANDLE, again ? 1 : GetLastError());
+
+    /* Closing a handle whose lock overlaps another handle's releases only the bytes no other
+       handle locks: A holds 0-99, B holds 50-149, so after closing A only 0-49 is free. */
+    HANDLE a = open_shared("C:\\overlap.bin", OPEN_ALWAYS);
+    HANDLE b = open_shared("C:\\overlap.bin", OPEN_EXISTING);
+    check("overlap_lock_a", lock_range(a, LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0));
+    check("overlap_lock_b", lock_range(b, LOCKFILE_FAIL_IMMEDIATELY, 50, 100, 0));
+    check("overlap_close_a", CloseHandle(a));
 
     /* The usual whole-file lock passes MAXDWORD for both halves of the length. */
     HANDLE f = open_shared("C:\\whole.bin", OPEN_ALWAYS);
@@ -82,6 +99,16 @@ static void probe(void) {
     BOOL got = lock_range(g_probe_handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 100, 0);
     check_num("probe_sees_lock", !got && GetLastError() == ERROR_LOCK_VIOLATION, got ? 1 : GetLastError());
     if (got) unlock_range(g_probe_handle, 0, 100, 0);
+
+    HANDLE ov = open_shared("C:\\overlap.bin", OPEN_EXISTING);
+    BOOL freed = lock_range(ov, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 50, 0);
+    check_num("overlap_uncovered_bytes_unlocked", freed, freed ? 0 : GetLastError());
+    if (freed) unlock_range(ov, 0, 50, 0);
+    SetLastError(0);
+    BOOL held = lock_range(ov, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 50, 50, 0);
+    check_num("overlap_covered_bytes_stay_locked", !held && GetLastError() == ERROR_LOCK_VIOLATION, held ? 1 : GetLastError());
+    if (held) unlock_range(ov, 50, 50, 0);
+    CloseHandle(ov);
 
     /* A thread waiting for another process's lock must not stall CloseHandle on other threads. */
     HANDLE t = CreateThread(NULL, 0, blocked_locker, NULL, 0, NULL);

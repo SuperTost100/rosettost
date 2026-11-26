@@ -150,6 +150,14 @@ fn paths_stay_in_drive_c_and_look_like_windows() {
         "host cwd was written"
     );
     assert!(!tmp.join("new.txt").exists(), "install folder was written");
+    assert!(
+        !tmp.join("newdir").exists(),
+        "folder created in the install folder"
+    );
+    assert!(
+        tmp.join("glue_data.txt").is_file(),
+        "file deleted from the install folder"
+    );
     assert!(!c.join("sub/NUL").exists(), "NUL created a file");
 
     let _ = fs::remove_dir_all(&tmp);
@@ -308,34 +316,78 @@ fn console_reads_lines_and_writes_newlines_like_conhost() {
         .spawn()
         .unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let reader = thread::spawn(move || {
-        let mut all = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut all);
-        all
-    });
-    // One line at a time, as a person types; each read must return after its line.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = {
+        let seen = seen.clone();
+        thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = std::io::Read::read(&mut stdout, &mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                seen.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+        })
+    };
+    let output_contains =
+        |needle: &str| String::from_utf8_lossy(&seen.lock().unwrap()).contains(needle);
+    // One line at a time, as a person types; each read must return after its line. "hidden"
+    // is typed while the fixture has echo off, so the terminal must not show it.
     let mut stdin = child.stdin.take().unwrap();
-    for line in ["abc\n", "def\n", "\u{e9}\u{20ac}\n"] {
+    for line in [
+        "abc\n",
+        "def\n",
+        "\u{e9}\u{20ac}\n",
+        "hidden\n",
+        "\u{1f600}\n",
+        "con\n",
+    ] {
         thread::sleep(Duration::from_millis(400));
         stdin.write_all(line.as_bytes()).unwrap();
         stdin.flush().unwrap();
     }
+    // The fixture writes "prog\r" and then waits for a line: the "\r" must not be held back.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut progress_shown = false;
+    while std::time::Instant::now() < deadline {
+        if output_contains("prog\r") {
+            progress_shown = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    stdin.write_all(b"go\n").unwrap();
+    stdin.flush().unwrap();
     // Keep stdin open until the fixture is done: it must not need EOF to return a line.
     let status = wait_or_kill(&mut child, Duration::from_secs(10));
     drop(stdin);
-    let out = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+    reader.join().unwrap();
+    let out = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
 
     assert!(status.is_some(), "console fixture hung:\n{out:?}");
     assert!(
         !out.contains("FAIL") && out.contains("glue_console=ok"),
         "console checks failed:\n{out}"
     );
+    assert!(progress_shown, "a trailing \\r was held back: {out:?}");
     assert!(
-        out.contains("<w1\r\nw2\r\nf1\r\nf2\r\ng0\r\ng1\rg2>\r\n"),
+        !out.contains("hidden"),
+        "typed text echoed with echo off: {out:?}"
+    );
+    // "w2\r" and "\n" arrive in separate writes, so that "\r" is already out when the "\n"
+    // comes; the terminal adds its own "\r" before the newline.
+    let console_writes = "<w1\r\nw2\r\r\nf1\r\nf2\r\ng0\r\ng1\rg2>\r\n";
+    assert!(
+        out.contains(console_writes),
         "console newlines not translated: {out:?}"
     );
     assert!(
-        !out.contains("\r\r") && !out.contains("\n\r"),
+        out.contains("<c1\r\nc2>\r\n"),
+        "CONOUT$ newlines not translated: {out:?}"
+    );
+    let rest = out.replace(console_writes, "");
+    assert!(
+        !rest.contains("\r\r") && !rest.contains("\n\r"),
         "stray carriage return: {out:?}"
     );
     let _ = fs::remove_dir_all(&tmp);
