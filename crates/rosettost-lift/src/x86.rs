@@ -81,6 +81,7 @@ impl Lifter for X86Lifter {
             .map(|r| r.rva)
             .collect();
 
+        let pop_table = import_pop_table(iat_lowerings);
         let mut lifted = Vec::with_capacity(decoded_funcs.len());
         for (fn_rva, (insns, switch_targets)) in &decoded_funcs {
             lifted.push(lift_function_x86(
@@ -93,6 +94,7 @@ impl Lifter for X86Lifter {
                 &known_funcs,
                 iat_lowerings,
                 &iat_thunks,
+                &pop_table,
             )?);
         }
         Ok(lifted)
@@ -270,6 +272,7 @@ fn lift_function_x86(
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    pop_table: &str,
 ) -> Result<LiftedFunction, LiftError> {
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
@@ -294,6 +297,7 @@ fn lift_function_x86(
             known_funcs,
             iat_lowerings,
             iat_thunks,
+            pop_table,
             &mut body,
         )?;
     }
@@ -318,6 +322,7 @@ fn lift_instr_x86(
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    pop_table: &str,
     out: &mut Vec<String>,
 ) -> Result<(), LiftError> {
     let next_rva = rva.saturating_add(instr.len() as u32);
@@ -402,6 +407,36 @@ fn lift_instr_x86(
         }
         Mnemonic::Cdq => {
             out.push("c->rdx = ((int32_t)(uint32_t)c->rax < 0) ? 0xFFFFFFFFu : 0u;".to_string());
+        }
+        Mnemonic::Cwd => {
+            out.push("c->rdx = (c->rdx & ~0xFFFFULL) | (((int16_t)(uint16_t)c->rax < 0) ? 0xFFFFu : 0u);".to_string());
+        }
+        Mnemonic::Cpuid => out.push("rt_x86_cpuid(c);".to_string()),
+        Mnemonic::Rdtsc => out.push(
+            "{ uint64_t _t = rt_x86_rdtsc(); c->rax = (uint32_t)_t; c->rdx = (uint32_t)(_t >> 32); }"
+                .to_string(),
+        ),
+        Mnemonic::Pushfd => out.push(
+            "c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, rt_x86_eflags(c));"
+                .to_string(),
+        ),
+        Mnemonic::Popfd => out.push(
+            "rt_x86_set_eflags(c, rd32_x86((uint32_t)c->rsp)); c->rsp = (uint32_t)(c->rsp + 4u);"
+                .to_string(),
+        ),
+        Mnemonic::Lahf => out.push(
+            "c->rax = (c->rax & ~0xFF00ULL) | ((uint64_t)(((uint32_t)c->sf << 7) | ((uint32_t)c->zf << 6) | ((uint32_t)c->pf << 2) | 2u | c->cf) << 8);"
+                .to_string(),
+        ),
+        Mnemonic::Sahf => out.push(
+            "{ uint8_t _ah = (uint8_t)(c->rax >> 8); c->sf = (_ah >> 7) & 1u; c->zf = (_ah >> 6) & 1u; c->pf = (_ah >> 2) & 1u; c->cf = _ah & 1u; }"
+                .to_string(),
+        ),
+        Mnemonic::Cmpxchg8b => {
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+            out.push(format!(
+                "{{ uint64_t _exp = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; uint64_t _des = ((uint64_t)(uint32_t)c->rcx << 32) | (uint32_t)c->rbx; bool _ok = __atomic_compare_exchange_n((uint64_t*)rt_x86_ptr({addr}, 8), &_exp, _des, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); c->zf = _ok; if (!_ok) {{ c->rax = (uint32_t)_exp; c->rdx = (uint32_t)(_exp >> 32); }} }}"
+            ));
         }
         Mnemonic::Bswap => {
             let src = read_op_x86(pe, highlow_relocs, rva, instr, 0);
@@ -751,6 +786,20 @@ fn lift_instr_x86(
             }
         }
 
+        Mnemonic::Lodsb
+        | Mnemonic::Lodsw
+        | Mnemonic::Lodsd
+        | Mnemonic::Scasb
+        | Mnemonic::Scasw
+        | Mnemonic::Scasd
+        | Mnemonic::Cmpsb
+        | Mnemonic::Cmpsw
+        | Mnemonic::Cmpsd
+            if is_string_op(instr) =>
+        {
+            emit_string_scan_x86(instr, out);
+        }
+
         // --- Conditional move & setcc ---
         _ if is_cmov(m) => {
             let cond = cond_expr(instr.condition_code());
@@ -808,10 +857,9 @@ fn lift_instr_x86(
                     if fn_insns.contains_key(&t) {
                         out.push(format!("goto L_{t:x};"));
                     } else if let Some(imp) = iat_thunks.get(&t) {
-                        out.push(format!(
-                            "c->rsp = (uint32_t)(c->rsp + 4u); x86_{}(c); return;",
-                            imp.lowering_symbol
-                        ));
+                        out.push("c->rsp = (uint32_t)(c->rsp + 4u);".to_string());
+                        out.push(import_call(imp));
+                        out.push("return;".to_string());
                     } else if known_funcs.contains(&t) {
                         let combined = rva_offset.saturating_add(t);
                         out.push(format!("fn_{combined:x}(c); return;"));
@@ -823,24 +871,23 @@ fn lift_instr_x86(
                 if let Some(iat_rva) = abs_mem_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!(
-                        "c->rsp = (uint32_t)(c->rsp + 4u); x86_{}(c); return;",
-                        imp.lowering_symbol
-                    ));
+                    out.push("c->rsp = (uint32_t)(c->rsp + 4u);".to_string());
+                    out.push(import_call(imp));
+                    out.push("return;".to_string());
                     return Ok(());
                 }
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, out);
+                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, pop_table, out);
             } else {
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, out);
+                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, pop_table, out);
             }
         }
         Mnemonic::Call => {
             if instr.op0_kind() == OpKind::NearBranch32 {
                 if let Some(t) = va_to_rva(pe, instr.near_branch32()) {
                     if let Some(imp) = iat_thunks.get(&t) {
-                        out.push(format!("x86_{}(c);", imp.lowering_symbol));
+                        out.push(import_call(imp));
                     } else if known_funcs.contains(&t) {
                         let combined = rva_offset.saturating_add(t);
                         out.push(format!(
@@ -854,18 +901,14 @@ fn lift_instr_x86(
                 if let Some(iat_rva) = abs_mem_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!("x86_{}(c);", imp.lowering_symbol));
+                    out.push(import_call(imp));
                     return Ok(());
                 }
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                out.push(format!(
-                    "rt_call_indirect(c, (uint32_t)({target}), (uint32_t)(_mod_va + 0x{next_rva:x}u));"
-                ));
+                emit_indirect_call_x86(&target, next_rva, pop_table, out);
             } else {
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                out.push(format!(
-                    "rt_call_indirect(c, (uint32_t)({target}), (uint32_t)(_mod_va + 0x{next_rva:x}u));"
-                ));
+                emit_indirect_call_x86(&target, next_rva, pop_table, out);
             }
         }
         Mnemonic::Ret => {
@@ -881,12 +924,602 @@ fn lift_instr_x86(
         }
 
         _ => {
-            out.push(format!(
-                "rt_trap(\"unsupported x86 instruction at RVA 0x{rva:x}: {instr}\");"
-            ));
+            if !lift_fp_x86(pe, highlow_relocs, rva, instr, out) {
+                out.push(format!(
+                    "rt_trap(\"unsupported x86 instruction at RVA 0x{rva:x}: {instr}\");"
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// LODS, SCAS and CMPS in all sizes, with REP / REPE / REPNE and the direction flag.
+fn emit_string_scan_x86(instr: &Instruction, out: &mut Vec<String>) {
+    let (sz, acc) = match instr.mnemonic() {
+        Mnemonic::Lodsb | Mnemonic::Scasb | Mnemonic::Cmpsb => (1u32, Register::AL),
+        Mnemonic::Lodsw | Mnemonic::Scasw | Mnemonic::Cmpsw => (2, Register::AX),
+        _ => (4, Register::EAX),
+    };
+    let bits = sz * 8;
+    let step_si = format!("c->rsi = (uint32_t)(c->rsi + (c->df ? -{sz} : {sz}));");
+    let step_di = format!("c->rdi = (uint32_t)(c->rdi + (c->df ? -{sz} : {sz}));");
+    let (step, compares) = match instr.mnemonic() {
+        Mnemonic::Lodsb | Mnemonic::Lodsw | Mnemonic::Lodsd => {
+            let mut w = Vec::new();
+            write_reg_x86(acc, &format!("rd{bits}_x86((uint32_t)c->rsi)"), &mut w);
+            (format!("{} {step_si}", w.join(" ")), false)
+        }
+        Mnemonic::Scasb | Mnemonic::Scasw | Mnemonic::Scasd => (
+            format!(
+                "(void)rt_sub{bits}(c, {}, rd{bits}_x86((uint32_t)c->rdi)); {step_di}",
+                read_reg_x86(acc)
+            ),
+            true,
+        ),
+        _ => (
+            format!(
+                "(void)rt_sub{bits}(c, rd{bits}_x86((uint32_t)c->rsi), rd{bits}_x86((uint32_t)c->rdi)); {step_si} {step_di}"
+            ),
+            true,
+        ),
+    };
+    let stop = if !compares {
+        ""
+    } else if instr.has_repne_prefix() {
+        " if (c->zf) break;"
+    } else {
+        " if (!c->zf) break;"
+    };
+    if instr.has_rep_prefix() || instr.has_repne_prefix() {
+        out.push(format!(
+            "while ((uint32_t)c->rcx) {{ {step} c->rcx = (uint32_t)(c->rcx - 1u);{stop} }}"
+        ));
+    } else {
+        out.push(step);
+    }
+}
+
+fn xmm_reg(reg: Register) -> Option<String> {
+    let idx = (reg as u32).checked_sub(Register::XMM0 as u32)?;
+    (idx < 8).then(|| format!("c->xmm[{idx}]"))
+}
+
+fn st_idx(reg: Register) -> u32 {
+    (reg as u32).wrapping_sub(Register::ST0 as u32) & 7
+}
+
+/// The ST(i) operand of a register-form FXCH/FCOM/FUCOM other than the implicit ST(0):
+/// the second operand of `op st(0), st(i)`, the only operand of `op st(i)`, or ST(1) when the
+/// operand is implicit. An explicit `st(0)` stays ST(0).
+fn x87_other_operand(instr: &Instruction) -> u32 {
+    match instr.op_count() {
+        2 => st_idx(instr.op1_register()),
+        1 => st_idx(instr.op0_register()),
+        _ => 1,
+    }
+}
+
+/// Lifts the scalar SSE/SSE2 and x87 subset that compilers emit for float math.
+/// Returns false for anything else (the caller emits a runtime trap).
+fn lift_fp_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+    out: &mut Vec<String>,
+) -> bool {
+    let m = instr.mnemonic();
+    let addr = || mem_addr_x86(pe, highlow_relocs, rva, instr);
+    let mem_bytes = instr.memory_size().size();
+    // Pointer to `n` bytes of an XMM register or memory operand (None for anything else).
+    let xmm_bytes = |op: u32, n: usize| -> Option<String> {
+        match instr.op_kind(op) {
+            OpKind::Register => xmm_reg(instr.op_register(op)),
+            OpKind::Memory => Some(format!("((uint8_t*)rt_x86_ptr({}, {n}))", addr())),
+            _ => None,
+        }
+    };
+    let f64_src = |op: u32| -> Option<String> {
+        match instr.op_kind(op) {
+            OpKind::Register => xmm_reg(instr.op_register(op)).map(|r| format!("rt_xmm_f64({r})")),
+            OpKind::Memory => Some(format!("rt_x86_rdf64({})", addr())),
+            _ => None,
+        }
+    };
+    let f32_src = |op: u32| -> Option<String> {
+        match instr.op_kind(op) {
+            OpKind::Register => xmm_reg(instr.op_register(op)).map(|r| format!("rt_xmm_f32({r})")),
+            OpKind::Memory => Some(format!("rt_x86_rdf32({})", addr())),
+            _ => None,
+        }
+    };
+    let dst_xmm = || {
+        (instr.op_kind(0) == OpKind::Register)
+            .then(|| xmm_reg(instr.op_register(0)))
+            .flatten()
+    };
+    // x87 memory operand as a long double, by its size (float, double, 80-bit or integer).
+    let x87_load = |int: bool| -> String {
+        let a = addr();
+        match (int, mem_bytes) {
+            (false, 4) => format!("(long double)rt_x86_rdf32({a})"),
+            (false, 8) => format!("(long double)rt_x86_rdf64({a})"),
+            (false, _) => format!("rt_x86_rdf80({a})"),
+            (true, 2) => format!("(long double)(int16_t)rd16_x86({a})"),
+            (true, 4) => format!("(long double)(int32_t)rd32_x86({a})"),
+            (true, _) => format!("(long double)(int64_t)rd64_x86({a})"),
+        }
+    };
+    let pop = "(void)rt_x87_pop();";
+
+    let line = match m {
+        // --- SSE moves ---
+        Mnemonic::Movss | Mnemonic::Movsd | Mnemonic::Movd | Mnemonic::Movq => {
+            let n = match m {
+                Mnemonic::Movss | Mnemonic::Movd => 4,
+                _ => 8,
+            };
+            let gpr =
+                |op: u32| instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_gpr32();
+            if gpr(1) {
+                // movd xmm, r32
+                let Some(d) = dst_xmm() else { return false };
+                let v = read_reg_x86(instr.op_register(1));
+                format!(
+                    "{{ uint32_t _v = {v}; uint8_t _b[16] = {{0}}; memcpy(_b, &_v, 4); memcpy({d}, _b, 16); }}"
+                )
+            } else if gpr(0) {
+                // movd r32, xmm
+                let Some(sx) = xmm_bytes(1, 4) else {
+                    return false;
+                };
+                let mut w = Vec::new();
+                write_reg_x86(instr.op_register(0), "_v", &mut w);
+                format!("{{ uint32_t _v; memcpy(&_v, {sx}, 4); {} }}", w.join(" "))
+            } else {
+                let (Some(d), Some(sx)) = (xmm_bytes(0, n), xmm_bytes(1, n)) else {
+                    return false;
+                };
+                let zero_extend = instr.op_kind(0) == OpKind::Register
+                    && (instr.op_kind(1) == OpKind::Memory || matches!(m, Mnemonic::Movq));
+                if zero_extend {
+                    format!(
+                        "{{ uint8_t _b[16] = {{0}}; memcpy(_b, {sx}, {n}); memcpy({d}, _b, 16); }}"
+                    )
+                } else {
+                    format!("memmove({d}, {sx}, {n});")
+                }
+            }
+        }
+        Mnemonic::Movaps
+        | Mnemonic::Movapd
+        | Mnemonic::Movups
+        | Mnemonic::Movupd
+        | Mnemonic::Movdqa
+        | Mnemonic::Movdqu => {
+            let (Some(d), Some(sx)) = (xmm_bytes(0, 16), xmm_bytes(1, 16)) else {
+                return false;
+            };
+            format!("memmove({d}, {sx}, 16);")
+        }
+        // --- SSE bitwise (full register) ---
+        Mnemonic::Xorps
+        | Mnemonic::Xorpd
+        | Mnemonic::Pxor
+        | Mnemonic::Andps
+        | Mnemonic::Andpd
+        | Mnemonic::Pand
+        | Mnemonic::Orps
+        | Mnemonic::Orpd
+        | Mnemonic::Por
+        | Mnemonic::Andnps
+        | Mnemonic::Andnpd
+        | Mnemonic::Pandn => {
+            let (Some(d), Some(sx)) = (dst_xmm(), xmm_bytes(1, 16)) else {
+                return false;
+            };
+            let expr = match m {
+                Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor => "_d[_i] ^ _s[_i]",
+                Mnemonic::Andps | Mnemonic::Andpd | Mnemonic::Pand => "_d[_i] & _s[_i]",
+                Mnemonic::Orps | Mnemonic::Orpd | Mnemonic::Por => "_d[_i] | _s[_i]",
+                _ => "~_d[_i] & _s[_i]",
+            };
+            format!(
+                "{{ uint8_t _s[16], *_d = {d}; memcpy(_s, {sx}, 16); for (int _i = 0; _i < 16; _i++) _d[_i] = (uint8_t)({expr}); }}"
+            )
+        }
+        // --- SSE scalar arithmetic ---
+        Mnemonic::Addsd
+        | Mnemonic::Subsd
+        | Mnemonic::Mulsd
+        | Mnemonic::Divsd
+        | Mnemonic::Minsd
+        | Mnemonic::Maxsd
+        | Mnemonic::Addss
+        | Mnemonic::Subss
+        | Mnemonic::Mulss
+        | Mnemonic::Divss
+        | Mnemonic::Minss
+        | Mnemonic::Maxss => {
+            let double = matches!(
+                m,
+                Mnemonic::Addsd
+                    | Mnemonic::Subsd
+                    | Mnemonic::Mulsd
+                    | Mnemonic::Divsd
+                    | Mnemonic::Minsd
+                    | Mnemonic::Maxsd
+            );
+            let (Some(d), Some(b)) = (dst_xmm(), if double { f64_src(1) } else { f32_src(1) })
+            else {
+                return false;
+            };
+            let (ty, get, set) = if double {
+                ("double", "rt_xmm_f64", "rt_xmm_set_f64")
+            } else {
+                ("float", "rt_xmm_f32", "rt_xmm_set_f32")
+            };
+            let op = match m {
+                Mnemonic::Addsd | Mnemonic::Addss => "_a + _b",
+                Mnemonic::Subsd | Mnemonic::Subss => "_a - _b",
+                Mnemonic::Mulsd | Mnemonic::Mulss => "_a * _b",
+                Mnemonic::Divsd | Mnemonic::Divss => "_a / _b",
+                // MIN/MAX return the second operand when unordered or equal.
+                Mnemonic::Minsd | Mnemonic::Minss => "(_a < _b ? _a : _b)",
+                _ => "(_a > _b ? _a : _b)",
+            };
+            format!("{{ {ty} _a = {get}({d}), _b = {b}; {set}({d}, {op}); }}")
+        }
+        // --- The packed-double and integer-lane ops gcc emits for unsigned conversions ---
+        Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd => {
+            let (Some(d), Some(sx)) = (dst_xmm(), xmm_bytes(1, 16)) else {
+                return false;
+            };
+            let op = match m {
+                Mnemonic::Addpd => "+",
+                Mnemonic::Subpd => "-",
+                Mnemonic::Mulpd => "*",
+                _ => "/",
+            };
+            format!(
+                "{{ double _a[2], _b[2]; memcpy(_a, {d}, 16); memcpy(_b, {sx}, 16); for (int _i = 0; _i < 2; _i++) _a[_i] = _a[_i] {op} _b[_i]; memcpy({d}, _a, 16); }}"
+            )
+        }
+        Mnemonic::Cmppd | Mnemonic::Cmpsd | Mnemonic::Cmpps | Mnemonic::Cmpss => {
+            // Scalar forms read only 4 or 8 bytes from memory.
+            let n = if instr.op1_kind() == OpKind::Memory {
+                mem_bytes
+            } else {
+                16
+            };
+            let (Some(d), Some(sx)) = (dst_xmm(), xmm_bytes(1, n)) else {
+                return false;
+            };
+            let pred = match instr.immediate8() & 7 {
+                0 => "_a[_i] == _b[_i]",
+                1 => "_a[_i] < _b[_i]",
+                2 => "_a[_i] <= _b[_i]",
+                3 => "(_a[_i] != _a[_i] || _b[_i] != _b[_i])",
+                4 => "!(_a[_i] == _b[_i])",
+                5 => "!(_a[_i] < _b[_i])",
+                6 => "!(_a[_i] <= _b[_i])",
+                _ => "!(_a[_i] != _a[_i] || _b[_i] != _b[_i])",
+            };
+            let (ty, mask, lanes) = match m {
+                Mnemonic::Cmppd => ("double", "uint64_t", 2),
+                Mnemonic::Cmpsd => ("double", "uint64_t", 1),
+                Mnemonic::Cmpps => ("float", "uint32_t", 4),
+                _ => ("float", "uint32_t", 1),
+            };
+            format!(
+                "{{ {ty} _a[16 / sizeof({ty})], _b[16 / sizeof({ty})]; {mask} _r[16 / sizeof({ty})]; memcpy(_a, {d}, 16); memset(_b, 0, 16); memcpy(_b, {sx}, {n}); memcpy(_r, {d}, 16); for (int _i = 0; _i < {lanes}; _i++) _r[_i] = ({pred}) ? ({mask})~({mask})0 : 0; memcpy({d}, _r, 16); }}"
+            )
+        }
+        Mnemonic::Cvttpd2dq => {
+            let (Some(d), Some(sx)) = (dst_xmm(), xmm_bytes(1, 16)) else {
+                return false;
+            };
+            format!(
+                "{{ double _a[2]; memcpy(_a, {sx}, 16); uint32_t _r[4] = {{ rt_x86_f2i32(_a[0]), rt_x86_f2i32(_a[1]), 0, 0 }}; memcpy({d}, _r, 16); }}"
+            )
+        }
+        Mnemonic::Punpckldq | Mnemonic::Unpcklpd | Mnemonic::Unpckhpd => {
+            let (Some(d), Some(sx)) = (dst_xmm(), xmm_bytes(1, 16)) else {
+                return false;
+            };
+            let pick = match m {
+                Mnemonic::Punpckldq => "_a[0], _b[0], _a[1], _b[1]",
+                Mnemonic::Unpcklpd => "_a[0], _a[1], _b[0], _b[1]",
+                _ => "_a[2], _a[3], _b[2], _b[3]",
+            };
+            format!(
+                "{{ uint32_t _a[4], _b[4]; memcpy(_a, {d}, 16); memcpy(_b, {sx}, 16); uint32_t _r[4] = {{ {pick} }}; memcpy({d}, _r, 16); }}"
+            )
+        }
+        Mnemonic::Pslld | Mnemonic::Psrld | Mnemonic::Psrad | Mnemonic::Psllq | Mnemonic::Psrlq
+            if instr.op1_kind() == OpKind::Immediate8 =>
+        {
+            let Some(d) = dst_xmm() else { return false };
+            let n = u32::from(instr.immediate8());
+            let (ty, lanes, expr) = match m {
+                Mnemonic::Pslld if n < 32 => ("uint32_t", 4, format!("_v[_i] << {n}")),
+                Mnemonic::Psrld if n < 32 => ("uint32_t", 4, format!("_v[_i] >> {n}")),
+                Mnemonic::Psrad => (
+                    "uint32_t",
+                    4,
+                    format!("(uint32_t)((int32_t)_v[_i] >> {})", n.min(31)),
+                ),
+                Mnemonic::Psllq if n < 64 => ("uint64_t", 2, format!("_v[_i] << {n}")),
+                Mnemonic::Psrlq if n < 64 => ("uint64_t", 2, format!("_v[_i] >> {n}")),
+                Mnemonic::Pslld | Mnemonic::Psrld => ("uint32_t", 4, "0".to_string()),
+                _ => ("uint64_t", 2, "0".to_string()),
+            };
+            format!(
+                "{{ {ty} _v[{lanes}]; memcpy(_v, {d}, 16); for (int _i = 0; _i < {lanes}; _i++) _v[_i] = {expr}; memcpy({d}, _v, 16); }}"
+            )
+        }
+        Mnemonic::Sqrtsd => {
+            let (Some(d), Some(b)) = (dst_xmm(), f64_src(1)) else {
+                return false;
+            };
+            format!("rt_xmm_set_f64({d}, __builtin_sqrt({b}));")
+        }
+        Mnemonic::Sqrtss => {
+            let (Some(d), Some(b)) = (dst_xmm(), f32_src(1)) else {
+                return false;
+            };
+            format!("rt_xmm_set_f32({d}, __builtin_sqrtf({b}));")
+        }
+        // --- SSE conversions ---
+        Mnemonic::Cvtsi2sd | Mnemonic::Cvtsi2ss => {
+            let Some(d) = dst_xmm() else { return false };
+            let v = read_op_x86(pe, highlow_relocs, rva, instr, 1);
+            if m == Mnemonic::Cvtsi2sd {
+                format!("rt_xmm_set_f64({d}, (double)(int32_t)({v}));")
+            } else {
+                format!("rt_xmm_set_f32({d}, (float)(int32_t)({v}));")
+            }
+        }
+        Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si | Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => {
+            let src = if matches!(m, Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si) {
+                f64_src(1)
+            } else {
+                f32_src(1)
+            };
+            let Some(v) = src else { return false };
+            let v = if matches!(m, Mnemonic::Cvtsd2si | Mnemonic::Cvtss2si) {
+                format!("__builtin_rint({v})")
+            } else {
+                v
+            };
+            let mut w = Vec::new();
+            write_reg_x86(instr.op_register(0), &format!("rt_x86_f2i32({v})"), &mut w);
+            w.join(" ")
+        }
+        Mnemonic::Cvtsd2ss => {
+            let (Some(d), Some(b)) = (dst_xmm(), f64_src(1)) else {
+                return false;
+            };
+            format!("rt_xmm_set_f32({d}, (float)({b}));")
+        }
+        Mnemonic::Cvtss2sd => {
+            let (Some(d), Some(b)) = (dst_xmm(), f32_src(1)) else {
+                return false;
+            };
+            format!("rt_xmm_set_f64({d}, (double)({b}));")
+        }
+        Mnemonic::Ucomisd | Mnemonic::Comisd | Mnemonic::Ucomiss | Mnemonic::Comiss => {
+            let double = matches!(m, Mnemonic::Ucomisd | Mnemonic::Comisd);
+            let (a, b) = if double {
+                (f64_src(0), f64_src(1))
+            } else {
+                (f32_src(0), f32_src(1))
+            };
+            let (Some(a), Some(b)) = (a, b) else {
+                return false;
+            };
+            format!("rt_x86_fcmp_flags(c, {a}, {b});")
+        }
+
+        // --- x87 loads and stores ---
+        Mnemonic::Fld => match instr.op0_kind() {
+            OpKind::Memory => format!("rt_x87_push({});", x87_load(false)),
+            OpKind::Register => format!(
+                "{{ long double _v = RT_ST({}); rt_x87_push(_v); }}",
+                st_idx(instr.op0_register())
+            ),
+            _ => return false,
+        },
+        Mnemonic::Fild => format!("rt_x87_push({});", x87_load(true)),
+        Mnemonic::Fld1 => "rt_x87_push(1.0L);".to_string(),
+        Mnemonic::Fldz => "rt_x87_push(0.0L);".to_string(),
+        Mnemonic::Fldpi => "rt_x87_push(3.14159265358979323846264338327950288L);".to_string(),
+        Mnemonic::Fldl2e => "rt_x87_push(1.44269504088896340735992468100189214L);".to_string(),
+        Mnemonic::Fldl2t => "rt_x87_push(3.32192809488736234787031942948939018L);".to_string(),
+        Mnemonic::Fldlg2 => "rt_x87_push(0.301029995663981195213738894724493027L);".to_string(),
+        Mnemonic::Fldln2 => "rt_x87_push(0.693147180559945309417232121458176568L);".to_string(),
+        Mnemonic::Fst | Mnemonic::Fstp => {
+            let store = match instr.op0_kind() {
+                OpKind::Memory => {
+                    let a = addr();
+                    match mem_bytes {
+                        4 => format!("rt_x86_wrf32({a}, (float)RT_ST(0));"),
+                        8 => format!("rt_x86_wrf64({a}, (double)RT_ST(0));"),
+                        _ => format!("rt_x86_wrf80({a}, RT_ST(0));"),
+                    }
+                }
+                OpKind::Register => format!("RT_ST({}) = RT_ST(0);", st_idx(instr.op0_register())),
+                _ => return false,
+            };
+            if m == Mnemonic::Fstp {
+                format!("{store} {pop}")
+            } else {
+                store
+            }
+        }
+        Mnemonic::Fist | Mnemonic::Fistp | Mnemonic::Fisttp => {
+            let v = if m == Mnemonic::Fisttp {
+                "__builtin_truncl(RT_ST(0))"
+            } else {
+                "rt_x87_round(RT_ST(0))"
+            };
+            let a = addr();
+            let store = match mem_bytes {
+                2 => format!("wr16_x86({a}, rt_x86_f2i16({v}));"),
+                4 => format!("wr32_x86({a}, rt_x86_f2i32({v}));"),
+                _ => format!("wr64_x86({a}, rt_x86_f2i64({v}));"),
+            };
+            if m == Mnemonic::Fist {
+                store
+            } else {
+                format!("{store} {pop}")
+            }
+        }
+
+        // --- x87 arithmetic ---
+        Mnemonic::Fadd
+        | Mnemonic::Faddp
+        | Mnemonic::Fiadd
+        | Mnemonic::Fsub
+        | Mnemonic::Fsubp
+        | Mnemonic::Fisub
+        | Mnemonic::Fsubr
+        | Mnemonic::Fsubrp
+        | Mnemonic::Fisubr
+        | Mnemonic::Fmul
+        | Mnemonic::Fmulp
+        | Mnemonic::Fimul
+        | Mnemonic::Fdiv
+        | Mnemonic::Fdivp
+        | Mnemonic::Fidiv
+        | Mnemonic::Fdivr
+        | Mnemonic::Fdivrp
+        | Mnemonic::Fidivr => {
+            let int = matches!(
+                m,
+                Mnemonic::Fiadd
+                    | Mnemonic::Fisub
+                    | Mnemonic::Fisubr
+                    | Mnemonic::Fimul
+                    | Mnemonic::Fidiv
+                    | Mnemonic::Fidivr
+            );
+            let (dst, src) = if instr.op0_kind() == OpKind::Memory {
+                (0, x87_load(int))
+            } else if instr.op_count() == 2 {
+                (
+                    st_idx(instr.op0_register()),
+                    format!("RT_ST({})", st_idx(instr.op1_register())),
+                )
+            } else {
+                (1, "RT_ST(0)".to_string())
+            };
+            let op = match m {
+                Mnemonic::Fadd | Mnemonic::Faddp | Mnemonic::Fiadd => "_d + _s",
+                Mnemonic::Fsub | Mnemonic::Fsubp | Mnemonic::Fisub => "_d - _s",
+                Mnemonic::Fsubr | Mnemonic::Fsubrp | Mnemonic::Fisubr => "_s - _d",
+                Mnemonic::Fmul | Mnemonic::Fmulp | Mnemonic::Fimul => "_d * _s",
+                Mnemonic::Fdiv | Mnemonic::Fdivp | Mnemonic::Fidiv => "_d / _s",
+                _ => "_s / _d",
+            };
+            let popping = matches!(
+                m,
+                Mnemonic::Faddp
+                    | Mnemonic::Fsubp
+                    | Mnemonic::Fsubrp
+                    | Mnemonic::Fmulp
+                    | Mnemonic::Fdivp
+                    | Mnemonic::Fdivrp
+            );
+            format!(
+                "{{ long double _s = {src}, _d = RT_ST({dst}); RT_ST({dst}) = {op}; }}{}",
+                if popping { pop } else { "" }
+            )
+        }
+        Mnemonic::Fchs => "RT_ST(0) = -RT_ST(0);".to_string(),
+        Mnemonic::Fabs => "RT_ST(0) = __builtin_fabsl(RT_ST(0));".to_string(),
+        Mnemonic::Fsqrt => "RT_ST(0) = __builtin_sqrtl(RT_ST(0));".to_string(),
+        Mnemonic::Frndint => "RT_ST(0) = rt_x87_round(RT_ST(0));".to_string(),
+        Mnemonic::Fxch => {
+            let i = x87_other_operand(instr);
+            format!("{{ long double _t = RT_ST(0); RT_ST(0) = RT_ST({i}); RT_ST({i}) = _t; }}")
+        }
+        Mnemonic::Fcmovb
+        | Mnemonic::Fcmove
+        | Mnemonic::Fcmovbe
+        | Mnemonic::Fcmovu
+        | Mnemonic::Fcmovnb
+        | Mnemonic::Fcmovne
+        | Mnemonic::Fcmovnbe
+        | Mnemonic::Fcmovnu => {
+            let cond = match m {
+                Mnemonic::Fcmovb => "c->cf",
+                Mnemonic::Fcmove => "c->zf",
+                Mnemonic::Fcmovbe => "(c->cf || c->zf)",
+                Mnemonic::Fcmovu => "c->pf",
+                Mnemonic::Fcmovnb => "!c->cf",
+                Mnemonic::Fcmovne => "!c->zf",
+                Mnemonic::Fcmovnbe => "(!c->cf && !c->zf)",
+                _ => "!c->pf",
+            };
+            format!(
+                "if ({cond}) RT_ST(0) = RT_ST({});",
+                st_idx(instr.op1_register())
+            )
+        }
+
+        // --- x87 compares and control ---
+        Mnemonic::Fcomi | Mnemonic::Fucomi | Mnemonic::Fcomip | Mnemonic::Fucomip => {
+            let i = st_idx(instr.op1_register());
+            let cmp = format!("rt_x86_fcmp_flags(c, RT_ST(0), RT_ST({i}));");
+            if matches!(m, Mnemonic::Fcomip | Mnemonic::Fucomip) {
+                format!("{cmp} {pop}")
+            } else {
+                cmp
+            }
+        }
+        Mnemonic::Fcom
+        | Mnemonic::Fcomp
+        | Mnemonic::Fucom
+        | Mnemonic::Fucomp
+        | Mnemonic::Ficom
+        | Mnemonic::Ficomp => {
+            let src = if instr.op0_kind() == OpKind::Memory {
+                x87_load(matches!(m, Mnemonic::Ficom | Mnemonic::Ficomp))
+            } else {
+                let i = x87_other_operand(instr);
+                format!("RT_ST({i})")
+            };
+            let cmp = format!("rt_x87_fcom(RT_ST(0), {src});");
+            if matches!(m, Mnemonic::Fcomp | Mnemonic::Fucomp | Mnemonic::Ficomp) {
+                format!("{cmp} {pop}")
+            } else {
+                cmp
+            }
+        }
+        Mnemonic::Fcompp | Mnemonic::Fucompp => {
+            format!("rt_x87_fcom(RT_ST(0), RT_ST(1)); {pop} {pop}")
+        }
+        Mnemonic::Ftst => "rt_x87_fcom(RT_ST(0), 0.0L);".to_string(),
+        Mnemonic::Fnstsw | Mnemonic::Fstsw => {
+            if instr.op0_kind() == OpKind::Register {
+                let mut w = Vec::new();
+                write_reg_x86(instr.op0_register(), "rt_x86_fpu_sw()", &mut w);
+                w.join(" ")
+            } else {
+                format!("wr16_x86({}, rt_x86_fpu_sw());", addr())
+            }
+        }
+        Mnemonic::Fnstcw | Mnemonic::Fstcw => format!("wr16_x86({}, rt_x87_cw());", addr()),
+        Mnemonic::Fldcw => format!("rt_x87_set_cw(rd16_x86({}));", addr()),
+        Mnemonic::Fninit | Mnemonic::Finit => "rt_x87_init();".to_string(),
+        // Exception flags and tags are not modelled.
+        Mnemonic::Fnclex | Mnemonic::Fclex | Mnemonic::Wait | Mnemonic::Ffree => String::new(),
+        _ => return false,
+    };
+    out.push(line);
+    true
 }
 
 fn emit_cond_x86(
@@ -909,10 +1542,23 @@ fn emit_cond_x86(
     }
 }
 
+fn emit_indirect_call_x86(target: &str, next_rva: u32, pop_table: &str, out: &mut Vec<String>) {
+    let ret = format!("(uint32_t)(_mod_va + 0x{next_rva:x}u)");
+    if pop_table.is_empty() {
+        out.push(format!("rt_call_indirect(c, (uint32_t)({target}), {ret});"));
+    } else {
+        out.push(format!(
+            "{{ uint32_t _t = (uint32_t)({target}); {} rt_call_indirect(c, _t, {ret}); c->rsp = (uint32_t)(c->rsp + _pop); }}",
+            import_pop_lookup(pop_table, "_t")
+        ));
+    }
+}
+
 fn emit_indirect_jmp_x86(
     target: &str,
     switch_targets: &BTreeSet<u32>,
     fn_insns: &BTreeMap<u32, Instruction>,
+    pop_table: &str,
     out: &mut Vec<String>,
 ) {
     let locals: Vec<u32> = switch_targets
@@ -920,20 +1566,163 @@ fn emit_indirect_jmp_x86(
         .copied()
         .filter(|r| fn_insns.contains_key(r))
         .collect();
-    if locals.is_empty() {
-        out.push(format!(
-            "rt_tail_indirect(c, (uint32_t)({target})); return;"
-        ));
-        return;
-    }
     out.push(format!("{{ uint32_t _jt = (uint32_t)({target});"));
-    out.push("if (_jt >= _mod_va && _jt < g_x86_img_va + (uint32_t)g_pe_image_size) {".to_string());
-    out.push("switch (_jt - _mod_va) {".to_string());
-    for r in locals {
-        out.push(format!("case 0x{r:x}u: goto L_{r:x};"));
+    if !locals.is_empty() {
+        out.push(
+            "if (_jt >= _mod_va && _jt < g_x86_img_va + (uint32_t)g_pe_image_size) {".to_string(),
+        );
+        out.push("switch (_jt - _mod_va) {".to_string());
+        for r in locals {
+            out.push(format!("case 0x{r:x}u: goto L_{r:x};"));
+        }
+        out.push("default: break; } }".to_string());
     }
-    out.push("default: break; } }".to_string());
-    out.push("rt_tail_indirect(c, _jt); return; }".to_string());
+    if pop_table.is_empty() {
+        out.push("rt_tail_indirect(c, _jt); return; }".to_string());
+    } else {
+        out.push(format!(
+            "{} rt_tail_indirect(c, _jt); c->rsp = (uint32_t)(c->rsp + _pop); return; }}",
+            import_pop_lookup(pop_table, "_jt")
+        ));
+    }
+}
+
+fn import_pop_lookup(pop_table: &str, target: &str) -> String {
+    format!(
+        "static const uint32_t _pops[] = {{{pop_table}}}; uint32_t _pop = rt_x86_import_pop({target}, _mod_va, _pops, sizeof(_pops) / sizeof(_pops[0]));"
+    )
+}
+
+/// The x86 adapters for C-runtime lowerings, `rt_api_return_*` and `--allow-stubs` stubs leave
+/// their arguments on the stack (cdecl), because one adapter stands in for imports with different
+/// argument counts. When such an import is a stdcall API, its call site pops the arguments.
+fn caller_pops_import(imp: &ResolvedImport) -> bool {
+    imp.is_stub
+        || imp.lowering_symbol.starts_with("rt_api_return_")
+        || imp.lowering_symbol.starts_with("rt_api_crt_")
+        // Shared with APIs that take arguments: HeapCreate and FlsAlloc.
+        || imp.lowering_symbol == "rt_api_get_process_heap"
+        || imp.lowering_symbol == "rt_api_tls_alloc"
+}
+
+/// Extra argument bytes the call site pops after calling `imp`'s adapter.
+/// `None` means a stdcall import whose argument count is unknown.
+fn import_extra_pop(imp: &ResolvedImport) -> Option<u32> {
+    let dll = imp.dll.to_ascii_lowercase();
+    let cdecl_dll = dll.starts_with("api-ms-win-crt-")
+        || dll.starts_with("msvcr")
+        || dll.starts_with("ucrtbase")
+        || dll.starts_with("vcruntime");
+    if !caller_pops_import(imp) || cdecl_dll {
+        return Some(0);
+    }
+    if msvc_mangled_is_cdecl(&imp.symbol) {
+        return Some(0);
+    }
+    stdcall_decoration_bytes(&imp.symbol).or_else(|| known_stdcall_arg_bytes(&imp.symbol))
+}
+
+/// True for an MSVC C++ name whose calling-convention code is `A` (__cdecl), such as
+/// `?_Xlength_error@std@@YAXPBD@Z`. The caller pops cdecl arguments, so the stub needs no pop.
+/// Globals and static members (`Y`, `Z`, `C`, `D`, `K`, `L`, `S`, `T`) put the convention
+/// right after the access code; other members put a `this` qualifier in between.
+fn msvc_mangled_is_cdecl(symbol: &str) -> bool {
+    let Some(rest) = symbol
+        .strip_prefix('?')
+        .and_then(|s| s.split_once("@@").map(|(_, r)| r))
+    else {
+        return false;
+    };
+    let mut codes = rest.chars();
+    let cc = match codes.next() {
+        Some('Y' | 'Z' | 'C' | 'D' | 'K' | 'L' | 'S' | 'T') => codes.next(),
+        Some(_) => codes.nth(1),
+        None => None,
+    };
+    cc == Some('A')
+}
+
+/// Argument bytes from a stdcall decoration such as `_Sleep@4` or `Sleep@4`.
+fn stdcall_decoration_bytes(symbol: &str) -> Option<u32> {
+    let (_, n) = symbol.rsplit_once('@')?;
+    n.parse().ok()
+}
+
+/// Argument bytes of the undecorated stdcall APIs that reach a caller-popped adapter.
+fn known_stdcall_arg_bytes(symbol: &str) -> Option<u32> {
+    Some(match symbol {
+        "GetProcessHeap"
+        | "TlsAlloc"
+        | "IsDebuggerPresent"
+        | "IsThreadAFiber"
+        | "AreFileApisANSI"
+        | "DebugBreak"
+        | "GetCurrentProcessorNumber" => 0,
+        "SetUnhandledExceptionFilter"
+        | "UnhandledExceptionFilter"
+        | "RtlCaptureContext"
+        | "HeapDestroy"
+        | "ResumeThread"
+        | "IsValidCodePage"
+        | "FreeLibrary"
+        | "lstrlenA"
+        | "lstrlenW"
+        | "SetErrorMode"
+        | "FlsAlloc" => 4,
+        "RtlPcToFileHeader"
+        | "SetConsoleCtrlHandler"
+        | "SetFileAttributesA"
+        | "SetFileAttributesW"
+        | "HeapCompact"
+        | "IsDBCSLeadByteEx"
+        | "IsValidLocale"
+        | "EnumSystemLocalesA"
+        | "EnumSystemLocalesW"
+        | "lstrcmpA"
+        | "lstrcmpW"
+        | "lstrcmpiA"
+        | "lstrcmpiW"
+        | "lstrcpyA"
+        | "lstrcpyW"
+        | "LoadCursorA"
+        | "LoadCursorW"
+        | "LoadIconA"
+        | "LoadIconW" => 8,
+        "HeapValidate" | "HeapCreate" => 12,
+        "RtlUnwind" | "GetOverlappedResult" | "VirtualProtect" => 16,
+        _ => return None,
+    })
+}
+
+/// C statement for a direct call to an import's x86 adapter, popping stdcall arguments the
+/// adapter leaves on the stack.
+fn import_call(imp: &ResolvedImport) -> String {
+    let sym = &imp.lowering_symbol;
+    match import_extra_pop(imp) {
+        Some(0) => format!("x86_{sym}(c);"),
+        Some(n) => format!("x86_{sym}(c); c->rsp = (uint32_t)(c->rsp + {n}u);"),
+        None => {
+            let name: String = format!("{}!{}", imp.dll, imp.symbol)
+                .chars()
+                .filter(|ch| ch.is_ascii_graphic() && *ch != '"' && *ch != '\\')
+                .collect();
+            format!("rt_trap(\"x86 stdcall import {name} has an unknown argument count\");")
+        }
+    }
+}
+
+/// `{IAT RVA, bytes}` pairs (C initializer) for the module's imports that need a call-site pop,
+/// used for indirect calls that may land on an API sentinel. Empty when there are none.
+fn import_pop_table(iat_lowerings: &BTreeMap<u32, ResolvedImport>) -> String {
+    iat_lowerings
+        .iter()
+        .filter_map(|(&iat_rva, imp)| match import_extra_pop(imp) {
+            Some(0) => None,
+            Some(n) => Some(format!("0x{iat_rva:x}u, {n}u")),
+            None => Some(format!("0x{iat_rva:x}u, 0xFFFFFFFFu")),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn emit_binop_x86(
@@ -1211,17 +2000,21 @@ fn cond_expr(cc: ConditionCode) -> &'static str {
     }
 }
 
+/// True for the string-instruction forms (MOVS/CMPS/SCAS/LODS/STOS), as opposed to the SSE
+/// MOVSD/CMPSD that share their mnemonics. SCAS and LODS name the accumulator first.
 fn is_string_op(instr: &Instruction) -> bool {
     instr.op_count() == 0
-        || matches!(
-            instr.op0_kind(),
-            OpKind::MemorySegDI
-                | OpKind::MemorySegSI
-                | OpKind::MemoryESDI
-                | OpKind::MemoryESEDI
-                | OpKind::MemorySegEDI
-                | OpKind::MemorySegESI
-        )
+        || (0..instr.op_count()).any(|op| {
+            matches!(
+                instr.op_kind(op),
+                OpKind::MemorySegDI
+                    | OpKind::MemorySegSI
+                    | OpKind::MemoryESDI
+                    | OpKind::MemoryESEDI
+                    | OpKind::MemorySegEDI
+                    | OpKind::MemorySegESI
+            )
+        })
 }
 
 fn is_cmov(m: Mnemonic) -> bool {
@@ -1266,4 +2059,23 @@ fn is_setcc(m: Mnemonic) -> bool {
             | Mnemonic::Setp
             | Mnemonic::Sets
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::msvc_mangled_is_cdecl;
+
+    #[test]
+    fn msvc_mangled_calling_convention() {
+        // Global __cdecl, global __stdcall, static member __cdecl.
+        assert!(msvc_mangled_is_cdecl("?_Xlength_error@std@@YAXPBD@Z"));
+        assert!(!msvc_mangled_is_cdecl("?f@@YGXH@Z"));
+        assert!(msvc_mangled_is_cdecl("?get@Cls@@SAHXZ"));
+        // Member functions: `this` qualifier, then __thiscall (E) or __cdecl (A).
+        assert!(!msvc_mangled_is_cdecl("?size@Vec@@QBEIXZ"));
+        assert!(msvc_mangled_is_cdecl("?vararg@Cls@@QAAXHZZ"));
+        // Not MSVC C++ names.
+        assert!(!msvc_mangled_is_cdecl("HeapCreate"));
+        assert!(!msvc_mangled_is_cdecl("_Sleep@4"));
+    }
 }

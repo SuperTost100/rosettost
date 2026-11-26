@@ -2490,10 +2490,12 @@ static void *rt_thread_trampoline(void *p) {
     g_cur_thread_slot = slot;
     g_cur_guest_stack = stack;
     CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+    fesetround(FE_TONEAREST); /* Windows starts threads with the default MXCSR (rt_mxcsr 0x1F80). */
 #ifdef RT_ARCH_ARM64
     cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.x[18] = rt_teb_base();
     cpu.x[0] = slot->param;
+    rt_a64_thread_start();
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.x[0];
 #else
