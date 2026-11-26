@@ -317,6 +317,7 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("#include <pthread.h>\n");
     out.push_str("#include <signal.h>\n");
     out.push_str("#include <execinfo.h>\n");
+    out.push_str("#include <fenv.h>\n");
     if module.required_features.contains(&Feature::FileIo)
         || module.required_features.contains(&Feature::StdIoHandles)
         || module.required_features.contains(&Feature::ProcessEnv)
@@ -351,6 +352,8 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
 
     out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);\n");
     out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target);\n");
+    // Guest MXCSR, per thread like the real register (read by stmxcsr and cvtsd2si).
+    out.push_str("extern _Thread_local uint32_t rt_mxcsr;\n");
     if !single_file {
         out.push_str("extern uint64_t g_image_base;\n");
         out.push_str("extern const size_t g_pe_image_size;\n");
@@ -420,6 +423,7 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         escape_c_str(&module.app_name)
     )
     .unwrap();
+    out.push_str("_Thread_local uint32_t rt_mxcsr = 0x1F80u;\n");
     out.push_str(glue::CORE_RUNTIME_C);
 
     // Emit per-module metadata and base relocation table.

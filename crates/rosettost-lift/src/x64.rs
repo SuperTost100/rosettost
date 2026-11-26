@@ -1,6 +1,7 @@
 use crate::{LiftError, Lifter};
 use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic, OpKind,
+    Register,
 };
 use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
@@ -389,6 +390,15 @@ fn lift_function(
     body.push(format!(
         "const uint64_t _mod_base = g_image_base + 0x{rva_offset:x}ULL; (void)_mod_base;"
     ));
+    // The Win64 ABI treats the x87 stack as volatile across calls, so a function-local
+    // register stack models it fully. Values are kept as doubles (Windows runs x87 at 53-bit
+    // precision, and fld m80 traps).
+    if insns.values().any(|i| is_modelled_x87(i.mnemonic())) {
+        body.push(
+            "double _x87[8] = {0}; unsigned _x87_top = 0; uint16_t _x87_sw = 0; (void)_x87; (void)_x87_top; (void)_x87_sw;"
+                .to_string(),
+        );
+    }
 
     // Ensure execution enters at fn_rva even if a basic block exists at a lower RVA.
     if let Some(&first_rva) = label_rvas.first()
@@ -437,6 +447,21 @@ fn lift_instruction(
 ) -> Result<(), LiftError> {
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
+
+    // Only GPRs, XMM registers and (for the modelled x87 subset) ST(i) have state in CpuState.
+    // Anything else (MMX, segment, control registers) must not silently alias rax.
+    let has_unmodelled_reg = (0..instr.op_count()).any(|op| {
+        instr.op_kind(op) == OpKind::Register && {
+            let reg = instr.op_register(op);
+            !(reg.is_gpr() || reg.is_xmm() || (reg.is_st() && is_modelled_x87(m)))
+        }
+    });
+    if has_unmodelled_reg {
+        out.push(format!(
+            "rt_trap(\"unsupported register at RVA 0x{rva:x}: {instr}\");"
+        ));
+        return Ok(());
+    }
 
     match m {
         Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop => {}
@@ -490,8 +515,13 @@ fn lift_instruction(
             }
         }
         Mnemonic::Push => {
+            // Read the source before rsp moves: `push [rsp+8]` and `push rsp` use the old rsp.
             let val = read_op(pe, instr, 0);
-            out.push(format!("c->rsp -= 8; wr64(c->rsp, (uint64_t)({val}));"));
+            let size = -instr.stack_pointer_increment();
+            let bits = size * 8;
+            out.push(format!(
+                "{{ uint{bits}_t _v = (uint{bits}_t)({val}); c->rsp -= {size}; wr{bits}(c->rsp, _v); }}"
+            ));
         }
         Mnemonic::Pop => {
             out.push("{ uint64_t _v = rd64(c->rsp); c->rsp += 8;".to_string());
@@ -657,6 +687,11 @@ fn lift_instruction(
         Mnemonic::Ror => emit_shift(pe, instr, "ror", out),
 
         // --- Bit tests / scans ---
+        Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc
+            if instr.op0_kind() == OpKind::Memory =>
+        {
+            emit_bit_test_mem(pe, instr, out);
+        }
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
             let bits = op_bit_width(instr, 0);
             let a = read_op(pe, instr, 0);
@@ -802,11 +837,11 @@ fn lift_instruction(
 
         // --- Conditional move & set ---
         _ if instr.condition_code() != ConditionCode::None && is_cmov(m) => {
+            // The destination is written either way, so a 32-bit cmov always clears bits 63:32.
             let cond = cond_expr(instr.condition_code());
             let src = read_op(pe, instr, 1);
-            out.push(format!("if ({cond}) {{"));
-            write_op(pe, instr, 0, &src, out);
-            out.push("}".to_string());
+            let dst = read_op(pe, instr, 0);
+            write_op(pe, instr, 0, &format!("({cond}) ? ({src}) : ({dst})"), out);
         }
         _ if instr.condition_code() != ConditionCode::None && is_setcc(m) => {
             let cond = cond_expr(instr.condition_code());
@@ -1075,11 +1110,9 @@ fn lift_instruction(
                 "{{ double _r = {cast}; memcpy(c->xmm[{d}], &_r, 8); }}"
             ));
         }
-        Mnemonic::Cvttsd2si => {
+        Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si => {
             let rhs = read_xmm_f64(pe, instr, 1);
-            out.push(format!("{{ int64_t _r = (int64_t)({rhs});"));
-            write_op(pe, instr, 0, "(uint64_t)_r", out);
-            out.push("}".to_string());
+            emit_cvt_to_int(pe, instr, &rhs, m == Mnemonic::Cvttsd2si, out);
         }
         Mnemonic::Ucomisd | Mnemonic::Comisd => {
             let d = xmm_index(instr.op0_register());
@@ -1117,10 +1150,17 @@ fn lift_instruction(
                     .to_string(),
             );
         }
+        // shortcut: the sticky exception flags (bits 5:0) and FZ/DAZ are stored but not
+        // produced or honoured; track host FP exceptions if a guest ever depends on them.
         Mnemonic::Stmxcsr => {
-            write_op(pe, instr, 0, "0x1F80ULL", out);
+            write_op(pe, instr, 0, "rt_mxcsr", out);
         }
-        Mnemonic::Ldmxcsr => {}
+        Mnemonic::Ldmxcsr => {
+            let val = read_op(pe, instr, 0);
+            out.push(format!(
+                "{{ uint32_t _m = (uint32_t)({val}); unsigned _rc = (_m >> 13) & 3u; rt_mxcsr = _m; fesetround(_rc == 0 ? FE_TONEAREST : _rc == 1 ? FE_DOWNWARD : _rc == 2 ? FE_UPWARD : FE_TOWARDZERO); }}"
+            ));
+        }
         Mnemonic::Popcnt => {
             let bits = op_bit_width(instr, 1);
             let src = read_op(pe, instr, 1);
@@ -1269,16 +1309,8 @@ fn lift_instruction(
             ));
         }
         Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => {
-            let rhs = read_xmm_f32(pe, instr, 1);
-            out.push(format!("{{ int64_t _r = (int64_t)({rhs});"));
-            write_op(pe, instr, 0, "(uint64_t)_r", out);
-            out.push("}".to_string());
-        }
-        Mnemonic::Cvtsd2si => {
-            let rhs = read_xmm_f64(pe, instr, 1);
-            out.push(format!("{{ int64_t _r = (int64_t)({rhs});"));
-            write_op(pe, instr, 0, "(uint64_t)_r", out);
-            out.push("}".to_string());
+            let rhs = format!("(double)({})", read_xmm_f32(pe, instr, 1));
+            emit_cvt_to_int(pe, instr, &rhs, m == Mnemonic::Cvttss2si, out);
         }
         Mnemonic::Cvtss2sd => {
             let d = xmm_index(instr.op0_register());
@@ -1625,6 +1657,163 @@ fn lift_instruction(
                 "{{ uint8_t _b[16], _r[16]; {rhs} memcpy(_r, c->xmm[{d}]+8, 8); memcpy(_r+8, _b+8, 8); memcpy(c->xmm[{d}], _r, 16); }}"
             ));
         }
+        Mnemonic::Cvttpd2dq => {
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            let lane = |i: usize| {
+                format!(
+                    "((_a[{i}] > -2147483649.0 && _a[{i}] < 2147483648.0) ? (int32_t)_a[{i}] : INT32_MIN)"
+                )
+            };
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} double _a[2]; memcpy(_a, _b, 16); int32_t _r[4] = {{ {}, {}, 0, 0 }}; memcpy(c->xmm[{d}], _r, 16); }}",
+                lane(0),
+                lane(1)
+            ));
+        }
+        Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd => {
+            let op = match m {
+                Mnemonic::Addpd => "+",
+                Mnemonic::Subpd => "-",
+                Mnemonic::Mulpd => "*",
+                _ => "/",
+            };
+            let d = xmm_index(instr.op0_register());
+            let rhs = load_xmm_16(pe, instr, 1);
+            out.push(format!(
+                "{{ uint8_t _b[16]; {rhs} double _x[2], _y[2]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 2; _i++) _x[_i] = _x[_i] {op} _y[_i]; memcpy(c->xmm[{d}], _x, 16); }}"
+            ));
+        }
+        Mnemonic::Roundsd | Mnemonic::Roundss => {
+            let d = xmm_index(instr.op0_register());
+            let imm = instr.immediate8();
+            // imm8 bit 2 selects MXCSR.RC, otherwise bits 1:0 give the rounding mode.
+            let rc = (imm & 4 == 0).then_some(imm & 3);
+            if m == Mnemonic::Roundsd {
+                let rhs = read_xmm_f64(pe, instr, 1);
+                let r = rounding_expr("_x", rc);
+                out.push(format!(
+                    "{{ double _x = ({rhs}); double _r = {r}; memcpy(c->xmm[{d}], &_r, 8); }}"
+                ));
+            } else {
+                let rhs = read_xmm_f32(pe, instr, 1);
+                let r = rounding_expr("_x", rc);
+                out.push(format!(
+                    "{{ double _x = (double)({rhs}); float _r = (float){r}; memcpy(c->xmm[{d}], &_r, 4); }}"
+                ));
+            }
+        }
+        Mnemonic::Cmpsd | Mnemonic::Cmpss if !is_string_op(instr) => {
+            let d = xmm_index(instr.op0_register());
+            let pred = match instr.immediate8() & 7 {
+                0 => "_a == _b",
+                1 => "_a < _b",
+                2 => "_a <= _b",
+                3 => "__builtin_isunordered(_a, _b)",
+                4 => "!(_a == _b)",
+                5 => "!(_a < _b)",
+                6 => "!(_a <= _b)",
+                _ => "!__builtin_isunordered(_a, _b)",
+            };
+            if m == Mnemonic::Cmpsd {
+                let rhs = read_xmm_f64(pe, instr, 1);
+                out.push(format!(
+                    "{{ double _a = rt_xmm_f64(c->xmm[{d}]), _b = ({rhs}); uint64_t _m = ({pred}) ? ~0ULL : 0ULL; memcpy(c->xmm[{d}], &_m, 8); }}"
+                ));
+            } else {
+                let rhs = read_xmm_f32(pe, instr, 1);
+                out.push(format!(
+                    "{{ float _a = rt_xmm_f32(c->xmm[{d}]), _b = ({rhs}); uint32_t _m = ({pred}) ? ~0u : 0u; memcpy(c->xmm[{d}], &_m, 4); }}"
+                ));
+            }
+        }
+        Mnemonic::Pmovsxdq => {
+            let d = xmm_index(instr.op0_register());
+            let src = if instr.op1_kind() == OpKind::Register {
+                let s = xmm_index(instr.op1_register());
+                format!("memcpy(_s, c->xmm[{s}], 8);")
+            } else {
+                let addr = mem_addr_expr(pe, instr);
+                format!("memcpy(_s, (const void*)(uintptr_t)({addr}), 8);")
+            };
+            out.push(format!(
+                "{{ int32_t _s[2]; {src} int64_t _r[2] = {{ _s[0], _s[1] }}; memcpy(c->xmm[{d}], _r, 16); }}"
+            ));
+        }
+        Mnemonic::Pinsrb => {
+            let d = xmm_index(instr.op0_register());
+            let src = read_op(pe, instr, 1);
+            let lane = instr.immediate8() & 15;
+            out.push(format!("c->xmm[{d}][{lane}] = (uint8_t)({src});"));
+        }
+
+        // --- x87 subset (the MSVC CRT fmod fallback: fld, fprem loop, fnstsw, fstp) ---
+        Mnemonic::Fld => {
+            let val = match instr.op0_kind() {
+                OpKind::Register => st_expr(instr.op0_register()),
+                _ => match instr.memory_size() {
+                    MemorySize::Float32 => {
+                        format!("(double)rt_rd_f32({})", mem_addr_expr(pe, instr))
+                    }
+                    MemorySize::Float64 => format!("rt_rd_f64({})", mem_addr_expr(pe, instr)),
+                    _ => {
+                        out.push(format!(
+                            "rt_trap(\"unsupported x87 load at RVA 0x{rva:x}: {instr}\");"
+                        ));
+                        return Ok(());
+                    }
+                },
+            };
+            out.push(format!(
+                "{{ double _v = {val}; _x87_top = (_x87_top - 1) & 7; _x87[_x87_top] = _v; }}"
+            ));
+        }
+        Mnemonic::Fstp => {
+            let store = match instr.op0_kind() {
+                OpKind::Register => format!("{} = _v;", st_expr(instr.op0_register())),
+                _ => match instr.memory_size() {
+                    MemorySize::Float32 => format!(
+                        "float _f = (float)_v; memcpy((void*)(uintptr_t)({}), &_f, 4);",
+                        mem_addr_expr(pe, instr)
+                    ),
+                    MemorySize::Float64 => format!(
+                        "memcpy((void*)(uintptr_t)({}), &_v, 8);",
+                        mem_addr_expr(pe, instr)
+                    ),
+                    _ => {
+                        out.push(format!(
+                            "rt_trap(\"unsupported x87 store at RVA 0x{rva:x}: {instr}\");"
+                        ));
+                        return Ok(());
+                    }
+                },
+            };
+            out.push(format!(
+                "{{ double _v = _x87[_x87_top]; {store} _x87_top = (_x87_top + 1) & 7; }}"
+            ));
+        }
+        Mnemonic::Fprem => {
+            // fmod gives the exact remainder fprem converges to, so C2 (incomplete) is always 0.
+            // shortcut: C0/C1/C3 (low quotient bits) are cleared, not computed; compute them if
+            // a guest reads them.
+            out.push(
+                "{ double _a = _x87[_x87_top], _b = _x87[(_x87_top + 1) & 7], _r; if (_b == 0.0 || __builtin_isinf(_a)) { uint64_t _n = 0xFFF8000000000000ULL; memcpy(&_r, &_n, 8); } else { _r = __builtin_fmod(_a, _b); } _x87[_x87_top] = _r; _x87_sw &= (uint16_t)~0x4700u; }"
+                    .to_string(),
+            );
+        }
+        Mnemonic::Fnstsw => {
+            write_op(
+                pe,
+                instr,
+                0,
+                "(uint64_t)((_x87_sw & ~0x3800u) | ((_x87_top & 7u) << 11))",
+                out,
+            );
+        }
+        Mnemonic::Fnclex => {
+            out.push("_x87_sw &= 0x7F00u;".to_string());
+        }
+
         Mnemonic::Int => {
             let n = instr.immediate8();
             out.push(format!("rt_trap(\"guest int 0x{n:02x}\");"));
@@ -1644,6 +1833,101 @@ fn lift_instruction(
     }
 
     Ok(())
+}
+
+/// cvt(t)sd2si / cvt(t)ss2si. `src` is a double expression. Out-of-range and NaN inputs give
+/// the x86 "integer indefinite" value instead of a C cast (which is undefined behaviour).
+fn emit_cvt_to_int(
+    pe: &PeFile,
+    instr: &Instruction,
+    src: &str,
+    truncate: bool,
+    out: &mut Vec<String>,
+) {
+    let (lo, hi, indefinite) = if op_bit_width(instr, 0) == 32 {
+        ("-2147483648.0", "2147483648.0", "0x80000000ULL")
+    } else {
+        (
+            "-9223372036854775808.0",
+            "9223372036854775808.0",
+            "0x8000000000000000ULL",
+        )
+    };
+    let rounded = rounding_expr("_x", if truncate { Some(3) } else { None });
+    out.push(format!(
+        "{{ double _x = ({src}); double _t = {rounded}; uint64_t _r = (_t >= {lo} && _t < {hi}) ? (uint64_t)(int64_t)_t : {indefinite};"
+    ));
+    write_op(pe, instr, 0, "_r", out);
+    out.push("}".to_string());
+}
+
+/// Rounds the double `x` to an integral value. `rc` is the SSE rounding-control field
+/// (0 nearest-even, 1 down, 2 up, 3 toward zero); `None` reads it from the guest MXCSR.
+fn rounding_expr(x: &str, rc: Option<u8>) -> String {
+    match rc {
+        Some(0) => format!("__builtin_roundeven({x})"),
+        Some(1) => format!("__builtin_floor({x})"),
+        Some(2) => format!("__builtin_ceil({x})"),
+        Some(_) => format!("__builtin_trunc({x})"),
+        None => format!(
+            "(((rt_mxcsr >> 13) & 3u) == 0 ? __builtin_roundeven({x}) : ((rt_mxcsr >> 13) & 3u) == 1 ? __builtin_floor({x}) : ((rt_mxcsr >> 13) & 3u) == 2 ? __builtin_ceil({x}) : __builtin_trunc({x}))"
+        ),
+    }
+}
+
+/// bt/bts/btr/btc with a memory operand. A register bit offset is signed and addresses a bit
+/// string starting at the operand (it is not masked to the operand width); an immediate offset
+/// is masked. With LOCK, bts/btr/btc are atomic read-modify-writes.
+fn emit_bit_test_mem(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
+    let m = instr.mnemonic();
+    let bits = op_bit_width(instr, 0);
+    let mask = bits - 1;
+    let base = mem_addr_expr(pe, instr);
+    let idx = read_op(pe, instr, 1);
+    if instr.op1_kind() == OpKind::Register {
+        let shift = bits.trailing_zeros();
+        let bytes = bits / 8;
+        let off = sign_extend_expr(&idx, bits);
+        out.push(format!(
+            "{{ int64_t _off = (int64_t)({off}); uint64_t _ea = {base} + (uint64_t)((_off >> {shift}) * {bytes}); unsigned _b = (unsigned)(_off & {mask});"
+        ));
+    } else {
+        out.push(format!(
+            "{{ uint64_t _ea = {base}; unsigned _b = (unsigned)(({idx}) & {mask}ULL);"
+        ));
+    }
+    out.push(format!("uint{bits}_t _bit = (uint{bits}_t)(1ULL << _b);"));
+    // Each RMW form is `_v <op> <operand>`, which maps directly onto an __atomic_fetch_* call.
+    let (op, atomic_fn, operand) = match m {
+        Mnemonic::Bts => ("|", "__atomic_fetch_or", "_bit".to_string()),
+        Mnemonic::Btr => ("&", "__atomic_fetch_and", format!("(uint{bits}_t)~_bit")),
+        _ => ("^", "__atomic_fetch_xor", "_bit".to_string()),
+    };
+    if m == Mnemonic::Bt {
+        out.push(format!("uint{bits}_t _v = rd{bits}(_ea);"));
+    } else if instr.has_lock_prefix() {
+        out.push(format!(
+            "uint{bits}_t _v = {atomic_fn}((uint{bits}_t*)(uintptr_t)_ea, {operand}, __ATOMIC_SEQ_CST);"
+        ));
+    } else {
+        out.push(format!(
+            "uint{bits}_t _v = rd{bits}(_ea); wr{bits}(_ea, (uint{bits}_t)(_v {op} {operand}));"
+        ));
+    }
+    out.push("c->cf = (uint8_t)((_v >> _b) & 1u); }".to_string());
+}
+
+fn is_modelled_x87(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Fld | Mnemonic::Fstp | Mnemonic::Fprem | Mnemonic::Fnstsw | Mnemonic::Fnclex
+    )
+}
+
+/// The function-local x87 slot for ST(i).
+fn st_expr(reg: Register) -> String {
+    let i = reg as usize - Register::ST0 as usize;
+    format!("_x87[(_x87_top + {i}) & 7]")
 }
 
 fn emit_cond_branch(
@@ -1905,8 +2189,12 @@ fn emit_imul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
                 32 => out.push(format!(
                     "{{ int64_t _p = (int64_t)(int32_t)c->rax * (int64_t)(int32_t)({src}); c->rax = (uint32_t)_p; c->rdx = (uint32_t)((uint64_t)_p >> 32); c->cf = c->of = (_p != (int64_t)(int32_t)c->rax); }}"
                 )),
+                16 => out.push(format!(
+                    "{{ int32_t _p = (int32_t)(int16_t)c->rax * (int32_t)(int16_t)({src}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)((uint32_t)_p >> 16); c->cf = c->of = (_p != (int32_t)(int16_t)_p); }}"
+                )),
+                // imul r/m8: AX = AL * src8; rdx is not touched.
                 _ => out.push(format!(
-                    "{{ int32_t _p = (int32_t)(int16_t)c->rax * (int32_t)(int16_t)({src}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)((uint32_t)_p >> 16); }}"
+                    "{{ int16_t _p = (int16_t)((int8_t)c->rax * (int8_t)({src})); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->cf = c->of = (_p != (int16_t)(int8_t)_p); }}"
                 )),
             }
         }
@@ -1956,8 +2244,12 @@ fn emit_mul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
         32 => out.push(format!(
             "{{ uint64_t _p = (uint64_t)(uint32_t)c->rax * (uint64_t)(uint32_t)({src}); c->rax = (uint32_t)_p; c->rdx = (uint32_t)(_p >> 32); c->cf = c->of = (c->rdx != 0); }}"
         )),
+        16 => out.push(format!(
+            "{{ uint32_t _p = (uint32_t)(uint16_t)c->rax * (uint32_t)(uint16_t)({src}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_p >> 16); c->cf = c->of = ((_p >> 16) != 0); }}"
+        )),
+        // mul r/m8: AX = AL * src8; rdx is not touched.
         _ => out.push(format!(
-            "{{ uint32_t _p = (uint32_t)(uint16_t)c->rax * (uint32_t)(uint16_t)({src}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_p >> 16); }}"
+            "{{ uint16_t _p = (uint16_t)((uint8_t)c->rax * (uint8_t)({src})); c->rax = (c->rax & ~0xFFFFULL) | _p; c->cf = c->of = ((_p >> 8) != 0); }}"
         )),
     }
 }
@@ -2070,7 +2362,7 @@ fn read_op(pe: &PeFile, instr: &Instruction, op: u32) -> String {
         OpKind::Immediate8to32 => format!("0x{:x}ULL", instr.immediate8to32() as u32),
         OpKind::Immediate8to64 => format!("0x{:x}ULL", instr.immediate8to64() as u64),
         OpKind::Immediate32to64 => format!("0x{:x}ULL", instr.immediate32to64() as u64),
-        _ => "0ULL".to_string(),
+        kind => format!("(rt_trap(\"unsupported x64 operand kind {kind:?}: {instr}\"), 0ULL)"),
     }
 }
 
@@ -2082,13 +2374,15 @@ fn write_op(pe: &PeFile, instr: &Instruction, op: u32, val: &str, out: &mut Vec<
             let bits = op_bit_width(instr, op);
             out.push(format!("wr{bits}({addr}, (uint{bits}_t)({val}));"));
         }
-        _ => {}
+        kind => out.push(format!(
+            "rt_trap(\"unsupported x64 destination kind {kind:?}: {instr}\");"
+        )),
     }
 }
 
-fn reg_field(reg: Register) -> (&'static str, RegSlice) {
+fn reg_field(reg: Register) -> Option<(&'static str, RegSlice)> {
     use RegSlice::*;
-    match reg {
+    Some(match reg {
         Register::RAX => ("rax", Full64),
         Register::EAX => ("rax", Low32),
         Register::AX => ("rax", Low16),
@@ -2173,8 +2467,8 @@ fn reg_field(reg: Register) -> (&'static str, RegSlice) {
         Register::R15W => ("r15", Low16),
         Register::R15L => ("r15", Low8),
 
-        _ => ("rax", Full64),
-    }
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2187,7 +2481,9 @@ enum RegSlice {
 }
 
 fn read_reg(reg: Register) -> String {
-    let (field, slice) = reg_field(reg);
+    let Some((field, slice)) = reg_field(reg) else {
+        return format!("(rt_trap(\"unmapped x64 register {reg:?}\"), 0ULL)");
+    };
     match slice {
         RegSlice::Full64 => format!("c->{field}"),
         RegSlice::Low32 => format!("((uint64_t)(uint32_t)c->{field})"),
@@ -2198,7 +2494,10 @@ fn read_reg(reg: Register) -> String {
 }
 
 fn write_reg(reg: Register, val: &str, out: &mut Vec<String>) {
-    let (field, slice) = reg_field(reg);
+    let Some((field, slice)) = reg_field(reg) else {
+        out.push(format!("rt_trap(\"unmapped x64 register {reg:?}\");"));
+        return;
+    };
     match slice {
         RegSlice::Full64 => out.push(format!("c->{field} = (uint64_t)({val});")),
         // x86-64 zero-extends 32-bit writes to the full 64-bit register.
