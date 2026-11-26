@@ -1,3 +1,33 @@
+/// Pure C conversion between Windows screen coordinates and AppKit frames. Kept separate from
+/// [`GLUE_GUI_WINDOWING_C`] so a unit test can compile and run it on any host.
+pub const GUI_COORDS_C: &str = r#"
+/* Windows screen coordinates grow down from the top-left corner of the primary screen;
+   AppKit's grow up from its bottom-left corner. `area` is the AppKit rectangle that the
+   Windows coordinate space maps onto: the primary screen's visible frame, so Windows y = 0
+   sits just below the menu bar. Rectangles are { x, y, w, h } with AppKit's bottom-left origin. */
+typedef struct { double x, y, w, h; } RtGuiRect;
+
+static int32_t rt_gui_round(double v) { return (int32_t)(v < 0 ? v - 0.5 : v + 0.5); }
+
+/* Windows outer window rectangle (left, top, width, height) -> AppKit window frame. */
+static RtGuiRect rt_gui_frame_from_win(RtGuiRect area, int32_t left, int32_t top, int32_t width, int32_t height) {
+    RtGuiRect f;
+    f.x = area.x + left;
+    f.y = (area.y + area.h) - top - height;
+    f.w = width;
+    f.h = height;
+    return f;
+}
+
+/* AppKit window frame -> Windows RECT { left, top, right, bottom }. */
+static void rt_gui_win_rect_from_frame(RtGuiRect area, RtGuiRect f, int32_t rc[4]) {
+    rc[0] = rt_gui_round(f.x - area.x);
+    rc[1] = rt_gui_round((area.y + area.h) - (f.y + f.h));
+    rc[2] = rc[0] + rt_gui_round(f.w);
+    rc[3] = rc[1] + rt_gui_round(f.h);
+}
+"#;
+
 pub const GLUE_GUI_WINDOWING_C: &str = r#"
 #define RT_HANDLE_HWND_OFFSET  0x500000ULL
 #define RT_HANDLE_GDI_OFFSET   0x600000ULL
@@ -41,7 +71,16 @@ typedef struct {
     uint64_t wndproc_va;
     uint64_t control_id;
     uint32_t style;
+    /* Bumped each time the slot is reused. HWNDs are slot numbers, so a call queued for a
+       window that was destroyed meanwhile checks this before it touches the slot. */
+    uint32_t gen;
+    /* Outer rectangle (Windows screen coordinates for top-level windows, parent client
+       coordinates for children) and client size. Written under g_gui_mu, on macOS also from
+       AppKit's move and resize notifications, so any thread can read them without AppKit. */
     int32_t x, y, w, h;
+    int32_t cw, ch;
+    /* Top-left corner the guest last asked for, checked by ROSETTOST_GUI_SELFTEST. */
+    int32_t req_x, req_y;
     bool visible;
     bool enabled;
     bool needs_paint;
@@ -54,6 +93,7 @@ typedef struct {
     void *ns_window;   /* bridged NSWindow* for top-level windows */
     void *ns_view;     /* bridged NSView* (RtContentView or NSControl) */
     void *ns_delegate; /* bridged RtWindowDelegate* */
+    bool worker_invalidated; /* main thread only: a worker's InvalidateRect reached AppKit */
 #endif
 } RtWindow;
 
@@ -118,11 +158,27 @@ static RtTimer g_timers[RT_MAX_TIMERS];
 static RtQueuedMsg g_msg_queue[RT_MSG_QUEUE_CAP];
 static int g_msg_count = 0;
 static pthread_mutex_t g_msg_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool g_quit_posted = false;
-static int g_quit_code = 0;
+/* Set by PostQuitMessage on any thread and read by GetMessage on the UI thread. */
+static _Atomic bool g_quit_posted = false;
+static _Atomic int g_quit_code = 0;
 static uint64_t g_focused_hwnd = 0;
 static RtPaintDc g_active_dc;
 static bool g_in_paint = false;
+
+/* Guards the window, class, timer, GDI and menu tables, which guest worker threads may touch.
+   Recursive because table helpers call each other. Never held while calling a window
+   procedure or while waiting for the main thread, so neither can deadlock on it. */
+static pthread_mutex_t g_gui_mu;
+static pthread_once_t g_gui_mu_once = PTHREAD_ONCE_INIT;
+static void rt_gui_mu_init(void) {
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_gui_mu, &a);
+    pthread_mutexattr_destroy(&a);
+}
+static void rt_gui_lock(void) { pthread_once(&g_gui_mu_once, rt_gui_mu_init); pthread_mutex_lock(&g_gui_mu); }
+static void rt_gui_unlock(void) { pthread_mutex_unlock(&g_gui_mu); }
 
 static bool rt_gui_is_headless(void) {
 #ifdef __APPLE__
@@ -180,8 +236,62 @@ static bool rt_gui_dequeue_filtered(RtQueuedMsg *out, uint64_t hwnd_filter, uint
 
 static RtWindow *rt_gui_get_window(uint64_t hwnd) {
     if (hwnd < RT_HANDLE_HWND_OFFSET || hwnd >= RT_HANDLE_HWND_OFFSET + RT_MAX_WINDOWS) return NULL;
+    rt_gui_lock();
     RtWindow *w = &g_windows[hwnd - RT_HANDLE_HWND_OFFSET];
-    return w->in_use ? w : NULL;
+    bool live = w->in_use;
+    rt_gui_unlock();
+    return live ? w : NULL;
+}
+
+/* rt_gui_get_window that also returns the slot's generation, for rt_gui_get_window_if_gen. */
+static RtWindow *rt_gui_get_window_gen(uint64_t hwnd, uint32_t *gen) {
+    if (hwnd < RT_HANDLE_HWND_OFFSET || hwnd >= RT_HANDLE_HWND_OFFSET + RT_MAX_WINDOWS) return NULL;
+    rt_gui_lock();
+    RtWindow *w = &g_windows[hwnd - RT_HANDLE_HWND_OFFSET];
+    bool live = w->in_use;
+    *gen = w->gen;
+    rt_gui_unlock();
+    return live ? w : NULL;
+}
+
+/* The window `hwnd` only if its slot still holds the window that had generation `gen`. */
+static RtWindow *rt_gui_get_window_if_gen(uint64_t hwnd, uint32_t gen) {
+    uint32_t now = 0;
+    RtWindow *w = rt_gui_get_window_gen(hwnd, &now);
+    return (w && now == gen) ? w : NULL;
+}
+
+/* Title bar height of a top-level window when there is no AppKit window (headless mode). It
+   matches a standard titled NSWindow, which has no side or bottom border, so the client area
+   is the outer rectangle minus the title bar. With AppKit the real sizes replace these. */
+#define RT_GUI_HEADLESS_CAPTION_H 28
+
+/* Caller holds g_gui_mu. */
+static void rt_gui_set_rect_locked(RtWindow *w, int32_t x, int32_t y, int32_t width, int32_t height) {
+    int32_t caption = w->parent_hwnd == 0 ? RT_GUI_HEADLESS_CAPTION_H : 0;
+    w->x = x; w->y = y; w->w = width; w->h = height;
+    w->cw = width;
+    w->ch = height > caption ? height - caption : 0;
+}
+
+/* Quit request from macOS (Cmd-Q, the Dock, logout): send WM_CLOSE to every top-level window,
+   as Windows does at shutdown, so the guest runs its own exit path. With no window left,
+   post WM_QUIT instead. Returns the number of windows asked to close. */
+static int rt_gui_request_close_all(void) {
+    int n = 0;
+    rt_gui_lock();
+    for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
+        if (g_windows[i].in_use && g_windows[i].parent_hwnd == 0) {
+            rt_gui_enqueue(g_windows[i].hwnd, RT_WM_CLOSE, 0, 0);
+            n++;
+        }
+    }
+    rt_gui_unlock();
+    if (n == 0) {
+        g_quit_posted = true;
+        rt_gui_enqueue(0, RT_WM_QUIT, 0, 0);
+    }
+    return n;
 }
 
 static uint64_t rt_gui_call_wndproc(uint64_t wndproc_va, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
@@ -239,26 +349,30 @@ static uint64_t rt_gui_dispatch_to_window(RtWindow *w, uint32_t msg, uint64_t wp
 
 static void rt_gui_poll_timers(void) {
     uint64_t now = rt_monotonic_ns();
+    rt_gui_lock();
     for (int i = 0; i < RT_MAX_TIMERS; i++) {
         if (g_timers[i].in_use && now >= g_timers[i].next_fire_ns) {
             g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
             rt_gui_enqueue(g_timers[i].hwnd, RT_WM_TIMER, g_timers[i].timer_id, g_timers[i].callback_va);
         }
     }
+    rt_gui_unlock();
 }
 
 static uint64_t rt_win_set_timer(uint64_t hwnd, uint64_t timer_id, uint32_t elapse_ms, uint64_t callback_va) {
     uint64_t interval_ms = elapse_ms < 10u ? 10u : (uint64_t)elapse_ms;
     uint64_t now = rt_monotonic_ns();
-    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+    uint64_t result = 0;
+    rt_gui_lock();
+    for (int i = 0; i < RT_MAX_TIMERS && !result; i++) {
         if (g_timers[i].in_use && g_timers[i].hwnd == hwnd && g_timers[i].timer_id == timer_id && timer_id != 0) {
             g_timers[i].interval_ns = interval_ms * 1000000ULL;
             g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
             g_timers[i].callback_va = callback_va;
-            return timer_id;
+            result = timer_id;
         }
     }
-    for (int i = 0; i < RT_MAX_TIMERS; i++) {
+    for (int i = 0; i < RT_MAX_TIMERS && !result; i++) {
         if (!g_timers[i].in_use) {
             uint64_t assigned = timer_id ? timer_id : (uint64_t)(i + 1);
             g_timers[i].in_use = true;
@@ -267,30 +381,109 @@ static uint64_t rt_win_set_timer(uint64_t hwnd, uint64_t timer_id, uint32_t elap
             g_timers[i].interval_ns = interval_ms * 1000000ULL;
             g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
             g_timers[i].callback_va = callback_va;
-            return assigned;
+            result = assigned;
         }
     }
-    return 0;
+    rt_gui_unlock();
+    return result;
 }
 
 static uint64_t rt_win_kill_timer(uint64_t hwnd, uint64_t timer_id) {
+    uint64_t result = 0;
+    rt_gui_lock();
     for (int i = 0; i < RT_MAX_TIMERS; i++) {
         if (g_timers[i].in_use && g_timers[i].hwnd == hwnd && g_timers[i].timer_id == timer_id) {
             g_timers[i].in_use = false;
-            return 1;
+            result = 1;
+            break;
         }
     }
-    return 0;
+    rt_gui_unlock();
+    return result;
 }
 
 #ifdef __APPLE__
 static bool g_nsapp_ready = false;
 
+/* AppKit may only be used on the main thread. Guest worker threads reach it through Win32
+   calls such as SetWindowText or MoveWindow, so run those parts on the main queue, which
+   GetMessage/PeekMessage service while they pump events. Use it only for calls that send the
+   window a message on Windows, where a cross-thread call also blocks until the UI thread gets
+   to it; GetWindowRect and InvalidateRect don't wait there and don't wait here. Never call
+   this while holding g_gui_mu: the block may need it. */
+static void rt_gui_on_main(void (^block)(void)) {
+    if ([NSThread isMainThread]) block();
+    else dispatch_sync(dispatch_get_main_queue(), block);
+}
+
+/* AppKit rectangle that Windows screen coordinates map onto (see rt_gui_frame_from_win). */
+static RtGuiRect rt_gui_screen_area(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSRect vf = [screens count] > 0 ? [screens[0] visibleFrame] : NSMakeRect(0, 0, 1440, 900);
+    return (RtGuiRect){ vf.origin.x, vf.origin.y, vf.size.width, vf.size.height };
+}
+
+/* Main thread: copies a top-level window's real NSWindow frame and content size into its
+   cached rectangle, which GetWindowRect and GetClientRect read from any thread. */
+static void rt_gui_cache_native_rect(RtWindow *w) {
+    NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
+    NSRect fr = [nsw frame];
+    NSRect cr = [nsw contentRectForFrameRect:fr];
+    int32_t rc[4];
+    rt_gui_win_rect_from_frame(rt_gui_screen_area(),
+        (RtGuiRect){ fr.origin.x, fr.origin.y, fr.size.width, fr.size.height }, rc);
+    rt_gui_lock();
+    w->x = rc[0]; w->y = rc[1]; w->w = rc[2] - rc[0]; w->h = rc[3] - rc[1];
+    w->cw = rt_gui_round(cr.size.width);
+    w->ch = rt_gui_round(cr.size.height);
+    rt_gui_unlock();
+}
+
+static bool rt_gui_selftest_enabled(void) {
+    const char *env = getenv("ROSETTOST_GUI_SELFTEST");
+    return env && env[0] != '\0' && strcmp(env, "0") != 0;
+}
+
+@interface RtAppDelegate : NSObject <NSApplicationDelegate>
+@end
+
+@implementation RtAppDelegate
+/* AppKit would otherwise exit() right away and skip WM_CLOSE, WM_DESTROY and DLL detach.
+   Cancel and let the guest close its windows; it exits through its own message loop. */
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    rt_gui_request_close_all();
+    return NSTerminateCancel;
+}
+@end
+
+static RtAppDelegate *g_app_delegate; /* NSApp.delegate is weak; this keeps it alive. */
+
+/* Menu bar holding only the application menu with Quit (Cmd-Q), which goes through
+   applicationShouldTerminate: above. SetMenu appends the guest's menus to it. */
+static NSMenu *rt_gui_new_menu_bar(void) {
+    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:[NSString stringWithUTF8String:g_app_name ?: "App"] ?: @"App"];
+    [appMenu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+    [appItem setSubmenu:appMenu];
+    [bar addItem:appItem];
+    return bar;
+}
+
+/* Main thread only. */
 static void rt_nsapp_ensure(void) {
     if (g_nsapp_ready || rt_gui_is_headless()) return;
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        /* Win32 controls draw with the light system colors (black text, white window), and
+           guests paint their own light backgrounds. Dark mode would draw white label and
+           button text on those backgrounds. */
+        [app setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameAqua]];
+        g_app_delegate = [[RtAppDelegate alloc] init];
+        [app setDelegate:g_app_delegate];
+        [app setMainMenu:rt_gui_new_menu_bar()];
         [app finishLaunching];
     }
     g_nsapp_ready = true;
@@ -329,23 +522,29 @@ static uint32_t rt_mac_keycode_to_vk(unsigned short kc, uint16_t ch) {
     (void)notification;
     RtWindow *w = rt_gui_get_window(self.hwnd);
     if (!w || !w->ns_window) return;
-    NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
-    NSRect cr = [[nsw contentView] bounds];
-    w->w = (int32_t)cr.size.width;
-    w->h = (int32_t)cr.size.height;
-    uint64_t lp = ((uint64_t)(uint16_t)w->h << 16) | (uint16_t)w->w;
+    rt_gui_cache_native_rect(w);
+    rt_gui_lock();
+    uint64_t lp = ((uint64_t)(uint16_t)w->ch << 16) | (uint16_t)w->cw;
+    rt_gui_unlock();
     rt_gui_enqueue(self.hwnd, RT_WM_SIZE, 0, lp);
+}
+- (void)windowDidMove:(NSNotification *)notification {
+    (void)notification;
+    RtWindow *w = rt_gui_get_window(self.hwnd);
+    if (w && w->ns_window) rt_gui_cache_native_rect(w);
 }
 - (void)onControlClicked:(id)sender {
     if ([sender respondsToSelector:@selector(tag)]) {
         NSInteger cid = [sender tag];
         uint64_t ctrl_hwnd = 0;
+        rt_gui_lock();
         for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
             if (g_windows[i].in_use && g_windows[i].ns_view == (__bridge void *)sender) {
                 ctrl_hwnd = g_windows[i].hwnd;
                 break;
             }
         }
+        rt_gui_unlock();
         rt_gui_enqueue(self.hwnd, RT_WM_COMMAND, (uint64_t)(uint16_t)cid, ctrl_hwnd);
     }
 }
@@ -353,6 +552,8 @@ static uint32_t rt_mac_keycode_to_vk(unsigned short kc, uint16_t ch) {
     rt_gui_enqueue(self.hwnd, RT_WM_COMMAND, (uint64_t)(uint16_t)[sender tag], 0);
 }
 @end
+
+static void rt_gui_selftest_after_paint(RtWindow *w, bool after_worker_invalidate);
 
 @interface RtContentView : NSView
 @property (nonatomic, assign) uint64_t hwnd;
@@ -380,6 +581,7 @@ static uint32_t rt_mac_keycode_to_vk(unsigned short kc, uint16_t ch) {
     (void)dirtyRect;
     RtWindow *w = rt_gui_get_window(self.hwnd);
     if (!w || !w->wndproc_va) return;
+    bool after_worker_invalidate = w->worker_invalidated;
     CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
     memset(&g_active_dc, 0, sizeof(g_active_dc));
     g_active_dc.hwnd = self.hwnd;
@@ -392,8 +594,51 @@ static uint32_t rt_mac_keycode_to_vk(unsigned short kc, uint16_t ch) {
     g_in_paint = false;
     g_active_dc.cg_ctx = NULL;
     w->needs_paint = false;
+    if (w->ns_window && rt_gui_selftest_enabled()) rt_gui_selftest_after_paint(w, after_worker_invalidate);
 }
 @end
+
+/* ROSETTOST_GUI_SELFTEST=1 lets CI run a GUI app against the window server unattended. After
+   the first real paint of a top-level window it prints where AppKit put the window, checked
+   against the screen directly rather than through rt_gui_win_rect_from_frame. It sends Quit
+   after the first paint that follows an InvalidateRect from a worker thread, and prints the
+   title the NSWindow shows at that point, so CI sees that a worker's SetWindowText and
+   InvalidateRect both reached AppKit. Apps that never invalidate from a worker don't quit. */
+static bool g_selftest_placed = false;
+static bool g_selftest_quit_sent = false;
+static void rt_gui_selftest_after_paint(RtWindow *w, bool after_worker_invalidate) {
+    NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
+    if (!g_selftest_placed) {
+        g_selftest_placed = true;
+        NSRect fr = [nsw frame];
+        RtGuiRect area = rt_gui_screen_area();
+        double gap_left = fr.origin.x - area.x;
+        double gap_top = (area.y + area.h) - (fr.origin.y + fr.size.height);
+        rt_gui_lock();
+        int32_t req_x = w->req_x, req_y = w->req_y;
+        int32_t rc[4] = { w->x, w->y, w->x + w->w, w->y + w->h };
+        int32_t cw = w->cw, ch = w->ch;
+        rt_gui_unlock();
+        double dx = gap_left - req_x, dy = gap_top - req_y;
+        bool placed = dx > -1.0 && dx < 1.0 && dy > -1.0 && dy < 1.0;
+        printf("[rosettost gui-selftest] window=%s visible=%d frame={%.0f,%.0f,%.0fx%.0f} screen_area={%.0f,%.0f,%.0fx%.0f} "
+               "requested_top_left=(%d,%d) GetWindowRect=(%d,%d,%d,%d) client=%dx%d placement=%s drawRect=ok\n",
+               [NSStringFromClass([nsw class]) UTF8String], (int)[nsw isVisible],
+               fr.origin.x, fr.origin.y, fr.size.width, fr.size.height, area.x, area.y, area.w, area.h,
+               req_x, req_y, rc[0], rc[1], rc[2], rc[3], cw, ch, placed ? "ok" : "wrong");
+        fflush(stdout);
+    }
+    if (!after_worker_invalidate || g_selftest_quit_sent) return;
+    g_selftest_quit_sent = true;
+    const char *title = [[nsw title] UTF8String];
+    printf("[rosettost gui-selftest] NSWindow.title=\"%s\" paint_after_worker_invalidate=ok\n", title ? title : "");
+    fflush(stdout);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        printf("[rosettost gui-selftest] sending Quit (same path as Cmd-Q)\n");
+        fflush(stdout);
+        [NSApp terminate:nil];
+    });
+}
 
 static void rt_colorref_to_rgb(uint32_t cr, CGFloat *r, CGFloat *g, CGFloat *b) {
     *r = (CGFloat)(cr & 0xFFu) / 255.0;
@@ -402,72 +647,47 @@ static void rt_colorref_to_rgb(uint32_t cr, CGFloat *r, CGFloat *g, CGFloat *b) 
 }
 #endif
 
-static uint64_t rt_gui_register_class_common(const char *name, uint64_t wndproc_va, uint32_t style, uint64_t hbr_bg) {
-    if (!name || !*name) return 0;
-    for (size_t i = 0; i < RT_MAX_WND_CLASSES; i++) {
-        if (g_wnd_classes[i].in_use && strcasecmp(g_wnd_classes[i].name, name) == 0) {
-            g_wnd_classes[i].wndproc_va = wndproc_va;
-            g_wnd_classes[i].style = style;
-            g_wnd_classes[i].hbr_bg = hbr_bg;
-            return (uint64_t)(i + 1);
-        }
+/* RegisterClass[Ex][A|W]. The Win64 WNDCLASS and WNDCLASSEX layouts match from lpfnWndProc
+   (offset 8) on; the EX forms start with cbSize, which moves `style` from offset 0 to 4. */
+static uint64_t rt_gui_register_class(const uint8_t *wc, bool ex, bool wide) {
+    if (!wc) return 0;
+    uint32_t style = 0; uint64_t proc = 0, bg = 0, name_ptr = 0;
+    memcpy(&style, wc + (ex ? 4 : 0), 4);
+    memcpy(&proc, wc + 8, 8);
+    memcpy(&bg, wc + 48, 8);
+    memcpy(&name_ptr, wc + 64, 8);
+    if (!name_ptr) return 0;
+    char utf8[128];
+    const char *name = (const char*)(uintptr_t)name_ptr;
+    if (wide) {
+        if (!rt_utf16_to_utf8((const uint16_t*)(uintptr_t)name_ptr, utf8, sizeof(utf8))) return 0;
+        name = utf8;
     }
-    for (size_t i = 0; i < RT_MAX_WND_CLASSES; i++) {
+    if (!*name) return 0;
+    uint64_t atom = 0;
+    rt_gui_lock();
+    for (size_t i = 0; i < RT_MAX_WND_CLASSES && !atom; i++) {
+        if (g_wnd_classes[i].in_use && strcasecmp(g_wnd_classes[i].name, name) == 0) atom = i + 1;
+    }
+    for (size_t i = 0; i < RT_MAX_WND_CLASSES && !atom; i++) {
         if (!g_wnd_classes[i].in_use) {
             g_wnd_classes[i].in_use = true;
             snprintf(g_wnd_classes[i].name, sizeof(g_wnd_classes[i].name), "%s", name);
-            g_wnd_classes[i].wndproc_va = wndproc_va;
-            g_wnd_classes[i].style = style;
-            g_wnd_classes[i].hbr_bg = hbr_bg;
-            return (uint64_t)(i + 1);
+            atom = i + 1;
         }
     }
-    return 0;
+    if (atom) {
+        g_wnd_classes[atom - 1].wndproc_va = proc;
+        g_wnd_classes[atom - 1].style = style;
+        g_wnd_classes[atom - 1].hbr_bg = bg;
+    }
+    rt_gui_unlock();
+    return atom;
 }
-
-static uint64_t rt_win_register_class_ex_a(const uint8_t *wc) {
-    if (!wc) return 0;
-    uint32_t style = 0; uint64_t proc = 0, bg = 0, name_ptr = 0;
-    memcpy(&style, wc + 4, 4);
-    memcpy(&proc, wc + 8, 8);
-    memcpy(&bg, wc + 48, 8);
-    memcpy(&name_ptr, wc + 64, 8);
-    return rt_gui_register_class_common((const char*)(uintptr_t)name_ptr, proc, style, bg);
-}
-
-static uint64_t rt_win_register_class_ex_w(const uint8_t *wc) {
-    if (!wc) return 0;
-    uint32_t style = 0; uint64_t proc = 0, bg = 0, name_ptr = 0;
-    memcpy(&style, wc + 4, 4);
-    memcpy(&proc, wc + 8, 8);
-    memcpy(&bg, wc + 48, 8);
-    memcpy(&name_ptr, wc + 64, 8);
-    char utf8[128];
-    if (!name_ptr || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)name_ptr, utf8, sizeof(utf8))) return 0;
-    return rt_gui_register_class_common(utf8, proc, style, bg);
-}
-
-static uint64_t rt_win_register_class_a(const uint8_t *wc) {
-    if (!wc) return 0;
-    uint32_t style = 0; uint64_t proc = 0, bg = 0, name_ptr = 0;
-    memcpy(&style, wc + 0, 4);
-    memcpy(&proc, wc + 8, 8);
-    memcpy(&bg, wc + 48, 8);
-    memcpy(&name_ptr, wc + 64, 8);
-    return rt_gui_register_class_common((const char*)(uintptr_t)name_ptr, proc, style, bg);
-}
-
-static uint64_t rt_win_register_class_w(const uint8_t *wc) {
-    if (!wc) return 0;
-    uint32_t style = 0; uint64_t proc = 0, bg = 0, name_ptr = 0;
-    memcpy(&style, wc + 0, 4);
-    memcpy(&proc, wc + 8, 8);
-    memcpy(&bg, wc + 48, 8);
-    memcpy(&name_ptr, wc + 64, 8);
-    char utf8[128];
-    if (!name_ptr || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)name_ptr, utf8, sizeof(utf8))) return 0;
-    return rt_gui_register_class_common(utf8, proc, style, bg);
-}
+#define rt_win_register_class_a(wc) rt_gui_register_class((wc), false, false)
+#define rt_win_register_class_w(wc) rt_gui_register_class((wc), false, true)
+#define rt_win_register_class_ex_a(wc) rt_gui_register_class((wc), true, false)
+#define rt_win_register_class_ex_w(wc) rt_gui_register_class((wc), true, true)
 
 static uint64_t rt_win_create_window_common(
     uint32_t ex_style, const char *cls_name, const char *title, uint32_t style,
@@ -485,6 +705,7 @@ static uint64_t rt_win_create_window_common(
     bool is_btn = (strcasecmp(cls_name, "BUTTON") == 0);
     bool is_edit = (strcasecmp(cls_name, "EDIT") == 0);
     bool is_static = (strcasecmp(cls_name, "STATIC") == 0);
+    rt_gui_lock();
     if (!is_btn && !is_edit && !is_static) {
         for (size_t i = 0; i < RT_MAX_WND_CLASSES; i++) {
             if (g_wnd_classes[i].in_use && strcasecmp(g_wnd_classes[i].name, cls_name) == 0) {
@@ -498,17 +719,20 @@ static uint64_t rt_win_create_window_common(
     for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
         if (!g_windows[i].in_use) { idx = i; break; }
     }
-    if (idx == RT_MAX_WINDOWS) return 0;
+    if (idx == RT_MAX_WINDOWS) { rt_gui_unlock(); return 0; }
 
     RtWindow *win = &g_windows[idx];
+    uint32_t gen = win->gen + 1;
     memset(win, 0, sizeof(*win));
+    win->gen = gen;
     win->in_use = true;
     win->hwnd = RT_HANDLE_HWND_OFFSET + idx;
     win->parent_hwnd = parent_hwnd;
     win->wndproc_va = proc;
     win->control_id = hmenu_or_id;
     win->style = style;
-    win->x = x; win->y = y; win->w = w; win->h = h;
+    rt_gui_set_rect_locked(win, x, y, w, h);
+    win->req_x = x; win->req_y = y;
     win->visible = (style & 0x10000000u) != 0; /* WS_VISIBLE */
     win->enabled = true;
     win->needs_paint = true;
@@ -517,26 +741,38 @@ static uint64_t rt_win_create_window_common(
     win->is_static = is_static;
     snprintf(win->class_name, sizeof(win->class_name), "%s", cls_name);
     snprintf(win->title, sizeof(win->title), "%s", title ? title : "");
+    rt_gui_unlock();
 
 #ifdef __APPLE__
-    if (!rt_gui_is_headless()) {
+    if (!rt_gui_is_headless()) rt_gui_on_main(^{
         rt_nsapp_ensure();
         @autoreleasepool {
             NSString *nsTitle = [NSString stringWithUTF8String:win->title] ?: @"";
             if (parent_hwnd == 0) {
-                NSRect frame = NSMakeRect(x, y, w, h);
+                /* As on Windows, (x, y, w, h) is the outer window rectangle, measured down from
+                   the top of the screen; AppKit derives the content (client) size from it. */
                 NSWindowStyleMask mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                     | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-                NSWindow *nsw = [[NSWindow alloc] initWithContentRect:frame
+                RtGuiRect f = rt_gui_frame_from_win(rt_gui_screen_area(), x, y, w, h);
+                NSRect content = [NSWindow contentRectForFrameRect:NSMakeRect(f.x, f.y, f.w, f.h)
+                                                         styleMask:mask];
+                /* Windows coordinates are relative to the primary screen. Without an explicit
+                   screen, AppKit first places the window on the screen with keyboard focus, and
+                   when that is a second display, the frame read back below (GetWindowRect) is
+                   wrong until AppKit moves the window to where it belongs. */
+                NSScreen *primary = [[NSScreen screens] firstObject];
+                NSWindow *nsw = [[NSWindow alloc] initWithContentRect:content
                                                             styleMask:mask
                                                               backing:NSBackingStoreBuffered
-                                                                defer:NO];
+                                                                defer:NO
+                                                               screen:primary];
+                [nsw setFrame:NSMakeRect(f.x, f.y, f.w, f.h) display:NO];
                 [nsw setReleasedWhenClosed:NO];
                 [nsw setTitle:nsTitle];
                 RtWindowDelegate *del = [[RtWindowDelegate alloc] init];
                 del.hwnd = win->hwnd;
                 [nsw setDelegate:del];
-                RtContentView *cv = [[RtContentView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+                RtContentView *cv = [[RtContentView alloc] initWithFrame:NSMakeRect(0, 0, content.size.width, content.size.height)];
                 cv.hwnd = win->hwnd;
                 [nsw setContentView:cv];
                 [nsw makeFirstResponder:cv];
@@ -547,6 +783,7 @@ static uint64_t rt_win_create_window_common(
                 win->ns_window = (__bridge_retained void *)nsw;
                 win->ns_view = (__bridge_retained void *)cv;
                 win->ns_delegate = (__bridge_retained void *)del;
+                rt_gui_cache_native_rect(win);
             } else {
                 RtWindow *parent = rt_gui_get_window(parent_hwnd);
                 if (parent && parent->ns_view) {
@@ -578,7 +815,7 @@ static uint64_t rt_win_create_window_common(
                 }
             }
         }
-    }
+    });
 #endif
 
     if (win->wndproc_va) {
@@ -648,7 +885,7 @@ static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
     bool was = w->visible;
     w->visible = (cmd_show != 0);
 #ifdef __APPLE__
-    if (!rt_gui_is_headless()) {
+    if (!rt_gui_is_headless()) rt_gui_on_main(^{
         @autoreleasepool {
             if (w->ns_window) {
                 NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
@@ -661,7 +898,7 @@ static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
                 [(__bridge NSView *)w->ns_view setHidden:!w->visible];
             }
         }
-    }
+    });
 #endif
     if (w->visible && w->needs_paint) rt_gui_enqueue(hwnd, RT_WM_PAINT, 0, 0);
     return was ? 1ULL : 0ULL;
@@ -672,9 +909,11 @@ static uint64_t rt_win_update_window(uint64_t hwnd) {
     if (!w) return 0;
 #ifdef __APPLE__
     if (!rt_gui_is_headless() && w->ns_view) {
-        @autoreleasepool {
-            [(__bridge NSView *)w->ns_view displayIfNeeded];
-        }
+        rt_gui_on_main(^{
+            @autoreleasepool {
+                [(__bridge NSView *)w->ns_view displayIfNeeded];
+            }
+        });
         return 1;
     }
 #endif
@@ -689,43 +928,47 @@ static uint64_t rt_win_destroy_window(uint64_t hwnd) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
     if (w->wndproc_va) rt_gui_dispatch_to_window(w, RT_WM_DESTROY, 0, 0);
-    /* Recursively destroy child windows owned by this parent. */
+    /* Recursively destroy child windows owned by this parent. Collect them first so no
+       window procedure runs while the table lock is held. */
+    uint64_t children[RT_MAX_WINDOWS];
+    size_t n_children = 0;
+    rt_gui_lock();
     for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
-        if (g_windows[i].in_use && g_windows[i].parent_hwnd == hwnd) {
-            rt_win_destroy_window(g_windows[i].hwnd);
-        }
+        if (g_windows[i].in_use && g_windows[i].parent_hwnd == hwnd) children[n_children++] = g_windows[i].hwnd;
     }
+    rt_gui_unlock();
+    for (size_t i = 0; i < n_children; i++) rt_win_destroy_window(children[i]);
+#ifdef __APPLE__
+    if (w->ns_window || w->ns_view || w->ns_delegate) rt_gui_on_main(^{
+        @autoreleasepool {
+            if (w->ns_window) {
+                NSWindow *nsw = (__bridge_transfer NSWindow *)w->ns_window;
+                [nsw setDelegate:nil];
+                [nsw orderOut:nil];
+                [nsw close];
+                w->ns_window = NULL;
+            }
+            if (w->ns_view) {
+                NSView *v = (__bridge_transfer NSView *)w->ns_view;
+                [v removeFromSuperview];
+                w->ns_view = NULL;
+            }
+            if (w->ns_delegate) {
+                id del = (__bridge_transfer id)w->ns_delegate;
+                (void)del;
+                w->ns_delegate = NULL;
+            }
+        }
+    });
+#endif
+    rt_gui_lock();
     /* Cancel any timers attached to this window. */
     for (int i = 0; i < RT_MAX_TIMERS; i++) {
         if (g_timers[i].in_use && g_timers[i].hwnd == hwnd) g_timers[i].in_use = false;
     }
     if (g_focused_hwnd == hwnd) g_focused_hwnd = 0;
-#ifdef __APPLE__
-    if (w->ns_window) {
-        @autoreleasepool {
-            NSWindow *nsw = (__bridge_transfer NSWindow *)w->ns_window;
-            [nsw setDelegate:nil];
-            [nsw orderOut:nil];
-            [nsw close];
-        }
-        w->ns_window = NULL;
-    }
-    if (w->ns_view) {
-        @autoreleasepool {
-            NSView *v = (__bridge_transfer NSView *)w->ns_view;
-            [v removeFromSuperview];
-        }
-        w->ns_view = NULL;
-    }
-    if (w->ns_delegate) {
-        @autoreleasepool {
-            id del = (__bridge_transfer id)w->ns_delegate;
-            (void)del;
-        }
-        w->ns_delegate = NULL;
-    }
-#endif
     w->in_use = false;
+    rt_gui_unlock();
     return 1;
 }
 
@@ -752,8 +995,15 @@ static uint64_t rt_win_get_message(uint8_t *msg_buf, uint64_t hwnd_filter, uint3
         }
 #ifdef __APPLE__
         if (!rt_gui_is_headless()) {
+            if (![NSThread isMainThread]) {
+                /* AppKit events belong to the main thread; a worker's loop only sees posted messages. */
+                usleep(15000);
+                continue;
+            }
             rt_nsapp_ensure();
             @autoreleasepool {
+                /* Running the run loop here also executes blocks that worker threads queued
+                   with rt_gui_on_main. */
                 NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
                                                  untilDate:[NSDate dateWithTimeIntervalSinceNow:0.015]
                                                     inMode:NSDefaultRunLoopMode
@@ -768,6 +1018,7 @@ static uint64_t rt_win_get_message(uint8_t *msg_buf, uint64_t hwnd_filter, uint3
 #endif
         /* Headless fallback: auto-close remaining top-level windows if no messages remain, then quit cleanly. */
         bool closed_any = false;
+        rt_gui_lock();
         for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
             if (g_windows[i].in_use && g_windows[i].parent_hwnd == 0) {
                 rt_gui_enqueue(g_windows[i].hwnd, RT_WM_CLOSE, 0, 0);
@@ -775,6 +1026,7 @@ static uint64_t rt_win_get_message(uint8_t *msg_buf, uint64_t hwnd_filter, uint3
                 break;
             }
         }
+        rt_gui_unlock();
         if (!closed_any) {
             rt_gui_write_msg_struct(msg_buf, 0, RT_WM_QUIT, 0, 0);
             return 0ULL;
@@ -786,7 +1038,7 @@ static uint64_t rt_win_peek_message(uint8_t *msg_buf, uint64_t hwnd_filter, uint
     if (!msg_buf) return 0;
     rt_gui_poll_timers();
 #ifdef __APPLE__
-    if (!rt_gui_is_headless()) {
+    if (!rt_gui_is_headless() && [NSThread isMainThread]) {
         rt_nsapp_ensure();
         @autoreleasepool {
             NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
@@ -825,11 +1077,15 @@ static uint64_t rt_win_dispatch_message(const uint8_t *msg_buf) {
 static uint64_t rt_win_set_window_text_a(uint64_t hwnd, const char *text) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
+    rt_gui_lock();
     snprintf(w->title, sizeof(w->title), "%s", text ? text : "");
 #ifdef __APPLE__
-    if (!rt_gui_is_headless()) {
+    NSString *ns = [NSString stringWithUTF8String:w->title] ?: @"";
+#endif
+    rt_gui_unlock();
+#ifdef __APPLE__
+    if (!rt_gui_is_headless()) rt_gui_on_main(^{
         @autoreleasepool {
-            NSString *ns = [NSString stringWithUTF8String:w->title] ?: @"";
             if (w->ns_window) {
                 [(__bridge NSWindow *)w->ns_window setTitle:ns];
             } else if (w->ns_view) {
@@ -838,7 +1094,7 @@ static uint64_t rt_win_set_window_text_a(uint64_t hwnd, const char *text) {
                 else if ([ctrl isKindOfClass:[NSTextField class]]) [(NSTextField *)ctrl setStringValue:ns];
             }
         }
-    }
+    });
 #endif
     return 1;
 }
@@ -851,15 +1107,19 @@ static uint64_t rt_win_set_window_text_w(uint64_t hwnd, const uint16_t *wtext) {
 
 static void rt_gui_sync_title_from_native(RtWindow *w) {
 #ifdef __APPLE__
-    if (!rt_gui_is_headless() && w->ns_view) {
+    if (!rt_gui_is_headless() && w->ns_view) rt_gui_on_main(^{
         @autoreleasepool {
             id ctrl = (__bridge id)w->ns_view;
             if ([ctrl isKindOfClass:[NSTextField class]]) {
                 const char *u = [[(NSTextField *)ctrl stringValue] UTF8String];
-                if (u) snprintf(w->title, sizeof(w->title), "%s", u);
+                if (u) {
+                    rt_gui_lock();
+                    snprintf(w->title, sizeof(w->title), "%s", u);
+                    rt_gui_unlock();
+                }
             }
         }
-    }
+    });
 #else
     (void)w;
 #endif
@@ -869,9 +1129,11 @@ static uint64_t rt_win_get_window_text_a(uint64_t hwnd, char *buf, int32_t cap) 
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w || !buf || cap <= 0) return 0;
     rt_gui_sync_title_from_native(w);
+    rt_gui_lock();
     size_t len = strlen(w->title);
     size_t copy = (len < (size_t)(cap - 1)) ? len : (size_t)(cap - 1);
     memcpy(buf, w->title, copy);
+    rt_gui_unlock();
     buf[copy] = '\0';
     return (uint64_t)copy;
 }
@@ -880,8 +1142,10 @@ static uint64_t rt_win_get_window_text_w(uint64_t hwnd, uint16_t *buf, int32_t c
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w || !buf || cap <= 0) return 0;
     rt_gui_sync_title_from_native(w);
+    rt_gui_lock();
     size_t need = rt_utf8_to_utf16_n(w->title, -1, NULL, 0);
     size_t written = rt_utf8_to_utf16_n(w->title, -1, buf, (size_t)cap);
+    rt_gui_unlock();
     if (need > (size_t)cap) { buf[cap - 1] = 0; return (uint64_t)(cap - 1); }
     return (uint64_t)(written > 0 ? written - 1 : 0);
 }
@@ -890,15 +1154,40 @@ static uint64_t rt_win_get_window_text_len_a(uint64_t hwnd) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
     rt_gui_sync_title_from_native(w);
-    return (uint64_t)strlen(w->title);
+    rt_gui_lock();
+    size_t len = strlen(w->title);
+    rt_gui_unlock();
+    return (uint64_t)len;
 }
 
 static uint64_t rt_win_get_window_text_len_w(uint64_t hwnd) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
     rt_gui_sync_title_from_native(w);
+    rt_gui_lock();
     size_t need = rt_utf8_to_utf16_n(w->title, -1, NULL, 0);
+    rt_gui_unlock();
     return (uint64_t)(need > 0 ? need - 1 : 0);
+}
+
+/* SendMessage to a window procedure. From a worker thread the procedure runs on the UI thread,
+   as a cross-thread SendMessage does on Windows, so it may use AppKit. */
+static uint64_t rt_gui_send_to_window(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    uint32_t gen = 0;
+    RtWindow *w = rt_gui_get_window_gen(hwnd, &gen);
+    if (!w) return 0;
+#ifdef __APPLE__
+    if (!rt_gui_is_headless() && ![NSThread isMainThread]) {
+        /* The window may be destroyed, and its slot reused, before the UI thread gets here. */
+        __block uint64_t res = 0;
+        rt_gui_on_main(^{
+            RtWindow *cur = rt_gui_get_window_if_gen(hwnd, gen);
+            if (cur) res = rt_gui_dispatch_to_window(cur, msg, wp, lp);
+        });
+        return res;
+    }
+#endif
+    return rt_gui_dispatch_to_window(w, msg, wp, lp);
 }
 
 static uint64_t rt_win_send_message_a(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
@@ -906,7 +1195,7 @@ static uint64_t rt_win_send_message_a(uint64_t hwnd, uint32_t msg, uint64_t wp, 
     if (!w) return 0;
     if (msg == RT_WM_SETTEXT) return rt_win_set_window_text_a(hwnd, (const char*)(uintptr_t)lp);
     if (msg == RT_WM_GETTEXT) return rt_win_get_window_text_a(hwnd, (char*)(uintptr_t)lp, (int32_t)wp);
-    return rt_gui_dispatch_to_window(w, msg, wp, lp);
+    return rt_gui_send_to_window(hwnd, msg, wp, lp);
 }
 
 static uint64_t rt_win_send_message_w(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
@@ -914,50 +1203,76 @@ static uint64_t rt_win_send_message_w(uint64_t hwnd, uint32_t msg, uint64_t wp, 
     if (!w) return 0;
     if (msg == RT_WM_SETTEXT) return rt_win_set_window_text_w(hwnd, (const uint16_t*)(uintptr_t)lp);
     if (msg == RT_WM_GETTEXT) return rt_win_get_window_text_w(hwnd, (uint16_t*)(uintptr_t)lp, (int32_t)wp);
-    return rt_gui_dispatch_to_window(w, msg, wp, lp);
+    return rt_gui_send_to_window(hwnd, msg, wp, lp);
 }
 
 static uint64_t rt_win_get_client_rect(uint64_t hwnd, int32_t *rc) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w || !rc) return 0;
-    rc[0] = 0; rc[1] = 0; rc[2] = w->w; rc[3] = w->h;
+    rt_gui_lock();
+    rc[0] = 0; rc[1] = 0; rc[2] = w->cw; rc[3] = w->ch;
+    rt_gui_unlock();
     return 1;
 }
 
 static uint64_t rt_win_get_window_rect(uint64_t hwnd, int32_t *rc) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w || !rc) return 0;
+    /* The cached rectangle, which follows the NSWindow's frame (including moves and resizes
+       the user makes). Like Windows, this doesn't wait for the UI thread, which may itself be
+       waiting for the calling thread. */
+    rt_gui_lock();
     rc[0] = w->x; rc[1] = w->y; rc[2] = w->x + w->w; rc[3] = w->y + w->h;
+    rt_gui_unlock();
     return 1;
 }
 
 static uint64_t rt_win_move_window(uint64_t hwnd, int32_t x, int32_t y, int32_t width, int32_t height) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
-    w->x = x; w->y = y; w->w = width; w->h = height;
+    rt_gui_lock();
+    rt_gui_set_rect_locked(w, x, y, width, height);
+    w->req_x = x; w->req_y = y;
+    rt_gui_unlock();
 #ifdef __APPLE__
-    if (!rt_gui_is_headless()) {
+    if (!rt_gui_is_headless()) rt_gui_on_main(^{
         @autoreleasepool {
             if (w->ns_window) {
-                [(__bridge NSWindow *)w->ns_window setFrame:NSMakeRect(x, y, width, height) display:YES];
+                /* Top-level: Windows screen coordinates, outer size. */
+                NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
+                RtGuiRect f = rt_gui_frame_from_win(rt_gui_screen_area(), x, y, width, height);
+                [nsw setFrame:NSMakeRect(f.x, f.y, f.w, f.h) display:YES];
+                rt_gui_cache_native_rect(w);
             } else if (w->ns_view) {
+                /* Child: coordinates in the parent's flipped (top-down) content view. */
                 [(__bridge NSView *)w->ns_view setFrame:NSMakeRect(x, y, width, height)];
             }
         }
-    }
+    });
 #endif
     return 1;
 }
 
 static uint64_t rt_win_invalidate_rect(uint64_t hwnd) {
-    RtWindow *w = rt_gui_get_window(hwnd);
+    uint32_t gen = 0;
+    RtWindow *w = rt_gui_get_window_gen(hwnd, &gen);
     if (!w) return 0;
     w->needs_paint = true;
 #ifdef __APPLE__
     if (!rt_gui_is_headless() && w->ns_view) {
-        @autoreleasepool {
-            [(__bridge NSView *)w->ns_view setNeedsDisplay:YES];
-        }
+        /* Windows only marks the window dirty and never waits for its thread, so a worker
+           queues the redraw and returns: its UI thread may be blocked waiting for it. */
+        bool from_worker = ![NSThread isMainThread];
+        void (^mark)(void) = ^{
+            @autoreleasepool {
+                RtWindow *cur = rt_gui_get_window_if_gen(hwnd, gen);
+                if (!cur || !cur->ns_view) return;
+                if (from_worker) cur->worker_invalidated = true;
+                [(__bridge NSView *)cur->ns_view setNeedsDisplay:YES];
+            }
+        };
+        if (from_worker) dispatch_async(dispatch_get_main_queue(), mark);
+        else mark();
         return 1;
     }
 #endif
@@ -966,13 +1281,17 @@ static uint64_t rt_win_invalidate_rect(uint64_t hwnd) {
 }
 
 static uint64_t rt_win_get_dlg_item(uint64_t parent_hwnd, int32_t cid) {
+    uint64_t found = 0;
+    rt_gui_lock();
     for (size_t i = 0; i < RT_MAX_WINDOWS; i++) {
         if (g_windows[i].in_use && g_windows[i].parent_hwnd == parent_hwnd
             && (int32_t)g_windows[i].control_id == cid) {
-            return g_windows[i].hwnd;
+            found = g_windows[i].hwnd;
+            break;
         }
     }
-    return 0;
+    rt_gui_unlock();
+    return found;
 }
 
 static uint64_t rt_win_enable_window(uint64_t hwnd, int32_t enable) {
@@ -981,12 +1300,12 @@ static uint64_t rt_win_enable_window(uint64_t hwnd, int32_t enable) {
     bool prev_disabled = !w->enabled;
     w->enabled = (enable != 0);
 #ifdef __APPLE__
-    if (!rt_gui_is_headless() && w->ns_view) {
+    if (!rt_gui_is_headless() && w->ns_view) rt_gui_on_main(^{
         @autoreleasepool {
             id ctrl = (__bridge id)w->ns_view;
             if ([ctrl isKindOfClass:[NSControl class]]) [(NSControl *)ctrl setEnabled:w->enabled];
         }
-    }
+    });
 #endif
     return prev_disabled ? 1ULL : 0ULL;
 }
@@ -994,23 +1313,26 @@ static uint64_t rt_win_enable_window(uint64_t hwnd, int32_t enable) {
 static uint64_t rt_win_set_focus(uint64_t hwnd) {
     RtWindow *w = rt_gui_get_window(hwnd);
     if (!w) return 0;
+    rt_gui_lock();
     uint64_t prev = g_focused_hwnd;
     g_focused_hwnd = hwnd;
+    rt_gui_unlock();
 #ifdef __APPLE__
-    if (!rt_gui_is_headless() && w->ns_view) {
+    if (!rt_gui_is_headless() && w->ns_view) rt_gui_on_main(^{
         @autoreleasepool {
             NSView *v = (__bridge NSView *)w->ns_view;
             NSWindow *nsw = [v window];
             if (nsw) [nsw makeFirstResponder:v];
         }
-    }
+    });
 #endif
     return prev;
 }
 
 /* --- GDI / CoreGraphics --- */
 static void rt_gui_ensure_stock_objs(void) {
-    if (g_stock_init) return;
+    rt_gui_lock();
+    if (g_stock_init) { rt_gui_unlock(); return; }
     g_stock_objs[0] = (RtGdiObj){ true, 1, 0x00FFFFFFu, 1 }; /* WHITE_BRUSH */
     g_stock_objs[1] = (RtGdiObj){ true, 1, 0x00C0C0C0u, 1 }; /* LTGRAY_BRUSH */
     g_stock_objs[2] = (RtGdiObj){ true, 1, 0x00808080u, 1 }; /* GRAY_BRUSH */
@@ -1020,19 +1342,24 @@ static void rt_gui_ensure_stock_objs(void) {
     g_stock_objs[6] = (RtGdiObj){ true, 2, 0x00FFFFFFu, 1 }; /* WHITE_PEN */
     g_stock_objs[7] = (RtGdiObj){ true, 2, 0x00000000u, 1 }; /* BLACK_PEN */
     g_stock_init = true;
+    rt_gui_unlock();
 }
 
 static uint64_t rt_win_alloc_gdi(int kind, uint32_t colorref, int width) {
+    uint64_t h = 0;
+    rt_gui_lock();
     for (size_t i = 0; i < RT_MAX_GDI_OBJS; i++) {
         if (!g_gdi_objs[i].in_use) {
             g_gdi_objs[i].in_use = true;
             g_gdi_objs[i].kind = kind;
             g_gdi_objs[i].colorref = colorref;
             g_gdi_objs[i].width = width;
-            return RT_HANDLE_GDI_OFFSET + i;
+            h = RT_HANDLE_GDI_OFFSET + i;
+            break;
         }
     }
-    return 0;
+    rt_gui_unlock();
+    return h;
 }
 
 static RtGdiObj *rt_win_get_gdi(uint64_t h) {
@@ -1058,9 +1385,11 @@ static uint64_t rt_win_delete_gdi(uint64_t h) {
     if (h >= RT_HANDLE_STOCK_OFFSET && h < RT_HANDLE_STOCK_OFFSET + 16) return 1; /* stock objects are immutable */
     if (h < RT_HANDLE_GDI_OFFSET || h >= RT_HANDLE_GDI_OFFSET + RT_MAX_GDI_OBJS) return 0;
     RtGdiObj *o = &g_gdi_objs[h - RT_HANDLE_GDI_OFFSET];
-    if (!o->in_use) return 0;
+    rt_gui_lock();
+    bool was = o->in_use;
     o->in_use = false;
-    return 1;
+    rt_gui_unlock();
+    return was ? 1 : 0;
 }
 
 static uint64_t rt_win_begin_paint(uint64_t hwnd, uint8_t *ps) {
@@ -1077,7 +1406,9 @@ static uint64_t rt_win_begin_paint(uint64_t hwnd, uint8_t *ps) {
     uint64_t hdc = (uint64_t)(uintptr_t)&g_active_dc;
     memset(ps, 0, 72);
     memcpy(ps + 0, &hdc, 8);
-    int32_t rc[4] = { 0, 0, w->w, w->h };
+    rt_gui_lock();
+    int32_t rc[4] = { 0, 0, w->cw, w->ch };
+    rt_gui_unlock();
     memcpy(ps + 12, rc, 16);
     return hdc;
 }
@@ -1153,15 +1484,16 @@ static uint64_t rt_win_draw_text_a(uint64_t hdc, const char *s, int32_t len, int
     int32_t h_est = 16;
 #ifdef __APPLE__
     if (n > 0) {
-        @autoreleasepool {
-            NSString *ns = [[NSString alloc] initWithBytes:s length:(NSUInteger)n encoding:NSUTF8StringEncoding];
-            if (ns) {
+        __block NSSize sz = NSMakeSize(w_est, h_est);
+        NSString *ns = [[NSString alloc] initWithBytes:s length:(NSUInteger)n encoding:NSUTF8StringEncoding];
+        if (ns) rt_gui_on_main(^{
+            @autoreleasepool {
                 NSDictionary *attrs = @{ NSFontAttributeName: [NSFont systemFontOfSize:13.0] };
-                NSSize sz = [ns sizeWithAttributes:attrs];
-                w_est = (int32_t)(sz.width + 0.99);
-                h_est = (int32_t)(sz.height + 0.99);
+                sz = [ns sizeWithAttributes:attrs];
             }
-        }
+        });
+        w_est = (int32_t)(sz.width + 0.99);
+        h_est = (int32_t)(sz.height + 0.99);
     }
 #endif
     if (fmt & 0x0400u) { /* DT_CALCRECT */
@@ -1229,25 +1561,31 @@ static uint64_t rt_win_line_to(uint64_t hdc, int32_t x, int32_t y) {
 
 /* --- Native macOS Menus --- */
 static uint64_t rt_win_create_menu(bool popup) {
+    uint64_t h = 0;
+    rt_gui_lock();
     for (size_t i = 0; i < RT_MAX_MENUS; i++) {
         if (!g_menus[i].in_use) {
             memset(&g_menus[i], 0, sizeof(g_menus[i]));
             g_menus[i].in_use = true;
             g_menus[i].is_popup = popup;
-            return RT_HANDLE_MENU_OFFSET + i;
+            h = RT_HANDLE_MENU_OFFSET + i;
+            break;
         }
     }
-    return 0;
+    rt_gui_unlock();
+    return h;
 }
 
 static uint64_t rt_win_append_menu_a(uint64_t hmenu, uint32_t flags, uint64_t id_or_sub, const char *title) {
     if (hmenu < RT_HANDLE_MENU_OFFSET || hmenu >= RT_HANDLE_MENU_OFFSET + RT_MAX_MENUS) return 0;
     RtMenu *m = &g_menus[hmenu - RT_HANDLE_MENU_OFFSET];
-    if (!m->in_use || m->item_count >= RT_MAX_MENU_ITEMS) return 0;
+    rt_gui_lock();
+    if (!m->in_use || m->item_count >= RT_MAX_MENU_ITEMS) { rt_gui_unlock(); return 0; }
     RtMenuItem *it = &m->items[m->item_count++];
     it->flags = flags;
     it->id_or_sub = id_or_sub;
     snprintf(it->title, sizeof(it->title), "%s", title ? title : "");
+    rt_gui_unlock();
     return 1;
 }
 
@@ -1263,16 +1601,10 @@ static uint64_t rt_win_set_menu(uint64_t hwnd, uint64_t hmenu) {
     RtMenu *top = &g_menus[hmenu - RT_HANDLE_MENU_OFFSET];
     if (!top->in_use) return 0;
 #ifdef __APPLE__
-    if (!rt_gui_is_headless()) {
+    if (!rt_gui_is_headless()) rt_gui_on_main(^{
         rt_nsapp_ensure();
         @autoreleasepool {
-            NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
-            NSMenuItem *appItem = [[NSMenuItem alloc] init];
-            NSMenu *appMenu = [[NSMenu alloc] initWithTitle:[NSString stringWithUTF8String:g_app_name ?: "App"]];
-            [appMenu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
-            [appItem setSubmenu:appMenu];
-            [bar addItem:appItem];
-
+            NSMenu *bar = rt_gui_new_menu_bar();
             RtWindowDelegate *del = (__bridge RtWindowDelegate *)w->ns_delegate;
             for (int i = 0; i < top->item_count; i++) {
                 RtMenuItem *ti = &top->items[i];
@@ -1302,8 +1634,79 @@ static uint64_t rt_win_set_menu(uint64_t hwnd, uint64_t hmenu) {
             }
             [NSApp setMainMenu:bar];
         }
-    }
+    });
 #endif
     return 1;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::GUI_COORDS_C;
+    use std::process::Command;
+
+    /// Compiles the coordinate helpers into a small C program and checks real cases: a
+    /// window at Windows (120, 120) must land 120 pt below the top of the visible area,
+    /// not 120 pt above the bottom of the screen.
+    #[test]
+    fn windows_coordinates_flip_to_appkit_and_back() {
+        let dir = std::env::temp_dir().join(format!("rosettost-coords-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("coords.c");
+        let bin = dir.join("coords");
+        let program = format!(
+            r#"#include <stdint.h>
+#include <stdio.h>
+{GUI_COORDS_C}
+static int fails = 0;
+static void expect(const char *what, double got, double want) {{
+    if (got != want) {{ printf("%s: got %g, want %g\n", what, got, want); fails++; }}
+}}
+int main(void) {{
+    /* 1440x900 screen with a 25 pt menu bar on top and a 70 pt Dock at the bottom. */
+    RtGuiRect area = {{ 0, 70, 1440, 805 }};
+    RtGuiRect f = rt_gui_frame_from_win(area, 120, 120, 420, 268);
+    expect("frame.x", f.x, 120);
+    expect("frame.y", f.y, 875 - 120 - 268);
+    expect("frame top", f.y + f.h, 875 - 120);
+    int32_t rc[4];
+    rt_gui_win_rect_from_frame(area, f, rc);
+    expect("left", rc[0], 120); expect("top", rc[1], 120);
+    expect("right", rc[2], 540); expect("bottom", rc[3], 388);
+    /* Dock on the left: x is measured from the visible area's left edge. */
+    RtGuiRect left_dock = {{ 64, 0, 1376, 875 }};
+    f = rt_gui_frame_from_win(left_dock, 0, 0, 300, 200);
+    expect("left dock frame.x", f.x, 64);
+    expect("left dock frame.y", f.y, 675);
+    /* A frame AppKit placed at a fractional point rounds to the nearest pixel. */
+    RtGuiRect moved = {{ 200.4, 300.6, 640, 480 }};
+    rt_gui_win_rect_from_frame(area, moved, rc);
+    expect("rounded left", rc[0], 200); expect("rounded top", rc[1], 94);
+    return fails;
+}}
+"#
+        );
+        std::fs::write(&src, program).unwrap();
+        let cc = Command::new("clang")
+            .arg("-Wall")
+            .arg("-Werror")
+            .arg("-Wno-unused-function")
+            .arg("-o")
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .expect("clang is required to build Rosettost output");
+        assert!(
+            cc.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stdout)
+        );
+    }
+}

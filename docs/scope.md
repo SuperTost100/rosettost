@@ -32,7 +32,7 @@ Converted `.app` bundles map Windows locations onto native macOS locations so th
 
 ## Unsupported APIs and binaries
 
-Before generating code, `rosettost` runs a pre-flight audit of the input PE and any bundled DLLs. It reports every imported function as supported or unsupported and flags packed sections, encrypted payloads or unsupported executable formats. By default conversion fails clearly when unsupported imports exist, while `--allow-stubs` lets non-critical calls such as telemetry or crash reporters link with logging stubs.
+Before generating code, `rosettost` runs a pre-flight audit of the input PE and any bundled DLLs. It reports every imported function as supported or unsupported and flags packed sections, encrypted payloads or unsupported executable formats. By default conversion fails clearly when unsupported imports exist, while `--allow-stubs` lets non-critical calls such as telemetry or crash reporters link with logging stubs. The audit also lifts the code and counts the instructions the lifter can't translate yet. Each one compiles to a runtime trap, so `inspect` reports `READY` only when there are none, and `convert` warns with the count and the most frequent mnemonics.
 
 The long-term goal is full coverage across native Windows apps so nothing stays unsupported by the end of development. Early versions (`0.0.x-dev` and `0.1.0-alpha`) report unsupported APIs explicitly while coverage expands milestone by milestone.
 

@@ -3,6 +3,8 @@
 //! `tests/fixtures/glue_*.c` fixture with MinGW, translates it to a host binary and runs it.
 //! Fixtures print `ok <check>` or `FAIL <check>` per check.
 
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -28,11 +30,14 @@ fn fresh_dir(name: &str) -> PathBuf {
 }
 
 /// Compiles `tests/fixtures/<fixture>.c` and translates it to a host binary in `dir`.
-/// Returns `None` when MinGW is not installed, like the other end-to-end tests.
+/// Returns `None` when MinGW is missing and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return None;
+    }
     let exe = dir.join(format!("{fixture}.exe"));
     let src = repo_root().join(format!("tests/fixtures/{fixture}.c"));
-    let Ok(status) = Command::new("x86_64-w64-mingw32-gcc")
+    let status = Command::new("x86_64-w64-mingw32-gcc")
         .args(["-O2", "-nostdlib", "-e", "entry"])
         .arg(&src)
         .arg("-o")
@@ -40,10 +45,7 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
         .args(libs)
         .arg("-lkernel32")
         .status()
-    else {
-        eprintln!("skipping {fixture}: x86_64-w64-mingw32-gcc not installed");
-        return None;
-    };
+        .unwrap();
     assert!(status.success(), "failed to compile {}", src.display());
 
     let bin = dir.join(fixture);

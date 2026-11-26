@@ -8,7 +8,7 @@ Windows API calls are lowered directly to native macOS and POSIX equivalents (`A
 
 ## Quick start
 
-Inspect a Windows `.exe` (and any companion `.dll` files beside it) to see its architecture, companion DLLs, API lowerings, and compatibility status:
+Inspect a Windows `.exe` (and any companion `.dll` files beside it) to see its architecture, companion DLLs, API lowerings, the instructions the lifter can't translate yet, and compatibility status:
 
 ```bash
 cargo run --release -p rosettost-cli -- inspect path/to/app.exe
@@ -26,6 +26,8 @@ Translate and run a Windows console or GUI app directly (forwarding arguments an
 cargo run --release -p rosettost-cli -- run path/to/app.exe -- --version
 ```
 
+`run` keeps each translation in `~/Library/Caches/rosettost` on macOS and `~/.cache/rosettost` (or `$XDG_CACHE_HOME/rosettost`) on Linux, so running the same `.exe` again starts it straight away. The cache key covers the `.exe` and companion DLL bytes, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
+
 On Linux, emit the `.app` bundle skeleton and generated C/Objective-C source (`--emit-only`), or build a host-native verification binary (`--host-binary`):
 
 ```bash
@@ -34,11 +36,20 @@ cargo run --release -p rosettost-cli -- convert path/to/app.exe -o MyApp.app --e
 
 ## What works today (`0.4.0-alpha`)
 
-- **Architectures:** Windows x64 (AMD64), Windows ARM64 (AArch64), and Windows x86 (32-bit, via a 64 MiB base-offset virtual arena compatible with macOS `__PAGEZERO`).
+- **Architectures:** Windows x64 (AMD64) is the main target. Windows ARM64 (AArch64) and Windows x86 (32-bit, via a 64 MiB base-offset virtual arena compatible with macOS `__PAGEZERO`) are experimental: they translate integer code, and floating-point and SIMD support is being added.
+- **Console apps:** x64 console apps that carry their own C runtime work. Official Windows x64 `sqlite3.exe` (3.54.1, 8,115 lifted functions, 146/146 imports lowered with zero stubs) runs natively as a signed Apple Silicon `.app`. Its AVX code paths, which run only when CPUID reports AVX, still compile to traps, and `inspect` lists them.
+- **C runtime imports:** only 18 functions from `msvcrt.dll`, `ucrtbase.dll` and the `api-ms-win-crt-*` DLLs are lowered (`malloc`, `memcpy`, `strlen`, `puts`, `exit` and similar). Typical MinGW programs and MSVC programs built with `/MD` import many more, so Rosettost refuses them for now unless you pass `--allow-stubs`.
 - **Multi-DLL apps:** Recursive companion DLL discovery, 64 KiB-aligned single-image static linking, export forwarders, `DllMain` attach/detach lifecycle, and `LoadLibrary`/`GetProcAddress`.
-- **Console and CRT apps:** Verified end-to-end with official Windows x64 `sqlite3.exe` (3.54.1, 8,115 lifted functions, 146/146 imports lowered with zero stubs) running natively as a signed Apple Silicon `.app`.
-- **Win32 GUI apps:** Classic `user32`/`gdi32` windows, buttons, labels, text inputs, menus, keyboard events, timers, and painting lowered directly to Objective-C `AppKit` and `CoreGraphics`.
+- **Win32 GUI apps:** Classic `user32`/`gdi32` windows, buttons, labels, text inputs, menus, keyboard events, timers, and painting lowered directly to Objective-C `AppKit` and `CoreGraphics`. Window positions follow Windows screen coordinates measured from the top of the screen, and Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE` so the app shuts down through its own code.
 - **Registry:** `advapi32` keys and values lowered directly to macOS `CFPreferences` plists.
+
+`inspect` ends with one of three statuses:
+
+| Status | Meaning |
+|---|---|
+| `READY` | Every import is lowered and every lifted instruction is translated. |
+| `READY with N unsupported instruction sites in M functions` | The app converts, but N instructions compile to a runtime trap. The app crashes if it reaches one, which is often never (for example code behind a CPUID check). `convert` prints the same warning. |
+| `BLOCKED` | Unsupported imports, architecture or format. `convert` refuses the binary unless `--allow-stubs` covers the imports. |
 
 ## Development checks
 
@@ -47,3 +58,5 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+The end-to-end tests compile Windows fixtures with mingw-w64 (`x86_64-w64-mingw32-gcc` and `i686-w64-mingw32-gcc`) and fail when it's missing. Set `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` to skip them on purpose.

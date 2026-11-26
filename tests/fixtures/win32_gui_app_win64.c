@@ -4,6 +4,7 @@
 #define ID_BTN_CLICK 101
 #define ID_EDIT_BOX  102
 #define ID_MENU_EXIT 201
+#define WM_WORKER_DONE (WM_APP + 1)
 
 static int g_created = 0;
 static int g_param_ok = 0;
@@ -12,12 +13,49 @@ static int g_clicked = 0;
 static int g_destroyed = 0;
 static HWND g_edit = NULL;
 static uint32_t g_create_magic = 0x55AA1234u;
+static int g_worker_done = 0;
+static int g_worker_ok = 0;
+static int g_close_pending = 0;
+static const WCHAR k_worker_title[] = L"Rosettost Native Window (worker)";
+
+static int wide_equal(const WCHAR *a, const WCHAR *b) {
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+/* Win32 window calls from a second thread. On macOS their AppKit part has to run on the main
+   thread; the UI thread keeps pumping messages meanwhile, as it must on Windows too. */
+static DWORD WINAPI worker(LPVOID arg) {
+    HWND hwnd = (HWND)arg;
+    SetWindowTextW(hwnd, k_worker_title);
+    InvalidateRect(hwnd, NULL, TRUE);
+    PostMessageW(hwnd, WM_WORKER_DONE, 0, 0);
+    return 0;
+}
 
 static void write_str(HANDLE h, const char *s) {
     DWORD len = 0;
     while (s[len]) len++;
     DWORD w = 0;
     WriteFile(h, s, len, &w, NULL);
+}
+
+static void write_int(HANDLE h, LONG v) {
+    char buf[16];
+    int i = 15;
+    unsigned long u = v < 0 ? 0ul - (unsigned long)v : (unsigned long)v;
+    buf[i] = 0;
+    do { buf[--i] = (char)('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) buf[--i] = '-';
+    write_str(h, buf + i);
+}
+
+static void write_rect(HANDLE h, const char *label, const RECT *r) {
+    write_str(h, label);
+    write_int(h, r->left); write_str(h, ",");
+    write_int(h, r->top); write_str(h, ",");
+    write_int(h, r->right); write_str(h, ",");
+    write_int(h, r->bottom);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -60,6 +98,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DestroyWindow(hwnd);
         }
         return 0;
+    case WM_WORKER_DONE: {
+        WCHAR title[64];
+        GetWindowTextW(hwnd, title, 64);
+        g_worker_ok = wide_equal(title, k_worker_title);
+        g_worker_done = 1;
+        if (g_close_pending) DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_CLOSE:
+        /* Close only once the worker has reported, so its calls are always checked. */
+        if (!g_worker_done) {
+            g_close_pending = 1;
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
         g_destroyed = 1;
         PostQuitMessage(0);
@@ -98,6 +152,18 @@ void entry(void) {
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
+    /* CreateWindow's size is the outer window size: GetWindowRect reports it back, the client
+       area is smaller by the title bar, and MoveWindow with the same numbers keeps the size. */
+    RECT wr, cr;
+    GetWindowRect(hwnd, &wr);
+    GetClientRect(hwnd, &cr);
+    int rect_ok = wr.left == 120 && wr.top == 120 && wr.right == 540 && wr.bottom == 360
+        && cr.right > 0 && cr.right <= 420 && cr.bottom > 0 && cr.bottom < 240;
+    RECT wr_start = wr;
+    MoveWindow(hwnd, 120, 120, 420, 240, TRUE);
+    GetWindowRect(hwnd, &wr);
+    rect_ok = rect_ok && wr.left == 120 && wr.top == 120 && wr.right == 540 && wr.bottom == 360;
+
     /* Simulate a button click and verify child edit control text update. */
     SendMessageW(hwnd, WM_COMMAND, ID_BTN_CLICK, 0);
 
@@ -106,6 +172,10 @@ void entry(void) {
     int got = GetWindowTextW(edit_found, text_buf, 64);
     int text_ok = (got == 8 && text_buf[0] == L'C' && text_buf[7] == L'!');
 
+    HANDLE th = CreateThread(NULL, 0, worker, hwnd, 0, NULL);
+    if (!th) ExitProcess(4);
+    CloseHandle(th);
+
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
         TranslateMessage(&msg);
@@ -113,7 +183,15 @@ void entry(void) {
     }
 
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok) {
+    if (!rect_ok) {
+        /* The values, so an intermittent failure on a real Mac can be diagnosed. */
+        write_str(out, "win32_gui_rect=fail");
+        write_rect(out, " start=", &wr_start);
+        write_rect(out, " client=", &cr);
+        write_rect(out, " moved=", &wr);
+        write_str(out, "\n");
+    }
+    if (rect_ok && g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
         write_str(out, "win32_gui=ok\n");
         ExitProcess(0);
     }

@@ -34,7 +34,7 @@ flowchart LR
 ## Memory and ABI model
 
 - **x64 and ARM64 (64-bit guests).** The PE image sections are embedded and mapped into a 16 KiB-aligned native buffer, with `.reloc` fixups applied at startup against the runtime base address. Guest pointers therefore equal native 64-bit pointers, so strings and buffers in `.rdata`, `.data` and the guest stack pass straight into macOS POSIX and Cocoa functions with no copying.
-- **x86 (32-bit guests, planned for `0.4.0-alpha`).** Guest 32-bit addresses index into a dedicated 4 GB base-offset arena, and `FS:` accesses route to a lightweight thread-environment block struct.
+- **x86 (32-bit guests, experimental since `0.4.0-alpha`).** Guest 32-bit addresses index into a dedicated base-offset arena, and `FS:` accesses route to a lightweight thread-environment block struct.
 - **IAT and indirect calls.** Direct calls to PE Import Address Table slots (and thunks that jump straight to an IAT slot) are lowered directly at the call site. Indirect calls through registers or function pointers dispatch through a generated guest-address lookup table covering both lifted guest functions and imported API entry points.
 
 ## Build and verification workflow

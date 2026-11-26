@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,8 +17,13 @@ fn rosettost_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_rosettost"))
 }
 
+/// Compiles a Win64 fixture. Returns false only when mingw is missing and
+/// `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` allows skipping; otherwise a missing toolchain panics.
 fn compile_win64_fixture(src: &Path, out_exe: &Path, extra_flags: &[&str]) -> bool {
-    let Ok(status) = Command::new("x86_64-w64-mingw32-gcc")
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return false;
+    }
+    let status = Command::new("x86_64-w64-mingw32-gcc")
         .arg("-O2")
         .arg("-nostdlib")
         .arg("-e")
@@ -27,9 +34,7 @@ fn compile_win64_fixture(src: &Path, out_exe: &Path, extra_flags: &[&str]) -> bo
         .args(extra_flags)
         .arg("-lkernel32")
         .status()
-    else {
-        return false;
-    };
+        .expect("running x86_64-w64-mingw32-gcc");
     assert!(
         status.success(),
         "failed to compile Win64 fixture {}",
@@ -47,7 +52,6 @@ fn end_to_end_hello_win64_executes_natively() {
     let exe = tmp.join("hello_win64.exe");
     let src = repo_root().join("tests/fixtures/hello_win64.c");
     if !compile_win64_fixture(&src, &exe, &[]) {
-        eprintln!("skipping e2e test: x86_64-w64-mingw32-gcc not installed");
         return;
     }
 
@@ -61,6 +65,8 @@ fn end_to_end_hello_win64_executes_natively() {
     let report: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
     assert_eq!(report["architecture"], "x64");
     assert_eq!(report["unsupported_imports"].as_array().unwrap().len(), 0);
+    assert_eq!(report["unsupported_instructions"]["total_sites"], 0);
+    assert_eq!(report["status"], "READY");
 
     // 2. Emit-only generates .app bundle skeleton with Info.plist and no unused GUI glue.
     let app_bundle = tmp.join("HelloWin64.app");
@@ -405,11 +411,7 @@ fn end_to_end_multidll_and_rosettost_run() {
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
-    if Command::new("x86_64-w64-mingw32-gcc")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
         return;
     }
 
@@ -460,7 +462,8 @@ fn end_to_end_multidll_and_rosettost_run() {
     );
     let inspect_stdout = String::from_utf8_lossy(&inspect.stdout);
     assert!(
-        inspect_stdout.contains("math_helper.dll") && inspect_stdout.contains("Status: READY"),
+        inspect_stdout.contains("math_helper.dll")
+            && inspect_stdout.lines().any(|l| l == "Status: READY"),
         "unexpected inspect output:\n{inspect_stdout}"
     );
 
@@ -498,6 +501,7 @@ fn end_to_end_multidll_and_rosettost_run() {
         .args(["run"])
         .arg(&exe_path)
         .args(["--", "--flag", "ping"])
+        .env("ROSETTOST_CACHE_DIR", tmp.join("cache"))
         .output()
         .unwrap();
     assert_eq!(
@@ -635,6 +639,183 @@ fn end_to_end_win32_gui_app_win64() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "win32_gui=ok");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn inspect_and_convert_report_unsupported_instruction_sites() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_traps_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("unsupported_instr_win64.exe");
+    let src = repo_root().join("tests/fixtures/unsupported_instr_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    // All imports are supported, but one lifted AVX2 instruction compiles to rt_trap,
+    // so the status must not be plain READY.
+    let inspect = Command::new(rosettost_bin())
+        .arg("inspect")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(inspect.status.success(), "{inspect:?}");
+    let text = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        text.contains("Unsupported instructions: 1 sites in 1 functions (top: vpermq ×1)"),
+        "inspect output:\n{text}"
+    );
+    assert!(
+        text.lines().any(|l| l
+            == "Status: READY with 1 unsupported instruction sites in 1 functions; these crash if reached"),
+        "inspect output:\n{text}"
+    );
+
+    let json = Command::new(rosettost_bin())
+        .args(["inspect", "--json"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["status"], "READY_WITH_UNSUPPORTED_INSTRUCTIONS");
+    assert_eq!(report["unsupported_instructions"]["total_sites"], 1);
+    assert_eq!(
+        report["unsupported_instructions"]["by_mnemonic"][0]["mnemonic"],
+        "vpermq"
+    );
+
+    // convert warns about the site, and the binary still runs because the path is never taken.
+    let native_bin = tmp.join("unsupported_instr_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let conv_out = String::from_utf8_lossy(&conv.stdout);
+    assert!(
+        conv_out.contains("Warning: 1 unsupported instruction sites in 1 functions"),
+        "convert output:\n{conv_out}"
+    );
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "avx2_gate=skipped"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn rosettost_run_reuses_cached_translation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_runcache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("hello_win64.exe");
+    let src = repo_root().join("tests/fixtures/hello_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+    let cache = tmp.join("cache");
+    // Returns (stdout, stderr) of a successful `rosettost run`.
+    let run_in = |cache_dir: &Path, extra: &[&str], opt_level: Option<&str>| {
+        let mut cmd = Command::new(rosettost_bin());
+        cmd.arg("run")
+            .args(extra)
+            .arg(&exe)
+            .env("ROSETTOST_CACHE_DIR", cache_dir)
+            .env_remove("ROSETTOST_OPT_LEVEL");
+        if let Some(level) = opt_level {
+            cmd.env("ROSETTOST_OPT_LEVEL", level);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let run = |extra: &[&str], opt_level: Option<&str>| run_in(&cache, extra, opt_level).0;
+    let entries = || -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(cache.join("run"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        v.sort();
+        v
+    };
+    const WARNING: &str = "warning: not using the run cache";
+
+    // First run translates and stores exactly one finished entry (no temp dirs left behind).
+    assert!(run(&[], None).contains("fib(10)=55"));
+    let first = entries();
+    assert_eq!(first.len(), 1, "{first:?}");
+    // On macOS `run` builds an app bundle, elsewhere a flat executable.
+    let cached_bin = if cfg!(target_os = "macos") {
+        first[0].join("hello_win64.app/Contents/MacOS/hello_win64")
+    } else {
+        first[0].join("hello_win64")
+    };
+    assert!(cached_bin.is_file(), "{} is missing", cached_bin.display());
+
+    // Swap the cached binary for a script: if the second run prints its output, it ran the
+    // cached entry without translating again.
+    fs::write(&cached_bin, "#!/bin/sh\necho from-cache\n").unwrap();
+    fs::set_permissions(&cached_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(run(&[], None).trim(), "from-cache");
+
+    // --no-cache translates from scratch and leaves the cache alone.
+    assert!(run(&["--no-cache"], None).contains("fib(10)=55"));
+    assert_eq!(entries(), first);
+
+    // A cache root that other users can write to is not trusted: run translates into a
+    // temporary directory instead and says why.
+    let root = cache.join("run");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let (out, err) = run_in(&cache, &[], None);
+    assert!(out.contains("fib(10)=55"), "{out}");
+    assert!(
+        err.contains(WARNING) && err.contains("writable by other users"),
+        "{err}"
+    );
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Neither is a cached executable that is a symlink, even to a regular file.
+    let planted = tmp.join("planted.sh");
+    fs::rename(&cached_bin, &planted).unwrap();
+    std::os::unix::fs::symlink(&planted, &cached_bin).unwrap();
+    let (out, err) = run_in(&cache, &[], None);
+    assert!(out.contains("fib(10)=55"), "{out}");
+    assert!(
+        err.contains(WARNING) && err.contains("is a symlink"),
+        "{err}"
+    );
+
+    // A different optimisation level is a different translation, so it gets its own entry.
+    assert!(run(&[], Some("1")).contains("fib(10)=55"));
+    assert_eq!(entries().len(), 2);
+
+    // A cache directory that can't be created (here because a file is in the way) doesn't
+    // stop the program from running.
+    let blocked = tmp.join("not-a-dir");
+    fs::write(&blocked, "").unwrap();
+    let (out, err) = run_in(&blocked, &[], None);
+    assert!(out.contains("fib(10)=55"), "{out}");
+    assert!(err.contains(WARNING), "{err}");
 
     let _ = fs::remove_dir_all(&tmp);
 }

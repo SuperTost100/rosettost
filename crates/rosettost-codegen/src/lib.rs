@@ -47,6 +47,153 @@ pub struct EmitResult {
     pub frameworks: Vec<&'static str>,
 }
 
+/// Lifted instructions the lifters could not translate. Each one compiles to an `rt_trap(...)`
+/// call, so the translated program crashes if execution reaches it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsupportedSites {
+    /// Number of `rt_trap` sites emitted for unsupported instructions or unresolved branch targets.
+    pub total_sites: usize,
+    /// Number of lifted functions containing at least one such site.
+    pub functions: usize,
+    /// Sites grouped by mnemonic (x64/x86) or encoding class (ARM64), most frequent first.
+    pub by_mnemonic: Vec<(String, usize)>,
+}
+
+impl UnsupportedSites {
+    pub fn is_empty(&self) -> bool {
+        self.total_sites == 0
+    }
+
+    /// Formats the `top` most frequent groups as `mnemonic ×count, ...`.
+    pub fn top_summary(&self, top: usize) -> String {
+        let mut parts: Vec<String> = self
+            .by_mnemonic
+            .iter()
+            .take(top)
+            .map(|(m, n)| format!("{m} ×{n}"))
+            .collect();
+        if self.by_mnemonic.len() > top {
+            parts.push(format!("{} more", self.by_mnemonic.len() - top));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Scans the lifted bodies for the `rt_trap` calls the lifters emit in place of instructions
+/// they cannot translate (and branches whose target they could not resolve). Traps the guest
+/// asked for itself (`int3`, `ud2`, `int 0x29`, ARM64 `BRK`) are not counted.
+pub fn scan_unsupported_sites(module: &TranslatedModule) -> UnsupportedSites {
+    scan_functions(&module.functions)
+}
+
+fn scan_functions(functions: &[rosettost_ir::LiftedFunction]) -> UnsupportedSites {
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut report = UnsupportedSites::default();
+    for f in functions {
+        let mut in_fn = 0usize;
+        for stmt in &f.body_statements {
+            for (pos, _) in stmt.match_indices("rt_trap(\"") {
+                let msg = &stmt[pos + "rt_trap(\"".len()..];
+                let msg = msg.split("\")").next().unwrap_or(msg);
+                if let Some(group) = classify_trap_message(msg) {
+                    *counts.entry(group).or_default() += 1;
+                    in_fn += 1;
+                }
+            }
+        }
+        if in_fn > 0 {
+            report.functions += 1;
+            report.total_sites += in_fn;
+        }
+    }
+    report.by_mnemonic = counts.into_iter().collect();
+    report
+        .by_mnemonic
+        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    report
+}
+
+/// Maps one `rt_trap` message to the group it is reported under, or `None` when the trap
+/// is not a translation gap. The message prefixes match the ones in `rosettost-lift`.
+fn classify_trap_message(msg: &str) -> Option<String> {
+    for prefix in [
+        "unimplemented x64 instruction at RVA ",
+        "unsupported register at RVA ",
+        "unsupported x87 load at RVA ",
+        "unsupported x87 store at RVA ",
+        "unsupported x86 instruction at RVA ",
+    ] {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            let instr = rest.split_once(": ").map(|(_, i)| i).unwrap_or("");
+            return Some(x86_mnemonic(instr));
+        }
+    }
+    for prefix in [
+        "unsupported ARM64 instruction 0x",
+        "unsupported ARM64 SIMD/FP instruction 0x",
+    ] {
+        if let Some(rest) = msg.strip_prefix(prefix) {
+            let hex = rest.split_whitespace().next().unwrap_or("");
+            let word = u32::from_str_radix(hex, 16).unwrap_or(0);
+            return Some(arm64_encoding_class(word).to_string());
+        }
+    }
+    if msg.starts_with("ARM64 unsupported dp1") {
+        return Some("ARM64 data-processing (1 source)".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported atomic")
+        || msg.starts_with("ARM64 unsupported exclusive/atomic")
+    {
+        return Some("ARM64 atomic/exclusive".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported system register access") {
+        return Some("ARM64 system register access".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported dp2") {
+        return Some("ARM64 data-processing (2 source)".to_string());
+    }
+    if msg.starts_with("ARM64 unsupported dp3") {
+        return Some("ARM64 data-processing (3 source)".to_string());
+    }
+    if msg.starts_with("unsupported 8/16-bit div/idiv") {
+        return Some("div/idiv (8/16-bit)".to_string());
+    }
+    if msg.contains("unresolved") && (msg.contains("target") || msg.starts_with("ARM64 unresolved"))
+    {
+        return Some("(unresolved branch target)".to_string());
+    }
+    None
+}
+
+fn x86_mnemonic(instr: &str) -> String {
+    const PREFIXES: [&str; 8] = [
+        "lock", "rep", "repe", "repne", "repz", "repnz", "xacquire", "xrelease",
+    ];
+    let mut words = instr.split_whitespace();
+    match words.next() {
+        Some(first) if PREFIXES.contains(&first) => match words.next() {
+            Some(second) => format!("{first} {second}"),
+            None => first.to_string(),
+        },
+        Some(first) => first.to_string(),
+        None => "(unknown)".to_string(),
+    }
+}
+
+/// Top-level AArch64 encoding group (bits 28:25), used because ARM64 trap messages carry the
+/// raw instruction word rather than a mnemonic.
+fn arm64_encoding_class(word: u32) -> &'static str {
+    let op0 = (word >> 25) & 0xF;
+    match op0 {
+        0b1000 | 0b1001 => "ARM64 data-processing (immediate)",
+        0b1010 | 0b1011 => "ARM64 branch/exception/system",
+        0b0101 | 0b1101 => "ARM64 data-processing (register)",
+        0b0111 | 0b1111 => "ARM64 SIMD/FP data-processing",
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => "ARM64 load/store",
+        _ => "ARM64 reserved/SME/SVE",
+    }
+}
+
 /// Generates a single self-contained C file (used for `--emit-only` inspection).
 pub fn emit_c_source(module: &TranslatedModule) -> String {
     let mut out = String::with_capacity(64 * 1024);
@@ -675,6 +822,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str(glue::GLUE_GUI_ALERTS_C);
     }
     if f.contains(&Feature::GuiWindowing) {
+        out.push_str(gui_glue::GUI_COORDS_C);
         out.push_str(gui_glue::GLUE_GUI_WINDOWING_C);
     }
     if f.contains(&Feature::Registry) {
@@ -719,75 +867,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
             writeln!(out, "    {{ 0x{mod_off:x}u, fn_{rva:x} }},").unwrap();
         }
         out.push_str("};\n");
-        match module.architecture {
-            Architecture::X64 => {
-                out.push_str(
-                    "static void rt_detach_dlls(void) {\n\
-    if (g_dll_detaching || g_dll_init_count <= 0) return;\n\
-    g_dll_detaching = true;\n\
-    const size_t stack_size = 256 * 1024;\n\
-    void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n\
-    if (stk == MAP_FAILED) return;\n\
-    CpuState dc;\n\
-    for (int i = g_dll_init_count - 1; i >= 0; i--) {\n\
-        memset(&dc, 0, sizeof(dc));\n\
-        dc.rsp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;\n\
-        dc.rcx = g_image_base + g_dll_inits[i].mod_offset;\n\
-        dc.rdx = 0ULL; /* DLL_PROCESS_DETACH */\n\
-        dc.r8 = 1ULL;  /* process terminating */\n\
-        dc.rsp -= 32; dc.rsp -= 8; wr64(dc.rsp, 0ULL);\n\
-        g_dll_inits[i].fn(&dc);\n\
-    }\n\
-    munmap(stk, stack_size);\n\
-}\n\n",
-                );
-            }
-            Architecture::Arm64 => {
-                out.push_str(
-                    "static void rt_detach_dlls(void) {\n\
-    if (g_dll_detaching || g_dll_init_count <= 0) return;\n\
-    g_dll_detaching = true;\n\
-    const size_t stack_size = 256 * 1024;\n\
-    void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n\
-    if (stk == MAP_FAILED) return;\n\
-    CpuState dc;\n\
-    for (int i = g_dll_init_count - 1; i >= 0; i--) {\n\
-        memset(&dc, 0, sizeof(dc));\n\
-        dc.sp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;\n\
-        dc.x[18] = rt_teb_base();\n\
-        dc.x[0] = g_image_base + g_dll_inits[i].mod_offset;\n\
-        dc.x[1] = 0ULL; /* DLL_PROCESS_DETACH */\n\
-        dc.x[2] = 1ULL; /* process terminating */\n\
-        dc.x[30] = 0ULL;\n\
-        g_dll_inits[i].fn(&dc);\n\
-    }\n\
-    munmap(stk, stack_size);\n\
-}\n\n",
-                );
-            }
-            Architecture::X86 => {
-                out.push_str(
-                    "static void rt_detach_dlls(void) {\n\
-    if (g_dll_detaching || g_dll_init_count <= 0) return;\n\
-    g_dll_detaching = true;\n\
-    const size_t stack_size = 64 * 1024;\n\
-    uint32_t stk_va = rt_x86_alloc(stack_size, false);\n\
-    uint32_t stk_top = stk_va ? (stk_va + (uint32_t)stack_size - 0x100u) : (RT_X86_STACK_TOP - 0x10000u);\n\
-    CpuState dc;\n\
-    for (int i = g_dll_init_count - 1; i >= 0; i--) {\n\
-        memset(&dc, 0, sizeof(dc));\n\
-        dc.rsp = (stk_top & ~0xFu) - 16u;\n\
-        wr32_x86((uint32_t)dc.rsp, 0u);\n\
-        wr32_x86((uint32_t)dc.rsp + 4u, g_x86_img_va + g_dll_inits[i].mod_offset);\n\
-        wr32_x86((uint32_t)dc.rsp + 8u, 0u); /* DLL_PROCESS_DETACH */\n\
-        wr32_x86((uint32_t)dc.rsp + 12u, 1u); /* process terminating */\n\
-        g_dll_inits[i].fn(&dc);\n\
-    }\n\
-    if (stk_va) rt_x86_free(stk_va);\n\
-}\n\n",
-                );
-            }
-        }
+        emit_detach_dlls(&mut out, module.architecture);
     }
 
     // Emit each distinct imported lowering symbol once.
@@ -814,180 +894,8 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     }
 
     // Indirect call and tail dispatchers (architecture-aware).
-    match module.architecture {
-        Architecture::X64 => {
-            out.push_str(
-                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n",
-            );
-            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
-            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
-            out.push_str("        switch (target - sent_base) {\n");
-            for (idx, imp) in module.iat_lowerings.values().enumerate() {
-                writeln!(
-                    out,
-                    "        case {idx}ULL: {}(c); return;",
-                    imp.lowering_symbol
-                )
-                .unwrap();
-            }
-            out.push_str(
-                "        default: rt_trap(\"unknown indirect API sentinel\");\n        }\n    }\n",
-            );
-            out.push_str(
-                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
-            );
-            out.push_str("        rt_trap(\"indirect call target outside guest image\");\n    }\n");
-            out.push_str("    uint64_t rva = target - g_image_base;\n");
-            out.push_str("    c->rsp -= 8; wr64(c->rsp, ret_va);\n");
-            out.push_str("    switch (rva) {\n");
-            for f in &module.functions {
-                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
-            }
-            out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect call target RVA 0x%llx (caller ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(ret_va - g_image_base)); _exit(125); }\n    }\n}\n\n");
-
-            out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
-            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
-            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
-            out.push_str("        c->rsp += 8;\n");
-            out.push_str("        switch (target - sent_base) {\n");
-            for (idx, imp) in module.iat_lowerings.values().enumerate() {
-                writeln!(
-                    out,
-                    "        case {idx}ULL: {}(c); return;",
-                    imp.lowering_symbol
-                )
-                .unwrap();
-            }
-            out.push_str("        default: rt_trap(\"unknown indirect tail API sentinel\");\n        }\n    }\n");
-            out.push_str(
-                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
-            );
-            out.push_str("        fprintf(stderr, \"[rosettost trap] indirect tail jump target 0x%llx outside guest image (ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n    }\n");
-            out.push_str("    uint64_t rva = target - g_image_base;\n");
-            out.push_str("    switch (rva) {\n");
-            for f in &module.functions {
-                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
-            }
-            out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect tail jump target RVA 0x%llx (ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125); }\n    }\n}\n\n");
-        }
-        Architecture::Arm64 => {
-            out.push_str(
-                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n",
-            );
-            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
-            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
-            out.push_str("        switch (target - sent_base) {\n");
-            for (idx, imp) in module.iat_lowerings.values().enumerate() {
-                writeln!(
-                    out,
-                    "        case {idx}ULL: rt_arm64_call_api(c, {}); return;",
-                    imp.lowering_symbol
-                )
-                .unwrap();
-            }
-            out.push_str("        default: rt_trap(\"unknown ARM64 indirect API sentinel\");\n        }\n    }\n");
-            out.push_str(
-                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
-            );
-            out.push_str(
-                "        rt_trap(\"ARM64 indirect call target outside guest image\");\n    }\n",
-            );
-            out.push_str("    c->x[30] = ret_va;\n");
-            out.push_str("    uint64_t rva = target - g_image_base;\n");
-            out.push_str("    switch (rva) {\n");
-            for f in &module.functions {
-                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
-            }
-            out.push_str(
-                "    default: rt_trap(\"ARM64 unresolved indirect call target\");\n    }\n}\n\n",
-            );
-
-            out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
-            out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
-            out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
-            out.push_str("        switch (target - sent_base) {\n");
-            for (idx, imp) in module.iat_lowerings.values().enumerate() {
-                writeln!(
-                    out,
-                    "        case {idx}ULL: rt_arm64_call_api(c, {}); return;",
-                    imp.lowering_symbol
-                )
-                .unwrap();
-            }
-            out.push_str("        default: rt_trap(\"unknown ARM64 indirect tail API sentinel\");\n        }\n    }\n");
-            out.push_str(
-                "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
-            );
-            out.push_str(
-                "        rt_trap(\"ARM64 indirect tail target outside guest image\");\n    }\n",
-            );
-            out.push_str("    uint64_t rva = target - g_image_base;\n");
-            out.push_str("    switch (rva) {\n");
-            for f in &module.functions {
-                writeln!(out, "    case 0x{:x}ULL: {}(c); return;", f.rva, f.name).unwrap();
-            }
-            out.push_str(
-                "    default: rt_trap(\"ARM64 unresolved indirect tail target\");\n    }\n}\n\n",
-            );
-        }
-        Architecture::X86 => {
-            out.push_str(
-                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n",
-            );
-            out.push_str("    uint32_t t32 = (uint32_t)target;\n");
-            out.push_str("    if (g_api_sentinel_count > 0 && t32 >= RT_X86_SENTINEL_VA && t32 < RT_X86_SENTINEL_VA + (uint32_t)g_api_sentinel_count) {\n");
-            out.push_str("        switch (t32 - RT_X86_SENTINEL_VA) {\n");
-            for (idx, imp) in module.iat_lowerings.values().enumerate() {
-                writeln!(
-                    out,
-                    "        case {idx}u: x86_{}(c); return;",
-                    imp.lowering_symbol
-                )
-                .unwrap();
-            }
-            out.push_str("        default: rt_trap(\"unknown x86 indirect API sentinel\");\n        }\n    }\n");
-            out.push_str("    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n");
-            out.push_str(
-                "        rt_trap(\"x86 indirect call target outside guest image\");\n    }\n",
-            );
-            out.push_str("    uint32_t rva = t32 - g_x86_img_va;\n");
-            out.push_str("    c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, (uint32_t)ret_va);\n");
-            out.push_str("    switch (rva) {\n");
-            for f in &module.functions {
-                writeln!(out, "    case 0x{:x}u: {}(c); return;", f.rva, f.name).unwrap();
-            }
-            out.push_str(
-                "    default: rt_trap(\"x86 unresolved indirect call target\");\n    }\n}\n\n",
-            );
-
-            out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
-            out.push_str("    uint32_t t32 = (uint32_t)target;\n");
-            out.push_str("    if (g_api_sentinel_count > 0 && t32 >= RT_X86_SENTINEL_VA && t32 < RT_X86_SENTINEL_VA + (uint32_t)g_api_sentinel_count) {\n");
-            out.push_str("        c->rsp = (uint32_t)(c->rsp + 4u);\n");
-            out.push_str("        switch (t32 - RT_X86_SENTINEL_VA) {\n");
-            for (idx, imp) in module.iat_lowerings.values().enumerate() {
-                writeln!(
-                    out,
-                    "        case {idx}u: x86_{}(c); return;",
-                    imp.lowering_symbol
-                )
-                .unwrap();
-            }
-            out.push_str("        default: rt_trap(\"unknown x86 indirect tail API sentinel\");\n        }\n    }\n");
-            out.push_str("    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n");
-            out.push_str(
-                "        rt_trap(\"x86 indirect tail target outside guest image\");\n    }\n",
-            );
-            out.push_str("    uint32_t rva = t32 - g_x86_img_va;\n");
-            out.push_str("    switch (rva) {\n");
-            for f in &module.functions {
-                writeln!(out, "    case 0x{:x}u: {}(c); return;", f.rva, f.name).unwrap();
-            }
-            out.push_str(
-                "    default: rt_trap(\"x86 unresolved indirect tail target\");\n    }\n}\n\n",
-            );
-        }
-    }
+    emit_indirect_dispatcher(&mut out, module, false);
+    emit_indirect_dispatcher(&mut out, module, true);
 
     // Native entry point `main`.
     out.push_str("int main(int argc, char **argv) {\n");
@@ -1034,26 +942,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         }
         out.push_str("    CpuState cpu; memset(&cpu, 0, sizeof(cpu));\n");
         out.push_str("    cpu.rsp = RT_X86_STACK_TOP;\n");
-        for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
-            writeln!(
-                out,
-                "    cpu.rsp = (uint32_t)(cpu.rsp - 16u); wr32_x86((uint32_t)cpu.rsp, 0u); wr32_x86((uint32_t)cpu.rsp + 4u, g_x86_img_va + 0x{mod_off:x}u); wr32_x86((uint32_t)cpu.rsp + 8u, 1u); wr32_x86((uint32_t)cpu.rsp + 12u, 1u);"
-            )
-            .unwrap();
-            writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
-            writeln!(
-                out,
-                "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
-                escape_c_str(dll_name)
-            )
-            .unwrap();
-            writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
-        }
-        out.push_str("    cpu.rsp = (uint32_t)(cpu.rsp - 4u); wr32_x86((uint32_t)cpu.rsp, 0u);\n");
-        writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
-        out.push_str("    int exit_code = (int)(uint32_t)cpu.rax;\n");
-        out.push_str("    rt_detach_dlls();\n");
-        out.push_str("    return exit_code;\n}\n");
+        emit_dll_attach_and_entry(&mut out, module, &dll_inits);
         return out;
     }
 
@@ -1102,56 +991,253 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
             "    cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n",
         );
         out.push_str("    cpu.x[18] = rt_teb_base();\n");
-        for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
-            writeln!(
+    } else {
+        out.push_str(
+            "    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n",
+        );
+    }
+    emit_dll_attach_and_entry(&mut out, module, &dll_inits);
+    out
+}
+
+/// Emits `rt_detach_dlls`, which calls each initialized companion `DllMain` with
+/// `DLL_PROCESS_DETACH` in reverse initialization order on a private stack.
+fn emit_detach_dlls(out: &mut String, arch: Architecture) {
+    let (stack_alloc, regs, stack_free) = match arch {
+        Architecture::X64 => (
+            DETACH_NATIVE_STACK_ALLOC,
+            "        dc.rsp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;
+        dc.rcx = g_image_base + g_dll_inits[i].mod_offset;
+        dc.rdx = 0ULL; /* DLL_PROCESS_DETACH */
+        dc.r8 = 1ULL;  /* process terminating */
+        dc.rsp -= 32; dc.rsp -= 8; wr64(dc.rsp, 0ULL);
+",
+            "    munmap(stk, stack_size);\n",
+        ),
+        Architecture::Arm64 => (
+            DETACH_NATIVE_STACK_ALLOC,
+            "        dc.sp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;
+        dc.x[18] = rt_teb_base();
+        dc.x[0] = g_image_base + g_dll_inits[i].mod_offset;
+        dc.x[1] = 0ULL; /* DLL_PROCESS_DETACH */
+        dc.x[2] = 1ULL; /* process terminating */
+        dc.x[30] = 0ULL;
+",
+            "    munmap(stk, stack_size);\n",
+        ),
+        Architecture::X86 => (
+            "    const size_t stack_size = 64 * 1024;
+    uint32_t stk_va = rt_x86_alloc(stack_size, false);
+    uint32_t stk_top = stk_va ? (stk_va + (uint32_t)stack_size - 0x100u) : (RT_X86_STACK_TOP - 0x10000u);
+",
+            "        dc.rsp = (stk_top & ~0xFu) - 16u;
+        wr32_x86((uint32_t)dc.rsp, 0u);
+        wr32_x86((uint32_t)dc.rsp + 4u, g_x86_img_va + g_dll_inits[i].mod_offset);
+        wr32_x86((uint32_t)dc.rsp + 8u, 0u); /* DLL_PROCESS_DETACH */
+        wr32_x86((uint32_t)dc.rsp + 12u, 1u); /* process terminating */
+",
+            "    if (stk_va) rt_x86_free(stk_va);\n",
+        ),
+    };
+    out.push_str(
+        "static void rt_detach_dlls(void) {
+    if (g_dll_detaching || g_dll_init_count <= 0) return;
+    g_dll_detaching = true;
+",
+    );
+    out.push_str(stack_alloc);
+    out.push_str(
+        "    CpuState dc;
+    for (int i = g_dll_init_count - 1; i >= 0; i--) {
+        memset(&dc, 0, sizeof(dc));
+",
+    );
+    out.push_str(regs);
+    out.push_str("        g_dll_inits[i].fn(&dc);\n    }\n");
+    out.push_str(stack_free);
+    out.push_str("}\n\n");
+}
+
+const DETACH_NATIVE_STACK_ALLOC: &str = "    const size_t stack_size = 256 * 1024;
+    void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (stk == MAP_FAILED) return;
+";
+
+/// Emits `rt_call_indirect` (`tail == false`) or `rt_tail_indirect` (`tail == true`): the
+/// runtime dispatch for calls and jumps through registers, covering imported API sentinels
+/// and every lifted guest function.
+fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: bool) {
+    let arch = module.architecture;
+    let x86 = arch == Architecture::X86;
+    // Trap messages name the architecture, except on x64 where they predate the other lifters.
+    let label = match arch {
+        Architecture::X64 => "",
+        Architecture::Arm64 => "ARM64 ",
+        Architecture::X86 => "x86 ",
+    };
+    let kind = if tail { "tail" } else { "call" };
+    let suffix = if x86 { "u" } else { "ULL" };
+
+    if tail {
+        out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target) {\n");
+    } else {
+        out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {\n");
+    }
+    if x86 {
+        out.push_str("    uint32_t t32 = (uint32_t)target;\n");
+        out.push_str("    if (g_api_sentinel_count > 0 && t32 >= RT_X86_SENTINEL_VA && t32 < RT_X86_SENTINEL_VA + (uint32_t)g_api_sentinel_count) {\n");
+    } else {
+        out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
+        out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) {\n");
+    }
+    // A tail jump to an API returns straight to our caller: drop the return slot first.
+    if tail {
+        match arch {
+            Architecture::X64 => out.push_str("        c->rsp += 8;\n"),
+            Architecture::X86 => out.push_str("        c->rsp = (uint32_t)(c->rsp + 4u);\n"),
+            Architecture::Arm64 => {}
+        }
+    }
+    let sentinel_index = if x86 {
+        "t32 - RT_X86_SENTINEL_VA"
+    } else {
+        "target - sent_base"
+    };
+    writeln!(out, "        switch ({sentinel_index}) {{").unwrap();
+    for (idx, imp) in module.iat_lowerings.values().enumerate() {
+        let sym = &imp.lowering_symbol;
+        match arch {
+            Architecture::X64 => writeln!(out, "        case {idx}ULL: {sym}(c); return;"),
+            Architecture::Arm64 => writeln!(
+                out,
+                "        case {idx}ULL: rt_arm64_call_api(c, {sym}); return;"
+            ),
+            Architecture::X86 => writeln!(out, "        case {idx}u: x86_{sym}(c); return;"),
+        }
+        .unwrap();
+    }
+    let tail_word = if tail { "tail " } else { "" };
+    writeln!(
+        out,
+        "        default: rt_trap(\"unknown {label}indirect {tail_word}API sentinel\");\n        }}\n    }}"
+    )
+    .unwrap();
+
+    if x86 {
+        out.push_str(
+            "    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n",
+        );
+    } else {
+        out.push_str(
+            "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
+        );
+    }
+    if arch == Architecture::X64 && tail {
+        out.push_str("        fprintf(stderr, \"[rosettost trap] indirect tail jump target 0x%llx outside guest image (ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n    }\n");
+    } else {
+        writeln!(
+            out,
+            "        rt_trap(\"{label}indirect {kind} target outside guest image\");\n    }}"
+        )
+        .unwrap();
+    }
+
+    if x86 {
+        out.push_str("    uint32_t rva = t32 - g_x86_img_va;\n");
+    } else {
+        out.push_str("    uint64_t rva = target - g_image_base;\n");
+    }
+    // A call pushes (or links) the guest return address before entering the callee.
+    if !tail {
+        match arch {
+            Architecture::X64 => out.push_str("    c->rsp -= 8; wr64(c->rsp, ret_va);\n"),
+            Architecture::Arm64 => out.push_str("    c->x[30] = ret_va;\n"),
+            Architecture::X86 => out.push_str("    c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, (uint32_t)ret_va);\n"),
+        }
+    }
+    out.push_str("    switch (rva) {\n");
+    for f in &module.functions {
+        writeln!(
+            out,
+            "    case 0x{:x}{suffix}: {}(c); return;",
+            f.rva, f.name
+        )
+        .unwrap();
+    }
+    match (arch, tail) {
+        (Architecture::X64, false) => out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect call target RVA 0x%llx (caller ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(ret_va - g_image_base)); _exit(125); }\n"),
+        (Architecture::X64, true) => out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect tail jump target RVA 0x%llx (ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125); }\n"),
+        _ => writeln!(
+            out,
+            "    default: rt_trap(\"{label}unresolved indirect {kind} target\");"
+        )
+        .unwrap(),
+    }
+    out.push_str("    }\n}\n\n");
+}
+
+/// Emits the tail of `main`: calls each companion `DllMain` with `DLL_PROCESS_ATTACH` in
+/// topological order (stopping if one fails), then the guest entry point, then the detach pass.
+fn emit_dll_attach_and_entry(
+    out: &mut String,
+    module: &TranslatedModule,
+    dll_inits: &[(u32, u32, &str)],
+) {
+    let arch = module.architecture;
+    let ret_reg = match arch {
+        Architecture::Arm64 => "cpu.x[0]",
+        Architecture::X64 | Architecture::X86 => "cpu.rax",
+    };
+    for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
+        // DllMain(hinstDLL, DLL_PROCESS_ATTACH, lpReserved = 1 for static loads)
+        match arch {
+            Architecture::X64 => {
+                writeln!(
+                    out,
+                    "    cpu.rcx = g_image_base + 0x{mod_off:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 1ULL;"
+                )
+                .unwrap();
+                out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
+            }
+            Architecture::Arm64 => writeln!(
                 out,
                 "    cpu.x[0] = g_image_base + 0x{mod_off:x}ULL; cpu.x[1] = 1ULL; cpu.x[2] = 1ULL; cpu.x[30] = 0ULL;"
             )
-            .unwrap();
-            writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
-            writeln!(
+            .unwrap(),
+            Architecture::X86 => writeln!(
                 out,
-                "    if ((uint32_t)cpu.x[0] == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
-                escape_c_str(dll_name)
+                "    cpu.rsp = (uint32_t)(cpu.rsp - 16u); wr32_x86((uint32_t)cpu.rsp, 0u); wr32_x86((uint32_t)cpu.rsp + 4u, g_x86_img_va + 0x{mod_off:x}u); wr32_x86((uint32_t)cpu.rsp + 8u, 1u); wr32_x86((uint32_t)cpu.rsp + 12u, 1u);"
             )
-            .unwrap();
-            writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
+            .unwrap(),
         }
-        out.push_str("    cpu.x[0] = 0; cpu.x[1] = 0; cpu.x[2] = 0; cpu.x[30] = 0;\n");
-        writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
-        out.push_str("    int exit_code = (int)(uint32_t)cpu.x[0];\n");
-        out.push_str("    rt_detach_dlls();\n");
-        out.push_str("    return exit_code;\n}\n");
-        return out;
-    }
-
-    out.push_str("    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n");
-
-    // Initialize statically linked companion DLLs in topological order (`DllMain(..., DLL_PROCESS_ATTACH, (LPVOID)1)`).
-    for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
-        writeln!(
-            out,
-            "    cpu.rcx = g_image_base + 0x{mod_off:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 1ULL;"
-        )
-        .unwrap();
-        out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
         writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
-        out.push_str("    cpu.rsp += 32;\n");
+        if arch == Architecture::X64 {
+            out.push_str("    cpu.rsp += 32;\n");
+        }
         writeln!(
             out,
-            "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
+            "    if ((uint32_t){ret_reg} == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
             escape_c_str(dll_name)
         )
         .unwrap();
         writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
     }
-    out.push_str("    cpu.rax = 0; cpu.rcx = 0; cpu.rdx = 0; cpu.r8 = 0; cpu.r9 = 0;\n");
-    out.push_str("    cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
+    // Clear argument registers and push (or link) a null return address for the entry point.
+    match arch {
+        Architecture::X64 => {
+            out.push_str("    cpu.rax = 0; cpu.rcx = 0; cpu.rdx = 0; cpu.r8 = 0; cpu.r9 = 0;\n");
+            out.push_str("    cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
+        }
+        Architecture::Arm64 => {
+            out.push_str("    cpu.x[0] = 0; cpu.x[1] = 0; cpu.x[2] = 0; cpu.x[30] = 0;\n")
+        }
+        Architecture::X86 => out
+            .push_str("    cpu.rsp = (uint32_t)(cpu.rsp - 4u); wr32_x86((uint32_t)cpu.rsp, 0u);\n"),
+    }
     writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
-    out.push_str("    int exit_code = (int)(uint32_t)cpu.rax;\n");
+    writeln!(out, "    int exit_code = (int)(uint32_t){ret_reg};").unwrap();
     out.push_str("    rt_detach_dlls();\n");
     out.push_str("    return exit_code;\n}\n");
-    out
 }
 
 fn make_scratch_dir() -> Result<PathBuf, std::io::Error> {
@@ -1277,4 +1363,216 @@ fn escape_c_str(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_ir::LiftedFunction;
+
+    fn lifted(rva: u32, body: &[&str]) -> LiftedFunction {
+        LiftedFunction {
+            rva,
+            name: format!("fn_{rva:x}"),
+            body_statements: body.iter().map(|s| s.to_string()).collect(),
+            label_rvas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scan_counts_translation_gaps_but_not_guest_traps() {
+        let functions = vec![
+            lifted(
+                0x1000,
+                &[
+                    "c->rax = 1;",
+                    "rt_trap(\"unimplemented x64 instruction at RVA 0x1004: vmovdqu ymm0,[rax]\");",
+                    "rt_trap(\"unimplemented x64 instruction at RVA 0x1008: lock cmpxchg16b [rcx]\");",
+                    "if (c->zf) rt_trap(\"unresolved conditional branch target 0x9000\");",
+                ],
+            ),
+            lifted(
+                0x2000,
+                &[
+                    // Guest-requested traps are intentional and are not counted.
+                    "rt_trap(\"guest trap at RVA 0x2000: int3\");",
+                    "rt_trap(\"guest int 0x29\");",
+                    "rt_trap(\"ARM64 BRK at RVA 0x2004\");",
+                ],
+            ),
+            lifted(
+                0x3000,
+                &[
+                    "rt_trap(\"unsupported ARM64 instruction 0x1e602820 at RVA 0x3000\");",
+                    "rt_trap(\"unimplemented x64 instruction at RVA 0x3004: vmovdqu ymm1,[rdx]\");",
+                ],
+            ),
+        ];
+        let sites = scan_functions(&functions);
+        assert_eq!(sites.total_sites, 5);
+        assert_eq!(sites.functions, 2);
+        assert_eq!(
+            sites.by_mnemonic,
+            vec![
+                ("vmovdqu".to_string(), 2),
+                ("(unresolved branch target)".to_string(), 1),
+                ("ARM64 SIMD/FP data-processing".to_string(), 1),
+                ("lock cmpxchg16b".to_string(), 1),
+            ]
+        );
+        assert_eq!(
+            sites.top_summary(2),
+            "vmovdqu ×2, (unresolved branch target) ×1, 2 more"
+        );
+    }
+
+    /// A module with two lifted functions, one imported API and one companion DLL with a
+    /// `DllMain`, so every per-architecture runtime piece is emitted.
+    fn module_with_dll(arch: Architecture) -> TranslatedModule {
+        use rosettost_ir::{CompatibilityReport, LoadedModule, ResolvedImport};
+        let mut iat_lowerings = std::collections::BTreeMap::new();
+        iat_lowerings.insert(
+            0x3000,
+            ResolvedImport {
+                dll: "kernel32.dll".to_string(),
+                symbol: "ExitProcess".to_string(),
+                lowering_symbol: "rt_api_exit_process".to_string(),
+                is_stub: false,
+                macos_equivalent: "_exit".to_string(),
+            },
+        );
+        TranslatedModule {
+            app_name: "fixture".to_string(),
+            architecture: arch,
+            subsystem: Subsystem::Console,
+            image_base: 0x1_4000_0000,
+            entry_point_rva: 0x1000,
+            virtual_image: vec![0; 16],
+            relocations: Vec::new(),
+            loaded_modules: vec![
+                LoadedModule {
+                    name: "app.exe".to_string(),
+                    rva_offset: 0,
+                    image_size: 0x10000,
+                    preferred_base: 0x1_4000_0000,
+                    dll_main_rva: None,
+                    relocations: Vec::new(),
+                    exports: Vec::new(),
+                },
+                LoadedModule {
+                    name: "helper.dll".to_string(),
+                    rva_offset: 0x10000,
+                    image_size: 0x10000,
+                    preferred_base: 0x1_8000_0000,
+                    dll_main_rva: Some(0x11000),
+                    relocations: Vec::new(),
+                    exports: Vec::new(),
+                },
+            ],
+            functions: vec![lifted(0x1000, &["return;"]), lifted(0x11000, &["return;"])],
+            iat_lowerings,
+            iat_patches: Default::default(),
+            required_features: Default::default(),
+            report: CompatibilityReport {
+                architecture: arch,
+                architecture_supported: true,
+                subsystem: Subsystem::Console,
+                is_dll: false,
+                is_dotnet: false,
+                relocs_stripped: false,
+                has_tls: false,
+                has_delay_imports: false,
+                entry_point_executable: true,
+                entry_point_rva: 0x1000,
+                total_imports: 1,
+                supported_imports: 1,
+                unsupported_imports: Vec::new(),
+                supported_details: Vec::new(),
+                required_features: Default::default(),
+                companion_dlls: vec!["helper.dll".to_string()],
+                warnings: Vec::new(),
+            },
+        }
+    }
+
+    /// The per-architecture runtime templates (indirect dispatch, DllMain attach and detach)
+    /// must produce C that compiles for every guest architecture.
+    #[test]
+    fn runtime_with_companion_dll_compiles_for_every_architecture() {
+        for arch in [Architecture::X64, Architecture::Arm64, Architecture::X86] {
+            let src = emit_c_source(&module_with_dll(arch));
+            for needle in [
+                "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {",
+                "void rt_tail_indirect(CpuState *c, uint64_t target) {",
+                "static void rt_detach_dlls(void) {",
+                "fn_11000(&cpu);",
+                "g_dll_init_count = 1;",
+            ] {
+                assert_eq!(src.matches(needle).count(), 1, "{arch:?}: {needle}");
+            }
+            let mut clang = Command::new("clang")
+                .args(["-fsyntax-only", "-Wno-unused-function", "-x", "c", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("clang is required to build Rosettost output");
+            use std::io::Write as _;
+            clang
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(src.as_bytes())
+                .unwrap();
+            let out = clang.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{arch:?} runtime does not compile:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn scan_of_clean_code_is_empty() {
+        let sites = scan_functions(&[lifted(0x1000, &["c->rax = 0;", "return;"])]);
+        assert!(sites.is_empty());
+        assert_eq!(sites.functions, 0);
+    }
+
+    #[test]
+    fn classify_counts_every_lifter_gap_message() {
+        // One message per lifter trap that marks a translation gap; each must be counted.
+        for (msg, group) in [
+            (
+                "unsupported register at RVA 0x1000: vpermq ymm0,ymm1,1Bh",
+                "vpermq",
+            ),
+            (
+                "unsupported x87 load at RVA 0x1000: fld tbyte ptr [rax]",
+                "fld",
+            ),
+            (
+                "unsupported x87 store at RVA 0x1000: fstp tbyte ptr [rax]",
+                "fstp",
+            ),
+            (
+                "unsupported ARM64 SIMD/FP instruction 0x4ea11c20 at 0x1000",
+                "ARM64 SIMD/FP data-processing",
+            ),
+            (
+                "ARM64 unsupported dp1 opcode=9 at 0x1000",
+                "ARM64 data-processing (1 source)",
+            ),
+            (
+                "ARM64 unsupported exclusive/atomic 0x1000",
+                "ARM64 atomic/exclusive",
+            ),
+            (
+                "ARM64 unsupported system register access 0x1000",
+                "ARM64 system register access",
+            ),
+        ] {
+            assert_eq!(classify_trap_message(msg).as_deref(), Some(group), "{msg}");
+        }
+    }
 }
