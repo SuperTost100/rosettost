@@ -95,4 +95,7 @@ jobs:
           otool -L /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3
           codesign --verify --deep --strict /tmp/rosettost-ci/SQLite3.app
           /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3 ":memory:" "SELECT 'rosettost-' || sqlite_version();" | grep "rosettost-"
-          /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3 /tmp/rosettost-ci/ci.db "CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('arm64-native'); SELECT v FROM t;" | grep "arm64-native"
+          # Win32 paths resolve inside the app's private drive_c, so use a C:\ path and a fresh HOME.
+          mkdir -p /tmp/rosettost-ci/sqlite-home
+          HOME=/tmp/rosettost-ci/sqlite-home /tmp/rosettost-ci/SQLite3.app/Contents/MacOS/sqlite3 'C:\ci.db' "CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('arm64-native'); SELECT v FROM t;" | grep "arm64-native"
+          test -s "/tmp/rosettost-ci/sqlite-home/Library/Application Support/sqlite3/drive_c/ci.db"
