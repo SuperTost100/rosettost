@@ -2,8 +2,8 @@ use std::fmt::Write as _;
 
 pub fn emit_known_api_fn(out: &mut String, sym: &str) {
     let body = match sym {
-        "rt_api_exit_process" => "_exit((int)(uint32_t)c->rcx);",
-        "rt_api_crt_exit" => "exit((int)(uint32_t)c->rcx);",
+        "rt_api_exit_process" => "rt_detach_dlls(); _exit((int)(uint32_t)c->rcx);",
+        "rt_api_crt_exit" => "rt_detach_dlls(); exit((int)(uint32_t)c->rcx);",
         "rt_api_terminate_process" => {
             "if (c->rcx == ~0ULL) { _exit((int)(uint32_t)c->rdx); } g_last_error = 6; c->rax = 0;"
         }

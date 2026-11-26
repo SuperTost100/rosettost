@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rosettost_codegen::{CompileTarget, build_output};
-use rosettost_ir::audit_pe_with_dlls;
+use rosettost_ir::audit_pe_graph;
 use rosettost_lift::{
     LiftOptions, default_dll_search_dirs, discover_companion_dlls, lift_pe_with_dlls,
 };
@@ -124,10 +124,11 @@ fn try_main() -> Result<ExitCode> {
 fn cmd_inspect(input: &Path, extra_dll_dirs: &[PathBuf], json: bool) -> Result<()> {
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
+    let main_exe_name = input.file_name().and_then(|s| s.to_str());
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
-    let dlls = discover_companion_dlls(&pe, &search_dirs)
+    let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
-    let report = audit_pe_with_dlls(&pe, &dlls);
+    let report = audit_pe_graph(main_exe_name, &pe, &dlls);
 
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -215,8 +216,9 @@ fn cmd_convert(
 ) -> Result<()> {
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
+    let main_exe_name = input.file_name().and_then(|s| s.to_str());
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
-    let dlls = discover_companion_dlls(&pe, &search_dirs)
+    let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
     let app_name = input
         .file_stem()
@@ -224,8 +226,14 @@ fn cmd_convert(
         .unwrap_or("RosettostApp")
         .to_string();
 
-    let module = lift_pe_with_dlls(&pe, &dlls, &app_name, LiftOptions { allow_stubs })
-        .with_context(|| format!("lifting {}", input.display()))?;
+    let module = lift_pe_with_dlls(
+        &pe,
+        main_exe_name,
+        &dlls,
+        &app_name,
+        LiftOptions { allow_stubs },
+    )
+    .with_context(|| format!("lifting {}", input.display()))?;
 
     let target = if emit_only {
         CompileTarget::EmitOnly
@@ -269,8 +277,9 @@ fn cmd_run(
 ) -> Result<ExitCode> {
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
+    let main_exe_name = input.file_name().and_then(|s| s.to_str());
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
-    let dlls = discover_companion_dlls(&pe, &search_dirs)
+    let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
     let app_name = input
         .file_stem()
@@ -278,9 +287,16 @@ fn cmd_run(
         .unwrap_or("RosettostApp")
         .to_string();
 
-    let module = lift_pe_with_dlls(&pe, &dlls, &app_name, LiftOptions { allow_stubs })
-        .with_context(|| format!("lifting {}", input.display()))?;
+    let module = lift_pe_with_dlls(
+        &pe,
+        main_exe_name,
+        &dlls,
+        &app_name,
+        LiftOptions { allow_stubs },
+    )
+    .with_context(|| format!("lifting {}", input.display()))?;
 
+    let guest_exe_path = fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
     let scratch = make_run_scratch_dir()?;
     let run_res = (|| -> Result<ExitCode> {
         let (target, out_path) = if cfg!(target_os = "macos") {
@@ -297,6 +313,7 @@ fn cmd_run(
         let exe_path = built.source_path;
 
         let status = Command::new(&exe_path)
+            .env("ROSETTOST_GUEST_EXE_PATH", &guest_exe_path)
             .args(args)
             .status()
             .with_context(|| format!("executing {}", exe_path.display()))?;
@@ -314,9 +331,15 @@ fn cmd_run(
 fn make_run_scratch_dir() -> Result<PathBuf> {
     let seq = RUN_SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for attempt in 0..1000u32 {
         let dir = std::env::temp_dir().join(format!("rosettost-run-{pid}-{seq}-{attempt}"));
-        match fs::create_dir(&dir) {
+        match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),

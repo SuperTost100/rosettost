@@ -1387,13 +1387,23 @@ static size_t rt_quote_win_arg(const char *arg, char *dst) {
 }
 
 static void rt_init_cmdline(int argc, char **argv) {
-    if (argc > 0 && argv[0]) snprintf(g_exe_path, sizeof(g_exe_path), "%s", argv[0]);
+    const char *guest_exe = getenv("ROSETTOST_GUEST_EXE_PATH");
+    const char *arg0 = (guest_exe && *guest_exe) ? guest_exe : ((argc > 0 && argv[0]) ? argv[0] : "rosettost_app");
+    snprintf(g_exe_path, sizeof(g_exe_path), "%s", arg0);
     size_t total = 1;
-    for (int i = 0; i < argc; i++) { if (i > 0) total++; total += rt_quote_win_arg(argv[i], NULL); }
+    for (int i = 0; i < argc; i++) {
+        const char *a = (i == 0) ? arg0 : argv[i];
+        if (i > 0) total++;
+        total += rt_quote_win_arg(a, NULL);
+    }
     g_cmdline_a = (char *)malloc(total);
     if (!g_cmdline_a) return;
     size_t pos = 0;
-    for (int i = 0; i < argc; i++) { if (i > 0) g_cmdline_a[pos++] = ' '; pos += rt_quote_win_arg(argv[i], g_cmdline_a + pos); }
+    for (int i = 0; i < argc; i++) {
+        const char *a = (i == 0) ? arg0 : argv[i];
+        if (i > 0) g_cmdline_a[pos++] = ' ';
+        pos += rt_quote_win_arg(a, g_cmdline_a + pos);
+    }
     g_cmdline_a[pos] = '\0';
     size_t wlen = rt_utf8_to_utf16_n(g_cmdline_a, -1, NULL, 0);
     g_cmdline_w = (uint16_t*)calloc(wlen + 1, sizeof(uint16_t));
@@ -1484,14 +1494,21 @@ static uint64_t rt_win_get_module_handle_w(const uint16_t *wname) {
 }
 
 static uint64_t rt_win_get_module_handle_ex_w(uint32_t flags, const uint16_t *name, uint64_t *out) {
-    if (!out) return 0;
-    if ((flags & 4u) || !name) { *out = g_image_base; return 1; }
+    if (!out) { g_last_error = 87; return 0; }
+    if (flags & 4u) { /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+        uint64_t addr = (uint64_t)(uintptr_t)name;
+        uint64_t h = rt_find_module_by_address(addr);
+        if (h != 0) { *out = h; return 1; }
+        *out = 0; g_last_error = 126; return 0;
+    }
+    if (!name) { *out = g_image_base; return 1; }
     char utf8[512];
     if (rt_utf16_to_utf8(name, utf8, sizeof(utf8))) {
         uint64_t h = rt_find_loaded_module(utf8);
         if (h != 0) { *out = h; return 1; }
     }
     *out = 0;
+    g_last_error = 126;
     return 0;
 }
 

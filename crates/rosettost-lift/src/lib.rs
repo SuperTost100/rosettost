@@ -1,7 +1,7 @@
 pub mod x64;
 
 use rosettost_ir::{
-    Feature, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule, audit_pe_with_dlls,
+    Feature, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule, audit_pe_graph,
     lookup_api,
 };
 use rosettost_pe::{Architecture, ImportSymbol, PeError, PeFile, RelocationKind};
@@ -117,17 +117,21 @@ impl Lifter for X86Lifter {
     }
 }
 
-/// Recursively discovers companion DLLs imported by `main_pe` (and transitively by its DLLs)
-/// from `search_dirs` using case-insensitive filename matching, returning them in topological
-/// initialization order (dependencies before dependents).
+/// Recursively discovers companion DLLs imported by `main_pe` (and transitively by its DLLs
+/// and export forwarders) from `search_dirs` using case-insensitive filename matching, returning
+/// them in topological initialization order (dependencies before dependents).
 pub fn discover_companion_dlls(
     main_pe: &PeFile,
+    main_exe_name: Option<&str>,
     search_dirs: &[PathBuf],
 ) -> Result<Vec<(String, PeFile)>, LiftError> {
     if search_dirs.is_empty() {
         return Ok(Vec::new());
     }
     let mut visited: BTreeSet<String> = BTreeSet::new();
+    if let Some(exe_name) = main_exe_name {
+        visited.insert(exe_name.to_ascii_lowercase());
+    }
     let mut ordered: Vec<(String, PeFile)> = Vec::new();
 
     collect_dll_deps(
@@ -154,6 +158,26 @@ fn collect_dll_deps(
             && seen_local.insert(imp.dll_lower.clone())
         {
             candidate_dlls.push((imp.dll_name.clone(), imp.dll_lower.clone()));
+        }
+    }
+    for exp in &pe.exports {
+        if let Some(fwd) = &exp.forwarder
+            && let Some((fwd_dll_part, fwd_sym_part)) = fwd.split_once('.')
+        {
+            let mut fwd_dll = fwd_dll_part.to_ascii_lowercase();
+            if !fwd_dll.ends_with(".dll") {
+                fwd_dll.push_str(".dll");
+            }
+            let fwd_sym = if let Some(ord_str) = fwd_sym_part.strip_prefix('#') {
+                ord_str.parse::<u16>().ok().map(ImportSymbol::ByOrdinal)
+            } else {
+                Some(ImportSymbol::ByName(fwd_sym_part.to_string()))
+            };
+            if fwd_sym.is_some_and(|s| lookup_api(&fwd_dll, &s).is_none())
+                && seen_local.insert(fwd_dll.clone())
+            {
+                candidate_dlls.push((fwd_dll.clone(), fwd_dll));
+            }
         }
     }
 
@@ -222,16 +246,20 @@ pub fn lift_pe(
     app_name: &str,
     options: LiftOptions,
 ) -> Result<TranslatedModule, LiftError> {
-    lift_pe_with_dlls(pe, &[], app_name, options)
+    lift_pe_with_dlls(pe, None, &[], app_name, options)
 }
 
 pub fn lift_pe_with_dlls(
     pe: &PeFile,
+    main_exe_name: Option<&str>,
     companion_dlls: &[(String, PeFile)],
     app_name: &str,
     options: LiftOptions,
 ) -> Result<TranslatedModule, LiftError> {
-    let report = audit_pe_with_dlls(pe, companion_dlls);
+    let main_name_lower = main_exe_name
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| format!("{}.exe", app_name.to_ascii_lowercase()));
+    let report = audit_pe_graph(Some(&main_name_lower), pe, companion_dlls);
     if report.is_dotnet {
         return Err(LiftError::DotNetUnsupported);
     }
@@ -271,6 +299,7 @@ pub fn lift_pe_with_dlls(
 
     let mut dll_offsets: Vec<u32> = Vec::with_capacity(companion_dlls.len());
     let mut dll_lookup: BTreeMap<String, (u32, &PeFile)> = BTreeMap::new();
+    dll_lookup.insert(main_name_lower.clone(), (0, pe));
     for (dll_name, dll) in companion_dlls {
         let aligned = align_up(combined_image.len(), MODULE_ALIGN as usize)?;
         let dll_img = dll.build_virtual_image()?;
@@ -319,12 +348,13 @@ pub fn lift_pe_with_dlls(
 
     let mut loaded_modules = Vec::with_capacity(1 + companion_dlls.len());
     loaded_modules.push(LoadedModule {
-        name: format!("{}.exe", app_name.to_ascii_lowercase()),
+        name: main_name_lower,
         rva_offset: 0,
+        image_size: pe.size_of_image,
         preferred_base: pe.image_base,
         dll_main_rva: None,
         relocations: pe.relocations.clone(),
-        exports: collect_module_exports(pe, 0),
+        exports: collect_module_exports(pe, 0, &dll_lookup),
     });
 
     // Lift each companion DLL in topological order.
@@ -357,10 +387,11 @@ pub fn lift_pe_with_dlls(
         loaded_modules.push(LoadedModule {
             name: dll_name.to_ascii_lowercase(),
             rva_offset,
+            image_size: dll.size_of_image,
             preferred_base: dll.image_base,
             dll_main_rva,
             relocations: dll.relocations.clone(),
-            exports: collect_module_exports(dll, rva_offset),
+            exports: collect_module_exports(dll, rva_offset, &dll_lookup),
         });
     }
 
@@ -422,16 +453,44 @@ fn validate_module_fixups(pe: &PeFile, image_size: usize) -> Result<(), LiftErro
     Ok(())
 }
 
-fn collect_module_exports(pe: &PeFile, rva_offset: u32) -> Vec<ModuleExport> {
-    pe.exports
-        .iter()
-        .filter(|e| e.forwarder.is_none() && e.rva != 0)
-        .map(|e| ModuleExport {
-            name: e.name.clone(),
-            ordinal: e.ordinal,
-            target_rva: rva_offset.saturating_add(e.rva),
-        })
-        .collect()
+fn collect_module_exports(
+    pe: &PeFile,
+    rva_offset: u32,
+    dll_lookup: &BTreeMap<String, (u32, &PeFile)>,
+) -> Vec<ModuleExport> {
+    let mut out = Vec::new();
+    for e in &pe.exports {
+        if let Some(fwd) = &e.forwarder {
+            if let Some((fwd_dll_part, fwd_sym_part)) = fwd.split_once('.') {
+                let mut fwd_dll = fwd_dll_part.to_ascii_lowercase();
+                if !fwd_dll.ends_with(".dll") {
+                    fwd_dll.push_str(".dll");
+                }
+                let fwd_sym = if let Some(ord_str) = fwd_sym_part.strip_prefix('#') {
+                    ord_str.parse::<u16>().ok().map(ImportSymbol::ByOrdinal)
+                } else {
+                    Some(ImportSymbol::ByName(fwd_sym_part.to_string()))
+                };
+                if let Some(sym) = fwd_sym
+                    && let Some(ResolvedTarget::CompanionDllRva(target_rva)) =
+                        resolve_target_recursive(&fwd_dll, &fwd_dll, &sym, dll_lookup, 0)
+                {
+                    out.push(ModuleExport {
+                        name: e.name.clone(),
+                        ordinal: e.ordinal,
+                        target_rva,
+                    });
+                }
+            }
+        } else if e.rva != 0 {
+            out.push(ModuleExport {
+                name: e.name.clone(),
+                ordinal: e.ordinal,
+                target_rva: rva_offset.saturating_add(e.rva),
+            });
+        }
+    }
+    out
 }
 
 enum ResolvedTarget {

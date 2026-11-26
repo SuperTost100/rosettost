@@ -487,11 +487,11 @@ fn end_to_end_multidll_and_rosettost_run() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert_eq!(
         stdout.trim(),
-        "magic=4919 sum=42 ctr=41->50 dyn=123 arg=0",
+        "magic=4919 sum=42 ctr=41->50 dyn=123 addr=1 exe=1 arg=0\ndetach=ok",
         "unexpected output: {stdout}"
     );
 
-    // 3. `rosettost run` should build, forward arguments, and propagate exit code 7.
+    // 3. `rosettost run` should build, preserve original exe path, forward arguments, run DllMain detach, and propagate exit code 7.
     let run_cmd = Command::new(rosettost_bin())
         .args(["run"])
         .arg(&exe_path)
@@ -508,7 +508,7 @@ fn end_to_end_multidll_and_rosettost_run() {
     );
     assert_eq!(
         String::from_utf8_lossy(&run_cmd.stdout).trim(),
-        "magic=4919 sum=42 ctr=41->50 dyn=123 arg=1"
+        "magic=4919 sum=42 ctr=41->50 dyn=123 addr=1 exe=1 arg=1\ndetach=ok"
     );
 
     let _ = fs::remove_dir_all(&tmp);

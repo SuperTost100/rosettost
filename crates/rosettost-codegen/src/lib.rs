@@ -441,29 +441,29 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     )
     .unwrap();
 
-    // Emit loaded module table and helper when DynamicLoader or ProcessEnv is needed.
+    // Emit loaded module table and helpers when DynamicLoader or ProcessEnv is needed.
     if module.required_features.contains(&Feature::DynamicLoader)
         || module.required_features.contains(&Feature::ProcessEnv)
     {
         out.push_str("#define RT_KERNEL32_MOD_HANDLE 0x4B45524E454C3332ULL\n");
-        out.push_str("typedef struct { const char *name; uint32_t rva_offset; } RtLoadedMod;\n");
+        out.push_str("typedef struct { const char *name; uint32_t rva_offset; uint32_t image_size; } RtLoadedMod;\n");
         out.push_str("static const RtLoadedMod g_loaded_modules[] = {\n");
         for m in &module.loaded_modules {
             writeln!(
                 out,
-                "    {{ \"{}\", 0x{:x}u }},",
+                "    {{ \"{}\", 0x{:x}u, 0x{:x}u }},",
                 escape_c_str(&m.name),
-                m.rva_offset
+                m.rva_offset,
+                m.image_size
             )
             .unwrap();
         }
-        out.push_str("    { NULL, 0u }\n};\n");
+        out.push_str("    { NULL, 0u, 0u }\n};\n");
         out.push_str(
             "static uint64_t rt_find_loaded_module(const char *name) {\n\
     if (!name || !*name) return g_image_base;\n\
     const char *base = name;\n\
     for (const char *p = name; *p; p++) if (*p == '/' || *p == '\\\\') base = p + 1;\n\
-    if (strcasestr(base, \"kernel32\") || strcasestr(base, \"kernelbase\") || strcasestr(base, \"api-ms-win-core\")) return RT_KERNEL32_MOD_HANDLE;\n\
     size_t blen = strlen(base);\n\
     for (size_t i = 0; g_loaded_modules[i].name != NULL; i++) {\n\
         const char *m = g_loaded_modules[i].name;\n\
@@ -472,6 +472,19 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         if (mlen > 4 && strcasecmp(m + mlen - 4, \".dll\") == 0 && blen == mlen - 4 && strncasecmp(base, m, blen) == 0) {\n\
             return g_image_base + g_loaded_modules[i].rva_offset;\n\
         }\n\
+    }\n\
+    if (strcasecmp(base, \"kernel32\") == 0 || strcasecmp(base, \"kernel32.dll\") == 0\n\
+        || strcasecmp(base, \"kernelbase\") == 0 || strcasecmp(base, \"kernelbase.dll\") == 0\n\
+        || strncasecmp(base, \"api-ms-win-core-\", 16) == 0) return RT_KERNEL32_MOD_HANDLE;\n\
+    return 0;\n\
+}\n\
+static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
+    if (addr < g_image_base || addr >= g_image_base + g_pe_image_size) return 0;\n\
+    uint32_t rel = (uint32_t)(addr - g_image_base);\n\
+    for (size_t i = 0; g_loaded_modules[i].name != NULL; i++) {\n\
+        uint32_t start = g_loaded_modules[i].rva_offset;\n\
+        uint32_t end = start + g_loaded_modules[i].image_size;\n\
+        if (rel >= start && rel < end) return g_image_base + start;\n\
     }\n\
     return 0;\n\
 }\n\n",
@@ -553,6 +566,50 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     }
     if f.contains(&Feature::DynamicLoader) {
         out.push_str(glue::GLUE_DYNAMIC_LOADER_C);
+    }
+
+    // Emit DLL detach finalizer called on normal return, ExitProcess, and CRT exit.
+    let dll_inits: Vec<(u32, u32, &str)> = module
+        .loaded_modules
+        .iter()
+        .filter_map(|m| {
+            m.dll_main_rva
+                .map(|rva| (m.rva_offset, rva, m.name.as_str()))
+        })
+        .collect();
+    out.push_str("static int g_dll_init_count = 0;\n");
+    out.push_str("static bool g_dll_detaching = false;\n");
+    if dll_inits.is_empty() {
+        out.push_str("static void rt_detach_dlls(void) {}\n\n");
+    } else {
+        out.push_str(
+            "typedef struct { uint32_t mod_offset; void (*fn)(CpuState *); } RtDllInit;\n",
+        );
+        out.push_str("static const RtDllInit g_dll_inits[] = {\n");
+        for &(mod_off, rva, _) in &dll_inits {
+            writeln!(out, "    {{ 0x{mod_off:x}u, fn_{rva:x} }},").unwrap();
+        }
+        out.push_str("};\n");
+        out.push_str(
+            "static void rt_detach_dlls(void) {\n\
+    if (g_dll_detaching || g_dll_init_count <= 0) return;\n\
+    g_dll_detaching = true;\n\
+    const size_t stack_size = 256 * 1024;\n\
+    void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n\
+    if (stk == MAP_FAILED) return;\n\
+    CpuState dc;\n\
+    for (int i = g_dll_init_count - 1; i >= 0; i--) {\n\
+        memset(&dc, 0, sizeof(dc));\n\
+        dc.rsp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;\n\
+        dc.rcx = g_image_base + g_dll_inits[i].mod_offset;\n\
+        dc.rdx = 0ULL; /* DLL_PROCESS_DETACH */\n\
+        dc.r8 = 1ULL;  /* process terminating */\n\
+        dc.rsp -= 32; dc.rsp -= 8; wr64(dc.rsp, 0ULL);\n\
+        g_dll_inits[i].fn(&dc);\n\
+    }\n\
+    munmap(stk, stack_size);\n\
+}\n\n",
+        );
     }
 
     // Emit each distinct imported lowering symbol once.
@@ -675,39 +732,45 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("    memset(&cpu, 0, sizeof(cpu));\n");
     out.push_str("    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n");
 
-    // Initialize statically linked companion DLLs in topological order (`DllMain(..., DLL_PROCESS_ATTACH, NULL)`).
-    for m in &module.loaded_modules {
-        if let Some(dll_main_rva) = m.dll_main_rva {
-            writeln!(
-                out,
-                "    cpu.rcx = g_image_base + 0x{:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 0ULL;",
-                m.rva_offset
-            )
-            .unwrap();
-            out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
-            writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
-            out.push_str("    cpu.rsp += 32;\n");
-            writeln!(
-                out,
-                "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); return 1; }}",
-                escape_c_str(&m.name)
-            )
-            .unwrap();
-        }
+    // Initialize statically linked companion DLLs in topological order (`DllMain(..., DLL_PROCESS_ATTACH, (LPVOID)1)`).
+    for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
+        writeln!(
+            out,
+            "    cpu.rcx = g_image_base + 0x{mod_off:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 1ULL;"
+        )
+        .unwrap();
+        out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
+        writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
+        out.push_str("    cpu.rsp += 32;\n");
+        writeln!(
+            out,
+            "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
+            escape_c_str(dll_name)
+        )
+        .unwrap();
+        writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
     }
     out.push_str("    cpu.rax = 0; cpu.rcx = 0; cpu.rdx = 0; cpu.r8 = 0; cpu.r9 = 0;\n");
     out.push_str("    cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
     writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
-    out.push_str("    return (int)(uint32_t)cpu.rax;\n}\n");
+    out.push_str("    int exit_code = (int)(uint32_t)cpu.rax;\n");
+    out.push_str("    rt_detach_dlls();\n");
+    out.push_str("    return exit_code;\n}\n");
     out
 }
 
 fn make_scratch_dir() -> Result<PathBuf, std::io::Error> {
     let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
     for attempt in 0..1000u32 {
         let dir = std::env::temp_dir().join(format!("rosettost-build-{pid}-{seq}-{attempt}"));
-        match fs::create_dir(&dir) {
+        match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),

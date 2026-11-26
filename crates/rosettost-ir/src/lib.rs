@@ -122,6 +122,8 @@ pub struct LoadedModule {
     pub name: String,
     /// Byte offset of this PE inside `TranslatedModule::virtual_image` (0 for the main `.exe`).
     pub rva_offset: u32,
+    /// Virtual image size (`SizeOfImage`) of this PE module.
+    pub image_size: u32,
     pub preferred_base: u64,
     /// Combined RVA of `DllMain` for companion DLLs (None for the main `.exe` or DLLs with no entry).
     pub dll_main_rva: Option<u32>,
@@ -1143,10 +1145,18 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
 }
 
 pub fn audit_pe(pe: &PeFile) -> CompatibilityReport {
-    audit_pe_with_dlls(pe, &[])
+    audit_pe_graph(None, pe, &[])
 }
 
 pub fn audit_pe_with_dlls(pe: &PeFile, companion_dlls: &[(String, PeFile)]) -> CompatibilityReport {
+    audit_pe_graph(None, pe, companion_dlls)
+}
+
+pub fn audit_pe_graph(
+    main_exe_name: Option<&str>,
+    pe: &PeFile,
+    companion_dlls: &[(String, PeFile)],
+) -> CompatibilityReport {
     let mut supported_details = Vec::new();
     let mut unsupported_imports = Vec::new();
     let mut required_features = BTreeSet::new();
@@ -1154,6 +1164,9 @@ pub fn audit_pe_with_dlls(pe: &PeFile, companion_dlls: &[(String, PeFile)]) -> C
     let mut dll_names = Vec::with_capacity(companion_dlls.len());
 
     let mut dll_map: BTreeMap<String, &PeFile> = BTreeMap::new();
+    if let Some(exe_name) = main_exe_name {
+        dll_map.insert(exe_name.to_ascii_lowercase(), pe);
+    }
     for (name, dll) in companion_dlls {
         let lower = name.to_ascii_lowercase();
         dll_names.push(name.clone());
@@ -1283,7 +1296,13 @@ fn audit_import_with_dlls(
                     symbol: fwd_sym,
                     iat_rva: imp.iat_rva,
                 };
-                return audit_import_with_dlls(&fwd_imp, dll_map, depth + 1);
+                let mut resolved = audit_import_with_dlls(&fwd_imp, dll_map, depth + 1);
+                resolved.dll = imp.dll_name.clone();
+                resolved.symbol = imp.symbol.display();
+                if let Some(eq) = resolved.macos_equivalent.as_mut() {
+                    *eq = format!("forwarded to {fwd} ({eq})");
+                }
+                return resolved;
             }
         } else {
             return AuditedImport {

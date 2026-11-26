@@ -20,9 +20,12 @@ __declspec(dllexport) int helper_bump_counter(int delta) {
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     (void)hinstDLL;
-    (void)lpReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
+        if (lpReserved == NULL) return FALSE;
         g_init_magic = 0x1337;
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        DWORD written = 0;
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "detach=ok\n", 10, &written, NULL);
     }
     return TRUE;
 }
