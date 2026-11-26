@@ -422,11 +422,12 @@ fn cmd_run(
 
     let guest_exe_path = fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
     if let Some(entry) = cache_entry {
-        let exe_path = entry.join(&exe_rel);
-        if !exe_path.is_file() {
-            store_in_cache(&entry, &exe_rel, build_into)?;
+        match cached_translation(&entry, &exe_rel, &build_into)? {
+            Ok(exe_path) => return exec_translated(&exe_path, &guest_exe_path, args),
+            Err(why) => eprintln!(
+                "rosettost: warning: not using the run cache ({why:#}); translating into a temporary directory"
+            ),
         }
-        return exec_translated(&exe_path, &guest_exe_path, args);
     }
 
     let scratch = make_private_dir(&std::env::temp_dir(), "rosettost-run")?;
@@ -517,36 +518,130 @@ fn run_cache_key(
     format!("{:016x}{:016x}", a.finish(), b.finish())
 }
 
-/// Builds into a private temporary directory next to `entry` and renames it into place, so
-/// a concurrent or interrupted run never sees a half-written cache entry.
-fn store_in_cache(
+/// Returns the cached executable for `entry`, translating into the cache first when needed.
+/// The outer error is a translation failure. The inner one means the cache can't be used
+/// (an I/O error, or a directory or file that another user could have planted), and the
+/// caller then translates into a temporary directory instead.
+fn cached_translation(
     entry: &Path,
     exe_rel: &Path,
-    build_into: impl FnOnce(&Path) -> Result<()>,
-) -> Result<()> {
-    let root = entry.parent().context("cache entry has no parent")?;
-    fs::create_dir_all(root).with_context(|| format!("creating cache dir {}", root.display()))?;
-    let tmp = make_private_dir(root, "tmp")?;
+    build_into: &dyn Fn(&Path) -> Result<()>,
+) -> Result<Result<PathBuf>> {
+    let Some(root) = entry.parent() else {
+        return Ok(Err(anyhow::anyhow!("cache entry has no parent")));
+    };
+    if let Err(e) = create_private_dir_all(root).and_then(|()| ensure_private_dir(root)) {
+        return Ok(Err(e));
+    }
+    match cached_exe(entry, exe_rel) {
+        Ok(Some(exe)) => return Ok(Ok(exe)),
+        Ok(None) => {}
+        Err(e) => return Ok(Err(e)),
+    }
+
+    // Build into a private temporary directory next to `entry` and rename it into place, so
+    // a concurrent or interrupted run never sees a half-written cache entry.
+    let tmp = match make_private_dir(root, "tmp") {
+        Ok(tmp) => tmp,
+        Err(e) => return Ok(Err(e)),
+    };
     if let Err(e) = build_into(&tmp) {
         let _ = fs::remove_dir_all(&tmp);
         return Err(e);
     }
-    // An entry without the executable is debris (for example a partly deleted cache); replace it.
-    if entry.exists() && !entry.join(exe_rel).is_file() {
+    // An entry without the executable is debris (for example a partly deleted cache), and
+    // cached_exe has checked that it is a private directory of ours; replace it.
+    if fs::symlink_metadata(entry).is_ok() && matches!(cached_exe(entry, exe_rel), Ok(None)) {
         let _ = fs::remove_dir_all(entry);
     }
-    match fs::rename(&tmp, entry) {
-        Ok(()) => Ok(()),
-        // Another `rosettost run` stored the same entry first; use theirs.
-        Err(_) if entry.join(exe_rel).is_file() => {
-            let _ = fs::remove_dir_all(&tmp);
-            Ok(())
+    let renamed = fs::rename(&tmp, entry);
+    if renamed.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    // On a failed rename another `rosettost run` may have stored the same entry first; use
+    // theirs if it passes the same checks.
+    Ok(match (renamed, cached_exe(entry, exe_rel)) {
+        (_, Ok(Some(exe))) => Ok(exe),
+        (Err(e), _) => {
+            Err(anyhow::Error::new(e).context(format!("storing cache entry {}", entry.display())))
         }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&tmp);
-            Err(e).with_context(|| format!("storing cache entry {}", entry.display()))
+        (Ok(()), Ok(None)) => Err(anyhow::anyhow!(
+            "cache entry {} has no executable after storing it",
+            entry.display()
+        )),
+        (Ok(()), Err(e)) => Err(e),
+    })
+}
+
+/// The executable inside a cache entry, or `None` when the entry or the executable doesn't
+/// exist yet. Fails when the entry isn't a private directory of the current user or when the
+/// path to the executable goes through a symlink. Nothing below the entry needs an owner
+/// check, because only its owner can enter a private directory.
+fn cached_exe(entry: &Path, exe_rel: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(entry) {
+        Ok(_) => ensure_private_dir(entry)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", entry.display())),
+    }
+    let mut path = entry.to_path_buf();
+    let mut components = exe_rel.components().peekable();
+    while let Some(component) = components.next() {
+        path.push(component);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let file_type = meta.file_type();
+        if file_type.is_symlink() {
+            bail!("{} is a symlink", path.display());
+        }
+        let is_last = components.peek().is_none();
+        if (is_last && !file_type.is_file()) || (!is_last && !file_type.is_dir()) {
+            return Ok(None);
         }
     }
+    Ok(Some(path))
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    // uid_t is a 32-bit unsigned integer on Linux and macOS.
+    safe fn geteuid() -> u32;
+}
+
+/// Fails unless `dir` is a real directory (not a symlink) that only the current user can
+/// write to.
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != geteuid() {
+            bail!("{} belongs to another user", dir.display());
+        }
+        if meta.mode() & 0o022 != 0 {
+            bail!("{} is writable by other users", dir.display());
+        }
+    }
+    Ok(())
+}
+
+/// `fs::create_dir_all`, but the directories it creates are readable only by the current user.
+fn create_private_dir_all(dir: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(dir)
+        .with_context(|| format!("creating cache dir {}", dir.display()))
 }
 
 /// Creates a new directory `<base>/<prefix>-<pid>-<seq>-<n>` readable only by the current user.

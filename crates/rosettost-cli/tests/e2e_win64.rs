@@ -729,20 +729,25 @@ fn rosettost_run_reuses_cached_translation() {
         return;
     }
     let cache = tmp.join("cache");
-    let run = |extra: &[&str], opt_level: Option<&str>| {
+    // Returns (stdout, stderr) of a successful `rosettost run`.
+    let run_in = |cache_dir: &Path, extra: &[&str], opt_level: Option<&str>| {
         let mut cmd = Command::new(rosettost_bin());
         cmd.arg("run")
             .args(extra)
             .arg(&exe)
-            .env("ROSETTOST_CACHE_DIR", &cache)
+            .env("ROSETTOST_CACHE_DIR", cache_dir)
             .env_remove("ROSETTOST_OPT_LEVEL");
         if let Some(level) = opt_level {
             cmd.env("ROSETTOST_OPT_LEVEL", level);
         }
         let out = cmd.output().unwrap();
         assert!(out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     };
+    let run = |extra: &[&str], opt_level: Option<&str>| run_in(&cache, extra, opt_level).0;
     let entries = || -> Vec<PathBuf> {
         let mut v: Vec<PathBuf> = fs::read_dir(cache.join("run"))
             .unwrap()
@@ -751,13 +756,19 @@ fn rosettost_run_reuses_cached_translation() {
         v.sort();
         v
     };
+    const WARNING: &str = "warning: not using the run cache";
 
     // First run translates and stores exactly one finished entry (no temp dirs left behind).
     assert!(run(&[], None).contains("fib(10)=55"));
     let first = entries();
     assert_eq!(first.len(), 1, "{first:?}");
-    let cached_bin = first[0].join("hello_win64");
-    assert!(cached_bin.is_file());
+    // On macOS `run` builds an app bundle, elsewhere a flat executable.
+    let cached_bin = if cfg!(target_os = "macos") {
+        first[0].join("hello_win64.app/Contents/MacOS/hello_win64")
+    } else {
+        first[0].join("hello_win64")
+    };
+    assert!(cached_bin.is_file(), "{} is missing", cached_bin.display());
 
     // Swap the cached binary for a script: if the second run prints its output, it ran the
     // cached entry without translating again.
@@ -769,9 +780,40 @@ fn rosettost_run_reuses_cached_translation() {
     assert!(run(&["--no-cache"], None).contains("fib(10)=55"));
     assert_eq!(entries(), first);
 
+    // A cache root that other users can write to is not trusted: run translates into a
+    // temporary directory instead and says why.
+    let root = cache.join("run");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o777)).unwrap();
+    let (out, err) = run_in(&cache, &[], None);
+    assert!(out.contains("fib(10)=55"), "{out}");
+    assert!(
+        err.contains(WARNING) && err.contains("writable by other users"),
+        "{err}"
+    );
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Neither is a cached executable that is a symlink, even to a regular file.
+    let planted = tmp.join("planted.sh");
+    fs::rename(&cached_bin, &planted).unwrap();
+    std::os::unix::fs::symlink(&planted, &cached_bin).unwrap();
+    let (out, err) = run_in(&cache, &[], None);
+    assert!(out.contains("fib(10)=55"), "{out}");
+    assert!(
+        err.contains(WARNING) && err.contains("is a symlink"),
+        "{err}"
+    );
+
     // A different optimisation level is a different translation, so it gets its own entry.
     assert!(run(&[], Some("1")).contains("fib(10)=55"));
     assert_eq!(entries().len(), 2);
+
+    // A cache directory that can't be created (here because a file is in the way) doesn't
+    // stop the program from running.
+    let blocked = tmp.join("not-a-dir");
+    fs::write(&blocked, "").unwrap();
+    let (out, err) = run_in(&blocked, &[], None);
+    assert!(out.contains("fib(10)=55"), "{out}");
+    assert!(err.contains(WARNING), "{err}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
