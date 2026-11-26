@@ -499,6 +499,7 @@ fn end_to_end_multidll_and_rosettost_run() {
         .args(["run"])
         .arg(&exe_path)
         .args(["--", "--flag", "ping"])
+        .env("ROSETTOST_CACHE_DIR", tmp.join("cache"))
         .output()
         .unwrap();
     assert_eq!(
@@ -709,6 +710,68 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
         String::from_utf8_lossy(&run.stdout).trim(),
         "avx2_gate=skipped"
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn rosettost_run_reuses_cached_translation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_runcache_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("hello_win64.exe");
+    let src = repo_root().join("tests/fixtures/hello_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+    let cache = tmp.join("cache");
+    let run = |extra: &[&str], opt_level: Option<&str>| {
+        let mut cmd = Command::new(rosettost_bin());
+        cmd.arg("run")
+            .args(extra)
+            .arg(&exe)
+            .env("ROSETTOST_CACHE_DIR", &cache)
+            .env_remove("ROSETTOST_OPT_LEVEL");
+        if let Some(level) = opt_level {
+            cmd.env("ROSETTOST_OPT_LEVEL", level);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let entries = || -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = fs::read_dir(cache.join("run"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        v.sort();
+        v
+    };
+
+    // First run translates and stores exactly one finished entry (no temp dirs left behind).
+    assert!(run(&[], None).contains("fib(10)=55"));
+    let first = entries();
+    assert_eq!(first.len(), 1, "{first:?}");
+    let cached_bin = first[0].join("hello_win64");
+    assert!(cached_bin.is_file());
+
+    // Swap the cached binary for a script: if the second run prints its output, it ran the
+    // cached entry without translating again.
+    fs::write(&cached_bin, "#!/bin/sh\necho from-cache\n").unwrap();
+    fs::set_permissions(&cached_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(run(&[], None).trim(), "from-cache");
+
+    // --no-cache translates from scratch and leaves the cache alone.
+    assert!(run(&["--no-cache"], None).contains("fib(10)=55"));
+    assert_eq!(entries(), first);
+
+    // A different optimisation level is a different translation, so it gets its own entry.
+    assert!(run(&[], Some("1")).contains("fib(10)=55"));
+    assert_eq!(entries().len(), 2);
 
     let _ = fs::remove_dir_all(&tmp);
 }

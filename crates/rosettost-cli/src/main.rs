@@ -67,6 +67,9 @@ enum Commands {
         /// Allow generating logging stubs for unsupported Win32 imports.
         #[arg(long)]
         allow_stubs: bool,
+        /// Translate from scratch without reading or writing the translation cache.
+        #[arg(long)]
+        no_cache: bool,
         /// Arguments forwarded to the translated Windows executable.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -116,8 +119,9 @@ fn try_main() -> Result<ExitCode> {
             input,
             dll_dir,
             allow_stubs,
+            no_cache,
             args,
-        } => cmd_run(&input, &dll_dir, allow_stubs, &args),
+        } => cmd_run(&input, &dll_dir, allow_stubs, no_cache, &args),
     }
 }
 
@@ -366,6 +370,7 @@ fn cmd_run(
     input: &Path,
     extra_dll_dirs: &[PathBuf],
     allow_stubs: bool,
+    no_cache: bool,
     args: &[String],
 ) -> Result<ExitCode> {
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
@@ -376,48 +381,176 @@ fn cmd_run(
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
     let app_name = app_name_for(input);
 
-    let module = lift_pe_with_dlls(
-        &pe,
-        main_exe_name,
-        &dlls,
-        &app_name,
-        LiftOptions { allow_stubs },
-    )
-    .with_context(|| format!("lifting {}", input.display()))?;
+    // Output name inside the build directory, and the executable's path relative to it.
+    let (target, out_name, exe_rel) = if cfg!(target_os = "macos") {
+        let bundle = format!("{app_name}.app");
+        let exe = Path::new(&bundle)
+            .join("Contents")
+            .join("MacOS")
+            .join(&app_name);
+        (CompileTarget::MacOsArm64App, bundle, exe)
+    } else {
+        (
+            CompileTarget::HostNativeBinary,
+            app_name.clone(),
+            PathBuf::from(&app_name),
+        )
+    };
+
+    let build_into = |dir: &Path| -> Result<()> {
+        let module = lift_pe_with_dlls(
+            &pe,
+            main_exe_name,
+            &dlls,
+            &app_name,
+            LiftOptions { allow_stubs },
+        )
+        .with_context(|| format!("lifting {}", input.display()))?;
+        build_output(&module, &dir.join(&out_name), target)
+            .with_context(|| format!("building runnable output for {}", input.display()))?;
+        Ok(())
+    };
+
+    let cache_entry = if no_cache {
+        None
+    } else {
+        run_cache_root().map(|root| {
+            let key = run_cache_key(&pe.raw, main_exe_name.unwrap_or(""), &dlls, allow_stubs);
+            root.join(key)
+        })
+    };
 
     let guest_exe_path = fs::canonicalize(input).unwrap_or_else(|_| input.to_path_buf());
-    let scratch = make_run_scratch_dir()?;
-    let run_res = (|| -> Result<ExitCode> {
-        let (target, out_path) = if cfg!(target_os = "macos") {
-            (
-                CompileTarget::MacOsArm64App,
-                scratch.join(format!("{app_name}.app")),
-            )
-        } else {
-            (CompileTarget::HostNativeBinary, scratch.join(&app_name))
-        };
+    if let Some(entry) = cache_entry {
+        let exe_path = entry.join(&exe_rel);
+        if !exe_path.is_file() {
+            store_in_cache(&entry, &exe_rel, build_into)?;
+        }
+        return exec_translated(&exe_path, &guest_exe_path, args);
+    }
 
-        let built = build_output(&module, &out_path, target)
-            .with_context(|| format!("building runnable output for {}", input.display()))?;
-        let exe_path = built.source_path;
-
-        let status = Command::new(&exe_path)
-            .env("ROSETTOST_GUEST_EXE_PATH", &guest_exe_path)
-            .args(args)
-            .status()
-            .with_context(|| format!("executing {}", exe_path.display()))?;
-
-        let code = status
-            .code()
-            .map(|c| ExitCode::from((c & 0xFF) as u8))
-            .unwrap_or(ExitCode::FAILURE);
-        Ok(code)
-    })();
+    let scratch = make_private_dir(&std::env::temp_dir(), "rosettost-run")?;
+    let run_res = build_into(&scratch)
+        .and_then(|()| exec_translated(&scratch.join(&exe_rel), &guest_exe_path, args));
     let _ = fs::remove_dir_all(&scratch);
     run_res
 }
 
-fn make_run_scratch_dir() -> Result<PathBuf> {
+fn exec_translated(exe_path: &Path, guest_exe_path: &Path, args: &[String]) -> Result<ExitCode> {
+    let status = Command::new(exe_path)
+        .env("ROSETTOST_GUEST_EXE_PATH", guest_exe_path)
+        .args(args)
+        .status()
+        .with_context(|| format!("executing {}", exe_path.display()))?;
+    Ok(status
+        .code()
+        .map(|c| ExitCode::from((c & 0xFF) as u8))
+        .unwrap_or(ExitCode::FAILURE))
+}
+
+/// Per-user directory for `rosettost run` translations: `$ROSETTOST_CACHE_DIR` when set,
+/// else `~/Library/Caches/rosettost` on macOS and `$XDG_CACHE_HOME/rosettost` (or
+/// `~/.cache/rosettost`) elsewhere. `None` disables caching.
+fn run_cache_root() -> Option<PathBuf> {
+    let absolute_env = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if let Some(dir) = absolute_env("ROSETTOST_CACHE_DIR") {
+        return Some(dir.join("run"));
+    }
+    let base = if cfg!(target_os = "macos") {
+        absolute_env("HOME")?.join("Library").join("Caches")
+    } else {
+        absolute_env("XDG_CACHE_HOME").or_else(|| absolute_env("HOME").map(|h| h.join(".cache")))?
+    };
+    Some(base.join("rosettost").join("run"))
+}
+
+/// Hex key covering everything that changes the translated binary: the input and companion
+/// DLL bytes and names, the stub setting, `ROSETTOST_OPT_LEVEL`, the target platform, and the
+/// rosettost build itself (version plus the executable's size and modification time, so a
+/// rebuilt development binary doesn't reuse stale output).
+fn run_cache_key(
+    exe_bytes: &[u8],
+    exe_name: &str,
+    dlls: &[(String, PeFile)],
+    allow_stubs: bool,
+) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let self_stamp = std::env::current_exe()
+        .and_then(fs::metadata)
+        .map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), mtime)
+        })
+        .unwrap_or((0, 0));
+    let feed = |h: &mut DefaultHasher| {
+        env!("CARGO_PKG_VERSION").hash(h);
+        self_stamp.hash(h);
+        std::env::consts::OS.hash(h);
+        std::env::consts::ARCH.hash(h);
+        std::env::var("ROSETTOST_OPT_LEVEL").ok().hash(h);
+        allow_stubs.hash(h);
+        exe_name.hash(h);
+        exe_bytes.hash(h);
+        for (name, dll) in dlls {
+            name.hash(h);
+            dll.raw.hash(h);
+        }
+    };
+    // shortcut: two salted 64-bit SipHash runs from std (no hashing crate in the tree) give a
+    // 128-bit key that is fine against accidental collisions but not against a crafted input;
+    // switch to SHA-256 if the cache is ever shared between users or machines.
+    let mut a = DefaultHasher::new();
+    0u8.hash(&mut a);
+    feed(&mut a);
+    let mut b = DefaultHasher::new();
+    1u8.hash(&mut b);
+    feed(&mut b);
+    format!("{:016x}{:016x}", a.finish(), b.finish())
+}
+
+/// Builds into a private temporary directory next to `entry` and renames it into place, so
+/// a concurrent or interrupted run never sees a half-written cache entry.
+fn store_in_cache(
+    entry: &Path,
+    exe_rel: &Path,
+    build_into: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let root = entry.parent().context("cache entry has no parent")?;
+    fs::create_dir_all(root).with_context(|| format!("creating cache dir {}", root.display()))?;
+    let tmp = make_private_dir(root, "tmp")?;
+    if let Err(e) = build_into(&tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    // An entry without the executable is debris (for example a partly deleted cache); replace it.
+    if entry.exists() && !entry.join(exe_rel).is_file() {
+        let _ = fs::remove_dir_all(entry);
+    }
+    match fs::rename(&tmp, entry) {
+        Ok(()) => Ok(()),
+        // Another `rosettost run` stored the same entry first; use theirs.
+        Err(_) if entry.join(exe_rel).is_file() => {
+            let _ = fs::remove_dir_all(&tmp);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(e).with_context(|| format!("storing cache entry {}", entry.display()))
+        }
+    }
+}
+
+/// Creates a new directory `<base>/<prefix>-<pid>-<seq>-<n>` readable only by the current user.
+fn make_private_dir(base: &Path, prefix: &str) -> Result<PathBuf> {
     let seq = RUN_SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let mut builder = fs::DirBuilder::new();
@@ -427,12 +560,14 @@ fn make_run_scratch_dir() -> Result<PathBuf> {
         builder.mode(0o700);
     }
     for attempt in 0..1000u32 {
-        let dir = std::env::temp_dir().join(format!("rosettost-run-{pid}-{seq}-{attempt}"));
+        let dir = base.join(format!("{prefix}-{pid}-{seq}-{attempt}"));
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating directory in {}", base.display()));
+            }
         }
     }
-    bail!("failed to create private temporary directory for rosettost run")
+    bail!("failed to create a private directory in {}", base.display())
 }
