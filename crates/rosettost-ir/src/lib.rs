@@ -210,7 +210,11 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     match (dll, name.as_str()) {
         // --- Direct inline kernel32 / process / time / SEH / pointers ---
         ("kernel32.dll", "ExitProcess") => {
-            direct!("kernel32!ExitProcess", "_exit(code)", "rt_api_exit_process")
+            direct!(
+                "kernel32!ExitProcess",
+                "fflush(NULL); _exit(code)",
+                "rt_api_exit_process"
+            )
         }
         ("kernel32.dll", "TerminateProcess") => direct!(
             "kernel32!TerminateProcess",
@@ -235,7 +239,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ),
         ("kernel32.dll", "GetCurrentThreadId") => direct!(
             "kernel32!GetCurrentThreadId",
-            "pthread_threadid_np()",
+            "per-thread Windows thread ID",
             "rt_api_get_current_thread_id"
         ),
         ("kernel32.dll", "GetCurrentProcess") => direct!(
@@ -391,7 +395,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "SetConsoleMode") => glue!(
             "kernel32!SetConsoleMode",
             Feature::Console,
-            "return isatty(fd)",
+            "termios ISIG/ICANON/ECHO",
             "rt_api_set_console_mode"
         ),
         ("kernel32.dll", "SetConsoleCtrlHandler") => glue!(
@@ -578,13 +582,13 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "GetFullPathNameW") => glue!(
             "kernel32!GetFullPathNameW",
             Feature::FileIo,
-            "realpath/abspath UTF-16",
+            "normalized C:\\ path UTF-16",
             "rt_api_get_full_path_name_w"
         ),
         ("kernel32.dll", "GetTempPathW") => glue!(
             "kernel32!GetTempPathW",
             Feature::FileIo,
-            "$TMPDIR / /tmp UTF-16",
+            "C:\\Windows\\Temp\\ in drive_c, UTF-16",
             "rt_api_get_temp_path_w"
         ),
         ("kernel32.dll", "GetDriveTypeW") => direct!(
@@ -792,25 +796,25 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "GetCurrentDirectoryA") => glue!(
             "kernel32!GetCurrentDirectoryA",
             Feature::ProcessEnv,
-            "getcwd(buf, len)",
+            "guest C:\\ current directory",
             "rt_api_get_current_directory_a"
         ),
         ("kernel32.dll", "GetCurrentDirectoryW") => glue!(
             "kernel32!GetCurrentDirectoryW",
             Feature::ProcessEnv,
-            "getcwd -> UTF-16",
+            "guest C:\\ current directory UTF-16",
             "rt_api_get_current_directory_w"
         ),
         ("kernel32.dll", "SetCurrentDirectoryA") => glue!(
             "kernel32!SetCurrentDirectoryA",
             Feature::ProcessEnv,
-            "chdir(mapped_path)",
+            "set guest current directory",
             "rt_api_set_current_directory_a"
         ),
         ("kernel32.dll", "SetCurrentDirectoryW") => glue!(
             "kernel32!SetCurrentDirectoryW",
             Feature::ProcessEnv,
-            "UTF-16 chdir(mapped_path)",
+            "UTF-16 set guest current directory",
             "rt_api_set_current_directory_w"
         ),
         ("kernel32.dll", "GetModuleHandleA") => glue!(
@@ -834,7 +838,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "GetModuleFileNameW") => glue!(
             "kernel32!GetModuleFileNameW",
             Feature::ProcessEnv,
-            "executable path UTF-16",
+            "C:\\Program Files\\<App>\\<App>.exe UTF-16",
             "rt_api_get_module_file_name_w"
         ),
         ("kernel32.dll", "CreateProcessW") => glue!(
