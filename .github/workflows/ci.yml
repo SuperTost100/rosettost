@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux-check-and-test:
+    name: linux-check-and-test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang and mingw-w64
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang mingw-w64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build and test (including MinGW Win64 E2E fixtures)
+        run: cargo test --workspace
+
+  macos-arm64-app-build:
+    name: macos-arm64-app-build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mingw-w64 for Windows x64 fixtures
+        run: brew install mingw-w64
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build rosettost for Apple Silicon
+        run: cargo build --release -p rosettost-cli
+      - name: Cross-compile Win64 fixtures and convert to native ARM64 .app bundles
+        run: |
+          mkdir -p /tmp/rosettost-ci
+          x86_64-w64-mingw32-gcc -O2 -nostdlib -e entry tests/fixtures/hello_win64.c -o /tmp/rosettost-ci/hello_win64.exe -lkernel32
+          x86_64-w64-mingw32-gcc -O2 -nostdlib -e entry -mwindows tests/fixtures/msgbox_win64.c -o /tmp/rosettost-ci/msgbox_win64.exe -luser32 -lkernel32
+
+          ./target/release/rosettost convert /tmp/rosettost-ci/hello_win64.exe -o /tmp/rosettost-ci/HelloWin64.app
+          ./target/release/rosettost convert /tmp/rosettost-ci/msgbox_win64.exe -o /tmp/rosettost-ci/MsgBoxWin64.app
+
+          file /tmp/rosettost-ci/HelloWin64.app/Contents/MacOS/hello_win64 | grep "Mach-O 64-bit executable arm64"
+          otool -L /tmp/rosettost-ci/HelloWin64.app/Contents/MacOS/hello_win64
+          codesign --verify --deep --strict /tmp/rosettost-ci/HelloWin64.app
+          /tmp/rosettost-ci/HelloWin64.app/Contents/MacOS/hello_win64 | grep "fib(10)=55"
+
+          file /tmp/rosettost-ci/MsgBoxWin64.app/Contents/MacOS/msgbox_win64 | grep "Mach-O 64-bit executable arm64"
+          codesign --verify --deep --strict /tmp/rosettost-ci/MsgBoxWin64.app
+          ROSETTOST_HEADLESS_MSGBOX=1 /tmp/rosettost-ci/MsgBoxWin64.app/Contents/MacOS/msgbox_win64 | grep "Hello native macOS from Windows x64!"

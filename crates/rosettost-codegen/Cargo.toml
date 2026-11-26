@@ -1,0 +1,10 @@
+[package]
+name = "rosettost-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rosettost-ir.workspace = true
+rosettost-pe.workspace = true
+thiserror.workspace = true

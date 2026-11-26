@@ -1,0 +1,24 @@
+name: Roadmap idea
+description: Something for a later version of Rosettost.
+labels: [roadmap]
+projects: ["SuperTost100/4"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: The idea
+      description: What it should do, in a sentence or two.
+    validations:
+      required: true
+  - type: dropdown
+    id: version
+    attributes:
+      label: Target version
+      description: The agent who picks it up sets the matching milestone.
+      options:
+        - "0.1.0-alpha"
+        - "0.2.0-alpha"
+        - "0.3.0-alpha"
+        - "0.4.0-alpha"
+        - Later
+        - Not sure

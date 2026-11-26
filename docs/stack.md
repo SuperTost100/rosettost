@@ -1,0 +1,42 @@
+# Rosettost stack and architecture
+
+Rosettost is a Rust workspace that translates Windows PE binaries into portable C and Objective-C source, then invokes Apple Clang (`clang -O2 -arch arm64`) to build a native Apple Silicon Mach-O executable inside a signed `.app` bundle.
+
+## Why this stack
+
+- **Rust for the translator core.** Rust produces a single native binary for both Linux (`devbox`) and macOS (Apple Silicon), provides bounds-checked PE parsing and pairs cleanly with `iced-x86` for full x86/x64 decoding.
+- **C and Objective-C codegen compiled with `clang -O2`.** Emitting C and Objective-C keeps the generated output human-inspectable, lets `clang -O2` dead-code eliminate unused CPU flag computations and lets Rosettost call AppKit, Foundation, CoreGraphics and POSIX directly without manually building `objc_msgSend` LLVM IR. Both `Zertrox123/x64-mac-recomp` and `NightSightProductions/Recomp-Framework` proved this compilation strategy on Apple Silicon.
+- **SwiftUI for the later macOS wrapper.** Once the CLI converts real apps reliably, a thin SwiftUI wrapper invokes the same translation engine and registers `.exe` open handling.
+
+## Translation pipeline
+
+```mermaid
+flowchart LR
+    PE["Windows PE (.exe / .dll)"] --> Parser["rosettost-pe"]
+    Parser --> Audit["Pre-flight audit and API catalog"]
+    Audit --> Lifter["rosettost-lift (x64 / ARM64 / x86)"]
+    Lifter --> IR["rosettost-ir (shared IR + FeatureSet)"]
+    IR --> Codegen["rosettost-codegen (C / Obj-C + minimal glue)"]
+    Codegen --> Clang["clang -O2 -arch arm64"]
+    Clang --> Bundle["Signed macOS .app bundle"]
+```
+
+## Workspace crates
+
+| Crate | Responsibility |
+|---|---|
+| `rosettost-pe` | Bounds-checked PE32 and PE32+ parser covering x64, ARM64 and x86 headers, sections, imports (by name and ordinal), exports, `.reloc` base relocations, `.pdata` `RUNTIME_FUNCTION` tables, `.rsrc` icons and packer entropy heuristics |
+| `rosettost-ir` | Architecture-independent translation module, Win32-to-macOS API lowering catalog, `FeatureSet` dependency tracker and compatibility report types |
+| `rosettost-lift` | `Lifter` trait plus ISA implementations (`x64` via `iced-x86`, with `arm64` and `x86` frontends wired into the same interface) and control-flow / function discovery |
+| `rosettost-codegen` | C and Objective-C emitter, selective per-feature native macOS glue generator, `clang` driver and `.app` bundle packager (`Info.plist`, icon, ad-hoc codesign) |
+| `rosettost-cli` | `rosettost` CLI exposing `inspect`, `convert` and `run` commands |
+
+## Memory and ABI model
+
+- **x64 and ARM64 (64-bit guests).** The PE image sections are embedded and mapped into a 16 KiB-aligned native buffer, with `.reloc` fixups applied at startup against the runtime base address. Guest pointers therefore equal native 64-bit pointers, so strings and buffers in `.rdata`, `.data` and the guest stack pass straight into macOS POSIX and Cocoa functions with no copying.
+- **x86 (32-bit guests, planned for `0.4.0-alpha`).** Guest 32-bit addresses index into a dedicated 4 GB base-offset arena, and `FS:` accesses route to a lightweight thread-environment block struct.
+- **IAT and indirect calls.** Direct calls to PE Import Address Table slots (and thunks that jump straight to an IAT slot) are lowered directly at the call site. Indirect calls through registers or function pointers dispatch through a generated guest-address lookup table covering both lifted guest functions and imported API entry points.
+
+## Build and verification workflow
+
+Development, unit tests and MinGW-compiled Windows PE integration tests run on `devbox` (Linux x86_64), where generated C code can also be compiled with host `clang` to verify translated execution, stdout, exit codes and file I/O automatically. Apple Silicon Mach-O compilation, `otool -L` linkage checks, `codesign --verify` and live `.app` execution tests run on Tost's linked MacBook Pro.
