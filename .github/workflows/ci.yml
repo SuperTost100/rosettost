@@ -23,7 +23,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang mingw-w64
+          sudo apt-get install -y -qq --no-install-recommends clang mingw-w64 lld
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

@@ -1,4 +1,5 @@
 mod apis;
+mod arm64_glue;
 mod glue;
 mod gui_glue;
 mod registry_glue;
@@ -195,6 +196,19 @@ fn compile_chunked_binary(
             compile_jobs.push((c_path, o_path, opt_flag));
         }
 
+        // An ARM64 guest that touches FPSR reads the host exception flags, which clang only keeps
+        // exact (no folding or removal of FP operations that raise them) with
+        // -ffp-exception-behavior=strict. Rounding-mode changes (FPCR) are covered by the
+        // -frounding-math that every TU gets below.
+        let arm64_uses = |helper: &str| {
+            module.architecture == Architecture::Arm64
+                && module
+                    .functions
+                    .iter()
+                    .any(|f| f.body_statements.iter().any(|s| s.contains(helper)))
+        };
+        let fp_exceptions = arm64_uses("rt_a64_get_fpsr(") || arm64_uses("rt_a64_set_fpsr(");
+
         // Compile TUs with a work-stealing pool capped at 4 workers to stay well within RAM limits.
         let max_workers = thread::available_parallelism()
             .map(|n| n.get().clamp(1, 4))
@@ -216,8 +230,9 @@ fn compile_chunked_binary(
                             break;
                         };
                         let mut cmd = Command::new("clang");
-                        // -frounding-math: the guest sets the rounding mode at run time (ldmxcsr),
-                        // so clang must not fold or move FP operations across fesetround.
+                        // -frounding-math: the guest sets the rounding mode at run time (x64
+                        // ldmxcsr, ARM64 FPCR), so clang must not fold or move FP operations
+                        // across fesetround.
                         cmd.arg(opt)
                             .arg("-frounding-math")
                             .arg("-c")
@@ -226,6 +241,9 @@ fn compile_chunked_binary(
                             .arg("-Wno-unused-variable");
                         if c_path.extension().is_some_and(|e| e == "m") {
                             cmd.arg("-fobjc-arc");
+                        }
+                        if fp_exceptions {
+                            cmd.arg("-ffp-exception-behavior=strict");
                         }
                         if macos_arm64 {
                             cmd.arg("-arch")
@@ -396,6 +414,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     out.push('\n');
 
     out.push_str(glue::CPU_AND_HELPERS_H);
+    if module.architecture == Architecture::Arm64 {
+        out.push_str(arm64_glue::ARM64_HELPERS_H);
+    }
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_HEADER_H);
     }
@@ -477,6 +498,9 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("_Thread_local uint32_t rt_mxcsr = 0x1F80u;\n");
     out.push_str("_Thread_local double rt_x87[8];\n_Thread_local unsigned rt_x87_top;\n_Thread_local uint16_t rt_x87_sw;\n");
     out.push_str(glue::CORE_RUNTIME_C);
+    if module.architecture == Architecture::Arm64 {
+        out.push_str(arm64_glue::ARM64_STATE_C);
+    }
 
     // Emit per-module metadata and base relocation table.
     out.push_str("typedef struct { uint32_t rva_offset; uint64_t preferred_base; } RtModMeta;\n");
