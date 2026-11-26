@@ -16,6 +16,7 @@ impl Lifter for X64Lifter {
     fn lift(
         &self,
         pe: &PeFile,
+        rva_offset: u32,
         _app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     ) -> Result<Vec<LiftedFunction>, LiftError> {
@@ -49,7 +50,9 @@ impl Lifter for X64Lifter {
             }
         };
 
-        enqueue(pe.entry_point_rva, &mut func_queue, &mut known_funcs);
+        if pe.entry_point_rva != 0 {
+            enqueue(pe.entry_point_rva, &mut func_queue, &mut known_funcs);
+        }
         for exp in &pe.exports {
             if exp.forwarder.is_none() {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
@@ -105,6 +108,7 @@ impl Lifter for X64Lifter {
         for (fn_rva, (insns, local_switch_targets)) in &decoded_funcs {
             let func = lift_function(
                 pe,
+                rva_offset,
                 *fn_rva,
                 insns,
                 local_switch_targets,
@@ -368,8 +372,10 @@ fn recover_jump_table(pe: &PeFile, table_rva: u32, fn_rva: u32, fn_end: u32) -> 
     Vec::new()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lift_function(
     pe: &PeFile,
+    rva_offset: u32,
     fn_rva: u32,
     insns: &BTreeMap<u32, Instruction>,
     local_switch_targets: &BTreeSet<u32>,
@@ -377,8 +383,12 @@ fn lift_function(
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
 ) -> Result<LiftedFunction, LiftError> {
-    let mut body = Vec::with_capacity(insns.len() * 2);
+    let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
+
+    body.push(format!(
+        "const uint64_t _mod_base = g_image_base + 0x{rva_offset:x}ULL; (void)_mod_base;"
+    ));
 
     // Ensure execution enters at fn_rva even if a basic block exists at a lower RVA.
     if let Some(&first_rva) = label_rvas.first()
@@ -391,6 +401,7 @@ fn lift_function(
         body.push(format!("L_{rva:x}: ;"));
         lift_instruction(
             pe,
+            rva_offset,
             rva,
             instr,
             insns,
@@ -402,9 +413,10 @@ fn lift_function(
         )?;
     }
 
+    let combined_rva = rva_offset.saturating_add(fn_rva);
     Ok(LiftedFunction {
-        rva: fn_rva,
-        name: format!("fn_{fn_rva:x}"),
+        rva: combined_rva,
+        name: format!("fn_{combined_rva:x}"),
         body_statements: body,
         label_rvas,
     })
@@ -413,6 +425,7 @@ fn lift_function(
 #[allow(clippy::too_many_arguments)]
 fn lift_instruction(
     pe: &PeFile,
+    rva_offset: u32,
     rva: u32,
     instr: &Instruction,
     fn_insns: &BTreeMap<u32, Instruction>,
@@ -823,7 +836,7 @@ fn lift_instruction(
                     _ => nz_expr.to_string(),
                 };
                 out.push(dec_stmt.to_string());
-                emit_cond_branch(target_rva, &cond, fn_insns, known_funcs, out);
+                emit_cond_branch(rva_offset, target_rva, &cond, fn_insns, known_funcs, out);
             }
         }
         Mnemonic::Jrcxz | Mnemonic::Jecxz => {
@@ -833,7 +846,7 @@ fn lift_instruction(
                 } else {
                     "(c->rcx == 0ULL)"
                 };
-                emit_cond_branch(target_rva, cond, fn_insns, known_funcs, out);
+                emit_cond_branch(rva_offset, target_rva, cond, fn_insns, known_funcs, out);
             }
         }
 
@@ -841,7 +854,7 @@ fn lift_instruction(
         _ if instr.flow_control() == FlowControl::ConditionalBranch => {
             let cond = cond_expr(instr.condition_code());
             if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
-                emit_cond_branch(target_rva, cond, fn_insns, known_funcs, out);
+                emit_cond_branch(rva_offset, target_rva, cond, fn_insns, known_funcs, out);
             }
         }
         Mnemonic::Jmp => {
@@ -853,7 +866,8 @@ fn lift_instruction(
                         // Tail jump to an IAT thunk: pop guest return address first so Win64 stack args align.
                         out.push(format!("c->rsp += 8; {}(c); return;", imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
-                        out.push(format!("fn_{target_rva:x}(c); return;"));
+                        let combined = rva_offset.saturating_add(target_rva);
+                        out.push(format!("fn_{combined:x}(c); return;"));
                     } else {
                         out.push(format!(
                             "rt_trap(\"unresolved jmp target 0x{target_rva:x}\");"
@@ -881,8 +895,9 @@ fn lift_instruction(
                         // Direct call to an IAT thunk -> lower directly to the macOS API call.
                         out.push(format!("{}(c);", imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
+                        let combined = rva_offset.saturating_add(target_rva);
                         out.push(format!(
-                            "c->rsp -= 8; wr64(c->rsp, g_image_base + 0x{next_rva:x}ULL); fn_{target_rva:x}(c);"
+                            "c->rsp -= 8; wr64(c->rsp, _mod_base + 0x{next_rva:x}ULL); fn_{combined:x}(c);"
                         ));
                     } else {
                         out.push(format!(
@@ -899,12 +914,12 @@ fn lift_instruction(
                 }
                 let target = read_op(pe, instr, 0);
                 out.push(format!(
-                    "rt_call_indirect(c, {target}, g_image_base + 0x{next_rva:x}ULL);"
+                    "rt_call_indirect(c, {target}, _mod_base + 0x{next_rva:x}ULL);"
                 ));
             } else {
                 let target = read_op(pe, instr, 0);
                 out.push(format!(
-                    "rt_call_indirect(c, {target}, g_image_base + 0x{next_rva:x}ULL);"
+                    "rt_call_indirect(c, {target}, _mod_base + 0x{next_rva:x}ULL);"
                 ));
             }
         }
@@ -1632,6 +1647,7 @@ fn lift_instruction(
 }
 
 fn emit_cond_branch(
+    rva_offset: u32,
     target_rva: u32,
     cond: &str,
     fn_insns: &BTreeMap<u32, Instruction>,
@@ -1641,7 +1657,8 @@ fn emit_cond_branch(
     if fn_insns.contains_key(&target_rva) {
         out.push(format!("if ({cond}) goto L_{target_rva:x};"));
     } else if known_funcs.contains(&target_rva) {
-        out.push(format!("if ({cond}) {{ fn_{target_rva:x}(c); return; }}"));
+        let combined = rva_offset.saturating_add(target_rva);
+        out.push(format!("if ({cond}) {{ fn_{combined:x}(c); return; }}"));
     } else {
         out.push(format!(
             "if ({cond}) rt_trap(\"unresolved conditional branch target 0x{target_rva:x}\");"
@@ -1746,8 +1763,8 @@ fn emit_indirect_jmp(
         return;
     }
     out.push(format!("{{ uint64_t _jt = {target};"));
-    out.push("if (_jt >= g_image_base && _jt < g_image_base + g_pe_image_size) {".to_string());
-    out.push("switch (_jt - g_image_base) {".to_string());
+    out.push("if (_jt >= _mod_base && _jt < g_image_base + g_pe_image_size) {".to_string());
+    out.push("switch (_jt - _mod_base) {".to_string());
     for r in valid_locals {
         out.push(format!("case 0x{r:x}ULL: goto L_{r:x};"));
     }
@@ -2000,7 +2017,7 @@ fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
     if instr.is_ip_rel_memory_operand() {
         let target_va = instr.ip_rel_memory_address();
         if let Some(target_rva) = va_to_rva(pe, target_va) {
-            return format!("(g_image_base + 0x{target_rva:x}ULL)");
+            return format!("(_mod_base + 0x{target_rva:x}ULL)");
         }
         return format!("0x{target_va:x}ULL");
     }

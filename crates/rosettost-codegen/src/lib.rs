@@ -385,18 +385,47 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     .unwrap();
     out.push_str(glue::CORE_RUNTIME_C);
 
-    // Emit relocation table.
-    out.push_str("typedef struct { uint32_t rva; uint8_t kind; } RtReloc;\n");
-    out.push_str("static const RtReloc g_relocs[] = {\n");
-    for r in &module.relocations {
-        let kind = match r.kind {
-            RelocationKind::Dir64 => 10,
-            RelocationKind::HighLow => 3,
-            _ => continue,
-        };
-        writeln!(out, "    {{ 0x{:x}u, {} }},", r.rva, kind).unwrap();
+    // Emit per-module metadata and base relocation table.
+    out.push_str("typedef struct { uint32_t rva_offset; uint64_t preferred_base; } RtModMeta;\n");
+    out.push_str("static const RtModMeta g_mod_meta[] = {\n");
+    if module.loaded_modules.is_empty() {
+        writeln!(out, "    {{ 0u, 0x{:x}ULL }},", module.image_base).unwrap();
+    } else {
+        for m in &module.loaded_modules {
+            writeln!(
+                out,
+                "    {{ 0x{:x}u, 0x{:x}ULL }},",
+                m.rva_offset, m.preferred_base
+            )
+            .unwrap();
+        }
     }
-    out.push_str("    { 0u, 0 }\n};\n\n");
+    out.push_str("    { 0u, 0ULL }\n};\n\n");
+
+    out.push_str("typedef struct { uint32_t rva; uint8_t kind; uint16_t mod_idx; } RtReloc;\n");
+    out.push_str("static const RtReloc g_relocs[] = {\n");
+    if module.loaded_modules.is_empty() {
+        for r in &module.relocations {
+            let kind = match r.kind {
+                RelocationKind::Dir64 => 10,
+                RelocationKind::HighLow => 3,
+                _ => continue,
+            };
+            writeln!(out, "    {{ 0x{:x}u, {}, 0u }},", r.rva, kind).unwrap();
+        }
+    } else {
+        for (mod_idx, m) in module.loaded_modules.iter().enumerate() {
+            for r in &m.relocations {
+                let kind = match r.kind {
+                    RelocationKind::Dir64 => 10,
+                    RelocationKind::HighLow => 3,
+                    _ => continue,
+                };
+                writeln!(out, "    {{ 0x{:x}u, {}, {}u }},", r.rva, kind, mod_idx).unwrap();
+            }
+        }
+    }
+    out.push_str("    { 0u, 0, 0u }\n};\n\n");
 
     // Emit ASLR-safe sentinel table BEFORE API lowerings so GetProcAddress can return sentinels!
     let sentinel_count = module.iat_lowerings.len().max(1);
@@ -412,7 +441,44 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     )
     .unwrap();
 
-    // Emit name->sentinel lookup table for GetProcAddress if DynamicLoader is needed.
+    // Emit loaded module table and helper when DynamicLoader or ProcessEnv is needed.
+    if module.required_features.contains(&Feature::DynamicLoader)
+        || module.required_features.contains(&Feature::ProcessEnv)
+    {
+        out.push_str("#define RT_KERNEL32_MOD_HANDLE 0x4B45524E454C3332ULL\n");
+        out.push_str("typedef struct { const char *name; uint32_t rva_offset; } RtLoadedMod;\n");
+        out.push_str("static const RtLoadedMod g_loaded_modules[] = {\n");
+        for m in &module.loaded_modules {
+            writeln!(
+                out,
+                "    {{ \"{}\", 0x{:x}u }},",
+                escape_c_str(&m.name),
+                m.rva_offset
+            )
+            .unwrap();
+        }
+        out.push_str("    { NULL, 0u }\n};\n");
+        out.push_str(
+            "static uint64_t rt_find_loaded_module(const char *name) {\n\
+    if (!name || !*name) return g_image_base;\n\
+    const char *base = name;\n\
+    for (const char *p = name; *p; p++) if (*p == '/' || *p == '\\\\') base = p + 1;\n\
+    if (strcasestr(base, \"kernel32\") || strcasestr(base, \"kernelbase\") || strcasestr(base, \"api-ms-win-core\")) return RT_KERNEL32_MOD_HANDLE;\n\
+    size_t blen = strlen(base);\n\
+    for (size_t i = 0; g_loaded_modules[i].name != NULL; i++) {\n\
+        const char *m = g_loaded_modules[i].name;\n\
+        if (strcasecmp(base, m) == 0) return g_image_base + g_loaded_modules[i].rva_offset;\n\
+        size_t mlen = strlen(m);\n\
+        if (mlen > 4 && strcasecmp(m + mlen - 4, \".dll\") == 0 && blen == mlen - 4 && strncasecmp(base, m, blen) == 0) {\n\
+            return g_image_base + g_loaded_modules[i].rva_offset;\n\
+        }\n\
+    }\n\
+    return 0;\n\
+}\n\n",
+        );
+    }
+
+    // Emit name->sentinel and companion DLL export lookup tables for GetProcAddress if DynamicLoader is needed.
     if module.required_features.contains(&Feature::DynamicLoader) {
         out.push_str("typedef struct { const char *name; size_t idx; } RtApiNameEntry;\n");
         out.push_str("static const RtApiNameEntry g_api_name_table[] = {\n");
@@ -421,7 +487,25 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
                 writeln!(out, "    {{ \"{}\", {idx} }},", escape_c_str(&imp.symbol)).unwrap();
             }
         }
-        out.push_str("    { NULL, 0 }\n};\n\n");
+        out.push_str("    { NULL, 0 }\n};\n");
+
+        out.push_str("typedef struct { uint32_t mod_offset; const char *name; uint32_t ordinal; uint32_t target_rva; } RtDllExport;\n");
+        out.push_str("static const RtDllExport g_dll_exports[] = {\n");
+        for m in &module.loaded_modules {
+            for exp in &m.exports {
+                let name_lit = match &exp.name {
+                    Some(n) => format!("\"{}\"", escape_c_str(n)),
+                    None => "NULL".to_string(),
+                };
+                writeln!(
+                    out,
+                    "    {{ 0x{:x}u, {}, {}u, 0x{:x}u }},",
+                    m.rva_offset, name_lit, exp.ordinal, exp.target_rva
+                )
+                .unwrap();
+            }
+        }
+        out.push_str("    { 0u, NULL, 0u, 0u }\n};\n\n");
     }
 
     // Emit selective minimal per-feature native glue.
@@ -556,9 +640,13 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("    if (img == MAP_FAILED) { perror(\"mmap image\"); return 1; }\n");
     out.push_str("    memcpy(img, g_pe_image_bytes, g_pe_image_size);\n");
     out.push_str("    g_image_base = (uint64_t)(uintptr_t)img;\n");
-    out.push_str("    int64_t reloc_delta = (int64_t)(g_image_base - g_pe_preferred_base);\n");
     out.push_str("    for (size_t i = 0; g_relocs[i].kind != 0; i++) {\n");
-    out.push_str("        uint64_t addr = g_image_base + g_relocs[i].rva;\n");
+    out.push_str("        uint16_t m = g_relocs[i].mod_idx;\n");
+    out.push_str("        uint64_t mod_base = g_image_base + g_mod_meta[m].rva_offset;\n");
+    out.push_str(
+        "        int64_t reloc_delta = (int64_t)(mod_base - g_mod_meta[m].preferred_base);\n",
+    );
+    out.push_str("        uint64_t addr = mod_base + g_relocs[i].rva;\n");
     out.push_str("        if (g_relocs[i].kind == 10) wr64(addr, (uint64_t)((int64_t)rd64(addr) + reloc_delta));\n");
     out.push_str("        else if (g_relocs[i].kind == 3) wr32(addr, (uint32_t)((int32_t)rd32(addr) + (int32_t)reloc_delta));\n");
     out.push_str("    }\n");
@@ -567,6 +655,13 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         writeln!(
             out,
             "    wr64(g_image_base + 0x{iat_rva:x}ULL, (uint64_t)(uintptr_t)&g_api_sentinels[{idx}]);"
+        )
+        .unwrap();
+    }
+    for (&iat_rva, &target_rva) in &module.iat_patches {
+        writeln!(
+            out,
+            "    wr64(g_image_base + 0x{iat_rva:x}ULL, g_image_base + 0x{target_rva:x}ULL);"
         )
         .unwrap();
     }
@@ -579,6 +674,28 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("    CpuState cpu;\n");
     out.push_str("    memset(&cpu, 0, sizeof(cpu));\n");
     out.push_str("    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n");
+
+    // Initialize statically linked companion DLLs in topological order (`DllMain(..., DLL_PROCESS_ATTACH, NULL)`).
+    for m in &module.loaded_modules {
+        if let Some(dll_main_rva) = m.dll_main_rva {
+            writeln!(
+                out,
+                "    cpu.rcx = g_image_base + 0x{:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 0ULL;",
+                m.rva_offset
+            )
+            .unwrap();
+            out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
+            writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
+            out.push_str("    cpu.rsp += 32;\n");
+            writeln!(
+                out,
+                "    if ((uint32_t)cpu.rax == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); return 1; }}",
+                escape_c_str(&m.name)
+            )
+            .unwrap();
+        }
+    }
+    out.push_str("    cpu.rax = 0; cpu.rcx = 0; cpu.rdx = 0; cpu.r8 = 0; cpu.r9 = 0;\n");
     out.push_str("    cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
     writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
     out.push_str("    return (int)(uint32_t)cpu.rax;\n}\n");

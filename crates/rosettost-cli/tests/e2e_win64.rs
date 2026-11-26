@@ -396,3 +396,120 @@ fn end_to_end_threads_lock_atomic_and_wait_timeout() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn end_to_end_multidll_and_rosettost_run() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_multidll_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    if Command::new("x86_64-w64-mingw32-gcc")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+
+    let dll_src = repo_root().join("tests/fixtures/math_helper_dll_win64.c");
+    let app_src = repo_root().join("tests/fixtures/multidll_app_win64.c");
+    let dll_path = tmp.join("math_helper.dll");
+    let implib_path = tmp.join("libmath_helper.a");
+    let exe_path = tmp.join("multidll_app.exe");
+
+    let dll_build = Command::new("x86_64-w64-mingw32-gcc")
+        .args(["-O2", "-shared", "-nostdlib", "-e", "DllMain"])
+        .arg(format!("-Wl,--out-implib,{}", implib_path.display()))
+        .arg(&dll_src)
+        .args(["-lkernel32", "-o"])
+        .arg(&dll_path)
+        .output()
+        .unwrap();
+    assert!(
+        dll_build.status.success(),
+        "mingw DLL build failed: {}",
+        String::from_utf8_lossy(&dll_build.stderr)
+    );
+
+    let app_build = Command::new("x86_64-w64-mingw32-gcc")
+        .args(["-O2", "-nostdlib", "-e", "entry"])
+        .arg(&app_src)
+        .arg(&implib_path)
+        .args(["-lkernel32", "-o"])
+        .arg(&exe_path)
+        .output()
+        .unwrap();
+    assert!(
+        app_build.status.success(),
+        "mingw multi-DLL app build failed: {}",
+        String::from_utf8_lossy(&app_build.stderr)
+    );
+
+    // 1. Inspect should discover math_helper.dll and report READY.
+    let inspect = Command::new(rosettost_bin())
+        .args(["inspect"])
+        .arg(&exe_path)
+        .output()
+        .unwrap();
+    assert!(
+        inspect.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let inspect_stdout = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        inspect_stdout.contains("math_helper.dll") && inspect_stdout.contains("Status: READY"),
+        "unexpected inspect output:\n{inspect_stdout}"
+    );
+
+    // 2. Convert should statically link math_helper.dll and execute DllMain + exports + data export + LoadLibrary/GetProcAddress.
+    let native_bin = tmp.join("multidll_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe_path)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(
+        run.status.success(),
+        "translated multi-DLL binary exited {:?}: stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "magic=4919 sum=42 ctr=41->50 dyn=123 arg=0",
+        "unexpected output: {stdout}"
+    );
+
+    // 3. `rosettost run` should build, forward arguments, and propagate exit code 7.
+    let run_cmd = Command::new(rosettost_bin())
+        .args(["run"])
+        .arg(&exe_path)
+        .args(["--", "--flag", "ping"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        run_cmd.status.code(),
+        Some(7),
+        "expected exit code 7, got {:?}: stdout={}, stderr={}",
+        run_cmd.status.code(),
+        String::from_utf8_lossy(&run_cmd.stdout),
+        String::from_utf8_lossy(&run_cmd.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_cmd.stdout).trim(),
+        "magic=4919 sum=42 ctr=41->50 dyn=123 arg=1"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
