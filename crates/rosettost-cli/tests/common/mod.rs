@@ -15,7 +15,9 @@ pub fn require_tool(tool: &str) -> bool {
 /// `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` asks to skip.
 pub fn tool_missing(tool: &str) {
     if std::env::var("ROSETTOST_ALLOW_MISSING_TOOLCHAIN").as_deref() == Ok("1") {
-        eprintln!("SKIPPED: {tool} is missing or does not run, and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 is set");
+        eprintln!(
+            "SKIPPED: {tool} is missing or does not run, and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 is set"
+        );
         return;
     }
     panic!(
