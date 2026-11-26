@@ -154,6 +154,7 @@ fn decode_function_arm64(
     visited.insert(fn_rva);
 
     while let Some(mut cur) = queue.pop_front() {
+        let mut recent_adrp: [Option<u32>; 32] = [None; 32];
         while insns.len() < 32_768 {
             if insns.contains_key(&cur) {
                 break;
@@ -166,6 +167,38 @@ fn decode_function_arm64(
             };
             insns.insert(cur, w);
             let next = cur.saturating_add(4);
+
+            // Discover address-taken leaf functions formed via ADR or ADRP+ADD.
+            if (w & 0x9F00_0000) == 0x1000_0000 {
+                // ADR Xd, target
+                let immlo = u64::from((w >> 29) & 0x3);
+                let immhi = u64::from((w >> 5) & 0x7FFFF);
+                let imm = sign_extend((immhi << 2) | immlo, 21);
+                if let Some(t) = add_signed_rva(cur, imm)
+                    && (t & 3) == 0
+                    && is_exec_rva(pe, t)
+                {
+                    callees.push(t);
+                }
+            } else if let Some((rd, page)) = decode_adrp_rva(cur, w) {
+                recent_adrp[rd as usize] = Some(page);
+            } else if (w & 0xFF80_0000) == 0x9100_0000 {
+                // ADD Xd, Xn, #imm12
+                let rn = ((w >> 5) & 0x1F) as usize;
+                let rd = (w & 0x1F) as usize;
+                let shift12 = (w & 0x0040_0000) != 0;
+                let imm12 = ((w >> 10) & 0xFFF) << (if shift12 { 12 } else { 0 });
+                if let Some(page) = recent_adrp[rn]
+                    && let Some(t) = page.checked_add(imm12)
+                    && (t & 3) == 0
+                    && is_exec_rva(pe, t)
+                {
+                    callees.push(t);
+                }
+                if rd < 31 {
+                    recent_adrp[rd] = None;
+                }
+            }
 
             // B (0x1400_0000) / BL (0x9400_0000)
             if (w & 0x7C00_0000) == 0x1400_0000 {
@@ -434,8 +467,13 @@ fn lift_arm64_word(
 ) {
     let next_rva = rva.saturating_add(4);
 
-    // 1. NOP / YIELD / DMB / DSB / ISB / HINT
-    if w == 0xD503_201F || (w & 0xFFFF_F01F) == 0xD503_201F || (w & 0xFFFF_F09F) == 0xD503_309F {
+    // 1. NOP / YIELD / HINT
+    if w == 0xD503_201F || (w & 0xFFFF_F01F) == 0xD503_201F {
+        return;
+    }
+    // DMB / DSB / ISB memory barriers
+    if (w & 0xFFFF_F09F) == 0xD503_309F {
+        out.push("__atomic_thread_fence(__ATOMIC_SEQ_CST);".to_string());
         return;
     }
     // BRK
@@ -805,15 +843,20 @@ fn lift_arm64_word(
                 wx(rd, is_64, &expr, out);
             }
             3 => {
-                // SDIV
-                let expr = if is_64 {
-                    format!("((int64_t)({b}) ? ((int64_t)({a}) / (int64_t)({b})) : 0LL)")
+                // SDIV (ARM64 defines x/0 == 0 and INT_MIN/-1 == INT_MIN without trapping)
+                if is_64 {
+                    out.push(format!(
+                        "{{ int64_t _a = (int64_t)({a}), _b = (int64_t)({b}); uint64_t _q = (_b == 0) ? 0ULL : ((_a == INT64_MIN && _b == -1LL) ? (uint64_t)INT64_MIN : (uint64_t)(_a / _b));"
+                    ));
+                    wx(rd, true, "_q", out);
+                    out.push("}".to_string());
                 } else {
-                    format!(
-                        "((int32_t)(uint32_t)({b}) ? ((int32_t)(uint32_t)({a}) / (int32_t)(uint32_t)({b})) : 0)"
-                    )
-                };
-                wx(rd, is_64, &expr, out);
+                    out.push(format!(
+                        "{{ int32_t _a = (int32_t)(uint32_t)({a}), _b = (int32_t)(uint32_t)({b}); uint32_t _q = (_b == 0) ? 0u : ((_a == INT32_MIN && _b == -1) ? (uint32_t)INT32_MIN : (uint32_t)(_a / _b));"
+                    ));
+                    wx(rd, false, "_q", out);
+                    out.push("}".to_string());
+                }
             }
             8 => wx(rd, is_64, &format!("(({a}) << (({b}) & {mask}u))"), out),
             9 => wx(rd, is_64, &format!("(({a}) >> (({b}) & {mask}u))"), out),
@@ -1031,6 +1074,10 @@ fn lift_arm64_word(
 }
 
 fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<String>) {
+    // PRFM (prefetch memory): size == 3 && opc == 2 is a non-faulting hint, never writes a register.
+    if size == 3 && opc == 2 {
+        return;
+    }
     let bits = 8u32 << size;
     match opc {
         0 => {

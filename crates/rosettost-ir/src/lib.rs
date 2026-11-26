@@ -1604,7 +1604,7 @@ pub fn audit_pe_graph(
 
     let mut audit_module_imports = |module_pe: &PeFile| {
         for imp in &module_pe.imports {
-            let audited = audit_import_with_dlls(imp, &dll_map, 0);
+            let audited = audit_import_with_dlls(module_pe.architecture, imp, &dll_map, 0);
             if audited.supported {
                 if let Some(feat) = audited.required_feature {
                     required_features.insert(feat);
@@ -1698,12 +1698,114 @@ fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
     Some((dll_lower, sym))
 }
 
+/// Returns true when the given Win32/CRT lowering symbol has a verified 32-bit x86 calling-convention adapter.
+pub fn is_x86_supported_lowering(sym: &str) -> bool {
+    matches!(
+        sym,
+        "rt_api_exit_process"
+            | "rt_api_terminate_process"
+            | "rt_api_sleep"
+            | "rt_api_get_tick_count"
+            | "rt_api_get_tick_count64"
+            | "rt_api_get_current_process_id"
+            | "rt_api_get_current_thread_id"
+            | "rt_api_get_current_process"
+            | "rt_api_get_current_thread"
+            | "rt_api_get_last_error"
+            | "rt_api_set_last_error"
+            | "rt_api_return_zero"
+            | "rt_api_return_one"
+            | "rt_api_get_utf8_cp"
+            | "rt_api_get_default_lcid"
+            | "rt_api_get_std_handle"
+            | "rt_api_set_std_handle"
+            | "rt_api_write_file"
+            | "rt_api_read_file"
+            | "rt_api_write_console_w"
+            | "rt_api_read_console_w"
+            | "rt_api_create_file_a"
+            | "rt_api_create_file_w"
+            | "rt_api_close_handle"
+            | "rt_api_delete_file_a"
+            | "rt_api_delete_file_w"
+            | "rt_api_create_directory_a"
+            | "rt_api_create_directory_w"
+            | "rt_api_flush_file_buffers"
+            | "rt_api_get_file_type"
+            | "rt_api_get_file_attributes_w"
+            | "rt_api_get_file_size"
+            | "rt_api_set_file_pointer"
+            | "rt_api_set_end_of_file"
+            | "rt_api_output_debug_a"
+            | "rt_api_output_debug_w"
+            | "rt_api_query_performance_counter"
+            | "rt_api_query_performance_frequency"
+            | "rt_api_get_system_time_as_file_time"
+            | "rt_api_get_system_time"
+            | "rt_api_get_system_info"
+            | "rt_api_get_startup_info_w"
+            | "rt_api_get_process_heap"
+            | "rt_api_heap_alloc"
+            | "rt_api_heap_realloc"
+            | "rt_api_heap_free"
+            | "rt_api_heap_size"
+            | "rt_api_virtual_alloc"
+            | "rt_api_virtual_free"
+            | "rt_api_get_command_line_a"
+            | "rt_api_get_command_line_w"
+            | "rt_api_get_environment_variable_a"
+            | "rt_api_get_current_directory_a"
+            | "rt_api_get_current_directory_w"
+            | "rt_api_set_current_directory_a"
+            | "rt_api_set_current_directory_w"
+            | "rt_api_get_module_handle_a"
+            | "rt_api_get_module_handle_w"
+            | "rt_api_tls_alloc"
+            | "rt_api_tls_free"
+            | "rt_api_message_box_a"
+            | "rt_api_message_box_w"
+            | "rt_api_reg_create_key_ex_a"
+            | "rt_api_reg_create_key_ex_w"
+            | "rt_api_reg_open_key_ex_a"
+            | "rt_api_reg_open_key_ex_w"
+            | "rt_api_reg_query_value_ex_a"
+            | "rt_api_reg_query_value_ex_w"
+            | "rt_api_reg_set_value_ex_a"
+            | "rt_api_reg_set_value_ex_w"
+            | "rt_api_reg_delete_value_a"
+            | "rt_api_reg_delete_value_w"
+            | "rt_api_reg_delete_key_a"
+            | "rt_api_reg_delete_key_w"
+            | "rt_api_reg_close_key"
+            | "rt_api_crt_malloc"
+            | "rt_api_crt_calloc"
+            | "rt_api_crt_realloc"
+            | "rt_api_crt_free"
+            | "rt_api_crt_memcpy"
+            | "rt_api_crt_memmove"
+            | "rt_api_crt_memset"
+            | "rt_api_crt_memcmp"
+            | "rt_api_crt_strlen"
+            | "rt_api_crt_strcmp"
+            | "rt_api_crt_strncmp"
+            | "rt_api_crt_strcpy"
+            | "rt_api_crt_puts"
+            | "rt_api_crt_putchar"
+            | "rt_api_crt_atoi"
+            | "rt_api_crt_exit"
+            | "rt_api_crt_abort"
+    )
+}
+
 fn audit_import_with_dlls(
+    arch: Architecture,
     imp: &ImportEntry,
     dll_map: &BTreeMap<String, &PeFile>,
     depth: usize,
 ) -> AuditedImport {
-    if let Some(spec) = lookup_api(&imp.dll_lower, &imp.symbol) {
+    if let Some(spec) = lookup_api(&imp.dll_lower, &imp.symbol)
+        && (arch != Architecture::X86 || is_x86_supported_lowering(spec.lowering_symbol))
+    {
         return AuditedImport {
             dll: imp.dll_name.clone(),
             symbol: imp.symbol.display(),
@@ -1727,7 +1829,7 @@ fn audit_import_with_dlls(
                     symbol: fwd_sym,
                     iat_rva: imp.iat_rva,
                 };
-                let mut resolved = audit_import_with_dlls(&fwd_imp, dll_map, depth + 1);
+                let mut resolved = audit_import_with_dlls(arch, &fwd_imp, dll_map, depth + 1);
                 resolved.dll = imp.dll_name.clone();
                 resolved.symbol = imp.symbol.display();
                 if let Some(eq) = resolved.macos_equivalent.as_mut() {

@@ -7,8 +7,6 @@ pub const X86_HEADER_H: &str = r#"
 #define RT_X86_HEAP_VA      0x02000000u
 #define RT_X86_HEAP_END     0x03800000u
 #define RT_X86_SENTINEL_VA  0x03F00000u
-#define RT_X86_CMDLINE_A_VA 0x03F10000u
-#define RT_X86_CMDLINE_W_VA 0x03F12000u
 #define RT_X86_STACK_TOP    0x03FFFF00u
 
 extern uint8_t *g_x86_mem;
@@ -34,6 +32,8 @@ static inline void wr64_x86(uint32_t a, uint64_t v) { memcpy(rt_x86_ptr(a, 8), &
 pub const X86_RUNTIME_C: &str = r#"
 uint8_t *g_x86_mem = NULL;
 uint32_t g_x86_img_va = RT_X86_IMG_VA;
+static uint32_t g_x86_cmdline_a_va = 0;
+static uint32_t g_x86_cmdline_w_va = 0;
 
 typedef struct {
     uint32_t size;
@@ -47,8 +47,10 @@ static pthread_mutex_t g_x86_heap_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static uint32_t rt_x86_alloc(size_t n, bool zero) {
     if (n == 0) n = 1;
-    size_t aligned = (n + 15u) & ~15u;
-    if (aligned > (RT_X86_HEAP_END - RT_X86_HEAP_VA - 16u)) return 0;
+    const size_t max_payload = (size_t)(RT_X86_HEAP_END - RT_X86_HEAP_VA - 32u);
+    if (n > max_payload) return 0;
+    size_t aligned = (n + 15u) & ~(size_t)15u;
+    if (aligned > max_payload) return 0;
     pthread_mutex_lock(&g_x86_heap_mu);
     uint32_t cur = RT_X86_HEAP_VA;
     while (cur < g_x86_heap_brk) {
@@ -104,22 +106,26 @@ static uint32_t rt_x86_realloc(uint32_t va, size_t n, bool zero) {
     return nv;
 }
 
+/* ret_kind: 0 = 32-bit int/handle in EAX, 1 = 64-bit int in EDX:EAX, 2 = return arg0 guest ptr in EAX */
 static void rt_x86_win32_bridge(
     CpuState *c,
     void (*api_fn)(CpuState *),
     int argc,
     int pop_bytes,
     uint32_t ptr_mask,
-    uint32_t sext_mask
+    uint32_t sext_mask,
+    int ret_kind
 ) {
     uint64_t frame[16];
     memset(frame, 0, sizeof(frame));
     CpuState w;
     memset(&w, 0, sizeof(w));
     uint32_t esp = (uint32_t)c->rsp;
+    uint32_t raw0 = 0;
     uint64_t args[12] = {0};
     for (int i = 0; i < argc && i < 12; i++) {
         uint32_t raw = rd32_x86(esp + (uint32_t)(i * 4));
+        if (i == 0) raw0 = raw;
         if ((ptr_mask & (1u << i)) && raw != 0u) {
             args[i] = (uint64_t)(uintptr_t)rt_x86_ptr(raw, 1);
         } else if (sext_mask & (1u << i)) {
@@ -133,7 +139,14 @@ static void rt_x86_win32_bridge(
     w.rsp = (uint64_t)(uintptr_t)frame;
     api_fn(&w);
     c->rsp = (uint64_t)(uint32_t)(esp + (uint32_t)pop_bytes);
-    c->rax = (uint64_t)(uint32_t)w.rax;
+    if (ret_kind == 1) {
+        c->rax = (uint64_t)(uint32_t)w.rax;
+        c->rdx = (uint64_t)(uint32_t)(w.rax >> 32);
+    } else if (ret_kind == 2) {
+        c->rax = (uint64_t)raw0;
+    } else {
+        c->rax = (uint64_t)(uint32_t)w.rax;
+    }
 }
 "#;
 
@@ -149,7 +162,6 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         return;
     }
 
-    // Special wrappers for 32-bit guest pointer / out-handle / heap APIs.
     match sym {
         "rt_api_heap_alloc" => {
             writeln!(
@@ -210,7 +222,7 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         "rt_api_crt_calloc" => {
             writeln!(
                 out,
-                "void x86_{sym}(CpuState *c) {{ uint32_t esp = (uint32_t)c->rsp; c->rax = rt_x86_alloc((size_t)rd32_x86(esp) * (size_t)rd32_x86(esp + 4u), true); }}\n"
+                "void x86_{sym}(CpuState *c) {{ uint32_t esp = (uint32_t)c->rsp; size_t a = rd32_x86(esp), b = rd32_x86(esp + 4u); if (a != 0 && b > (size_t)-1 / a) {{ c->rax = 0; return; }} c->rax = rt_x86_alloc(a * b, true); }}\n"
             )
             .unwrap();
             return;
@@ -234,7 +246,7 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         "rt_api_get_command_line_a" => {
             writeln!(
                 out,
-                "void x86_{sym}(CpuState *c) {{ c->rax = RT_X86_CMDLINE_A_VA; }}\n"
+                "void x86_{sym}(CpuState *c) {{ c->rax = g_x86_cmdline_a_va; }}\n"
             )
             .unwrap();
             return;
@@ -242,7 +254,36 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         "rt_api_get_command_line_w" => {
             writeln!(
                 out,
-                "void x86_{sym}(CpuState *c) {{ c->rax = RT_X86_CMDLINE_W_VA; }}\n"
+                "void x86_{sym}(CpuState *c) {{ c->rax = g_x86_cmdline_w_va; }}\n"
+            )
+            .unwrap();
+            return;
+        }
+        "rt_api_get_system_info" => {
+            // Win32 x86 SYSTEM_INFO is 36 bytes (not 48 bytes as on Win64).
+            writeln!(
+                out,
+                "void x86_{sym}(CpuState *c) {{\n\
+    uint32_t esp = (uint32_t)c->rsp; uint32_t dst_va = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u);\n\
+    if (!dst_va) return;\n\
+    uint8_t *dst = (uint8_t*)rt_x86_ptr(dst_va, 36); memset(dst, 0, 36);\n\
+    uint32_t page = (uint32_t)sysconf(_SC_PAGESIZE); uint32_t cpus = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN); if (!cpus) cpus = 1;\n\
+    uint32_t min_a = 0x10000u, max_a = 0x7FFEFFFFu, gran = 0x10000u, proc_ty = 586u;\n\
+    memcpy(dst + 4, &page, 4); memcpy(dst + 8, &min_a, 4); memcpy(dst + 12, &max_a, 4);\n\
+    memcpy(dst + 20, &cpus, 4); memcpy(dst + 24, &proc_ty, 4); memcpy(dst + 28, &gran, 4);\n}}\n"
+            )
+            .unwrap();
+            return;
+        }
+        "rt_api_get_startup_info_w" => {
+            // Win32 x86 STARTUPINFOW is 68 bytes (not 104 bytes as on Win64).
+            writeln!(
+                out,
+                "void x86_{sym}(CpuState *c) {{\n\
+    uint32_t esp = (uint32_t)c->rsp; uint32_t dst_va = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u);\n\
+    if (!dst_va) return;\n\
+    uint8_t *dst = (uint8_t*)rt_x86_ptr(dst_va, 68); memset(dst, 0, 68);\n\
+    uint32_t cb = 68u; memcpy(dst, &cb, 4);\n}}\n"
             )
             .unwrap();
             return;
@@ -309,8 +350,8 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         _ => {}
     }
 
-    // Standard Win32 stdcall / cdecl table: (argc, pop_bytes, ptr_mask, sext_mask)
-    let (argc, pop, ptr_mask, sext_mask): (i32, i32, u32, u32) = match sym {
+    // Verified Win32 stdcall / cdecl table: (argc, pop_bytes, ptr_mask, sext_mask, ret_kind)
+    let (argc, pop, ptr_mask, sext_mask, ret_kind): (i32, i32, u32, u32, i32) = match sym {
         "rt_api_exit_process"
         | "rt_api_sleep"
         | "rt_api_set_last_error"
@@ -319,16 +360,10 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         | "rt_api_flush_file_buffers"
         | "rt_api_set_end_of_file"
         | "rt_api_reg_close_key"
-        | "rt_api_post_quit_message"
-        | "rt_api_update_window"
-        | "rt_api_destroy_window"
-        | "rt_api_delete_object"
-        | "rt_api_get_stock_object"
-        | "rt_api_create_solid_brush"
-        | "rt_api_tls_free" => (1, 4, 0, 0),
-        "rt_api_get_std_handle" => (1, 4, 0, 1),
+        | "rt_api_tls_free" => (1, 4, 0, 0, 0),
+        "rt_api_get_std_handle" => (1, 4, 0, 1, 0),
+        "rt_api_get_tick_count64" => (0, 0, 0, 0, 1),
         "rt_api_get_tick_count"
-        | "rt_api_get_tick_count64"
         | "rt_api_get_current_process_id"
         | "rt_api_get_current_thread_id"
         | "rt_api_get_current_process"
@@ -338,67 +373,63 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         | "rt_api_get_utf8_cp"
         | "rt_api_get_default_lcid"
         | "rt_api_tls_alloc"
-        | "rt_api_create_menu"
-        | "rt_api_create_popup_menu" => (0, 0, 0, 0),
+        | "rt_api_return_zero"
+        | "rt_api_return_one" => (0, 0, 0, 0, 0),
         "rt_api_write_file"
         | "rt_api_read_file"
         | "rt_api_write_console_w"
-        | "rt_api_read_console_w" => (5, 20, (1 << 1) | (1 << 3) | (1 << 4), 0),
-        "rt_api_create_file_a" | "rt_api_create_file_w" => (7, 28, (1 << 0) | (1 << 3), 0),
+        | "rt_api_read_console_w" => (5, 20, (1 << 1) | (1 << 3) | (1 << 4), 0, 0),
+        "rt_api_create_file_a" | "rt_api_create_file_w" => (7, 28, (1 << 0) | (1 << 3), 0, 0),
         "rt_api_delete_file_a"
         | "rt_api_delete_file_w"
         | "rt_api_get_file_attributes_w"
         | "rt_api_output_debug_a"
-        | "rt_api_output_debug_w" => (1, 4, 1 << 0, 0),
-        "rt_api_create_directory_a" | "rt_api_create_directory_w" => (2, 8, (1 << 0) | (1 << 1), 0),
-        "rt_api_get_file_size" => (2, 8, 1 << 1, 0),
-        "rt_api_set_file_pointer" => (4, 16, 1 << 2, 1 << 1),
-        "rt_api_terminate_process"
-        | "rt_api_set_std_handle"
-        | "rt_api_show_window"
-        | "rt_api_enable_window"
-        | "rt_api_set_menu"
-        | "rt_api_select_object"
-        | "rt_api_set_text_color"
-        | "rt_api_set_bk_color"
-        | "rt_api_set_bk_mode" => (2, 8, 0, 0),
+        | "rt_api_output_debug_w" => (1, 4, 1 << 0, 0, 0),
+        "rt_api_create_directory_a" | "rt_api_create_directory_w" => {
+            (2, 8, (1 << 0) | (1 << 1), 0, 0)
+        }
+        "rt_api_get_file_size" => (2, 8, 1 << 1, 0, 0),
+        "rt_api_set_file_pointer" => (4, 16, 1 << 2, 1 << 1, 0),
+        "rt_api_terminate_process" | "rt_api_set_std_handle" => (2, 8, 0, 0, 0),
         "rt_api_query_performance_counter"
         | "rt_api_query_performance_frequency"
         | "rt_api_get_system_time_as_file_time"
-        | "rt_api_get_system_time"
-        | "rt_api_get_system_info"
-        | "rt_api_get_startup_info_w"
-        | "rt_api_translate_message"
-        | "rt_api_dispatch_message" => (1, 4, 1 << 0, 0),
-        "rt_api_message_box_a" | "rt_api_message_box_w" => (4, 16, (1 << 1) | (1 << 2), 0),
-        "rt_api_get_current_directory_a" | "rt_api_get_current_directory_w" => (2, 8, 1 << 1, 0),
-        "rt_api_set_current_directory_a" | "rt_api_set_current_directory_w" => (1, 4, 1 << 0, 0),
-        "rt_api_get_env_a" => (3, 12, (1 << 0) | (1 << 1), 0),
+        | "rt_api_get_system_time" => (1, 4, 1 << 0, 0, 0),
+        "rt_api_message_box_a" | "rt_api_message_box_w" => (4, 16, (1 << 1) | (1 << 2), 0, 0),
+        "rt_api_get_current_directory_a" | "rt_api_get_current_directory_w" => (2, 8, 1 << 1, 0, 0),
+        "rt_api_set_current_directory_a" | "rt_api_set_current_directory_w" => (1, 4, 1 << 0, 0, 0),
+        "rt_api_get_environment_variable_a" => (3, 12, (1 << 0) | (1 << 1), 0, 0),
         "rt_api_reg_query_value_ex_a" | "rt_api_reg_query_value_ex_w" => {
-            (6, 24, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5), 0)
+            (6, 24, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5), 0, 0)
         }
         "rt_api_reg_set_value_ex_a" | "rt_api_reg_set_value_ex_w" => {
-            (6, 24, (1 << 1) | (1 << 4), 0)
+            (6, 24, (1 << 1) | (1 << 4), 0, 0)
         }
         "rt_api_reg_delete_value_a"
         | "rt_api_reg_delete_value_w"
         | "rt_api_reg_delete_key_a"
-        | "rt_api_reg_delete_key_w" => (2, 8, 1 << 1, 0),
-        "rt_api_crt_strlen" | "rt_api_crt_puts" | "rt_api_crt_atoi" => (1, 0, 1 << 0, 0),
-        "rt_api_crt_putchar" | "rt_api_crt_exit" => (1, 0, 0, 0),
-        "rt_api_crt_abort" => (0, 0, 0, 0),
-        "rt_api_crt_strcmp" | "rt_api_crt_strcpy" => (2, 0, (1 << 0) | (1 << 1), 0),
-        "rt_api_crt_memcpy" | "rt_api_crt_memmove" | "rt_api_crt_memcmp" | "rt_api_crt_strncmp" => {
-            (3, 0, (1 << 0) | (1 << 1), 0)
+        | "rt_api_reg_delete_key_w" => (2, 8, 1 << 1, 0, 0),
+        "rt_api_crt_strlen" | "rt_api_crt_puts" | "rt_api_crt_atoi" => (1, 0, 1 << 0, 0, 0),
+        "rt_api_crt_putchar" | "rt_api_crt_exit" => (1, 0, 0, 0, 0),
+        "rt_api_crt_abort" => (0, 0, 0, 0, 0),
+        "rt_api_crt_strcmp" => (2, 0, (1 << 0) | (1 << 1), 0, 0),
+        "rt_api_crt_strcpy" => (2, 0, (1 << 0) | (1 << 1), 0, 2),
+        "rt_api_crt_memcpy" | "rt_api_crt_memmove" => (3, 0, (1 << 0) | (1 << 1), 0, 2),
+        "rt_api_crt_memcmp" | "rt_api_crt_strncmp" => (3, 0, (1 << 0) | (1 << 1), 0, 0),
+        "rt_api_crt_memset" => (3, 0, 1 << 0, 0, 2),
+        _ => {
+            writeln!(
+                out,
+                "void x86_{sym}(CpuState *c) {{ (void)c; rt_trap(\"missing x86 adapter for {sym}\"); }}\n"
+            )
+            .unwrap();
+            return;
         }
-        "rt_api_crt_memset" => (3, 0, 1 << 0, 0),
-        "rt_api_return_zero" | "rt_api_return_one" => (0, 0, 0, 0),
-        _ => (4, 16, 0, 0),
     };
 
     writeln!(
         out,
-        "void x86_{sym}(CpuState *c) {{\n    rt_x86_win32_bridge(c, {sym}, {argc}, {pop}, 0x{ptr_mask:x}u, 0x{sext_mask:x}u);\n}}\n"
+        "void x86_{sym}(CpuState *c) {{\n    rt_x86_win32_bridge(c, {sym}, {argc}, {pop}, 0x{ptr_mask:x}u, 0x{sext_mask:x}u, {ret_kind});\n}}\n"
     )
     .unwrap();
 }

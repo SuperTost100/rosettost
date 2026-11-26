@@ -74,10 +74,18 @@ impl Lifter for X86Lifter {
             }
         }
 
+        let highlow_relocs: BTreeSet<u32> = pe
+            .relocations
+            .iter()
+            .filter(|r| r.kind == RelocationKind::HighLow)
+            .map(|r| r.rva)
+            .collect();
+
         let mut lifted = Vec::with_capacity(decoded_funcs.len());
         for (fn_rva, (insns, switch_targets)) in &decoded_funcs {
             lifted.push(lift_function_x86(
                 pe,
+                &highlow_relocs,
                 rva_offset,
                 *fn_rva,
                 insns,
@@ -254,6 +262,7 @@ fn recover_jump_table_x86(pe: &PeFile, table_rva: u32, fn_rva: u32, fn_end: u32)
 #[allow(clippy::too_many_arguments)]
 fn lift_function_x86(
     pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
     rva_offset: u32,
     fn_rva: u32,
     insns: &BTreeMap<u32, Instruction>,
@@ -276,6 +285,7 @@ fn lift_function_x86(
         body.push(format!("L_{rva:x}: ;"));
         lift_instr_x86(
             pe,
+            highlow_relocs,
             rva_offset,
             rva,
             instr,
@@ -299,6 +309,7 @@ fn lift_function_x86(
 #[allow(clippy::too_many_arguments)]
 fn lift_instr_x86(
     pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
     rva_offset: u32,
     rva: u32,
     instr: &Instruction,
@@ -321,22 +332,22 @@ fn lift_instr_x86(
         }
 
         Mnemonic::Mov => {
-            let src = read_op_x86(pe, instr, 1);
-            write_op_x86(pe, instr, 0, &src, out);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 1);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, &src, out);
         }
         Mnemonic::Movzx => {
-            let src = read_op_x86(pe, instr, 1);
-            write_op_x86(pe, instr, 0, &src, out);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 1);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, &src, out);
         }
         Mnemonic::Movsx => {
             let src_bits = op_bit_width(instr, 1);
-            let src = read_op_x86(pe, instr, 1);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             let sext = sign_extend_32(&src, src_bits);
-            write_op_x86(pe, instr, 0, &sext, out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, &sext, out);
         }
         Mnemonic::Lea => {
-            let addr = mem_addr_x86(pe, instr);
-            write_op_x86(pe, instr, 0, &addr, out);
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, &addr, out);
         }
         Mnemonic::Xchg => {
             if instr.op0_kind() == OpKind::Memory || instr.op1_kind() == OpKind::Memory {
@@ -346,27 +357,27 @@ fn lift_instr_x86(
                 } else {
                     0
                 };
-                let addr = mem_addr_x86(pe, instr);
-                let val = read_op_x86(pe, instr, reg_op);
+                let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+                let val = read_op_x86(pe, highlow_relocs, rva, instr, reg_op);
                 out.push(format!(
                     "{{ uint{bits}_t _old = __atomic_exchange_n((uint{bits}_t*)rt_x86_ptr({addr}, {}), (uint{bits}_t)({val}), __ATOMIC_SEQ_CST);",
                     bits / 8
                 ));
-                write_op_x86(pe, instr, reg_op, "_old", out);
+                write_op_x86(pe, highlow_relocs, rva, instr, reg_op, "_old", out);
                 out.push("}".to_string());
             } else {
-                let a = read_op_x86(pe, instr, 0);
-                let b = read_op_x86(pe, instr, 1);
+                let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+                let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
                 out.push(format!("{{ uint32_t _tmp = (uint32_t)({a});"));
-                write_op_x86(pe, instr, 0, &b, out);
-                write_op_x86(pe, instr, 1, "_tmp", out);
+                write_op_x86(pe, highlow_relocs, rva, instr, 0, &b, out);
+                write_op_x86(pe, highlow_relocs, rva, instr, 1, "_tmp", out);
                 out.push("}".to_string());
             }
         }
         Mnemonic::Push => {
-            let val = read_op_x86(pe, instr, 0);
+            let val = read_op_x86(pe, highlow_relocs, rva, instr, 0);
             out.push(format!(
-                "c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, (uint32_t)({val}));"
+                "{{ uint32_t _v = (uint32_t)({val}); c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, _v); }}"
             ));
         }
         Mnemonic::Pop => {
@@ -374,7 +385,7 @@ fn lift_instr_x86(
                 "{ uint32_t _v = rd32_x86((uint32_t)c->rsp); c->rsp = (uint32_t)(c->rsp + 4u);"
                     .to_string(),
             );
-            write_op_x86(pe, instr, 0, "_v", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, "_v", out);
             out.push("}".to_string());
         }
         Mnemonic::Leave => {
@@ -393,9 +404,11 @@ fn lift_instr_x86(
             out.push("c->rdx = ((int32_t)(uint32_t)c->rax < 0) ? 0xFFFFFFFFu : 0u;".to_string());
         }
         Mnemonic::Bswap => {
-            let src = read_op_x86(pe, instr, 0);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 0);
             write_op_x86(
                 pe,
+                highlow_relocs,
+                rva,
                 instr,
                 0,
                 &format!("__builtin_bswap32((uint32_t)({src}))"),
@@ -408,8 +421,8 @@ fn lift_instr_x86(
             if instr.has_lock_prefix() && instr.op0_kind() == OpKind::Memory =>
         {
             let bits = op_bit_width(instr, 0);
-            let addr = mem_addr_x86(pe, instr);
-            let b = read_op_x86(pe, instr, 1);
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+            let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             let (atomic_fn, flag_fn) = match m {
                 Mnemonic::Add => ("__atomic_fetch_add", format!("rt_add{bits}(c, _old, _rhs)")),
                 Mnemonic::Sub => ("__atomic_fetch_sub", format!("rt_sub{bits}(c, _old, _rhs)")),
@@ -433,19 +446,19 @@ fn lift_instr_x86(
         }
         Mnemonic::Xadd if instr.has_lock_prefix() && instr.op0_kind() == OpKind::Memory => {
             let bits = op_bit_width(instr, 0);
-            let addr = mem_addr_x86(pe, instr);
-            let b = read_op_x86(pe, instr, 1);
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+            let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             out.push(format!(
                 "{{ uint{bits}_t _rhs = (uint{bits}_t)({b}); uint{bits}_t _old = __atomic_fetch_add((uint{bits}_t*)rt_x86_ptr({addr}, {}), _rhs, __ATOMIC_SEQ_CST); (void)rt_add{bits}(c, _old, _rhs);",
                 bits / 8
             ));
-            write_op_x86(pe, instr, 1, "_old", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 1, "_old", out);
             out.push("}".to_string());
         }
         Mnemonic::Cmpxchg if instr.op0_kind() == OpKind::Memory => {
             let bits = op_bit_width(instr, 0);
-            let addr = mem_addr_x86(pe, instr);
-            let src = read_op_x86(pe, instr, 1);
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             let acc_reg = match bits {
                 8 => Register::AL,
                 16 => Register::AX,
@@ -461,64 +474,64 @@ fn lift_instr_x86(
         }
 
         // --- Arithmetic & Flags ---
-        Mnemonic::Add => emit_binop_x86(pe, instr, "add", out),
-        Mnemonic::Adc => emit_binop_x86(pe, instr, "adc", out),
-        Mnemonic::Sub => emit_binop_x86(pe, instr, "sub", out),
-        Mnemonic::Sbb => emit_binop_x86(pe, instr, "sbb", out),
+        Mnemonic::Add => emit_binop_x86(pe, highlow_relocs, rva, instr, "add", out),
+        Mnemonic::Adc => emit_binop_x86(pe, highlow_relocs, rva, instr, "adc", out),
+        Mnemonic::Sub => emit_binop_x86(pe, highlow_relocs, rva, instr, "sub", out),
+        Mnemonic::Sbb => emit_binop_x86(pe, highlow_relocs, rva, instr, "sbb", out),
         Mnemonic::Cmp => {
             let bits = op_bit_width(instr, 0);
-            let a = read_op_x86(pe, instr, 0);
-            let b = read_op_x86(pe, instr, 1);
+            let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+            let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             out.push(format!("(void)rt_sub{bits}(c, {a}, {b});"));
         }
         Mnemonic::Inc => {
             let bits = op_bit_width(instr, 0);
-            let a = read_op_x86(pe, instr, 0);
+            let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
             out.push(format!(
                 "{{ uint8_t _ocf = c->cf; uint64_t _r = rt_add{bits}(c, {a}, 1); c->cf = _ocf;"
             ));
-            write_op_x86(pe, instr, 0, "_r", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
             out.push("}".to_string());
         }
         Mnemonic::Dec => {
             let bits = op_bit_width(instr, 0);
-            let a = read_op_x86(pe, instr, 0);
+            let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
             out.push(format!(
                 "{{ uint8_t _ocf = c->cf; uint64_t _r = rt_sub{bits}(c, {a}, 1); c->cf = _ocf;"
             ));
-            write_op_x86(pe, instr, 0, "_r", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
             out.push("}".to_string());
         }
         Mnemonic::Neg => {
             let bits = op_bit_width(instr, 0);
-            let a = read_op_x86(pe, instr, 0);
+            let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
             out.push(format!("{{ uint64_t _r = rt_sub{bits}(c, 0, {a});"));
-            write_op_x86(pe, instr, 0, "_r", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
             out.push("}".to_string());
         }
         Mnemonic::Not => {
-            let a = read_op_x86(pe, instr, 0);
-            write_op_x86(pe, instr, 0, &format!("~({a})"), out);
+            let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, &format!("~({a})"), out);
         }
-        Mnemonic::And => emit_logic_x86(pe, instr, "&", out),
-        Mnemonic::Or => emit_logic_x86(pe, instr, "|", out),
-        Mnemonic::Xor => emit_logic_x86(pe, instr, "^", out),
+        Mnemonic::And => emit_logic_x86(pe, highlow_relocs, rva, instr, "&", out),
+        Mnemonic::Or => emit_logic_x86(pe, highlow_relocs, rva, instr, "|", out),
+        Mnemonic::Xor => emit_logic_x86(pe, highlow_relocs, rva, instr, "^", out),
         Mnemonic::Test => {
             let bits = op_bit_width(instr, 0);
-            let a = read_op_x86(pe, instr, 0);
-            let b = read_op_x86(pe, instr, 1);
+            let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+            let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             out.push(format!("(void)rt_logic{bits}(c, ({a}) & ({b}));"));
         }
-        Mnemonic::Shl | Mnemonic::Sal => emit_shift_x86(pe, instr, "shl", out),
-        Mnemonic::Shr => emit_shift_x86(pe, instr, "shr", out),
-        Mnemonic::Sar => emit_shift_x86(pe, instr, "sar", out),
-        Mnemonic::Rol => emit_shift_x86(pe, instr, "rol", out),
-        Mnemonic::Ror => emit_shift_x86(pe, instr, "ror", out),
+        Mnemonic::Shl | Mnemonic::Sal => emit_shift_x86(pe, highlow_relocs, rva, instr, "shl", out),
+        Mnemonic::Shr => emit_shift_x86(pe, highlow_relocs, rva, instr, "shr", out),
+        Mnemonic::Sar => emit_shift_x86(pe, highlow_relocs, rva, instr, "sar", out),
+        Mnemonic::Rol => emit_shift_x86(pe, highlow_relocs, rva, instr, "rol", out),
+        Mnemonic::Ror => emit_shift_x86(pe, highlow_relocs, rva, instr, "ror", out),
         Mnemonic::Shld | Mnemonic::Shrd => {
             let bits = op_bit_width(instr, 0);
-            let d = read_op_x86(pe, instr, 0);
-            let s = read_op_x86(pe, instr, 1);
-            let cnt = read_op_x86(pe, instr, 2);
+            let d = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+            let s = read_op_x86(pe, highlow_relocs, rva, instr, 1);
+            let cnt = read_op_x86(pe, highlow_relocs, rva, instr, 2);
             let helper = if m == Mnemonic::Shld {
                 "rt_shld"
             } else {
@@ -527,60 +540,89 @@ fn lift_instr_x86(
             out.push(format!(
                 "{{ uint64_t _r = {helper}{bits}(c, {d}, {s}, {cnt});"
             ));
-            write_op_x86(pe, instr, 0, "_r", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
             out.push("}".to_string());
         }
         Mnemonic::Imul => {
             let bits = op_bit_width(instr, 0);
             match instr.op_count() {
                 1 => {
-                    let s = read_op_x86(pe, instr, 0);
-                    out.push(format!(
-                        "{{ int64_t _p = (int64_t)(int32_t)(uint32_t)c->rax * (int64_t)(int32_t)(uint32_t)({s}); c->rax = (uint32_t)_p; c->rdx = (uint32_t)((uint64_t)_p >> 32); c->cf = c->of = (_p != (int64_t)(int32_t)(uint32_t)_p); }}"
-                    ));
+                    let s = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+                    match bits {
+                        8 => out.push(format!(
+                            "{{ int16_t _p = (int16_t)(int8_t)(uint8_t)c->rax * (int16_t)(int8_t)(uint8_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->cf = c->of = (_p != (int16_t)(int8_t)(uint8_t)_p); }}"
+                        )),
+                        16 => out.push(format!(
+                            "{{ int32_t _p = (int32_t)(int16_t)(uint16_t)c->rax * (int32_t)(int16_t)(uint16_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)((uint32_t)_p >> 16); c->cf = c->of = (_p != (int32_t)(int16_t)(uint16_t)_p); }}"
+                        )),
+                        _ => out.push(format!(
+                            "{{ int64_t _p = (int64_t)(int32_t)(uint32_t)c->rax * (int64_t)(int32_t)(uint32_t)({s}); c->rax = (uint32_t)_p; c->rdx = (uint32_t)((uint64_t)_p >> 32); c->cf = c->of = (_p != (int64_t)(int32_t)(uint32_t)_p); }}"
+                        )),
+                    }
                 }
                 2 => {
-                    let a = read_op_x86(pe, instr, 0);
-                    let b = read_op_x86(pe, instr, 1);
+                    let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+                    let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
                     out.push(format!(
                         "{{ int64_t _p = (int64_t)(int{bits}_t)(uint{bits}_t)({a}) * (int64_t)(int{bits}_t)(uint{bits}_t)({b}); c->cf = c->of = (_p != (int64_t)(int{bits}_t)(uint{bits}_t)_p);"
                     ));
-                    write_op_x86(pe, instr, 0, "(uint32_t)_p", out);
+                    write_op_x86(pe, highlow_relocs, rva, instr, 0, "(uint32_t)_p", out);
                     out.push("}".to_string());
                 }
                 _ => {
-                    let a = read_op_x86(pe, instr, 1);
-                    let b = read_op_x86(pe, instr, 2);
+                    let a = read_op_x86(pe, highlow_relocs, rva, instr, 1);
+                    let b = read_op_x86(pe, highlow_relocs, rva, instr, 2);
                     out.push(format!(
                         "{{ int64_t _p = (int64_t)(int{bits}_t)(uint{bits}_t)({a}) * (int64_t)(int{bits}_t)(uint{bits}_t)({b}); c->cf = c->of = (_p != (int64_t)(int{bits}_t)(uint{bits}_t)_p);"
                     ));
-                    write_op_x86(pe, instr, 0, "(uint32_t)_p", out);
+                    write_op_x86(pe, highlow_relocs, rva, instr, 0, "(uint32_t)_p", out);
                     out.push("}".to_string());
                 }
             }
         }
         Mnemonic::Mul => {
-            let s = read_op_x86(pe, instr, 0);
-            out.push(format!(
-                "{{ uint64_t _p = (uint64_t)(uint32_t)c->rax * (uint64_t)(uint32_t)({s}); c->rax = (uint32_t)_p; c->rdx = (uint32_t)(_p >> 32); c->cf = c->of = (c->rdx != 0); }}"
-            ));
+            let bits = op_bit_width(instr, 0);
+            let s = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+            match bits {
+                8 => out.push(format!(
+                    "{{ uint16_t _p = (uint16_t)(uint8_t)c->rax * (uint16_t)(uint8_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | _p; c->cf = c->of = ((_p >> 8) != 0); }}"
+                )),
+                16 => out.push(format!(
+                    "{{ uint32_t _p = (uint32_t)(uint16_t)c->rax * (uint32_t)(uint16_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_p; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_p >> 16); c->cf = c->of = ((_p >> 16) != 0); }}"
+                )),
+                _ => out.push(format!(
+                    "{{ uint64_t _p = (uint64_t)(uint32_t)c->rax * (uint64_t)(uint32_t)({s}); c->rax = (uint32_t)_p; c->rdx = (uint32_t)(_p >> 32); c->cf = c->of = (c->rdx != 0); }}"
+                )),
+            }
         }
         Mnemonic::Idiv | Mnemonic::Div => {
-            let s = read_op_x86(pe, instr, 0);
-            if m == Mnemonic::Idiv {
-                out.push(format!(
+            let bits = op_bit_width(instr, 0);
+            let s = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+            match (m, bits) {
+                (Mnemonic::Idiv, 8) => out.push(format!(
+                    "{{ int16_t _n = (int16_t)(uint16_t)c->rax; int8_t _d = (int8_t)(uint8_t)({s}); uint8_t _q = (uint8_t)(int8_t)(_n / _d); uint8_t _r = (uint8_t)(int8_t)(_n % _d); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q | ((uint16_t)_r << 8); }}"
+                )),
+                (Mnemonic::Div, 8) => out.push(format!(
+                    "{{ uint16_t _n = (uint16_t)c->rax; uint8_t _d = (uint8_t)({s}); uint8_t _q = (uint8_t)(_n / _d); uint8_t _r = (uint8_t)(_n % _d); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q | ((uint16_t)_r << 8); }}"
+                )),
+                (Mnemonic::Idiv, 16) => out.push(format!(
+                    "{{ int32_t _n = ((int32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax; int16_t _d = (int16_t)(uint16_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(int16_t)(_n / _d); c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(int16_t)(_n % _d); }}"
+                )),
+                (Mnemonic::Div, 16) => out.push(format!(
+                    "{{ uint32_t _n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax; uint16_t _d = (uint16_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(_n / _d); c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_n % _d); }}"
+                )),
+                (Mnemonic::Idiv, _) => out.push(format!(
                     "{{ int64_t _n = ((int64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; int32_t _d = (int32_t)(uint32_t)({s}); c->rax = (uint32_t)(int32_t)(_n / _d); c->rdx = (uint32_t)(int32_t)(_n % _d); }}"
-                ));
-            } else {
-                out.push(format!(
+                )),
+                _ => out.push(format!(
                     "{{ uint64_t _n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; uint32_t _d = (uint32_t)({s}); c->rax = (uint32_t)(_n / _d); c->rdx = (uint32_t)(_n % _d); }}"
-                ));
+                )),
             }
         }
 
         // --- Bit operations ---
         Mnemonic::Bsf | Mnemonic::Bsr => {
-            let src = read_op_x86(pe, instr, 1);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             let op_fn = if m == Mnemonic::Bsf {
                 "__builtin_ctz"
             } else {
@@ -589,30 +631,82 @@ fn lift_instr_x86(
             out.push(format!(
                 "{{ uint32_t _v = (uint32_t)({src}); c->zf = (_v == 0u); if (_v != 0u) {{ uint32_t _r = (uint32_t)({op_fn}(_v));"
             ));
-            write_op_x86(pe, instr, 0, "_r", out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
             out.push("} }".to_string());
         }
         Mnemonic::Bt | Mnemonic::Bts | Mnemonic::Btr | Mnemonic::Btc => {
             let bits = op_bit_width(instr, 0);
-            let a = read_op_x86(pe, instr, 0);
-            let b = read_op_x86(pe, instr, 1);
-            out.push(format!(
-                "{{ uint32_t _v = (uint32_t)({a}); unsigned _bit = (unsigned)({b}) & {}; c->cf = (uint8_t)((_v >> _bit) & 1u);",
-                bits - 1
-            ));
-            match m {
-                Mnemonic::Bts => {
-                    write_op_x86(pe, instr, 0, "(_v | (1u << _bit))", out);
+            let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
+            if instr.op0_kind() == OpKind::Memory && instr.op1_kind() == OpKind::Register {
+                let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
+                let shift = if bits == 16 { 4u32 } else { 5u32 };
+                let bytes = bits / 8;
+                let idx_expr = if bits == 16 {
+                    format!("(int32_t)(int16_t)(uint16_t)({b})")
+                } else {
+                    format!("(int32_t)(uint32_t)({b})")
+                };
+                out.push(format!(
+                    "{{ int32_t _idx = {idx_expr}; int32_t _woff = (_idx < 0) ? ~((~_idx) >> {shift}) : (_idx >> {shift}); uint32_t _ea = (uint32_t)(({addr}) + (uint32_t)(_woff * {bytes})); uint32_t _v = rd{bits}_x86(_ea); unsigned _bit = (unsigned)_idx & {}; c->cf = (uint8_t)((_v >> _bit) & 1u);",
+                    bits - 1
+                ));
+                match m {
+                    Mnemonic::Bts => out.push(format!(
+                        "wr{bits}_x86(_ea, (uint{bits}_t)(_v | (1u << _bit)));"
+                    )),
+                    Mnemonic::Btr => out.push(format!(
+                        "wr{bits}_x86(_ea, (uint{bits}_t)(_v & ~(1u << _bit)));"
+                    )),
+                    Mnemonic::Btc => out.push(format!(
+                        "wr{bits}_x86(_ea, (uint{bits}_t)(_v ^ (1u << _bit)));"
+                    )),
+                    _ => {}
                 }
-                Mnemonic::Btr => {
-                    write_op_x86(pe, instr, 0, "(_v & ~(1u << _bit))", out);
+                out.push("}".to_string());
+            } else {
+                let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+                out.push(format!(
+                    "{{ uint32_t _v = (uint32_t)({a}); unsigned _bit = (unsigned)({b}) & {}; c->cf = (uint8_t)((_v >> _bit) & 1u);",
+                    bits - 1
+                ));
+                match m {
+                    Mnemonic::Bts => {
+                        write_op_x86(
+                            pe,
+                            highlow_relocs,
+                            rva,
+                            instr,
+                            0,
+                            "(_v | (1u << _bit))",
+                            out,
+                        );
+                    }
+                    Mnemonic::Btr => {
+                        write_op_x86(
+                            pe,
+                            highlow_relocs,
+                            rva,
+                            instr,
+                            0,
+                            "(_v & ~(1u << _bit))",
+                            out,
+                        );
+                    }
+                    Mnemonic::Btc => {
+                        write_op_x86(
+                            pe,
+                            highlow_relocs,
+                            rva,
+                            instr,
+                            0,
+                            "(_v ^ (1u << _bit))",
+                            out,
+                        );
+                    }
+                    _ => {}
                 }
-                Mnemonic::Btc => {
-                    write_op_x86(pe, instr, 0, "(_v ^ (1u << _bit))", out);
-                }
-                _ => {}
+                out.push("}".to_string());
             }
-            out.push("}".to_string());
         }
 
         // --- Flags & String ops ---
@@ -660,14 +754,22 @@ fn lift_instr_x86(
         // --- Conditional move & setcc ---
         _ if is_cmov(m) => {
             let cond = cond_expr(instr.condition_code());
-            let src = read_op_x86(pe, instr, 1);
+            let src = read_op_x86(pe, highlow_relocs, rva, instr, 1);
             out.push(format!("if ({cond}) {{"));
-            write_op_x86(pe, instr, 0, &src, out);
+            write_op_x86(pe, highlow_relocs, rva, instr, 0, &src, out);
             out.push("}".to_string());
         }
         _ if is_setcc(m) => {
             let cond = cond_expr(instr.condition_code());
-            write_op_x86(pe, instr, 0, &format!("(({cond}) ? 1u : 0u)"), out);
+            write_op_x86(
+                pe,
+                highlow_relocs,
+                rva,
+                instr,
+                0,
+                &format!("(({cond}) ? 1u : 0u)"),
+                out,
+            );
         }
 
         // --- Control flow ---
@@ -727,10 +829,10 @@ fn lift_instr_x86(
                     ));
                     return Ok(());
                 }
-                let target = read_op_x86(pe, instr, 0);
+                let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
                 emit_indirect_jmp_x86(&target, switch_targets, fn_insns, out);
             } else {
-                let target = read_op_x86(pe, instr, 0);
+                let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
                 emit_indirect_jmp_x86(&target, switch_targets, fn_insns, out);
             }
         }
@@ -755,12 +857,12 @@ fn lift_instr_x86(
                     out.push(format!("x86_{}(c);", imp.lowering_symbol));
                     return Ok(());
                 }
-                let target = read_op_x86(pe, instr, 0);
+                let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
                 out.push(format!(
                     "rt_call_indirect(c, (uint32_t)({target}), (uint32_t)(_mod_va + 0x{next_rva:x}u));"
                 ));
             } else {
-                let target = read_op_x86(pe, instr, 0);
+                let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
                 out.push(format!(
                     "rt_call_indirect(c, (uint32_t)({target}), (uint32_t)(_mod_va + 0x{next_rva:x}u));"
                 ));
@@ -834,33 +936,92 @@ fn emit_indirect_jmp_x86(
     out.push("rt_tail_indirect(c, _jt); return; }".to_string());
 }
 
-fn emit_binop_x86(pe: &PeFile, instr: &Instruction, op: &str, out: &mut Vec<String>) {
+fn emit_binop_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+    op: &str,
+    out: &mut Vec<String>,
+) {
     let bits = op_bit_width(instr, 0);
-    let a = read_op_x86(pe, instr, 0);
-    let b = read_op_x86(pe, instr, 1);
+    let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+    let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
     out.push(format!("{{ uint64_t _r = rt_{op}{bits}(c, {a}, {b});"));
-    write_op_x86(pe, instr, 0, "_r", out);
+    write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
     out.push("}".to_string());
 }
 
-fn emit_logic_x86(pe: &PeFile, instr: &Instruction, sym: &str, out: &mut Vec<String>) {
+fn emit_logic_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+    sym: &str,
+    out: &mut Vec<String>,
+) {
     let bits = op_bit_width(instr, 0);
-    let a = read_op_x86(pe, instr, 0);
-    let b = read_op_x86(pe, instr, 1);
+    let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+    let b = read_op_x86(pe, highlow_relocs, rva, instr, 1);
     out.push(format!(
         "{{ uint64_t _r = rt_logic{bits}(c, ({a}) {sym} ({b}));"
     ));
-    write_op_x86(pe, instr, 0, "_r", out);
+    write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
     out.push("}".to_string());
 }
 
-fn emit_shift_x86(pe: &PeFile, instr: &Instruction, op: &str, out: &mut Vec<String>) {
+fn emit_shift_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+    op: &str,
+    out: &mut Vec<String>,
+) {
     let bits = op_bit_width(instr, 0);
-    let a = read_op_x86(pe, instr, 0);
-    let cnt = read_op_x86(pe, instr, 1);
+    let a = read_op_x86(pe, highlow_relocs, rva, instr, 0);
+    let cnt = read_op_x86(pe, highlow_relocs, rva, instr, 1);
     out.push(format!("{{ uint64_t _r = rt_{op}{bits}(c, {a}, {cnt});"));
-    write_op_x86(pe, instr, 0, "_r", out);
+    write_op_x86(pe, highlow_relocs, rva, instr, 0, "_r", out);
     out.push("}".to_string());
+}
+
+fn imm_byte_size(instr: &Instruction) -> u32 {
+    let mut total = 0u32;
+    for op in 0..instr.op_count() {
+        total += match instr.op_kind(op) {
+            OpKind::Immediate8
+            | OpKind::Immediate8_2nd
+            | OpKind::Immediate8to16
+            | OpKind::Immediate8to32
+            | OpKind::Immediate8to64 => 1,
+            OpKind::Immediate16 => 2,
+            OpKind::Immediate32 | OpKind::Immediate32to64 => 4,
+            OpKind::Immediate64 => 8,
+            _ => 0,
+        };
+    }
+    total
+}
+
+fn has_disp_reloc(relocs: &BTreeSet<u32>, rva: u32, instr: &Instruction) -> bool {
+    if instr.memory_displ_size() != 4 {
+        return false;
+    }
+    let imm_sz = imm_byte_size(instr);
+    let len = instr.len() as u32;
+    if len < imm_sz + 4 {
+        return false;
+    }
+    relocs.contains(&rva.saturating_add(len - imm_sz - 4))
+}
+
+fn has_imm32_reloc(relocs: &BTreeSet<u32>, rva: u32, instr: &Instruction) -> bool {
+    let len = instr.len() as u32;
+    if len < 4 {
+        return false;
+    }
+    relocs.contains(&rva.saturating_add(len - 4))
 }
 
 fn op_bit_width(instr: &Instruction, op: u32) -> u32 {
@@ -881,7 +1042,12 @@ fn sign_extend_32(expr: &str, bits: u32) -> String {
     }
 }
 
-fn mem_addr_x86(pe: &PeFile, instr: &Instruction) -> String {
+fn mem_addr_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let base = instr.memory_base();
     if base != Register::None {
@@ -898,9 +1064,11 @@ fn mem_addr_x86(pe: &PeFile, instr: &Instruction) -> String {
     }
     let disp = instr.memory_displacement32();
     if disp != 0 || parts.is_empty() {
-        // Relocate absolute image displacements against `_mod_va` if they point inside this PE.
-        if let Some(rva) = va_to_rva(pe, disp) {
-            parts.push(format!("(_mod_va + 0x{rva:x}u)"));
+        // Relocate absolute image displacements only when backed by a PE HIGHLOW relocation.
+        if has_disp_reloc(highlow_relocs, rva, instr)
+            && let Some(target_rva) = va_to_rva(pe, disp)
+        {
+            parts.push(format!("(_mod_va + 0x{target_rva:x}u)"));
         } else {
             parts.push(format!("0x{disp:x}u"));
         }
@@ -911,11 +1079,17 @@ fn mem_addr_x86(pe: &PeFile, instr: &Instruction) -> String {
     format!("(uint32_t)({})", parts.join(" + "))
 }
 
-fn read_op_x86(pe: &PeFile, instr: &Instruction, op: u32) -> String {
+fn read_op_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+    op: u32,
+) -> String {
     match instr.op_kind(op) {
         OpKind::Register => read_reg_x86(instr.op_register(op)),
         OpKind::Memory => {
-            let addr = mem_addr_x86(pe, instr);
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
             let bits = op_bit_width(instr, op);
             format!("rd{bits}_x86({addr})")
         }
@@ -924,8 +1098,10 @@ fn read_op_x86(pe: &PeFile, instr: &Instruction, op: u32) -> String {
         OpKind::Immediate16 => format!("0x{:x}u", instr.immediate16()),
         OpKind::Immediate32 => {
             let v = instr.immediate32();
-            if let Some(rva) = va_to_rva(pe, v) {
-                format!("(_mod_va + 0x{rva:x}u)")
+            if has_imm32_reloc(highlow_relocs, rva, instr)
+                && let Some(target_rva) = va_to_rva(pe, v)
+            {
+                format!("(_mod_va + 0x{target_rva:x}u)")
             } else {
                 format!("0x{v:x}u")
             }
@@ -936,11 +1112,19 @@ fn read_op_x86(pe: &PeFile, instr: &Instruction, op: u32) -> String {
     }
 }
 
-fn write_op_x86(pe: &PeFile, instr: &Instruction, op: u32, val: &str, out: &mut Vec<String>) {
+fn write_op_x86(
+    pe: &PeFile,
+    highlow_relocs: &BTreeSet<u32>,
+    rva: u32,
+    instr: &Instruction,
+    op: u32,
+    val: &str,
+    out: &mut Vec<String>,
+) {
     match instr.op_kind(op) {
         OpKind::Register => write_reg_x86(instr.op_register(op), val, out),
         OpKind::Memory => {
-            let addr = mem_addr_x86(pe, instr);
+            let addr = mem_addr_x86(pe, highlow_relocs, rva, instr);
             let bits = op_bit_width(instr, op);
             out.push(format!("wr{bits}_x86({addr}, (uint{bits}_t)({val}));"));
         }

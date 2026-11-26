@@ -4,7 +4,7 @@ pub mod x86;
 
 use rosettost_ir::{
     Feature, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule, audit_pe_graph,
-    lookup_api,
+    is_x86_supported_lowering, lookup_api,
 };
 use rosettost_pe::{Architecture, ImportSymbol, PeError, PeFile, RelocationKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -437,7 +437,14 @@ fn collect_module_exports(
                 };
                 if let Some(sym) = fwd_sym
                     && let Some(ResolvedTarget::CompanionDllRva(target_rva)) =
-                        resolve_target_recursive(&fwd_dll, &fwd_dll, &sym, dll_lookup, 0)
+                        resolve_target_recursive(
+                            pe.architecture,
+                            &fwd_dll,
+                            &fwd_dll,
+                            &sym,
+                            dll_lookup,
+                            0,
+                        )
                 {
                     out.push(ModuleExport {
                         name: e.name.clone(),
@@ -463,6 +470,7 @@ enum ResolvedTarget {
 }
 
 fn resolve_target_recursive(
+    arch: Architecture,
     dll_lower: &str,
     dll_display: &str,
     symbol: &ImportSymbol,
@@ -470,16 +478,19 @@ fn resolve_target_recursive(
     depth: usize,
 ) -> Option<ResolvedTarget> {
     if let Some(spec) = lookup_api(dll_lower, symbol) {
-        return Some(ResolvedTarget::NativeApi(
-            ResolvedImport {
-                dll: dll_display.to_string(),
-                symbol: symbol.display(),
-                lowering_symbol: spec.lowering_symbol.to_string(),
-                is_stub: false,
-                macos_equivalent: spec.macos_equivalent.to_string(),
-            },
-            spec.feature,
-        ));
+        if arch != Architecture::X86 || is_x86_supported_lowering(spec.lowering_symbol) {
+            return Some(ResolvedTarget::NativeApi(
+                ResolvedImport {
+                    dll: dll_display.to_string(),
+                    symbol: symbol.display(),
+                    lowering_symbol: spec.lowering_symbol.to_string(),
+                    is_stub: false,
+                    macos_equivalent: spec.macos_equivalent.to_string(),
+                },
+                spec.feature,
+            ));
+        }
+        return None;
     }
 
     if depth >= 8 {
@@ -509,7 +520,7 @@ fn resolve_target_recursive(
         } else {
             ImportSymbol::ByName(fwd_sym_part.to_string())
         };
-        return resolve_target_recursive(&fwd_dll, &fwd_dll, &fwd_sym, dll_lookup, depth + 1);
+        return resolve_target_recursive(arch, &fwd_dll, &fwd_dll, &fwd_sym, dll_lookup, depth + 1);
     }
 
     Some(ResolvedTarget::CompanionDllRva(
@@ -529,9 +540,14 @@ fn resolve_module_imports(
     let mut patches = BTreeMap::new();
 
     for imp in &pe.imports {
-        if let Some(target) =
-            resolve_target_recursive(&imp.dll_lower, &imp.dll_name, &imp.symbol, dll_lookup, 0)
-        {
+        if let Some(target) = resolve_target_recursive(
+            pe.architecture,
+            &imp.dll_lower,
+            &imp.dll_name,
+            &imp.symbol,
+            dll_lookup,
+            0,
+        ) {
             match target {
                 ResolvedTarget::NativeApi(resolved, feat) => {
                     if let Some(f) = feat {

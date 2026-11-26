@@ -1938,9 +1938,18 @@ static void *rt_thread_trampoline(void *p) {
     const size_t stack_size = 4 * 1024 * 1024;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+#ifdef RT_ARCH_ARM64
+    cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
+    cpu.x[18] = rt_teb_base();
+    cpu.x[0] = slot->param;
+    rt_call_indirect(&cpu, slot->start_va, 0ULL);
+    uint64_t ret_val = cpu.x[0];
+#else
     cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.rcx = slot->param;
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
+    uint64_t ret_val = cpu.rax;
+#endif
     munmap(stack, stack_size);
 
     pthread_mutex_lock(&g_threads_mu);
@@ -1950,7 +1959,7 @@ static void *rt_thread_trampoline(void *p) {
     pthread_mutex_unlock(&slot->mu);
     rt_maybe_reap_thread_locked(slot);
     pthread_mutex_unlock(&g_threads_mu);
-    return (void*)(uintptr_t)cpu.rax;
+    return (void*)(uintptr_t)ret_val;
 }
 
 static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
