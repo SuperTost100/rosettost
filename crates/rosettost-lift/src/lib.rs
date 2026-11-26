@@ -112,6 +112,9 @@ pub fn lift_pe(
     if report.relocs_stripped {
         return Err(LiftError::RelocsStrippedUnsupported);
     }
+    if report.has_tls {
+        return Err(LiftError::TlsUnsupported);
+    }
     if report.has_delay_imports {
         return Err(LiftError::DelayImportsUnsupported);
     }

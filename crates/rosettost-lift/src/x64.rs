@@ -453,12 +453,28 @@ fn lift_instruction(
             write_op(pe, instr, 0, &addr, out);
         }
         Mnemonic::Xchg => {
-            let a = read_op(pe, instr, 0);
-            let b = read_op(pe, instr, 1);
-            out.push(format!("{{ uint64_t _tmp = {a};"));
-            write_op(pe, instr, 0, &b, out);
-            write_op(pe, instr, 1, "_tmp", out);
-            out.push("}".to_string());
+            if instr.op0_kind() == OpKind::Memory || instr.op1_kind() == OpKind::Memory {
+                let bits = op_bit_width(instr, 0);
+                let reg_op = if instr.op0_kind() == OpKind::Memory {
+                    1
+                } else {
+                    0
+                };
+                let addr = mem_addr_expr(pe, instr);
+                let val = read_op(pe, instr, reg_op);
+                out.push(format!(
+                    "{{ uint{bits}_t _old = __atomic_exchange_n((uint{bits}_t*)(uintptr_t)({addr}), (uint{bits}_t)({val}), __ATOMIC_SEQ_CST);"
+                ));
+                write_op(pe, instr, reg_op, "_old", out);
+                out.push("}".to_string());
+            } else {
+                let a = read_op(pe, instr, 0);
+                let b = read_op(pe, instr, 1);
+                out.push(format!("{{ uint64_t _tmp = {a};"));
+                write_op(pe, instr, 0, &b, out);
+                write_op(pe, instr, 1, "_tmp", out);
+                out.push("}".to_string());
+            }
         }
         Mnemonic::Push => {
             let val = read_op(pe, instr, 0);
@@ -506,6 +522,74 @@ fn lift_instruction(
             write_op(pe, instr, 0, &swapped, out);
         }
 
+        // --- Atomic LOCK-prefixed memory RMW operations ---
+        Mnemonic::Add | Mnemonic::Sub | Mnemonic::And | Mnemonic::Or | Mnemonic::Xor
+            if instr.has_lock_prefix() && instr.op0_kind() == OpKind::Memory =>
+        {
+            let bits = op_bit_width(instr, 0);
+            let addr = mem_addr_expr(pe, instr);
+            let b = read_op(pe, instr, 1);
+            let (atomic_fn, flag_fn) = match m {
+                Mnemonic::Add => ("__atomic_fetch_add", format!("rt_add{bits}(c, _old, _rhs)")),
+                Mnemonic::Sub => ("__atomic_fetch_sub", format!("rt_sub{bits}(c, _old, _rhs)")),
+                Mnemonic::And => (
+                    "__atomic_fetch_and",
+                    format!("rt_logic{bits}(c, _old & _rhs)"),
+                ),
+                Mnemonic::Or => (
+                    "__atomic_fetch_or",
+                    format!("rt_logic{bits}(c, _old | _rhs)"),
+                ),
+                _ => (
+                    "__atomic_fetch_xor",
+                    format!("rt_logic{bits}(c, _old ^ _rhs)"),
+                ),
+            };
+            out.push(format!(
+                "{{ uint{bits}_t _rhs = (uint{bits}_t)({b}); uint{bits}_t _old = {atomic_fn}((uint{bits}_t*)(uintptr_t)({addr}), _rhs, __ATOMIC_SEQ_CST); (void){flag_fn}; }}"
+            ));
+        }
+        Mnemonic::Inc | Mnemonic::Dec
+            if instr.has_lock_prefix() && instr.op0_kind() == OpKind::Memory =>
+        {
+            let bits = op_bit_width(instr, 0);
+            let addr = mem_addr_expr(pe, instr);
+            let (atomic_fn, flag_fn) = if m == Mnemonic::Inc {
+                ("__atomic_fetch_add", format!("rt_add{bits}(c, _old, 1)"))
+            } else {
+                ("__atomic_fetch_sub", format!("rt_sub{bits}(c, _old, 1)"))
+            };
+            out.push(format!(
+                "{{ uint8_t _old_cf = c->cf; uint{bits}_t _old = {atomic_fn}((uint{bits}_t*)(uintptr_t)({addr}), (uint{bits}_t)1, __ATOMIC_SEQ_CST); (void){flag_fn}; c->cf = _old_cf; }}"
+            ));
+        }
+        Mnemonic::Xadd if instr.has_lock_prefix() && instr.op0_kind() == OpKind::Memory => {
+            let bits = op_bit_width(instr, 0);
+            let addr = mem_addr_expr(pe, instr);
+            let b = read_op(pe, instr, 1);
+            out.push(format!(
+                "{{ uint{bits}_t _rhs = (uint{bits}_t)({b}); uint{bits}_t _old = __atomic_fetch_add((uint{bits}_t*)(uintptr_t)({addr}), _rhs, __ATOMIC_SEQ_CST); (void)rt_add{bits}(c, _old, _rhs);"
+            ));
+            write_op(pe, instr, 1, "_old", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Cmpxchg if instr.has_lock_prefix() && instr.op0_kind() == OpKind::Memory => {
+            let bits = op_bit_width(instr, 0);
+            let addr = mem_addr_expr(pe, instr);
+            let src = read_op(pe, instr, 1);
+            let acc_reg = match bits {
+                8 => Register::AL,
+                16 => Register::AX,
+                32 => Register::EAX,
+                _ => Register::RAX,
+            };
+            let acc = read_reg(acc_reg);
+            out.push(format!(
+                "{{ uint{bits}_t _exp = (uint{bits}_t)({acc}); uint{bits}_t _des = (uint{bits}_t)({src}); uint{bits}_t _orig = _exp; bool _ok = __atomic_compare_exchange_n((uint{bits}_t*)(uintptr_t)({addr}), &_exp, _des, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); (void)rt_sub{bits}(c, _orig, _exp); if (!_ok) {{"
+            ));
+            write_reg(acc_reg, "_exp", out);
+            out.push("} }".to_string());
+        }
         // --- Arithmetic & Flags ---
         Mnemonic::Add => emit_binop_flags(pe, instr, "add", out),
         Mnemonic::Adc => emit_adc_sbb(pe, instr, true, out),
@@ -1467,12 +1551,7 @@ fn lift_instruction(
         }
         Mnemonic::Psllq | Mnemonic::Psrlq => {
             let d = xmm_index(instr.op0_register());
-            let cnt = if instr.op1_kind() == OpKind::Register {
-                let s = xmm_index(instr.op1_register());
-                format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
-            } else {
-                read_op(pe, instr, 1)
-            };
+            let cnt = read_sse_shift_count(pe, instr);
             let op = if m == Mnemonic::Psllq { "<<" } else { ">>" };
             out.push(format!(
                 "{{ uint64_t _sh = ({cnt}); uint64_t _x[2]; memcpy(_x, c->xmm[{d}], 16); for (int _i = 0; _i < 2; _i++) _x[_i] = (_sh >= 64) ? 0ULL : (_x[_i] {op} _sh); memcpy(c->xmm[{d}], _x, 16); }}"
@@ -1480,12 +1559,7 @@ fn lift_instruction(
         }
         Mnemonic::Pslld | Mnemonic::Psrld => {
             let d = xmm_index(instr.op0_register());
-            let cnt = if instr.op1_kind() == OpKind::Register {
-                let s = xmm_index(instr.op1_register());
-                format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
-            } else {
-                read_op(pe, instr, 1)
-            };
+            let cnt = read_sse_shift_count(pe, instr);
             let op = if m == Mnemonic::Pslld { "<<" } else { ">>" };
             out.push(format!(
                 "{{ uint64_t _sh = ({cnt}); uint32_t _x[4]; memcpy(_x, c->xmm[{d}], 16); for (int _i = 0; _i < 4; _i++) _x[_i] = (_sh >= 32) ? 0u : (_x[_i] {op} _sh); memcpy(c->xmm[{d}], _x, 16); }}"
@@ -1493,12 +1567,7 @@ fn lift_instruction(
         }
         Mnemonic::Psrad => {
             let d = xmm_index(instr.op0_register());
-            let cnt = if instr.op1_kind() == OpKind::Register {
-                let s = xmm_index(instr.op1_register());
-                format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
-            } else {
-                read_op(pe, instr, 1)
-            };
+            let cnt = read_sse_shift_count(pe, instr);
             out.push(format!(
                 "{{ uint64_t _sh = ({cnt}); int32_t _x[4]; memcpy(_x, c->xmm[{d}], 16); for (int _i = 0; _i < 4; _i++) _x[_i] = (_sh >= 32) ? (_x[_i] < 0 ? -1 : 0) : (_x[_i] >> _sh); memcpy(c->xmm[{d}], _x, 16); }}"
             ));
@@ -1684,6 +1753,20 @@ fn emit_indirect_jmp(
     }
     out.push("default: break; } }".to_string());
     out.push("rt_tail_indirect(c, _jt); return; }".to_string());
+}
+
+fn read_sse_shift_count(pe: &PeFile, instr: &Instruction) -> String {
+    match instr.op1_kind() {
+        OpKind::Register => {
+            let s = xmm_index(instr.op1_register());
+            format!("rd64((uint64_t)(uintptr_t)c->xmm[{s}])")
+        }
+        OpKind::Memory => {
+            let addr = mem_addr_expr(pe, instr);
+            format!("rd64({addr})")
+        }
+        _ => read_op(pe, instr, 1),
+    }
 }
 
 fn read_xmm_f32(pe: &PeFile, instr: &Instruction, op: u32) -> String {

@@ -92,7 +92,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_create_pipe((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx);"
         }
         "rt_api_peek_named_pipe" => {
-            "c->rax = rt_win_peek_named_pipe(c->rcx, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+            "c->rax = rt_win_peek_named_pipe(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_get_file_size" => {
             "c->rax = rt_win_get_file_size(c->rcx, (uint32_t*)(uintptr_t)c->rdx);"
@@ -107,7 +107,9 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_set_file_pointer_ex(c->rcx, (int64_t)c->rdx, (int64_t*)(uintptr_t)c->r8, (uint32_t)c->r9);"
         }
         "rt_api_set_end_of_file" => "c->rax = rt_win_set_end_of_file(c->rcx);",
-        "rt_api_set_file_time" => "c->rax = 1;",
+        "rt_api_set_file_time" => {
+            "c->rax = rt_win_set_file_time(c->rcx, (const uint64_t*)(uintptr_t)c->r8, (const uint64_t*)(uintptr_t)c->r9);"
+        }
         "rt_api_delete_file_a" => "c->rax = rt_win_delete_file_a((const char*)(uintptr_t)c->rcx);",
         "rt_api_delete_file_w" => {
             "c->rax = rt_win_delete_file_w((const uint16_t*)(uintptr_t)c->rcx);"
@@ -162,7 +164,9 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_unmap_view_of_file" => {
             "c->rax = rt_win_unmap_view_of_file((void*)(uintptr_t)c->rcx);"
         }
-        "rt_api_flush_view_of_file" => "c->rax = 1;",
+        "rt_api_flush_view_of_file" => {
+            "c->rax = rt_win_flush_view_of_file((void*)(uintptr_t)c->rcx, (size_t)c->rdx);"
+        }
 
         // --- Heap & Virtual Memory ---
         "rt_api_get_process_heap" => "c->rax = 0x524F534548454150ULL;",
@@ -275,7 +279,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_get_date_format_w" => "c->rax = 0;",
         "rt_api_get_time_format_w" => "c->rax = 0;",
         "rt_api_format_message_w" => {
-            "c->rax = rt_win_format_message_w((uint32_t)c->r8, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
+            "c->rax = rt_win_format_message_w((uint32_t)c->rcx, (uint32_t)c->r8, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
         }
 
         // --- Dynamic loader ---

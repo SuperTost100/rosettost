@@ -90,6 +90,7 @@ impl CompatibilityReport {
             && !self.is_dll
             && self.entry_point_executable
             && !self.relocs_stripped
+            && !self.has_tls
             && !self.has_delay_imports
             && self.unsupported_imports.is_empty()
     }
