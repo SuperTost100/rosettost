@@ -89,11 +89,14 @@ jobs:
         shell: bash
         run: |
           # Not headless: AppKit creates and paints a real NSWindow. ROSETTOST_GUI_SELFTEST prints the
-          # window's frame after its first drawRect and then sends Quit, the same path as Cmd-Q, which
-          # must reach the app as WM_CLOSE. perl's alarm stops a hung run after 120 s.
+          # window's frame after its first drawRect. After the first paint that follows the worker
+          # thread's InvalidateRect it prints the NSWindow's title, which the worker set, and sends
+          # Quit, the same path as Cmd-Q, which must reach the app as WM_CLOSE. perl's alarm stops
+          # a hung run after 120 s.
           ROSETTOST_GUI_SELFTEST=1 perl -e 'alarm shift; exec @ARGV' 120 \
             /tmp/rosettost-ci/Win32GuiApp.app/Contents/MacOS/win32_gui_app_win64 | tee /tmp/rosettost-ci/gui-selftest.log
           grep "window=NSWindow visible=1 .* placement=ok drawRect=ok" /tmp/rosettost-ci/gui-selftest.log
+          grep -F 'NSWindow.title="Rosettost Native Window (worker)" paint_after_worker_invalidate=ok' /tmp/rosettost-ci/gui-selftest.log
           grep "sending Quit" /tmp/rosettost-ci/gui-selftest.log
           grep "^win32_gui=ok$" /tmp/rosettost-ci/gui-selftest.log
       - name: Convert and run official Windows x64 sqlite3.exe as a signed Apple Silicon .app

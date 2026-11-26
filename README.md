@@ -26,7 +26,7 @@ Translate and run a Windows console or GUI app directly (forwarding arguments an
 cargo run --release -p rosettost-cli -- run path/to/app.exe -- --version
 ```
 
-`run` keeps each translation in `~/Library/Caches/rosettost` on macOS and `~/.cache/rosettost` (or `$XDG_CACHE_HOME/rosettost`) on Linux, so running the same `.exe` again starts it straight away. The cache key covers the `.exe` and companion DLL bytes, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it.
+`run` keeps each translation in `~/Library/Caches/rosettost` on macOS and `~/.cache/rosettost` (or `$XDG_CACHE_HOME/rosettost`) on Linux, so running the same `.exe` again starts it straight away. The cache key covers the `.exe` and companion DLL bytes, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
 
 On Linux, emit the `.app` bundle skeleton and generated C/Objective-C source (`--emit-only`), or build a host-native verification binary (`--host-binary`):
 

@@ -134,6 +134,17 @@ void entry(void) {
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
+    /* CreateWindow's size is the outer window size: GetWindowRect reports it back, the client
+       area is smaller by the title bar, and MoveWindow with the same numbers keeps the size. */
+    RECT wr, cr;
+    GetWindowRect(hwnd, &wr);
+    GetClientRect(hwnd, &cr);
+    int rect_ok = wr.left == 120 && wr.top == 120 && wr.right == 540 && wr.bottom == 360
+        && cr.right > 0 && cr.right <= 420 && cr.bottom > 0 && cr.bottom < 240;
+    MoveWindow(hwnd, 120, 120, 420, 240, TRUE);
+    GetWindowRect(hwnd, &wr);
+    rect_ok = rect_ok && wr.left == 120 && wr.top == 120 && wr.right == 540 && wr.bottom == 360;
+
     /* Simulate a button click and verify child edit control text update. */
     SendMessageW(hwnd, WM_COMMAND, ID_BTN_CLICK, 0);
 
@@ -153,7 +164,8 @@ void entry(void) {
     }
 
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
-    if (g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
+    if (!rect_ok) write_str(out, "win32_gui_rect=fail\n");
+    if (rect_ok && g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
         write_str(out, "win32_gui=ok\n");
         ExitProcess(0);
     }
