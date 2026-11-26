@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 pub fn emit_known_api_fn(out: &mut String, sym: &str) {
     let body = match sym {
-        "rt_api_exit_process" => "rt_detach_dlls(); _exit((int)(uint32_t)c->rcx);",
+        "rt_api_exit_process" => "rt_detach_dlls(); fflush(NULL); _exit((int)(uint32_t)c->rcx);",
         "rt_api_crt_exit" => "rt_detach_dlls(); exit((int)(uint32_t)c->rcx);",
         "rt_api_terminate_process" => {
             "if (c->rcx == ~0ULL) { _exit((int)(uint32_t)c->rdx); } g_last_error = 6; c->rax = 0;"
@@ -178,7 +178,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_heap_size" => "c->rax = rt_win_heap_size((void*)(uintptr_t)c->r8);",
         "rt_api_local_free" => "free((void*)(uintptr_t)c->rcx); c->rax = 0;",
         "rt_api_virtual_alloc" => {
-            "c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rcx, (size_t)c->rdx);"
+            "c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8);"
         }
         "rt_api_virtual_free" => {
             "c->rax = rt_win_virtual_free((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8);"
@@ -256,7 +256,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_create_thread" => {
             "c->rax = rt_win_create_thread(c->r8, c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28));"
         }
-        "rt_api_exit_thread" => "pthread_exit((void*)(uintptr_t)c->rcx);",
+        "rt_api_exit_thread" => "rt_win_exit_thread((uint32_t)c->rcx);",
         "rt_api_wait_for_single_object" => "c->rax = rt_win_wait_single(c->rcx, (uint32_t)c->rdx);",
 
         // --- Locale & Strings ---

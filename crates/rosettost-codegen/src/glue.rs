@@ -372,12 +372,19 @@ uint64_t rt_monotonic_ns(void) {
 #endif
 }
 
+/* Windows thread IDs are small DWORDs. Threads made by CreateThread get theirs at creation, so
+   the ID returned to the creator matches GetCurrentThreadId inside the thread; other threads get
+   one the first time they ask. */
+static uint32_t g_next_thread_id = 0;
+static _Thread_local uint32_t g_cur_thread_id = 0;
+
+static uint32_t rt_alloc_thread_id(void) {
+    return __atomic_add_fetch(&g_next_thread_id, 1u, __ATOMIC_RELAXED) * 4u;
+}
+
 static uint64_t rt_thread_id(void) {
-#ifdef __APPLE__
-    uint64_t tid = 0; pthread_threadid_np(NULL, &tid); return tid;
-#else
-    return (uint64_t)(uintptr_t)pthread_self();
-#endif
+    if (g_cur_thread_id == 0) g_cur_thread_id = rt_alloc_thread_id();
+    return g_cur_thread_id;
 }
 
 static void rt_win_get_system_time_as_ft(uint64_t *out) {
@@ -512,6 +519,10 @@ static size_t rt_utf8_to_utf16_n(const char *src, int src_len, uint16_t *dst, si
 "#;
 
 pub const GLUE_PATH_MAP_C: &str = r#"
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
 static void rt_ensure_dir_tree(const char *path) {
     char tmp[2048];
     int n = snprintf(tmp, sizeof(tmp), "%s", path);
@@ -522,60 +533,169 @@ static void rt_ensure_dir_tree(const char *path) {
     mkdir(tmp, 0755);
 }
 
-static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
-    if (!win_path || out_cap == 0) { g_last_error = 87; return false; }
-    const char *home = getenv("HOME");
-    if (!home) home = "/tmp";
-    if (strncmp(win_path, "\\\\?\\", 4) == 0) win_path += 4;
+/* The guest sees a single drive, C:, backed by the app's private drive_c folder. Its current
+   directory is kept here as a normalized Windows path ("C:\" or "C:\dir\sub") and never changes the
+   host process's own working directory. */
+static char g_win_cwd[1024] = "C:\\";
+static pthread_mutex_t g_win_cwd_mu = PTHREAD_MUTEX_INITIALIZER;
 
-    size_t in_len = strlen(win_path);
-    char norm[2048];
-    if (in_len >= sizeof(norm)) { g_last_error = 206; return false; }
-    for (size_t i = 0; i < in_len; i++) norm[i] = (win_path[i] == '\\') ? '/' : win_path[i];
-    norm[in_len] = '\0';
+static bool rt_is_path_sep(char ch) { return ch == '\\' || ch == '/'; }
+
+/* Resolve a Win32 path against the current directory into normalized "C:\a\b" form, the way
+   GetFullPathName does: "/" and "\" both separate, "." is dropped and ".." removes the previous
+   component but never climbs above C:\. Paths on other drives and network shares fail. */
+static bool rt_win_full_path(const char *in, char *out, size_t out_cap) {
+    if (!in || out_cap < 4) { g_last_error = 87; return false; }
+    if (rt_is_path_sep(in[0]) && rt_is_path_sep(in[1]) && (in[2] == '?' || in[2] == '.') && rt_is_path_sep(in[3])) {
+        in += 4; /* \\?\ and \\.\ prefixes */
+        if (strncasecmp(in, "UNC", 3) == 0 && rt_is_path_sep(in[3])) { g_last_error = 53; return false; }
+    } else if (in[0] == '\\' && in[1] == '?' && in[2] == '?' && in[3] == '\\') {
+        in += 4; /* \??\ prefix */
+    }
+    if (rt_is_path_sep(in[0]) && rt_is_path_sep(in[1])) { g_last_error = 53; return false; } /* ERROR_BAD_NETPATH */
+
+    const char *p = in;
+    bool absolute = false;
+    if (isalpha((unsigned char)p[0]) && p[1] == ':') {
+        if (toupper((unsigned char)p[0]) != 'C') { g_last_error = 3; return false; } /* ERROR_PATH_NOT_FOUND */
+        p += 2;
+        absolute = rt_is_path_sep(p[0]); /* "C:name" is relative to the current directory on C: */
+    } else if (rt_is_path_sep(p[0])) {
+        absolute = true; /* "\name" starts at the root of the current drive */
+    }
+
+    /* buf holds "C:" followed by one "\component" per directory level. */
+    char buf[2048];
+    size_t len = 2;
+    memcpy(buf, "C:", 2);
+    if (!absolute) {
+        pthread_mutex_lock(&g_win_cwd_mu);
+        size_t cwd_len = strlen(g_win_cwd);
+        memcpy(buf, g_win_cwd, cwd_len);
+        pthread_mutex_unlock(&g_win_cwd_mu);
+        len = (cwd_len == 3) ? 2 : cwd_len; /* drop the root's trailing backslash */
+    }
+    while (*p) {
+        while (rt_is_path_sep(*p)) p++;
+        const char *start = p;
+        while (*p && !rt_is_path_sep(*p)) p++;
+        size_t n = (size_t)(p - start);
+        if (n == 0 || (n == 1 && start[0] == '.')) continue;
+        if (n == 2 && start[0] == '.' && start[1] == '.') {
+            while (len > 2 && buf[len - 1] != '\\') len--;
+            if (len > 2) len--;
+            continue;
+        }
+        if (len + 1 + n >= sizeof(buf)) { g_last_error = 206; return false; }
+        buf[len++] = '\\';
+        memcpy(buf + len, start, n);
+        len += n;
+    }
+    size_t in_len = strlen(in);
+    bool trailing_sep = in_len > 0 && rt_is_path_sep(in[in_len - 1]);
+    if (len == 2 || trailing_sep) buf[len++] = '\\';
+    buf[len] = '\0';
+    if (len >= out_cap) { g_last_error = 206; return false; }
+    memcpy(out, buf, len + 1);
+    return true;
+}
+
+/* GetModuleFileName reports the app as installed in C:\Program Files\<App>\<App>.exe. That folder
+   maps back to the folder of the real executable (or of the original .exe under `rosettost run`). */
+static char g_host_exe[2048];
+static pthread_once_t g_host_exe_once = PTHREAD_ONCE_INIT;
+
+static void rt_find_host_exe(void) {
+    char raw[2048] = "";
+    const char *guest = getenv("ROSETTOST_GUEST_EXE_PATH");
+    if (guest && *guest) {
+        snprintf(raw, sizeof(raw), "%s", guest);
+    } else {
+#ifdef __APPLE__
+        uint32_t sz = sizeof(raw);
+        if (_NSGetExecutablePath(raw, &sz) != 0) raw[0] = '\0';
+#else
+        ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+        raw[n > 0 ? n : 0] = '\0';
+#endif
+    }
+    char *resolved = raw[0] ? realpath(raw, NULL) : NULL;
+    snprintf(g_host_exe, sizeof(g_host_exe), "%s", resolved ? resolved : raw);
+    free(resolved);
+}
+
+static void rt_win_exe_path(char *out, size_t cap) {
+    snprintf(out, cap, "C:\\Program Files\\%s\\%s.exe", g_app_name, g_app_name);
+}
+
+/* If path is dir or lies below it (case-insensitive), return what follows dir ("" or "/rest"). */
+static const char *rt_path_below(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    if (strncasecmp(path, dir, n) != 0 || (path[n] != '/' && path[n] != '\0')) return NULL;
+    return path + n;
+}
+
+/* Map a Win32 path to a host path. Every result stays inside the app's drive_c folder or one of
+   the folders mounted below: the user's Documents and Desktop, the app's Application Support
+   folder for AppData, and the app's own install folder, which is read-only like Program Files.
+   for_write is true when the caller may create, change or delete the file. */
+static bool rt_map_win_path_ex(const char *win_path, char *out, size_t out_cap, bool for_write) {
+    if (!win_path || out_cap == 0) { g_last_error = 87; return false; }
+    char full[2048];
+    if (!rt_win_full_path(win_path, full, sizeof(full))) return false;
+    /* POSIX form of everything below C:\; it has no "." or ".." components left. */
+    char rest[2048];
+    size_t i = 0;
+    for (; full[3 + i]; i++) rest[i] = (full[3 + i] == '\\') ? '/' : full[3 + i];
+    if (i > 0 && rest[i - 1] == '/') i--;
+    rest[i] = '\0';
+
+    const char *home = getenv("HOME");
+    if (!home || !*home) home = "/tmp";
+    char app_support[2048];
+    snprintf(app_support, sizeof(app_support), "%s/Library/Application Support/%s", home, g_app_name);
 
     int written = -1;
-    if ((norm[0] == 'C' || norm[0] == 'c') && norm[1] == ':' && (norm[2] == '/' || norm[2] == '\0')) {
-        const char *rest = (norm[2] == '/') ? (norm + 3) : (norm + 2);
-        if (strncasecmp(rest, "Users/", 6) == 0) {
-            const char *after_user = strchr(rest + 6, '/');
-            if (after_user) {
-                const char *sub = after_user + 1;
-                if (strncasecmp(sub, "Documents", 9) == 0 && (sub[9] == '/' || sub[9] == '\0')) {
-                    written = snprintf(out, out_cap, "%s/Documents%s", home, sub + 9); goto check_len;
-                }
-                if (strncasecmp(sub, "Desktop", 7) == 0 && (sub[7] == '/' || sub[7] == '\0')) {
-                    written = snprintf(out, out_cap, "%s/Desktop%s", home, sub + 7); goto check_len;
-                }
-                if (strncasecmp(sub, "AppData/Roaming", 15) == 0 && (sub[15] == '/' || sub[15] == '\0')) {
-                    char root[2048];
-                    int rn = snprintf(root, sizeof(root), "%s/Library/Application Support/%s", home, g_app_name);
-                    if (rn > 0 && (size_t)rn < sizeof(root)) rt_ensure_dir_tree(root);
-                    written = snprintf(out, out_cap, "%s/Library/Application Support/%s%s", home, g_app_name, sub + 15);
-                    goto check_len;
-                }
-                if (strncasecmp(sub, "AppData/Local", 13) == 0 && (sub[13] == '/' || sub[13] == '\0')) {
-                    char root[2048];
-                    int rn = snprintf(root, sizeof(root), "%s/Library/Application Support/%s", home, g_app_name);
-                    if (rn > 0 && (size_t)rn < sizeof(root)) rt_ensure_dir_tree(root);
-                    written = snprintf(out, out_cap, "%s/Library/Application Support/%s%s", home, g_app_name, sub + 13);
-                    goto check_len;
-                }
-            }
+    const char *sub;
+    if ((sub = rt_path_below(rest, "Program Files")) && sub[0] == '/' && (sub = rt_path_below(sub + 1, g_app_name))) {
+        if (for_write) { g_last_error = 5; return false; } /* ERROR_ACCESS_DENIED */
+        pthread_once(&g_host_exe_once, rt_find_host_exe);
+        char exe_name[512];
+        snprintf(exe_name, sizeof(exe_name), "/%s.exe", g_app_name);
+        const char *slash = strrchr(g_host_exe, '/');
+        if (strcasecmp(sub, exe_name) == 0) {
+            written = snprintf(out, out_cap, "%s", g_host_exe);
+        } else if (slash) {
+            written = snprintf(out, out_cap, "%.*s%s", (int)(slash - g_host_exe), g_host_exe, sub);
+            if (written == 0) written = snprintf(out, out_cap, "/");
         }
-        char drive_root[2048];
-        int rn = snprintf(drive_root, sizeof(drive_root), "%s/Library/Application Support/%s/drive_c", home, g_app_name);
-        if (rn > 0 && (size_t)rn < sizeof(drive_root)) rt_ensure_dir_tree(drive_root);
-        written = (rest[0] == '\0')
-            ? snprintf(out, out_cap, "%s", drive_root)
-            : snprintf(out, out_cap, "%s/%s", drive_root, rest);
-    } else {
-        written = snprintf(out, out_cap, "%s", norm);
+        if (written >= 0) goto check_len;
     }
+    if ((sub = rt_path_below(rest, "Users")) && sub[0] == '/' && strchr(sub + 1, '/')) {
+        sub = strchr(sub + 1, '/') + 1; /* skip the user name */
+        const char *t;
+        if ((t = rt_path_below(sub, "Documents"))) { written = snprintf(out, out_cap, "%s/Documents%s", home, t); goto check_len; }
+        if ((t = rt_path_below(sub, "Desktop"))) { written = snprintf(out, out_cap, "%s/Desktop%s", home, t); goto check_len; }
+        if ((t = rt_path_below(sub, "AppData/Roaming")) || (t = rt_path_below(sub, "AppData/Local"))) {
+            rt_ensure_dir_tree(app_support);
+            written = snprintf(out, out_cap, "%s%s", app_support, t);
+            goto check_len;
+        }
+    }
+    char drive_root[2048];
+    int rn = snprintf(drive_root, sizeof(drive_root), "%s/drive_c", app_support);
+    if (rn > 0 && (size_t)rn < sizeof(drive_root)) rt_ensure_dir_tree(drive_root);
+    written = (rest[0] == '\0')
+        ? snprintf(out, out_cap, "%s", drive_root)
+        : snprintf(out, out_cap, "%s/%s", drive_root, rest);
 
 check_len:
     if (written < 0 || (size_t)written >= out_cap) { g_last_error = 206; return false; }
     return true;
+}
+
+static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
+    return rt_map_win_path_ex(win_path, out, out_cap, false);
 }
 "#;
 
@@ -594,6 +714,164 @@ typedef struct { bool in_use; int fd; dev_t dev; ino_t ino; uint64_t start; uint
 #define RT_MAX_FILE_LOCKS 256
 static RtFileLock g_file_locks[RT_MAX_FILE_LOCKS];
 static pthread_mutex_t g_file_locks_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Signalled whenever a lock record goes away, for LockFileEx calls waiting on another handle. */
+static pthread_cond_t g_file_locks_cv = PTHREAD_COND_INITIALIZER;
+
+/* POSIX record locks belong to the process, and close() on any descriptor of a file drops all of
+   them, while Windows drops only the locks of the handle being closed. Like SQLite's unix VFS,
+   descriptors closed while the file still has locks are parked here and closed with the last lock. */
+typedef struct { bool in_use; int fd; dev_t dev; ino_t ino; } RtPendingClose;
+static RtPendingClose g_pending_closes[RT_MAX_FILE_LOCKS];
+
+/* Caller holds g_file_locks_mu. */
+static bool rt_file_has_locks_locked(dev_t dev, ino_t ino) {
+    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
+        if (g_file_locks[i].in_use && g_file_locks[i].dev == dev && g_file_locks[i].ino == ino) return true;
+    }
+    return false;
+}
+
+/* Caller holds g_file_locks_mu. */
+static bool rt_range_locked_locked(dev_t dev, ino_t ino, uint64_t start, uint64_t end) {
+    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
+        if (g_file_locks[i].in_use && g_file_locks[i].dev == dev && g_file_locks[i].ino == ino
+            && g_file_locks[i].start < end && start < g_file_locks[i].end) return true;
+    }
+    return false;
+}
+
+/* Fill the POSIX range for a Windows lock. A range past the largest off_t, such as the common
+   whole-file lock of length MAXDWORD:MAXDWORD, becomes l_len = 0, which POSIX reads as "to the end". */
+static void rt_set_lock_range(struct flock *fl, uint64_t start, uint64_t len) {
+    fl->l_whence = SEEK_SET;
+    fl->l_start = (off_t)start;
+    fl->l_len = (len == 0 || len > (uint64_t)INT64_MAX - start) ? 0 : (off_t)len;
+}
+
+/* Close the parked descriptors of a file once it has no locks left. Caller holds g_file_locks_mu. */
+static void rt_close_parked_locked(dev_t dev, ino_t ino) {
+    if (rt_file_has_locks_locked(dev, ino)) return;
+    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
+        if (g_pending_closes[i].in_use && g_pending_closes[i].dev == dev && g_pending_closes[i].ino == ino) {
+            close(g_pending_closes[i].fd);
+            g_pending_closes[i].in_use = false;
+        }
+    }
+}
+
+/* Close a file descriptor the way CloseHandle would: release only the locks taken through it, and
+   park it instead of closing while other handles to the same file still hold locks. */
+static int rt_close_fd(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return close(fd);
+    pthread_mutex_lock(&g_file_locks_mu);
+    bool released = false;
+    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
+        if (!g_file_locks[i].in_use || g_file_locks[i].fd != fd) continue;
+        g_file_locks[i].in_use = false;
+        released = true;
+        if (!rt_range_locked_locked(st.st_dev, st.st_ino, g_file_locks[i].start, g_file_locks[i].end)) {
+            struct flock fl; memset(&fl, 0, sizeof(fl));
+            fl.l_type = F_UNLCK;
+            rt_set_lock_range(&fl, g_file_locks[i].start, g_file_locks[i].end - g_file_locks[i].start);
+            fcntl(fd, F_SETLK, &fl);
+        }
+    }
+    if (released) pthread_cond_broadcast(&g_file_locks_cv);
+    int rc = 0;
+    bool parked = false;
+    if (rt_file_has_locks_locked(st.st_dev, st.st_ino)) {
+        for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
+            if (!g_pending_closes[i].in_use) {
+                g_pending_closes[i].in_use = true; g_pending_closes[i].fd = fd;
+                g_pending_closes[i].dev = st.st_dev; g_pending_closes[i].ino = st.st_ino;
+                parked = true;
+                break;
+            }
+        }
+    }
+    /* shortcut: when the parking table is full the descriptor closes now and drops the file's locks; raise RT_MAX_FILE_LOCKS if apps hit this. */
+    if (!parked) {
+        rc = close(fd);
+        rt_close_parked_locked(st.st_dev, st.st_ino);
+    }
+    pthread_mutex_unlock(&g_file_locks_mu);
+    return rc;
+}
+
+/* The Windows console moves to a new line on "\r\n", a POSIX terminal on "\n" (its driver adds the
+   "\r"), so console reads and writes on a terminal translate between the two. */
+static int8_t g_std_fd_is_tty[3] = { -1, -1, -1 };
+static bool rt_std_fd_is_tty(int fd) {
+    if (fd < 0 || fd > 2) return false;
+    if (g_std_fd_is_tty[fd] < 0) g_std_fd_is_tty[fd] = isatty(fd) ? 1 : 0;
+    return g_std_fd_is_tty[fd] == 1;
+}
+
+/* Read one line like the Windows console in line-input mode: return after a single read(), which
+   a terminal in canonical mode ends at the newline, and end the line with "\r\n". One byte of the
+   buffer is kept free for the "\r". */
+static ssize_t rt_tty_read_line(int fd, char *buf, size_t len) {
+    ssize_t n;
+    do n = read(fd, buf, len > 1 ? len - 1 : len); while (n < 0 && errno == EINTR);
+    if (len > 1 && n > 0 && buf[n - 1] == '\n' && (n == 1 || buf[n - 2] != '\r')) {
+        buf[n - 1] = '\r';
+        buf[n] = '\n';
+        n++;
+    }
+    return n;
+}
+
+static bool rt_write_all(int fd, const char *buf, size_t len) {
+    while (len > 0) {
+        ssize_t n = write(fd, buf, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        buf += n; len -= (size_t)n;
+    }
+    return true;
+}
+
+/* Write to a terminal without doubled carriage returns. The terminal driver already turns "\n"
+   into "\r\n", so a "\r" is dropped when a "\n" follows it or when it comes right after a "\n"
+   (the cursor is at the start of a line either way). The CRT writes the console one character at a
+   time, in the order "\n", "\r", so this state carries over between writes, and a "\r" that ends a
+   write is held back until the next one shows whether a "\n" follows. */
+static pthread_mutex_t g_tty_out_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_tty_state_fd = -1;     /* the terminal the two flags below describe */
+static bool g_tty_held_cr = false;  /* a "\r" not written yet */
+static bool g_tty_after_lf = false; /* the last byte written was "\n" */
+
+static bool rt_tty_write(int fd, const char *buf, size_t len) {
+    char *tmp = (char*)malloc(len + 2);
+    if (!tmp) { errno = ENOMEM; return false; }
+    pthread_mutex_lock(&g_tty_out_mu);
+    bool ok = true;
+    if (g_tty_state_fd != fd) {
+        if (g_tty_state_fd >= 0 && g_tty_held_cr) ok = rt_write_all(g_tty_state_fd, "\r", 1);
+        g_tty_state_fd = fd;
+        g_tty_held_cr = false;
+        g_tty_after_lf = false;
+    }
+    size_t j = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = buf[i];
+        if (g_tty_held_cr) {
+            g_tty_held_cr = false;
+            if (ch != '\n') { tmp[j++] = '\r'; g_tty_after_lf = false; }
+        }
+        if (ch == '\r') {
+            if (!g_tty_after_lf) g_tty_held_cr = true;
+            continue;
+        }
+        tmp[j++] = ch;
+        g_tty_after_lf = (ch == '\n');
+    }
+    if (ok) ok = rt_write_all(fd, tmp, j);
+    pthread_mutex_unlock(&g_tty_out_mu);
+    free(tmp);
+    return ok;
+}
 
 /* Dispatch CloseHandle for non-fd typed handles (file mappings and threads). */
 typedef bool (*RtTypedCloser)(uint64_t h);
@@ -606,14 +884,6 @@ static void rt_register_typed_closer(RtTypedCloser fn) {
 static bool rt_try_close_typed_handle(uint64_t h) {
     for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i](h)) return true;
     return false;
-}
-
-static void rt_release_fd_locks(int fd) {
-    pthread_mutex_lock(&g_file_locks_mu);
-    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
-        if (g_file_locks[i].in_use && g_file_locks[i].fd == fd) g_file_locks[i].in_use = false;
-    }
-    pthread_mutex_unlock(&g_file_locks_mu);
 }
 
 static int rt_handle_to_fd(uint64_t h) {
@@ -669,16 +939,28 @@ static uint64_t rt_win_set_std_handle(int32_t kind, uint64_t h) {
     return 0;
 }
 
-static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
-    char mapped[2048];
-    if (!rt_map_win_path(path, mapped, sizeof(mapped))) return RT_INVALID_HANDLE;
+/* Console and null device names, which Windows resolves in any folder. */
+static const char *rt_device_path(const char *path) {
+    const char *base = path;
+    for (const char *p = path; *p; p++) if (*p == '\\' || *p == '/' || *p == ':') base = p + 1;
+    if (strcasecmp(base, "NUL") == 0) return "/dev/null";
+    if (strcasecmp(base, "CON") == 0 || strcasecmp(base, "CONIN$") == 0 || strcasecmp(base, "CONOUT$") == 0) return "/dev/tty";
+    return NULL;
+}
 
-    int flags = 0;
-    bool r = (access & 0x80000000u) != 0;
-    bool w = (access & 0x40000000u) != 0;
-    if (r && w) flags = O_RDWR;
-    else if (w) flags = O_WRONLY;
-    else flags = O_RDONLY;
+static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+    if (!path) { g_last_error = 87; return RT_INVALID_HANDLE; }
+    /* Generic and specific rights both grant data access: GENERIC_READ, GENERIC_ALL or
+       FILE_READ_DATA read; GENERIC_WRITE, GENERIC_ALL or FILE_WRITE_DATA write; FILE_APPEND_DATA
+       on its own writes at the end of the file. */
+    bool want_read = (access & (0x80000000u | 0x10000000u | 0x0001u)) != 0;
+    bool want_write = (access & (0x40000000u | 0x10000000u | 0x0002u)) != 0;
+    bool want_append = (access & 0x0004u) != 0;
+    bool writes = want_write || want_append;
+    /* The share-mode check below only needs to know about reading and writing. */
+    uint32_t data_access = (want_read ? 0x80000000u : 0u) | (writes ? 0x40000000u : 0u);
+    int flags = (want_read && writes) ? O_RDWR : writes ? O_WRONLY : O_RDONLY;
+    if (want_append && !want_write) flags |= O_APPEND;
 
     switch (disposition) {
     case 1: flags |= O_CREAT | O_EXCL; break;
@@ -689,12 +971,24 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
     default: g_last_error = 87; return RT_INVALID_HANDLE;
     }
 
+    const char *device = rt_device_path(path);
+    if (device) {
+        int dfd = open(device, (flags & O_ACCMODE) | O_NOCTTY);
+        if (dfd < 0) { g_last_error = (errno == ENXIO) ? 6u : rt_errno_to_win32(errno); return RT_INVALID_HANDLE; }
+        g_last_error = 0;
+        return RT_HANDLE_FD_OFFSET + (uint64_t)dfd;
+    }
+
+    char mapped[2048];
+    if (!rt_map_win_path_ex(path, mapped, sizeof(mapped), writes || disposition != 3)) return RT_INVALID_HANDLE;
+
     pthread_mutex_lock(&g_open_files_mu);
     struct stat pre_st;
-    if (stat(mapped, &pre_st) == 0) {
+    bool existed = (stat(mapped, &pre_st) == 0);
+    if (existed) {
         for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
             if (g_open_files[i].in_use && g_open_files[i].dev == pre_st.st_dev && g_open_files[i].ino == pre_st.st_ino) {
-                if (rt_share_conflicts(&g_open_files[i], access, share_mode)) {
+                if (rt_share_conflicts(&g_open_files[i], data_access, share_mode)) {
                     pthread_mutex_unlock(&g_open_files_mu);
                     g_last_error = 32;
                     return RT_INVALID_HANDLE;
@@ -717,12 +1011,14 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
             if (!g_open_files[i].in_use) {
                 g_open_files[i].in_use = true; g_open_files[i].fd = fd;
                 g_open_files[i].dev = post_st.st_dev; g_open_files[i].ino = post_st.st_ino;
-                g_open_files[i].access = access; g_open_files[i].share = share_mode;
+                g_open_files[i].access = data_access; g_open_files[i].share = share_mode;
                 break;
             }
         }
     }
     pthread_mutex_unlock(&g_open_files_mu);
+    /* CREATE_ALWAYS and OPEN_ALWAYS report whether the file was already there. */
+    g_last_error = ((disposition == 2 || disposition == 4) && existed) ? 183u : 0u;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
 }
 
@@ -743,6 +1039,8 @@ static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uin
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
         n = pwrite(fd, buf, (size_t)len, off);
         if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
+    } else if (rt_std_fd_is_tty(fd)) {
+        n = rt_tty_write(fd, (const char*)buf, (size_t)len) ? (ssize_t)len : -1;
     } else {
         n = write(fd, buf, (size_t)len);
     }
@@ -762,6 +1060,8 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
         n = pread(fd, buf, (size_t)len, off);
         if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
+    } else if (rt_std_fd_is_tty(fd)) {
+        n = rt_tty_read_line(fd, (char*)buf, (size_t)len);
     } else {
         n = read(fd, buf, (size_t)len);
     }
@@ -776,13 +1076,12 @@ static uint64_t rt_win_close_handle(uint64_t h) {
     int fd = rt_handle_to_fd(h);
     if (fd < 0) { g_last_error = 6; return 0; }
     if (fd <= 2) return 1;
-    rt_release_fd_locks(fd);
     pthread_mutex_lock(&g_open_files_mu);
     for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
         if (g_open_files[i].in_use && g_open_files[i].fd == fd) { g_open_files[i].in_use = false; break; }
     }
     pthread_mutex_unlock(&g_open_files_mu);
-    if (close(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    if (rt_close_fd(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }
 
@@ -963,38 +1262,33 @@ static uint64_t rt_win_get_file_info_by_handle(uint64_t h, void *info) {
     return 1;
 }
 
-static uint64_t rt_win_get_full_path_name_w(const uint16_t *wname, uint32_t cap, uint16_t *buf, uint64_t *file_part) {
-    char utf8[2048], mapped[2048], full[2048];
-    if (!rt_utf16_to_utf8(wname, utf8, sizeof(utf8))) return 0;
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return 0;
-    if (mapped[0] == '/') {
-        snprintf(full, sizeof(full), "%s", mapped);
-    } else {
-        char cwd[1024];
-        if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
-        snprintf(full, sizeof(full), "%s/%s", cwd, mapped);
-    }
-    size_t need = rt_utf8_to_utf16_n(full, -1, NULL, 0);
+/* Copy a UTF-8 string into a UTF-16 buffer with the Win32 length convention: the length without
+   the terminator on success, the size needed (with the terminator) when the buffer is too small. */
+static uint64_t rt_return_utf16(const char *s, uint32_t cap, uint16_t *buf) {
+    size_t need = rt_utf8_to_utf16_n(s, -1, NULL, 0);
     if (!buf || cap < need) return (uint64_t)need;
-    rt_utf8_to_utf16_n(full, -1, buf, cap);
-    if (file_part) {
-        const uint16_t *last = buf;
-        for (uint16_t *p = buf; *p; p++) if (*p == '/' || *p == '\\') last = p + 1;
-        *file_part = (uint64_t)(uintptr_t)last;
-    }
+    rt_utf8_to_utf16_n(s, -1, buf, cap);
     return (uint64_t)(need > 0 ? need - 1 : 0);
 }
 
+static uint64_t rt_win_get_full_path_name_w(const uint16_t *wname, uint32_t cap, uint16_t *buf, uint64_t *file_part) {
+    char utf8[2048], full[2048];
+    if (!rt_utf16_to_utf8(wname, utf8, sizeof(utf8))) { g_last_error = 206; return 0; }
+    if (!rt_win_full_path(utf8, full, sizeof(full))) return 0;
+    uint64_t r = rt_return_utf16(full, cap, buf);
+    if (file_part && buf && r < cap) {
+        uint16_t *last = buf;
+        for (uint16_t *p = buf; *p; p++) if (*p == '\\') last = p + 1;
+        *file_part = *last ? (uint64_t)(uintptr_t)last : 0;
+    }
+    return r;
+}
+
 static uint64_t rt_win_get_temp_path_w(uint32_t cap, uint16_t *buf) {
-    const char *t = getenv("TMPDIR");
-    if (!t || !t[0]) t = "/tmp/";
-    char tmp[1024];
-    size_t tl = strlen(t);
-    snprintf(tmp, sizeof(tmp), "%s%s", t, (tl > 0 && t[tl - 1] == '/') ? "" : "/");
-    size_t need = rt_utf8_to_utf16_n(tmp, -1, NULL, 0);
-    if (!buf || cap < need) return (uint64_t)need;
-    rt_utf8_to_utf16_n(tmp, -1, buf, cap);
-    return (uint64_t)(need > 0 ? need - 1 : 0);
+    const char *win_tmp = "C:\\Windows\\Temp\\";
+    char host_tmp[2048];
+    if (rt_map_win_path(win_tmp, host_tmp, sizeof(host_tmp))) rt_ensure_dir_tree(host_tmp);
+    return rt_return_utf16(win_tmp, cap, buf);
 }
 
 static uint64_t rt_win_lock_file_ex(uint64_t h, uint32_t flags, uint32_t len_lo, uint32_t len_hi, const void *ov) {
@@ -1008,43 +1302,55 @@ static uint64_t rt_win_lock_file_ex(uint64_t h, uint32_t flags, uint32_t len_lo,
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         start = ((uint64_t)off_hi << 32) | off_lo;
     }
+    if (start > (uint64_t)INT64_MAX) { g_last_error = 87; return 0; }
     uint64_t len = ((uint64_t)len_hi << 32) | len_lo;
     uint64_t end = (len == 0 || start > UINT64_MAX - len) ? UINT64_MAX : (start + len);
     bool excl = (flags & 2u) != 0;
+    bool fail_now = (flags & 1u) != 0; /* LOCKFILE_FAIL_IMMEDIATELY */
 
     pthread_mutex_lock(&g_file_locks_mu);
-    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
-        if (g_file_locks[i].in_use && g_file_locks[i].dev == st.st_dev && g_file_locks[i].ino == st.st_ino
-            && g_file_locks[i].fd != fd && g_file_locks[i].start < end && start < g_file_locks[i].end) {
-            if (excl || g_file_locks[i].exclusive) {
-                pthread_mutex_unlock(&g_file_locks_mu);
-                g_last_error = 33; /* ERROR_LOCK_VIOLATION */
-                return 0;
-            }
+    /* POSIX never blocks a process on its own locks, so conflicts with other handles in this
+       process are checked here. Without LOCKFILE_FAIL_IMMEDIATELY, Windows waits for them. */
+    for (;;) {
+        bool conflict = false;
+        for (int i = 0; i < RT_MAX_FILE_LOCKS && !conflict; i++) {
+            conflict = g_file_locks[i].in_use && g_file_locks[i].dev == st.st_dev && g_file_locks[i].ino == st.st_ino
+                && g_file_locks[i].fd != fd && g_file_locks[i].start < end && start < g_file_locks[i].end
+                && (excl || g_file_locks[i].exclusive);
         }
+        if (!conflict) break;
+        if (fail_now) {
+            pthread_mutex_unlock(&g_file_locks_mu);
+            g_last_error = 33; /* ERROR_LOCK_VIOLATION */
+            return 0;
+        }
+        pthread_cond_wait(&g_file_locks_cv, &g_file_locks_mu);
     }
+    /* Record the lock before asking the kernel, so other threads queue behind it while this one
+       may block on another process. The mutex is released for that wait. */
+    int slot = -1;
+    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) if (!g_file_locks[i].in_use) { slot = i; break; }
+    if (slot < 0) { pthread_mutex_unlock(&g_file_locks_mu); g_last_error = 1450; return 0; } /* ERROR_NO_SYSTEM_RESOURCES */
+    g_file_locks[slot].in_use = true; g_file_locks[slot].fd = fd;
+    g_file_locks[slot].dev = st.st_dev; g_file_locks[slot].ino = st.st_ino;
+    g_file_locks[slot].start = start; g_file_locks[slot].end = end; g_file_locks[slot].exclusive = excl;
+    pthread_mutex_unlock(&g_file_locks_mu);
 
     struct flock fl; memset(&fl, 0, sizeof(fl));
     fl.l_type = excl ? F_WRLCK : F_RDLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = (off_t)start;
-    fl.l_len = (off_t)len;
-    int cmd = (flags & 1u) ? F_SETLK : F_SETLKW;
-    if (fcntl(fd, cmd, &fl) != 0) {
+    rt_set_lock_range(&fl, start, len);
+    int rc;
+    do rc = fcntl(fd, fail_now ? F_SETLK : F_SETLKW, &fl); while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        int err = errno;
+        pthread_mutex_lock(&g_file_locks_mu);
+        g_file_locks[slot].in_use = false;
+        pthread_cond_broadcast(&g_file_locks_cv);
+        rt_close_parked_locked(st.st_dev, st.st_ino);
         pthread_mutex_unlock(&g_file_locks_mu);
-        g_last_error = 33;
+        g_last_error = (err == EAGAIN || err == EACCES || err == EDEADLK) ? 33u : rt_errno_to_win32(err);
         return 0;
     }
-
-    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
-        if (!g_file_locks[i].in_use) {
-            g_file_locks[i].in_use = true; g_file_locks[i].fd = fd;
-            g_file_locks[i].dev = st.st_dev; g_file_locks[i].ino = st.st_ino;
-            g_file_locks[i].start = start; g_file_locks[i].end = end; g_file_locks[i].exclusive = excl;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_file_locks_mu);
     return 1;
 }
 
@@ -1061,7 +1367,6 @@ static uint64_t rt_win_unlock_file_ex(uint64_t h, uint32_t len_lo, uint32_t len_
     }
     uint64_t len = ((uint64_t)len_hi << 32) | len_lo;
     uint64_t end = (len == 0 || start > UINT64_MAX - len) ? UINT64_MAX : (start + len);
-    bool other_holds = false;
     pthread_mutex_lock(&g_file_locks_mu);
     for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
         if (g_file_locks[i].in_use && g_file_locks[i].fd == fd && g_file_locks[i].start == start && g_file_locks[i].end == end) {
@@ -1069,18 +1374,14 @@ static uint64_t rt_win_unlock_file_ex(uint64_t h, uint32_t len_lo, uint32_t len_
             break;
         }
     }
-    for (int i = 0; i < RT_MAX_FILE_LOCKS; i++) {
-        if (g_file_locks[i].in_use && g_file_locks[i].dev == st.st_dev && g_file_locks[i].ino == st.st_ino
-            && g_file_locks[i].start < end && start < g_file_locks[i].end) {
-            other_holds = true; break;
-        }
-    }
-    if (!other_holds) {
+    if (!rt_range_locked_locked(st.st_dev, st.st_ino, start, end)) {
         struct flock fl; memset(&fl, 0, sizeof(fl));
-        fl.l_type = F_UNLCK; fl.l_whence = SEEK_SET;
-        fl.l_start = (off_t)start; fl.l_len = (off_t)len;
+        fl.l_type = F_UNLCK;
+        rt_set_lock_range(&fl, start, len);
         fcntl(fd, F_SETLK, &fl);
     }
+    pthread_cond_broadcast(&g_file_locks_cv);
+    rt_close_parked_locked(st.st_dev, st.st_ino);
     pthread_mutex_unlock(&g_file_locks_mu);
     return 1;
 }
@@ -1181,7 +1482,7 @@ static bool rt_close_file_map_handle(uint64_t h) {
     pthread_mutex_lock(&g_maps_mu);
     bool ok = g_file_maps[idx].in_use;
     if (ok) {
-        if (g_file_maps[idx].fd >= 0) close(g_file_maps[idx].fd);
+        if (g_file_maps[idx].fd >= 0) rt_close_fd(g_file_maps[idx].fd);
         g_file_maps[idx].in_use = false;
         g_file_maps[idx].fd = -1;
     }
@@ -1242,7 +1543,10 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
         else if (fd >= 0) { struct stat st; if (fstat(fd, &st) == 0 && (uint64_t)st.st_size > off) len = (size_t)((uint64_t)st.st_size - off); }
     }
     if (len == 0) len = 4096;
-    bool is_copy = (access & 1u) != 0;
+    /* Only a view requested with exactly FILE_MAP_COPY is copy-on-write. FILE_MAP_ALL_ACCESS
+       (0xF001F) also has bit 0 set, but its writes must reach the file. FILE_MAP_EXECUTE and the
+       high flag bits don't change that. */
+    bool is_copy = (access & 0xF001Fu) == 0x1u;
     bool is_write = (access & 2u) != 0;
     int prot = PROT_READ | ((is_write || is_copy) ? PROT_WRITE : 0);
     int flags = (fd < 0) ? (MAP_PRIVATE | MAP_ANON) : (is_copy ? MAP_PRIVATE : MAP_SHARED);
@@ -1283,11 +1587,17 @@ static uint64_t rt_win_flush_view_of_file(void *addr, size_t len) {
 
 pub const GLUE_CONSOLE_C: &str = r#"
 static uint64_t rt_win_get_console_mode(uint64_t h, uint32_t *mode_out) {
-    /* POSIX/macOS terminals are UTF-8 byte streams rather than Win32 conhost buffers;
-       reporting non-conhost lets Win32 console apps use native UTF-8 WriteFile/ReadFile cleanly. */
-    (void)h; (void)mode_out;
-    g_last_error = 6;
-    return 0;
+    /* A terminal is the console. Reporting it lets the CRT and apps read and write it through
+       ReadConsoleW/WriteConsoleW, which handle Unicode and line input like conhost. Pipes and
+       files are not consoles. */
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0 || !isatty(fd)) { g_last_error = 6; return 0; }
+    int fl = fcntl(fd, F_GETFL);
+    bool input = (fd == 0) || (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY);
+    /* Input: processed, line and echo input, insert and quick-edit, extended flags.
+       Output: processed output, wrap at end of line, virtual terminal sequences. */
+    if (mode_out) *mode_out = input ? 0x1E7u : 0x7u;
+    return 1;
 }
 
 static uint64_t rt_win_set_console_mode(uint64_t h, uint32_t mode) {
@@ -1317,29 +1627,51 @@ static uint64_t rt_win_get_console_sbi(uint64_t h, void *buf) {
 
 static uint64_t rt_win_write_console_w(uint64_t h, const uint16_t *wbuf, uint32_t nchars, uint32_t *written) {
     int fd = rt_handle_to_fd(h);
-    if (fd < 0) return 0;
+    if (fd < 0) { g_last_error = 6; return 0; }
     size_t cap = (size_t)nchars * 4 + 4;
     char *utf8 = (char*)malloc(cap);
-    if (!utf8) return 0;
+    if (!utf8) { g_last_error = 8; return 0; }
     size_t ulen = 0;
     rt_utf16_to_utf8_n(wbuf, (int)nchars, utf8, cap, &ulen);
-    ssize_t n = write(fd, utf8, ulen);
+    bool ok = isatty(fd) ? rt_tty_write(fd, utf8, ulen) : rt_write_all(fd, utf8, ulen);
+    int err = errno;
     free(utf8);
-    if (n < 0) return 0;
+    if (!ok) { g_last_error = rt_errno_to_win32(err); return 0; }
     if (written) *written = nchars;
     return 1;
 }
 
 static uint64_t rt_win_read_console_w(uint64_t h, uint16_t *wbuf, uint32_t max_chars, uint32_t *read_out) {
     int fd = rt_handle_to_fd(h);
-    if (fd < 0 || !wbuf || max_chars == 0) return 0;
-    char *tmp = (char*)malloc(max_chars + 1);
-    if (!tmp) return 0;
-    ssize_t n = read(fd, tmp, max_chars);
-    if (n < 0) { free(tmp); return 0; }
+    if (fd < 0) { g_last_error = 6; return 0; }
+    if (!wbuf || max_chars == 0) { g_last_error = 87; return 0; }
+    /* Room for a UTF-8 sequence cut at the end of the buffer to be completed below. */
+    char *tmp = (char*)malloc((size_t)max_chars + 4);
+    if (!tmp) { g_last_error = 8; return 0; }
+    ssize_t n;
+    if (isatty(fd)) {
+        n = rt_tty_read_line(fd, tmp, max_chars);
+    } else {
+        do n = read(fd, tmp, max_chars); while (n < 0 && errno == EINTR);
+    }
+    if (n < 0) { g_last_error = rt_errno_to_win32(errno); free(tmp); return 0; }
+    /* A line longer than the buffer stays queued in the terminal for the next call, but a
+       multi-byte character split at the cut is finished now so it converts as one character. */
+    if (n > 0) {
+        ssize_t lead = n - 1;
+        while (lead > 0 && n - lead < 4 && ((uint8_t)tmp[lead] & 0xC0u) == 0x80u) lead--;
+        uint8_t b = (uint8_t)tmp[lead];
+        ssize_t need = (b >= 0xF0u) ? 4 : (b >= 0xE0u) ? 3 : (b >= 0xC0u) ? 2 : 1;
+        while (n - lead < need) {
+            ssize_t m = read(fd, tmp + n, (size_t)(need - (n - lead)));
+            if (m < 0 && errno == EINTR) continue;
+            if (m <= 0) break;
+            n += m;
+        }
+    }
     size_t wlen = rt_utf8_to_utf16_n(tmp, (int)n, wbuf, max_chars);
     free(tmp);
-    if (read_out) *read_out = (uint32_t)wlen;
+    if (read_out) *read_out = (uint32_t)(wlen < max_chars ? wlen : max_chars);
     return 1;
 }
 "#;
@@ -1395,11 +1727,44 @@ static uint64_t rt_win_heap_size(void *ptr) {
     return (h->magic == RT_HEAP_MAGIC) ? (uint64_t)h->size : ~0ULL;
 }
 
-static uint64_t rt_win_virtual_alloc(void *addr, size_t size) {
-    size_t page = (size_t)sysconf(_SC_PAGESIZE);
-    size_t len = (size + page - 1) & ~(page - 1);
+/* Memory is always mapped read-write: VirtualProtect is a no-op here, so pages an app reserves or
+   commits with another protection must still be usable once it changes them. */
+static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t granularity = 0x10000u; /* reservations start on 64 KB boundaries */
+    bool reserve = (type & 0x2000u) != 0;   /* MEM_RESERVE */
+    if (addr) {
+        uintptr_t a = (uintptr_t)addr;
+        if (size > UINTPTR_MAX - a - page) { g_last_error = 87; return 0; }
+        uintptr_t lo = a & ~(page - 1);
+        uintptr_t hi = (a + size + page - 1) & ~(page - 1);
+        if (hi == lo) hi = lo + page;
+        /* Committing or resetting pages inside a region this process reserved keeps them in place. */
+        pthread_mutex_lock(&g_vmaps_mu);
+        for (int i = 0; i < RT_MAX_VMAPS; i++) {
+            uintptr_t base = (uintptr_t)g_vmaps[i].addr;
+            if (!g_vmaps[i].addr || lo < base || lo >= base + g_vmaps[i].len) continue;
+            bool fits = hi <= base + g_vmaps[i].len;
+            pthread_mutex_unlock(&g_vmaps_mu);
+            if (!fits || reserve) { g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS */
+            return (uint64_t)lo;
+        }
+        pthread_mutex_unlock(&g_vmaps_mu);
+        if (!reserve) { g_last_error = 487; return 0; } /* committing memory that was never reserved */
+        /* A new region at a chosen address: ask for it, and fail if the kernel puts it elsewhere. */
+        lo = a & ~(granularity - 1);
+        size_t len = (size_t)(hi - lo);
+        void *p = mmap((void*)lo, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
+        if ((uintptr_t)p != lo) { munmap(p, len); g_last_error = 487; return 0; }
+        pthread_mutex_lock(&g_vmaps_mu);
+        for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
+        pthread_mutex_unlock(&g_vmaps_mu);
+        return (uint64_t)lo;
+    }
+    size_t len = (size + page - 1) & ~(size_t)(page - 1);
     if (len == 0) len = page;
-    void *p = mmap(addr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0ULL; }
     pthread_mutex_lock(&g_vmaps_mu);
     for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
@@ -1464,9 +1829,10 @@ static size_t rt_quote_win_arg(const char *arg, char *dst) {
 }
 
 static void rt_init_cmdline(int argc, char **argv) {
-    const char *guest_exe = getenv("ROSETTOST_GUEST_EXE_PATH");
-    const char *arg0 = (guest_exe && *guest_exe) ? guest_exe : ((argc > 0 && argv[0]) ? argv[0] : "rosettost_app");
-    snprintf(g_exe_path, sizeof(g_exe_path), "%s", arg0);
+    /* The guest sees its Windows install path as argv[0], the same path GetModuleFileName returns. */
+    rt_win_exe_path(g_exe_path, sizeof(g_exe_path));
+    const char *arg0 = g_exe_path;
+    if (argc < 1) argc = 1;
     size_t total = 1;
     for (int i = 0; i < argc; i++) {
         const char *a = (i == 0) ? arg0 : argv[i];
@@ -1529,26 +1895,40 @@ static uint64_t rt_win_get_env_strings_w(void) {
 }
 
 static uint64_t rt_win_get_cwd_a(uint32_t cap, char *buf) {
-    char tmp[2048];
-    if (!getcwd(tmp, sizeof(tmp))) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    char tmp[1024];
+    pthread_mutex_lock(&g_win_cwd_mu);
+    memcpy(tmp, g_win_cwd, sizeof(tmp));
+    pthread_mutex_unlock(&g_win_cwd_mu);
     size_t len = strlen(tmp);
     if (buf && cap > len) { memcpy(buf, tmp, len + 1); return (uint64_t)len; }
     return (uint64_t)(len + 1);
 }
 
 static uint64_t rt_win_get_cwd_w(uint32_t cap, uint16_t *buf) {
-    char tmp[2048];
-    if (!getcwd(tmp, sizeof(tmp))) return 0;
+    char tmp[1024];
+    pthread_mutex_lock(&g_win_cwd_mu);
+    memcpy(tmp, g_win_cwd, sizeof(tmp));
+    pthread_mutex_unlock(&g_win_cwd_mu);
     size_t need = rt_utf8_to_utf16_n(tmp, -1, NULL, 0);
     if (!buf || cap < need) return (uint64_t)need;
     rt_utf8_to_utf16_n(tmp, -1, buf, cap);
     return (uint64_t)(need > 0 ? need - 1 : 0);
 }
 
+/* Change the guest's Windows current directory. The host working directory stays as it is. */
 static uint64_t rt_win_set_cwd_a(const char *dir) {
-    char mapped[2048];
-    if (!rt_map_win_path(dir, mapped, sizeof(mapped))) return 0;
-    if (chdir(mapped) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    char full[2048], mapped[2048];
+    if (!rt_win_full_path(dir, full, sizeof(full))) return 0;
+    if (!rt_map_win_path(full, mapped, sizeof(mapped))) return 0;
+    struct stat st;
+    if (stat(mapped, &st) != 0) { g_last_error = (errno == ENOENT) ? 2u : rt_errno_to_win32(errno); return 0; }
+    if (!S_ISDIR(st.st_mode)) { g_last_error = 267; return 0; } /* ERROR_DIRECTORY */
+    size_t len = strlen(full);
+    if (len > 3 && full[len - 1] == '\\') full[--len] = '\0';
+    if (len >= sizeof(g_win_cwd)) { g_last_error = 206; return 0; }
+    pthread_mutex_lock(&g_win_cwd_mu);
+    memcpy(g_win_cwd, full, len + 1);
+    pthread_mutex_unlock(&g_win_cwd_mu);
     return 1;
 }
 
@@ -1903,10 +2283,16 @@ typedef struct {
     bool handle_closed;
     uint64_t start_va;
     uint64_t param;
+    uint32_t win_tid;
     pthread_t tid;
     pthread_mutex_t mu;
     pthread_cond_t cv;
 } RtThreadSlot;
+
+/* The CreateThread slot and guest stack of the running thread, so ExitThread can finish it. */
+static _Thread_local RtThreadSlot *g_cur_thread_slot = NULL;
+static _Thread_local void *g_cur_guest_stack = NULL;
+#define RT_GUEST_STACK_SIZE (4u * 1024u * 1024u)
 
 static RtThreadSlot g_threads[RT_MAX_THREADS];
 static pthread_mutex_t g_threads_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1933,10 +2319,33 @@ static bool rt_close_thread_handle(uint64_t h) {
     return true;
 }
 
+/* Mark a CreateThread thread finished and wake its waiters. */
+static void rt_finish_thread(RtThreadSlot *slot) {
+    pthread_mutex_lock(&g_threads_mu);
+    pthread_mutex_lock(&slot->mu);
+    slot->finished = true;
+    pthread_cond_broadcast(&slot->cv);
+    pthread_mutex_unlock(&slot->mu);
+    rt_maybe_reap_thread_locked(slot);
+    pthread_mutex_unlock(&g_threads_mu);
+}
+
+/* ExitThread: release the guest stack and signal waiters like a normal return, then stop. */
+static void rt_win_exit_thread(uint32_t code) {
+    if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
+    RtThreadSlot *slot = g_cur_thread_slot;
+    g_cur_thread_slot = NULL;
+    if (slot) rt_finish_thread(slot);
+    pthread_exit((void*)(uintptr_t)code);
+}
+
 static void *rt_thread_trampoline(void *p) {
     RtThreadSlot *slot = (RtThreadSlot*)p;
-    const size_t stack_size = 4 * 1024 * 1024;
+    const size_t stack_size = RT_GUEST_STACK_SIZE;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    g_cur_thread_id = slot->win_tid;
+    g_cur_thread_slot = slot;
+    g_cur_guest_stack = stack;
     CpuState cpu; memset(&cpu, 0, sizeof(cpu));
 #ifdef RT_ARCH_ARM64
     cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
@@ -1951,14 +2360,9 @@ static void *rt_thread_trampoline(void *p) {
     uint64_t ret_val = cpu.rax;
 #endif
     munmap(stack, stack_size);
-
-    pthread_mutex_lock(&g_threads_mu);
-    pthread_mutex_lock(&slot->mu);
-    slot->finished = true;
-    pthread_cond_broadcast(&slot->cv);
-    pthread_mutex_unlock(&slot->mu);
-    rt_maybe_reap_thread_locked(slot);
-    pthread_mutex_unlock(&g_threads_mu);
+    g_cur_guest_stack = NULL;
+    g_cur_thread_slot = NULL;
+    rt_finish_thread(slot);
     return (void*)(uintptr_t)ret_val;
 }
 
@@ -1977,6 +2381,8 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
     slot->in_use = true;
     slot->start_va = start_va;
     slot->param = param;
+    slot->win_tid = rt_alloc_thread_id();
+    uint32_t win_tid = slot->win_tid;
     pthread_mutex_init(&slot->mu, NULL);
     pthread_cond_init(&slot->cv, NULL);
     if (pthread_create(&slot->tid, NULL, rt_thread_trampoline, slot) != 0) {
@@ -1987,7 +2393,7 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
         return 0;
     }
     pthread_detach(slot->tid);
-    if (tid_out) *tid_out = (uint32_t)(idx + 1);
+    if (tid_out) *tid_out = win_tid;
     pthread_mutex_unlock(&g_threads_mu);
     return RT_HANDLE_THREAD_OFFSET + idx;
 }
