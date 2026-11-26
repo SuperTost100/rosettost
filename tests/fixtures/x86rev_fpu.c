@@ -63,6 +63,18 @@ NOINLINE long double ld_ops(long double x) { return x * 3 - 0.5L; }
 
 static long long scaled(double v) { return (long long)(v * 1000000.0); }
 
+/* FCOM ST(0) compares ST(0) with itself ("equal", C3 set), and FXCH ST(0) is a no-op; neither may
+   use ST(1). Returns the C3/C2/C0 bits after the compare, times 10, plus the value left in ST(0). */
+static int asm_fcom_fxch_st0(void) {
+    unsigned short sw;
+    double top;
+    __asm__ volatile("fld1\n\tfldz\n\tfcom %%st(0)\n\tfnstsw %%ax\n\tfxch %%st(0)\n\tfstpl %1\n\tfstp %%st(0)"
+                     : "=a"(sw), "=m"(top)
+                     :
+                     : "cc");
+    return ((sw & 0x4500) >> 8) * 10 + (int)top;
+}
+
 /* --- String instructions (inline asm, so both builds run the same instructions) --- */
 static unsigned asm_strlen(const char *s) {
     unsigned n;
@@ -226,6 +238,7 @@ static void run(void) {
     kv("cpuid", asm_cpuid_ok());
     kv("rdtsc", asm_rdtsc_ok());
     kv("fisttp", asm_fisttp(-2.75 + g_zero));
+    kv("fcom_st0", asm_fcom_fxch_st0());
     g_buf[g_len - 1] = '\n';
     out_bytes(g_buf, g_len);
 }

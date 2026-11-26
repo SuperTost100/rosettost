@@ -385,7 +385,9 @@ fn bridge_spec(sym: &str) -> Option<(&'static [Arg], u32, u32)> {
         "rt_api_create_directory_w" => (&[Str(2), Val], 8, 0),
         "rt_api_get_file_size" => (&[Val, Fixed(4)], 8, 0),
         "rt_api_set_file_pointer" => (&[Val, SVal, Fixed(4), Val], 16, 0),
-        "rt_api_terminate_process" | "rt_api_set_std_handle" => (&[Val, Val], 8, 0),
+        // GetCurrentProcess gives the guest 0xFFFFFFFF; sign-extend it so the native side sees ~0.
+        "rt_api_terminate_process" => (&[SVal, Val], 8, 0),
+        "rt_api_set_std_handle" => (&[Val, Val], 8, 0),
         "rt_api_query_performance_counter"
         | "rt_api_query_performance_frequency"
         | "rt_api_get_system_time_as_file_time" => (&[Fixed(8)], 4, 0),

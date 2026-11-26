@@ -1,5 +1,6 @@
 /* stdcall imports whose x86 adapter is shared with other APIs (rt_api_return_*, rt_api_crt_*):
  * the call site must pop their arguments, for direct, indirect and tail calls alike. */
+#define _WIN32_WINNT 0x0600
 #include <windows.h>
 
 static void ws(const char *s) {
@@ -47,6 +48,14 @@ __attribute__((noinline)) int lstr(const char *s) {
     return keep * 10 + n;
 }
 
+/* HeapCreate and FlsAlloc share zero-argument adapters with GetProcessHeap and TlsAlloc. */
+__attribute__((noinline)) int heaps(int x) {
+    volatile int keep = x;
+    HANDLE h = HeapCreate(0, 0, 0);
+    DWORD slot = FlsAlloc(NULL);
+    return keep * 10 + (h != NULL) + (slot != FLS_OUT_OF_INDEXES);
+}
+
 void WINAPI entry(void) {
     ws("seh2=");
     wi(g(10));
@@ -56,6 +65,11 @@ void WINAPI entry(void) {
     wi(via_tail(8));
     ws(" lstrlen=");
     wi(lstr("abcd"));
-    ws("\n");
+    ws(" heap=");
+    wi(heaps(9));
+    /* GetCurrentProcess is 0xFFFFFFFF in the guest; TerminateProcess must exit with 7. */
+    ws(" terminate=7\n");
+    TerminateProcess(GetCurrentProcess(), 7);
+    ws("terminate returned\n");
     ExitProcess(0);
 }

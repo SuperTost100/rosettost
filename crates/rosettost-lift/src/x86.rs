@@ -989,6 +989,17 @@ fn st_idx(reg: Register) -> u32 {
     (reg as u32).wrapping_sub(Register::ST0 as u32) & 7
 }
 
+/// The ST(i) operand of a register-form FXCH/FCOM/FUCOM other than the implicit ST(0):
+/// the second operand of `op st(0), st(i)`, the only operand of `op st(i)`, or ST(1) when the
+/// operand is implicit. An explicit `st(0)` stays ST(0).
+fn x87_other_operand(instr: &Instruction) -> u32 {
+    match instr.op_count() {
+        2 => st_idx(instr.op1_register()),
+        1 => st_idx(instr.op0_register()),
+        _ => 1,
+    }
+}
+
 /// Lifts the scalar SSE/SSE2 and x87 subset that compilers emit for float math.
 /// Returns false for anything else (the caller emits a runtime trap).
 fn lift_fp_x86(
@@ -1431,10 +1442,7 @@ fn lift_fp_x86(
         Mnemonic::Fsqrt => "RT_ST(0) = __builtin_sqrtl(RT_ST(0));".to_string(),
         Mnemonic::Frndint => "RT_ST(0) = rt_x87_round(RT_ST(0));".to_string(),
         Mnemonic::Fxch => {
-            let i = (0..instr.op_count())
-                .map(|op| st_idx(instr.op_register(op)))
-                .find(|&i| i != 0)
-                .unwrap_or(1);
+            let i = x87_other_operand(instr);
             format!("{{ long double _t = RT_ST(0); RT_ST(0) = RT_ST({i}); RT_ST({i}) = _t; }}")
         }
         Mnemonic::Fcmovb
@@ -1480,10 +1488,7 @@ fn lift_fp_x86(
             let src = if instr.op0_kind() == OpKind::Memory {
                 x87_load(matches!(m, Mnemonic::Ficom | Mnemonic::Ficomp))
             } else {
-                let i = (0..instr.op_count())
-                    .map(|op| st_idx(instr.op_register(op)))
-                    .find(|&i| i != 0)
-                    .unwrap_or(1);
+                let i = x87_other_operand(instr);
                 format!("RT_ST({i})")
             };
             let cmp = format!("rt_x87_fcom(RT_ST(0), {src});");
@@ -1595,6 +1600,9 @@ fn caller_pops_import(imp: &ResolvedImport) -> bool {
     imp.is_stub
         || imp.lowering_symbol.starts_with("rt_api_return_")
         || imp.lowering_symbol.starts_with("rt_api_crt_")
+        // Shared with APIs that take arguments: HeapCreate and FlsAlloc.
+        || imp.lowering_symbol == "rt_api_get_process_heap"
+        || imp.lowering_symbol == "rt_api_tls_alloc"
 }
 
 /// Extra argument bytes the call site pops after calling `imp`'s adapter.
@@ -1608,7 +1616,30 @@ fn import_extra_pop(imp: &ResolvedImport) -> Option<u32> {
     if !caller_pops_import(imp) || cdecl_dll {
         return Some(0);
     }
+    if msvc_mangled_is_cdecl(&imp.symbol) {
+        return Some(0);
+    }
     stdcall_decoration_bytes(&imp.symbol).or_else(|| known_stdcall_arg_bytes(&imp.symbol))
+}
+
+/// True for an MSVC C++ name whose calling-convention code is `A` (__cdecl), such as
+/// `?_Xlength_error@std@@YAXPBD@Z`. The caller pops cdecl arguments, so the stub needs no pop.
+/// Globals and static members (`Y`, `Z`, `C`, `D`, `K`, `L`, `S`, `T`) put the convention
+/// right after the access code; other members put a `this` qualifier in between.
+fn msvc_mangled_is_cdecl(symbol: &str) -> bool {
+    let Some(rest) = symbol
+        .strip_prefix('?')
+        .and_then(|s| s.split_once("@@").map(|(_, r)| r))
+    else {
+        return false;
+    };
+    let mut codes = rest.chars();
+    let cc = match codes.next() {
+        Some('Y' | 'Z' | 'C' | 'D' | 'K' | 'L' | 'S' | 'T') => codes.next(),
+        Some(_) => codes.nth(1),
+        None => None,
+    };
+    cc == Some('A')
 }
 
 /// Argument bytes from a stdcall decoration such as `_Sleep@4` or `Sleep@4`.
@@ -1620,7 +1651,9 @@ fn stdcall_decoration_bytes(symbol: &str) -> Option<u32> {
 /// Argument bytes of the undecorated stdcall APIs that reach a caller-popped adapter.
 fn known_stdcall_arg_bytes(symbol: &str) -> Option<u32> {
     Some(match symbol {
-        "IsDebuggerPresent"
+        "GetProcessHeap"
+        | "TlsAlloc"
+        | "IsDebuggerPresent"
         | "IsThreadAFiber"
         | "AreFileApisANSI"
         | "DebugBreak"
@@ -1634,7 +1667,8 @@ fn known_stdcall_arg_bytes(symbol: &str) -> Option<u32> {
         | "FreeLibrary"
         | "lstrlenA"
         | "lstrlenW"
-        | "SetErrorMode" => 4,
+        | "SetErrorMode"
+        | "FlsAlloc" => 4,
         "RtlPcToFileHeader"
         | "SetConsoleCtrlHandler"
         | "SetFileAttributesA"
@@ -1654,7 +1688,7 @@ fn known_stdcall_arg_bytes(symbol: &str) -> Option<u32> {
         | "LoadCursorW"
         | "LoadIconA"
         | "LoadIconW" => 8,
-        "HeapValidate" => 12,
+        "HeapValidate" | "HeapCreate" => 12,
         "RtlUnwind" | "GetOverlappedResult" | "VirtualProtect" => 16,
         _ => return None,
     })
@@ -2025,4 +2059,23 @@ fn is_setcc(m: Mnemonic) -> bool {
             | Mnemonic::Setp
             | Mnemonic::Sets
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::msvc_mangled_is_cdecl;
+
+    #[test]
+    fn msvc_mangled_calling_convention() {
+        // Global __cdecl, global __stdcall, static member __cdecl.
+        assert!(msvc_mangled_is_cdecl("?_Xlength_error@std@@YAXPBD@Z"));
+        assert!(!msvc_mangled_is_cdecl("?f@@YGXH@Z"));
+        assert!(msvc_mangled_is_cdecl("?get@Cls@@SAHXZ"));
+        // Member functions: `this` qualifier, then __thiscall (E) or __cdecl (A).
+        assert!(!msvc_mangled_is_cdecl("?size@Vec@@QBEIXZ"));
+        assert!(msvc_mangled_is_cdecl("?vararg@Cls@@QAAXHZZ"));
+        // Not MSVC C++ names.
+        assert!(!msvc_mangled_is_cdecl("HeapCreate"));
+        assert!(!msvc_mangled_is_cdecl("_Sleep@4"));
+    }
 }

@@ -148,10 +148,11 @@ fn x86_shared_adapters_pop_stdcall_arguments() {
     let dir = scratch("stdcall");
     let bin = build_and_convert(&fixture("x86rev_stdcall.c"), &dir, "stdcall", &[], false);
     let out = run_in(&bin, &dir);
-    check(&out, "x86rev_stdcall");
+    // The fixture ends with TerminateProcess(GetCurrentProcess(), 7).
+    assert_eq!(out.status.code(), Some(7), "x86rev_stdcall exit status");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "seh2=141 ptr=71 tail=81 lstrlen=54"
+        "seh2=141 ptr=71 tail=81 lstrlen=54 heap=92 terminate=7"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -182,7 +183,7 @@ toi_big=-2147483648 toll=-123456789012345 tou=3000000000 itod=-7000000 lltod=-12
 ulltod=1099511627775 tof=100000001 min=-1250000 negabs=-1250000 cmp=1228 ld=4000 \
 div=-123456789012 mod=-345 udiv=512 shr=17179869183 strlen=11 memcmp=-98000 cmpsw_back=1 \
 lodsb=261 lodswd=305424556 scasd=36 cx8=10 cx8_seen=2864434397 pushfd=69 popfd=1111 id=1 \
-lahf=71111 cwd=655350 cpuid=1 rdtsc=1 fisttp=-2";
+lahf=71111 cwd=655350 cpuid=1 rdtsc=1 fisttp=-2 fcom_st0=640";
 
 #[test]
 fn x86_float_string_and_int64_code_matches_native() {
