@@ -1942,6 +1942,7 @@ static void *rt_thread_trampoline(void *p) {
     cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.x[18] = rt_teb_base();
     cpu.x[0] = slot->param;
+    rt_a64_thread_start();
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.x[0];
 #else

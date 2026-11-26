@@ -23,6 +23,8 @@ typedef void *HANDLE;
 __declspec(dllimport) HANDLE __stdcall GetStdHandle(u32);
 __declspec(dllimport) int __stdcall WriteFile(HANDLE, const void *, u32, u32 *, void *);
 __declspec(dllimport) void __stdcall ExitProcess(u32);
+__declspec(dllimport) HANDLE __stdcall CreateThread(void *, u64, u32(__stdcall *)(void *), void *, u32, u32 *);
+__declspec(dllimport) u32 __stdcall WaitForSingleObject(HANDLE, u32);
 static HANDLE g_out;
 static void out_write(const char *s, u32 n) {
     u32 w;
@@ -105,6 +107,7 @@ u64 t_ld1_st1(u64 *), t_ld1r(u32 *), t_ld2(u8 *), t_ins_umov_smov(void), t_movi_
 u64 t_shrn_xtn_sqxtn(void), t_saddlp(void), t_fmla_elem(void), t_mul_elem(void), t_addp_faddp(void);
 u64 t_smull2(void), t_vector_fcvtzs(void), t_vector_fmax_nan(void), t_cmeq_bsl(void), t_frecps_absent(void);
 u64 t_jt_ldrh(u64), t_jt_ldrsw(u64);
+u64 t_fpsr_flags(void), t_fpcr_swap(u64), t_fpsr_set_ixc(void), t_thread_fp(void);
 
 __asm__(
     ".text\n.p2align 2\n"
@@ -217,7 +220,41 @@ __asm__(
     /* --- jump tables: signed 32-bit entries, sxtw-extended add from an ADR anchor --- */
     ".globl t_jt_ldrsw\nt_jt_ldrsw: mov w8, w0\n cmp w0, #2\n b.hs 9f\n adr x9, jt_w\n adr x10, 2f\n ldrsw x11, [x9, x8, lsl #2]\n add x10, x10, w11, sxtw #2\n br x10\n"
     "1: mov x0, #20\n ret\n2: mov x0, #21\n ret\n9: mov x0, #98\n ret\n"
-    ".p2align 2\njt_w: .word (1b-2b)/4, (2b-2b)/4\n");
+    ".p2align 2\njt_w: .word (1b-2b)/4, (2b-2b)/4\n"
+    /* --- FPSR cumulative flags: DZC, IXC, OFC|IXC, UFC|IXC, IOC, then MSR/MRS round trips --- */
+    ".text\n.globl t_fpsr_flags\nt_fpsr_flags: msr fpsr, xzr\n fmov d0, #1.0\n movi d1, #0\n fdiv d2, d0, d1\n mrs x0, fpsr\n"
+    " msr fpsr, xzr\n fmov d3, #3.0\n fdiv d4, d0, d3\n mrs x1, fpsr\n"
+    " msr fpsr, xzr\n mov x9, #0x7fe0000000000000\n fmov d5, x9\n fmul d6, d5, d5\n mrs x2, fpsr\n"
+    " msr fpsr, xzr\n mov x9, #0x0010000000000000\n fmov d5, x9\n fmul d6, d5, d5\n mrs x3, fpsr\n"
+    " msr fpsr, xzr\n mov x9, #0x7ff0000000000000\n fmov d5, x9\n fmul d6, d5, d1\n mrs x4, fpsr\n"
+    " mov x9, #0x9\n msr fpsr, x9\n mrs x5, fpsr\n msr fpsr, xzr\n mrs x6, fpsr\n"
+    " orr x0, x0, x1, lsl #8\n orr x0, x0, x2, lsl #16\n orr x0, x0, x3, lsl #24\n orr x0, x0, x4, lsl #32\n"
+    " orr x0, x0, x5, lsl #40\n orr x0, x0, x6, lsl #48\n ret\n"
+    /* --- a new thread starts with FPCR = FPSR = 0, whatever its creator had set --- */
+    ".globl t_fpcr_swap\nt_fpcr_swap: mrs x1, fpcr\n msr fpcr, x0\n mov x0, x1\n ret\n"
+    ".globl t_fpsr_set_ixc\nt_fpsr_set_ixc: fmov d0, #1.0\n fmov d1, #3.0\n fdiv d2, d0, d1\n mrs x0, fpsr\n ret\n"
+    ".globl t_thread_fp\nt_thread_fp: mrs x1, fpcr\n mrs x2, fpsr\n fmov d0, #1.25\n frinti d1, d0\n fcvtzs x0, d1\n"
+    " orr x0, x0, x1\n orr x0, x0, x2, lsl #32\n ret\n");
+
+#ifdef _WIN32
+static volatile u64 g_thread_fp;
+static u32 __stdcall thread_fp_main(void *arg) {
+    (void)arg;
+    g_thread_fp = t_thread_fp();
+    return 0;
+}
+/* FRINTI 1.25 in a thread created while the creator rounds upward (FPCR.RMode = 01). Windows
+ * starts every thread with FPCR = 0, so the new thread rounds to nearest. Not run under qemu,
+ * which has no CreateThread. */
+static u64 thread_fp_check(void) {
+    u64 saved = t_fpcr_swap(0x400000);
+    t_fpsr_set_ixc();
+    HANDLE h = CreateThread(0, 0, thread_fp_main, 0, 0, 0);
+    WaitForSingleObject(h, 0xFFFFFFFFu);
+    t_fpcr_swap(saved);
+    return g_thread_fp;
+}
+#endif
 
 void entry(void);
 #ifndef _WIN32
@@ -341,6 +378,10 @@ void entry(void) {
     check("cmeq_bsl", t_cmeq_bsl(), 0xaaaaaaaaaa55aaaaULL);
     check("jt_ldrh", t_jt_ldrh(0) + t_jt_ldrh(2) * 100 + t_jt_ldrh(3) * 10000 + t_jt_ldrh(4) * 1000000, 10 + 1200 + 130000 + 99000000);
     check("jt_ldrsw", t_jt_ldrsw(0) + t_jt_ldrsw(1) * 100 + t_jt_ldrsw(7) * 10000, 20 + 2100 + 980000);
+    check("fpsr_flags", t_fpsr_flags(), 0x0000090118141002ULL);
+#ifdef _WIN32
+    check("thread_fp_env", thread_fp_check(), 1);
+#endif
     (void)t_frecps_absent;
     ws(g_bad ? "FAILED\n" : "all ok\n");
     PLATFORM_EXIT(g_bad ? 1 : 0);

@@ -185,8 +185,8 @@ fn arm64_clang_o2_program_matches_native_build() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Number of `check(...)` calls in `a64rev_semantics.c`.
-const SEMANTICS_CHECKS: usize = 94;
+/// Number of `check(...)` calls in the Windows build of `a64rev_semantics.c`.
+const SEMANTICS_CHECKS: usize = 96;
 
 #[test]
 fn arm64_instruction_semantics_match_architecture() {

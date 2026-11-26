@@ -32,6 +32,29 @@ static inline void rt_a64_set_fpcr(uint64_t v) {
     rt_a64_fpcr = v & 0xFFFFFFFFULL;
     fesetround(modes[(v >> 22) & 3]); /* FPCR.RMode; the host FP environment is per thread too */
 }
+/* FPSR's cumulative exception bits (IOC, DZC, OFC, UFC, IXC) are the host's exception flags, which
+ * the lifted FP operations raise as they run; the other bits are what MSR FPSR stored.
+ * shortcut: QC (saturation) and IDC (input denormal) are never set by instructions, and paths the
+ * helpers handle in C without a host FP operation (NaN operands, saturating FCVT*) raise nothing.
+ * Model them if a guest turns out to depend on those flags. */
+static inline uint64_t rt_a64_get_fpsr(void) {
+    int f = fetestexcept(FE_ALL_EXCEPT);
+    return (rt_a64_fpsr & ~0x1FULL) | ((f & FE_INVALID) ? 0x01u : 0u) | ((f & FE_DIVBYZERO) ? 0x02u : 0u) |
+           ((f & FE_OVERFLOW) ? 0x04u : 0u) | ((f & FE_UNDERFLOW) ? 0x08u : 0u) | ((f & FE_INEXACT) ? 0x10u : 0u);
+}
+static inline void rt_a64_set_fpsr(uint64_t v) {
+    rt_a64_fpsr = v & 0xFFFFFFFFULL;
+    feclearexcept(FE_ALL_EXCEPT);
+    int f = ((v & 0x01) ? FE_INVALID : 0) | ((v & 0x02) ? FE_DIVBYZERO : 0) | ((v & 0x04) ? FE_OVERFLOW : 0) |
+            ((v & 0x08) ? FE_UNDERFLOW : 0) | ((v & 0x10) ? FE_INEXACT : 0);
+    if (f) feraiseexcept(f); /* exceptions are masked, so this only sets the flags */
+}
+/* A new guest thread starts with FPCR = FPSR = 0 (the thread-locals above start at zero), but its
+ * host thread inherits the creator's rounding mode and flags. Called at guest thread entry. */
+static inline void rt_a64_thread_start(void) {
+    fesetround(FE_TONEAREST);
+    feclearexcept(FE_ALL_EXCEPT);
+}
 static inline uint64_t rt_a64_get_nzcv(const CpuState *c) {
     return ((uint64_t)(c->sf != 0) << 31) | ((uint64_t)(c->zf != 0) << 30) |
            ((uint64_t)(c->cf != 0) << 29) | ((uint64_t)(c->of != 0) << 28);

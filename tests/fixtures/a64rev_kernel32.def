@@ -3,3 +3,5 @@ EXPORTS
 GetStdHandle
 WriteFile
 ExitProcess
+CreateThread
+WaitForSingleObject

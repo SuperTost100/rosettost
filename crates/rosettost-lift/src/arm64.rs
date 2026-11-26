@@ -1592,8 +1592,8 @@ fn lift_system_register(rva: u32, w: u32, out: &mut Vec<String>) {
         (NZCV, false) => out.push(format!("rt_a64_set_nzcv(c, {value});")),
         (FPCR, true) => wx(rt, true, "rt_a64_fpcr", out),
         (FPCR, false) => out.push(format!("rt_a64_set_fpcr({value});")),
-        (FPSR, true) => wx(rt, true, "rt_a64_fpsr", out),
-        (FPSR, false) => out.push(format!("rt_a64_fpsr = {value} & 0xFFFFFFFFULL;")),
+        (FPSR, true) => wx(rt, true, "rt_a64_get_fpsr()", out),
+        (FPSR, false) => out.push(format!("rt_a64_set_fpsr({value});")),
         _ => out.push(format!(
             "rt_trap(\"ARM64 unsupported system register access 0x{w:08x} at RVA 0x{rva:x}\");"
         )),

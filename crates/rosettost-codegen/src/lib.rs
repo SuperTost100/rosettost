@@ -197,13 +197,18 @@ fn compile_chunked_binary(
         }
 
         // An ARM64 guest that writes FPCR can change the rounding mode at run time. Without
-        // -frounding-math clang folds FP expressions on constants as round-to-nearest.
-        let rounding_math = module.architecture == Architecture::Arm64
-            && module.functions.iter().any(|f| {
-                f.body_statements
+        // -frounding-math clang folds FP expressions on constants as round-to-nearest. One that
+        // touches FPSR reads the host exception flags, which clang only keeps exact (no folding
+        // or removal of FP operations that raise them) with -ffp-exception-behavior=strict.
+        let arm64_uses = |helper: &str| {
+            module.architecture == Architecture::Arm64
+                && module
+                    .functions
                     .iter()
-                    .any(|s| s.contains("rt_a64_set_fpcr("))
-            });
+                    .any(|f| f.body_statements.iter().any(|s| s.contains(helper)))
+        };
+        let rounding_math = arm64_uses("rt_a64_set_fpcr(");
+        let fp_exceptions = arm64_uses("rt_a64_get_fpsr(") || arm64_uses("rt_a64_set_fpsr(");
 
         // Compile TUs with a work-stealing pool capped at 4 workers to stay well within RAM limits.
         let max_workers = thread::available_parallelism()
@@ -236,6 +241,9 @@ fn compile_chunked_binary(
                         }
                         if rounding_math {
                             cmd.arg("-frounding-math");
+                        }
+                        if fp_exceptions {
+                            cmd.arg("-ffp-exception-behavior=strict");
                         }
                         if macos_arm64 {
                             cmd.arg("-arch")
