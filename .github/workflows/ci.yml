@@ -77,6 +77,14 @@ jobs:
           codesign --verify --deep --strict /tmp/rosettost-ci/RegistryApp.app
           /tmp/rosettost-ci/RegistryApp.app/Contents/MacOS/registry_win64 | grep "reg_write=ok"
           /tmp/rosettost-ci/RegistryApp.app/Contents/MacOS/registry_win64 read | grep "reg_read=NativeMacPrefs:2026"
+
+          i686-w64-mingw32-gcc -O2 -fno-builtin -nostdlib -e _entry@0 tests/fixtures/hello_win32.c -o /tmp/rosettost-ci/hello_win32.exe -lkernel32 -ladvapi32
+          ./target/release/rosettost convert /tmp/rosettost-ci/hello_win32.exe -o /tmp/rosettost-ci/HelloWin32.app
+          file /tmp/rosettost-ci/HelloWin32.app/Contents/MacOS/hello_win32 | grep "Mach-O 64-bit executable arm64"
+          codesign --verify --deep --strict /tmp/rosettost-ci/HelloWin32.app
+          /tmp/rosettost-ci/HelloWin32.app/Contents/MacOS/hello_win32 | grep "win32_x86=x86_ok fib10=55 reg=321"
+
+          cargo test --test e2e_arm64_x86
       - name: Convert and run official Windows x64 sqlite3.exe as a signed Apple Silicon .app
         run: |
           curl -fsSL "https://www.sqlite.org/2026/sqlite-tools-win-x64-3540100.zip" -o /tmp/rosettost-ci/sqlite.zip

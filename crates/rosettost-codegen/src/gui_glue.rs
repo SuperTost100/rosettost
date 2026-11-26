@@ -191,6 +191,16 @@ static uint64_t rt_gui_call_wndproc(uint64_t wndproc_va, uint64_t hwnd, uint32_t
     if (stk == MAP_FAILED) return 0;
     CpuState cb;
     memset(&cb, 0, sizeof(cb));
+#ifdef RT_ARCH_ARM64
+    cb.sp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;
+    cb.x[18] = rt_teb_base();
+    cb.x[0] = hwnd;
+    cb.x[1] = (uint64_t)msg;
+    cb.x[2] = wp;
+    cb.x[3] = lp;
+    rt_call_indirect(&cb, wndproc_va, 0ULL);
+    uint64_t res = cb.x[0];
+#else
     cb.rsp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;
     cb.rcx = hwnd;
     cb.rdx = (uint64_t)msg;
@@ -198,8 +208,10 @@ static uint64_t rt_gui_call_wndproc(uint64_t wndproc_va, uint64_t hwnd, uint32_t
     cb.r9 = lp;
     cb.rsp -= 32;
     rt_call_indirect(&cb, wndproc_va, 0ULL);
+    uint64_t res = cb.rax;
+#endif
     munmap(stk, stack_size);
-    return cb.rax;
+    return res;
 }
 
 static uint64_t rt_win_destroy_window(uint64_t hwnd);

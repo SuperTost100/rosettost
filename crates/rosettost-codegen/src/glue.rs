@@ -4,6 +4,8 @@ typedef struct CpuState {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
     uint8_t cf, zf, sf, of, pf, df;
     uint8_t xmm[16][16];
+    uint64_t x[31];
+    uint64_t sp;
 } CpuState;
 
 static inline uint8_t rd8(uint64_t a) { uint8_t v; memcpy(&v, (const void*)(uintptr_t)a, 1); return v; }
@@ -210,6 +212,81 @@ static inline void rt_xmm_packuswb(uint8_t dst[16], const uint8_t src[16]) {
     int16_t a[8], b[8]; memcpy(a, dst, 16); memcpy(b, src, 16);
     for (int i = 0; i < 8; i++) dst[i] = (a[i] < 0) ? 0 : (a[i] > 255 ? 255 : (uint8_t)a[i]);
     for (int i = 0; i < 8; i++) dst[8 + i] = (b[i] < 0) ? 0 : (b[i] > 255 ? 255 : (uint8_t)b[i]);
+}
+
+/* --- ARM64 helper operations --- */
+static inline uint64_t rt_arm64_adds32(CpuState *c, uint64_t a_in, uint64_t b_in) {
+    uint32_t a = (uint32_t)a_in, b = (uint32_t)b_in, r = a + b;
+    c->cf = (r < a); c->zf = (r == 0); c->sf = ((int32_t)r < 0);
+    c->of = (((~(a ^ b) & (a ^ r)) >> 31) & 1u);
+    return (uint64_t)r;
+}
+static inline uint64_t rt_arm64_adds64(CpuState *c, uint64_t a, uint64_t b) {
+    uint64_t r = a + b;
+    c->cf = (r < a); c->zf = (r == 0); c->sf = ((int64_t)r < 0);
+    c->of = (((~(a ^ b) & (a ^ r)) >> 63) & 1u);
+    return r;
+}
+static inline uint64_t rt_arm64_subs32(CpuState *c, uint64_t a_in, uint64_t b_in) {
+    uint32_t a = (uint32_t)a_in, b = (uint32_t)b_in, r = a - b;
+    c->cf = (a >= b); c->zf = (r == 0); c->sf = ((int32_t)r < 0);
+    c->of = ((((a ^ b) & (a ^ r)) >> 31) & 1u);
+    return (uint64_t)r;
+}
+static inline uint64_t rt_arm64_subs64(CpuState *c, uint64_t a, uint64_t b) {
+    uint64_t r = a - b;
+    c->cf = (a >= b); c->zf = (r == 0); c->sf = ((int64_t)r < 0);
+    c->of = ((((a ^ b) & (a ^ r)) >> 63) & 1u);
+    return r;
+}
+static inline uint64_t rt_arm64_ror(unsigned bits, uint64_t v, uint64_t amt) {
+    unsigned s = (unsigned)(amt & (bits - 1));
+    if (s == 0) return (bits == 32) ? (uint32_t)v : v;
+    if (bits == 32) { uint32_t u = (uint32_t)v; return (uint32_t)((u >> s) | (u << (32 - s))); }
+    return (v >> s) | (v << (64 - s));
+}
+static inline uint64_t rt_arm64_bfm(unsigned opc, unsigned bits, uint64_t dst, uint64_t src, unsigned immr, unsigned imms) {
+    uint64_t reg_mask = (bits == 64) ? ~0ULL : 0xFFFFFFFFULL;
+    src &= reg_mask; dst &= reg_mask;
+    if (imms >= immr) {
+        unsigned width = imms - immr + 1;
+        uint64_t wmask = (width >= 64) ? ~0ULL : ((1ULL << width) - 1ULL);
+        uint64_t field = (src >> immr) & wmask;
+        if (opc == 0) { /* SBFM */
+            if (width < 64 && (field & (1ULL << (width - 1)))) field |= ~wmask;
+            return field & reg_mask;
+        } else if (opc == 2) { /* UBFM */
+            return field & reg_mask;
+        } else { /* BFM */
+            return ((dst & ~wmask) | field) & reg_mask;
+        }
+    } else {
+        unsigned lsb = bits - immr;
+        unsigned width = imms + 1;
+        uint64_t wmask = (width >= 64) ? ~0ULL : ((1ULL << width) - 1ULL);
+        uint64_t field = (src & wmask) << lsb;
+        if (opc == 0) { /* SBFM */
+            uint64_t top = lsb + width;
+            if (top < 64 && (src & (1ULL << (width - 1)))) field |= (~0ULL << top);
+            return field & reg_mask;
+        } else if (opc == 2) { /* UBFM */
+            return field & reg_mask;
+        } else { /* BFM */
+            return ((dst & ~(wmask << lsb)) | field) & reg_mask;
+        }
+    }
+}
+static inline void rt_arm64_call_api(CpuState *c, void (*api_fn)(CpuState *)) {
+    uint64_t frame[12];
+    memset(frame, 0, sizeof(frame));
+    c->rcx = c->x[0]; c->rdx = c->x[1]; c->r8 = c->x[2]; c->r9 = c->x[3];
+    frame[4] = c->x[4]; frame[5] = c->x[5]; frame[6] = c->x[6]; frame[7] = c->x[7];
+    if (c->sp != 0) {
+        for (int i = 0; i < 4; i++) frame[8 + i] = rd64(c->sp + (uint64_t)(i * 8));
+    }
+    c->rsp = (uint64_t)(uintptr_t)frame;
+    api_fn(c);
+    c->x[0] = c->rax;
 }
 "#;
 
@@ -1861,9 +1938,18 @@ static void *rt_thread_trampoline(void *p) {
     const size_t stack_size = 4 * 1024 * 1024;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+#ifdef RT_ARCH_ARM64
+    cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
+    cpu.x[18] = rt_teb_base();
+    cpu.x[0] = slot->param;
+    rt_call_indirect(&cpu, slot->start_va, 0ULL);
+    uint64_t ret_val = cpu.x[0];
+#else
     cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.rcx = slot->param;
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
+    uint64_t ret_val = cpu.rax;
+#endif
     munmap(stack, stack_size);
 
     pthread_mutex_lock(&g_threads_mu);
@@ -1873,7 +1959,7 @@ static void *rt_thread_trampoline(void *p) {
     pthread_mutex_unlock(&slot->mu);
     rt_maybe_reap_thread_locked(slot);
     pthread_mutex_unlock(&g_threads_mu);
-    return (void*)(uintptr_t)cpu.rax;
+    return (void*)(uintptr_t)ret_val;
 }
 
 static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
