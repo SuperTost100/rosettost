@@ -20,15 +20,18 @@ No compatibility runtime, fake Windows DLL or Wine prefix is shipped.
 
 ## macOS path and Registry mapping
 
-Converted `.app` bundles map Windows locations onto native macOS locations so they behave like local Mac apps:
+Converted apps see the Mac's own file system, with no sandbox and no private drive. Drive `C:` is the Mac's root folder, so a Windows path names the same file a Mac path does, and the app can read and write whatever the user can:
 
 | Windows location | macOS target |
 |---|---|
-| `Documents` and `Desktop` | `~/Documents` and `~/Desktop` |
-| `%APPDATA%` and `%LOCALAPPDATA%` | `~/Library/Application Support/<AppName>` |
-| `%TEMP%` and `%TMP%` | `$TMPDIR` |
+| `C:\` | `/` |
+| `C:\Users\you\Documents\notes.txt` | `/Users/you/Documents/notes.txt` |
+| Relative paths and the current directory | The folder the app was started from |
+| `GetModuleFileName` | The real path of the executable, as `C:\...` |
+| `GetTempPath` | `$TMPDIR` (or `/tmp`), as `C:\...` |
 | `HKCU\Software\...` | `NSUserDefaults` / plist in `~/Library/Preferences/` |
-| Arbitrary `C:\...` paths | `~/Library/Application Support/<AppName>/drive_c/...` |
+
+Mac paths such as `/Users/you/file.txt` work too, because `\` and `/` both separate and a path starting with one is relative to the root of `C:`. Other drive letters and network paths (`\\server\share`) fail with the usual Windows errors.
 
 ## Unsupported APIs and binaries
 

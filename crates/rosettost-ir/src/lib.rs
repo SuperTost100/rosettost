@@ -588,7 +588,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "GetTempPathW") => glue!(
             "kernel32!GetTempPathW",
             Feature::FileIo,
-            "C:\\Windows\\Temp\\ in drive_c, UTF-16",
+            "host $TMPDIR as C:\\..., UTF-16",
             "rt_api_get_temp_path_w"
         ),
         ("kernel32.dll", "GetDriveTypeW") => direct!(
@@ -838,7 +838,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "GetModuleFileNameW") => glue!(
             "kernel32!GetModuleFileNameW",
             Feature::ProcessEnv,
-            "C:\\Program Files\\<App>\\<App>.exe UTF-16",
+            "real executable path as C:\\..., UTF-16",
             "rt_api_get_module_file_name_w"
         ),
         ("kernel32.dll", "CreateProcessW") => glue!(

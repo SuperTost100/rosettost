@@ -528,21 +528,37 @@ pub const GLUE_PATH_MAP_C: &str = r#"
 #include <mach-o/dyld.h>
 #endif
 
-static void rt_ensure_dir_tree(const char *path) {
-    char tmp[2048];
-    int n = snprintf(tmp, sizeof(tmp), "%s", path);
-    if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') { *p = '\0'; mkdir(tmp, 0755); *p = '/'; }
-    }
-    mkdir(tmp, 0755);
+/* Windows path ("C:\a\b") form of an absolute host path ("/a/b"). */
+static bool rt_host_to_win_path(const char *host, char *out, size_t cap) {
+    size_t n = strlen(host);
+    if (n == 0 || host[0] != '/' || n + 3 > cap) return false;
+    out[0] = 'C';
+    out[1] = ':';
+    for (size_t i = 0; i < n; i++) out[2 + i] = (host[i] == '/') ? '\\' : host[i];
+    out[2 + n] = '\0';
+    return true;
 }
 
-/* The guest sees a single drive, C:, backed by the app's private drive_c folder. Its current
-   directory is kept here as a normalized Windows path ("C:\" or "C:\dir\sub") and never changes the
-   host process's own working directory. */
-static char g_win_cwd[1024] = "C:\\";
+/* The guest sees the Mac's own file system as drive C:, whose root is the host root "/". So
+   C:\Users\you\Documents is /Users/you/Documents, and an app reads and writes the same files
+   as any other Mac app, with the user's own permissions. The current directory is kept as a
+   normalized Windows path ("C:\" or "C:\dir\sub"). It starts as the host working directory, and
+   SetCurrentDirectory changes both. */
+static char g_win_cwd[2048] = "C:\\";
 static pthread_mutex_t g_win_cwd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_win_cwd_once = PTHREAD_ONCE_INIT;
+
+static void rt_init_win_cwd(void) {
+    char host[2048];
+    if (getcwd(host, sizeof(host))) rt_host_to_win_path(host, g_win_cwd, sizeof(g_win_cwd));
+}
+
+static void rt_win_cwd_copy(char *out, size_t cap) {
+    pthread_once(&g_win_cwd_once, rt_init_win_cwd);
+    pthread_mutex_lock(&g_win_cwd_mu);
+    snprintf(out, cap, "%s", g_win_cwd);
+    pthread_mutex_unlock(&g_win_cwd_mu);
+}
 
 static bool rt_is_path_sep(char ch) { return ch == '\\' || ch == '/'; }
 
@@ -574,10 +590,8 @@ static bool rt_win_full_path(const char *in, char *out, size_t out_cap) {
     size_t len = 2;
     memcpy(buf, "C:", 2);
     if (!absolute) {
-        pthread_mutex_lock(&g_win_cwd_mu);
-        size_t cwd_len = strlen(g_win_cwd);
-        memcpy(buf, g_win_cwd, cwd_len);
-        pthread_mutex_unlock(&g_win_cwd_mu);
+        rt_win_cwd_copy(buf, sizeof(buf));
+        size_t cwd_len = strlen(buf);
         len = (cwd_len == 3) ? 2 : cwd_len; /* drop the root's trailing backslash */
     }
     while (*p) {
@@ -607,8 +621,8 @@ static bool rt_win_full_path(const char *in, char *out, size_t out_cap) {
     return true;
 }
 
-/* GetModuleFileName reports the app as installed in C:\Program Files\<App>\<App>.exe. That folder
-   maps back to the folder of the real executable (or of the original .exe under `rosettost run`). */
+/* GetModuleFileName reports the real location of the executable (or of the original .exe under
+   `rosettost run`) in Windows form, so apps find the files that sit beside them. */
 static char g_host_exe[2048];
 static pthread_once_t g_host_exe_once = PTHREAD_ONCE_INIT;
 
@@ -632,77 +646,21 @@ static void rt_find_host_exe(void) {
 }
 
 static void rt_win_exe_path(char *out, size_t cap) {
-    snprintf(out, cap, "C:\\Program Files\\%s\\%s.exe", g_app_name, g_app_name);
+    pthread_once(&g_host_exe_once, rt_find_host_exe);
+    if (!rt_host_to_win_path(g_host_exe, out, cap)) snprintf(out, cap, "C:\\%s.exe", g_app_name);
 }
 
-/* If path is dir or lies below it (case-insensitive), return what follows dir ("" or "/rest"). */
-static const char *rt_path_below(const char *path, const char *dir) {
-    size_t n = strlen(dir);
-    if (strncasecmp(path, dir, n) != 0 || (path[n] != '/' && path[n] != '\0')) return NULL;
-    return path + n;
-}
-
-/* Map a Win32 path to a host path. Every result stays inside the app's drive_c folder or one of
-   the folders mounted below: the user's Documents and Desktop, the app's Application Support
-   folder for AppData, and the app's own install folder, which is read-only like Program Files.
-   for_write is true when the caller may create, change or delete the file. */
-static bool rt_map_win_path_ex(const char *win_path, char *out, size_t out_cap, bool for_write) {
+/* Map a Win32 path to the host path it names: C:\ is "/", so only the separators change. */
+static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
     if (!win_path || out_cap == 0) { g_last_error = 87; return false; }
     char full[2048];
     if (!rt_win_full_path(win_path, full, sizeof(full))) return false;
-    /* POSIX form of everything below C:\; it has no "." or ".." components left. */
-    char rest[2048];
-    size_t i = 0;
-    for (; full[3 + i]; i++) rest[i] = (full[3 + i] == '\\') ? '/' : full[3 + i];
-    if (i > 0 && rest[i - 1] == '/') i--;
-    rest[i] = '\0';
-
-    const char *home = getenv("HOME");
-    if (!home || !*home) home = "/tmp";
-    char app_support[2048];
-    snprintf(app_support, sizeof(app_support), "%s/Library/Application Support/%s", home, g_app_name);
-
-    int written = -1;
-    const char *sub;
-    if ((sub = rt_path_below(rest, "Program Files")) && sub[0] == '/' && (sub = rt_path_below(sub + 1, g_app_name))) {
-        if (for_write) { g_last_error = 5; return false; } /* ERROR_ACCESS_DENIED */
-        pthread_once(&g_host_exe_once, rt_find_host_exe);
-        char exe_name[512];
-        snprintf(exe_name, sizeof(exe_name), "/%s.exe", g_app_name);
-        const char *slash = strrchr(g_host_exe, '/');
-        if (strcasecmp(sub, exe_name) == 0) {
-            written = snprintf(out, out_cap, "%s", g_host_exe);
-        } else if (slash) {
-            written = snprintf(out, out_cap, "%.*s%s", (int)(slash - g_host_exe), g_host_exe, sub);
-            if (written == 0) written = snprintf(out, out_cap, "/");
-        }
-        if (written >= 0) goto check_len;
-    }
-    if ((sub = rt_path_below(rest, "Users")) && sub[0] == '/' && strchr(sub + 1, '/')) {
-        sub = strchr(sub + 1, '/') + 1; /* skip the user name */
-        const char *t;
-        if ((t = rt_path_below(sub, "Documents"))) { written = snprintf(out, out_cap, "%s/Documents%s", home, t); goto check_len; }
-        if ((t = rt_path_below(sub, "Desktop"))) { written = snprintf(out, out_cap, "%s/Desktop%s", home, t); goto check_len; }
-        if ((t = rt_path_below(sub, "AppData/Roaming")) || (t = rt_path_below(sub, "AppData/Local"))) {
-            rt_ensure_dir_tree(app_support);
-            written = snprintf(out, out_cap, "%s%s", app_support, t);
-            goto check_len;
-        }
-    }
-    char drive_root[2048];
-    int rn = snprintf(drive_root, sizeof(drive_root), "%s/drive_c", app_support);
-    if (rn > 0 && (size_t)rn < sizeof(drive_root)) rt_ensure_dir_tree(drive_root);
-    written = (rest[0] == '\0')
-        ? snprintf(out, out_cap, "%s", drive_root)
-        : snprintf(out, out_cap, "%s/%s", drive_root, rest);
-
-check_len:
-    if (written < 0 || (size_t)written >= out_cap) { g_last_error = 206; return false; }
+    size_t n = strlen(full) - 2; /* everything after "C:", starting with the root separator */
+    if (n > 1 && full[n + 1] == '\\') n--; /* no trailing separator except on the root */
+    if (n + 1 > out_cap) { g_last_error = 206; return false; }
+    for (size_t i = 0; i < n; i++) out[i] = (full[2 + i] == '\\') ? '/' : full[2 + i];
+    out[n] = '\0';
     return true;
-}
-
-static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
-    return rt_map_win_path_ex(win_path, out, out_cap, false);
 }
 "#;
 
@@ -1004,7 +962,7 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
     }
 
     char mapped[2048];
-    if (!rt_map_win_path_ex(path, mapped, sizeof(mapped), writes || disposition != 3)) return RT_INVALID_HANDLE;
+    if (!rt_map_win_path(path, mapped, sizeof(mapped))) return RT_INVALID_HANDLE;
 
     pthread_mutex_lock(&g_open_files_mu);
     struct stat pre_st;
@@ -1212,7 +1170,7 @@ static uint64_t rt_win_set_end_of_file(uint64_t h) {
 
 static uint64_t rt_win_delete_file_a(const char *path) {
     char mapped[2048];
-    if (!rt_map_win_path_ex(path, mapped, sizeof(mapped), true)) return 0;
+    if (!rt_map_win_path(path, mapped, sizeof(mapped))) return 0;
     if (unlink(mapped) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1225,7 +1183,7 @@ static uint64_t rt_win_delete_file_w(const uint16_t *wpath) {
 
 static uint64_t rt_win_create_directory_a(const char *path) {
     char mapped[2048];
-    if (!rt_map_win_path_ex(path, mapped, sizeof(mapped), true)) return 0;
+    if (!rt_map_win_path(path, mapped, sizeof(mapped))) return 0;
     if (mkdir(mapped, 0755) != 0) { g_last_error = (errno == EEXIST) ? 183u : rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1324,10 +1282,14 @@ static uint64_t rt_win_get_full_path_name_w(const uint16_t *wname, uint32_t cap,
     return r;
 }
 
+/* The host temp folder ($TMPDIR, or /tmp), in Windows form with the trailing backslash. */
 static uint64_t rt_win_get_temp_path_w(uint32_t cap, uint16_t *buf) {
-    const char *win_tmp = "C:\\Windows\\Temp\\";
-    char host_tmp[2048];
-    if (rt_map_win_path(win_tmp, host_tmp, sizeof(host_tmp))) rt_ensure_dir_tree(host_tmp);
+    const char *host_tmp = getenv("TMPDIR");
+    if (!host_tmp || host_tmp[0] != '/') host_tmp = "/tmp";
+    char win_tmp[2048];
+    if (!rt_host_to_win_path(host_tmp, win_tmp, sizeof(win_tmp) - 1)) { g_last_error = 206; return 0; }
+    size_t n = strlen(win_tmp);
+    if (win_tmp[n - 1] != '\\') { win_tmp[n] = '\\'; win_tmp[n + 1] = '\0'; }
     return rt_return_utf16(win_tmp, cap, buf);
 }
 
@@ -2038,27 +2000,23 @@ static uint64_t rt_win_get_env_strings_w(void) {
 }
 
 static uint64_t rt_win_get_cwd_a(uint32_t cap, char *buf) {
-    char tmp[1024];
-    pthread_mutex_lock(&g_win_cwd_mu);
-    memcpy(tmp, g_win_cwd, sizeof(tmp));
-    pthread_mutex_unlock(&g_win_cwd_mu);
+    char tmp[sizeof(g_win_cwd)];
+    rt_win_cwd_copy(tmp, sizeof(tmp));
     size_t len = strlen(tmp);
     if (buf && cap > len) { memcpy(buf, tmp, len + 1); return (uint64_t)len; }
     return (uint64_t)(len + 1);
 }
 
 static uint64_t rt_win_get_cwd_w(uint32_t cap, uint16_t *buf) {
-    char tmp[1024];
-    pthread_mutex_lock(&g_win_cwd_mu);
-    memcpy(tmp, g_win_cwd, sizeof(tmp));
-    pthread_mutex_unlock(&g_win_cwd_mu);
+    char tmp[sizeof(g_win_cwd)];
+    rt_win_cwd_copy(tmp, sizeof(tmp));
     size_t need = rt_utf8_to_utf16_n(tmp, -1, NULL, 0);
     if (!buf || cap < need) return (uint64_t)need;
     rt_utf8_to_utf16_n(tmp, -1, buf, cap);
     return (uint64_t)(need > 0 ? need - 1 : 0);
 }
 
-/* Change the guest's Windows current directory. The host working directory stays as it is. */
+/* Change the current directory, the guest's Windows form and the host's. */
 static uint64_t rt_win_set_cwd_a(const char *dir) {
     char full[2048], mapped[2048];
     if (!rt_win_full_path(dir, full, sizeof(full))) return 0;
@@ -2069,7 +2027,13 @@ static uint64_t rt_win_set_cwd_a(const char *dir) {
     size_t len = strlen(full);
     if (len > 3 && full[len - 1] == '\\') full[--len] = '\0';
     if (len >= sizeof(g_win_cwd)) { g_last_error = 206; return 0; }
+    pthread_once(&g_win_cwd_once, rt_init_win_cwd);
     pthread_mutex_lock(&g_win_cwd_mu);
+    if (chdir(mapped) != 0) {
+        g_last_error = rt_errno_to_win32(errno);
+        pthread_mutex_unlock(&g_win_cwd_mu);
+        return 0;
+    }
     memcpy(g_win_cwd, full, len + 1);
     pthread_mutex_unlock(&g_win_cwd_mu);
     return 1;
