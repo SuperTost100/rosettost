@@ -1,0 +1,271 @@
+//! Catalog of the non-GUI system APIs (kernel32, advapi32, ws2_32, bcrypt, ntdll, shlwapi and
+//! friends) lowered by the per-family glue in `rosettost-codegen` (`sync_glue.rs`,
+//! `process_glue.rs`, `files_glue.rs`, `sysinfo_glue.rs`, `net_glue.rs`, `security_glue.rs`).
+//!
+//! `lookup_api` asks this table first. Every entry names the generated helper
+//! `rt_api_<name>(CpuState *c)` that implements it; `sys_lowering_symbols` lists them all so the
+//! codegen tests can check that each one has a body and that the glue compiles.
+
+use crate::{ApiSpec, Feature, LoweringKind};
+use std::collections::BTreeSet;
+
+macro_rules! kind_of {
+    (Direct) => {
+        (LoweringKind::DirectInline, None)
+    };
+    ($f:ident) => {
+        (LoweringKind::MinimalGlue, Some(Feature::$f))
+    };
+}
+
+macro_rules! sys_table {
+    ($( $dll:literal : $($name:literal)|+ => $feat:ident, $sym:literal, $eq:literal; )*) => {
+        pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
+            match (dll, name) {
+                $(
+                    (concat!($dll, ".dll"), $($name)|+) => {
+                        let (kind, feature) = kind_of!($feat);
+                        Some(ApiSpec {
+                            canonical_id: concat!($dll, "!", $($name),+),
+                            kind,
+                            feature,
+                            macos_equivalent: $eq,
+                            lowering_symbol: $sym,
+                        })
+                    }
+                )*
+                _ => None,
+            }
+        }
+
+        /// Every lowering helper named by the system API catalog.
+        pub fn sys_lowering_symbols() -> Vec<&'static str> {
+            let mut v: Vec<&'static str> = vec![$($sym),*];
+            v.sort_unstable();
+            v.dedup();
+            v
+        }
+
+        #[cfg(test)]
+        pub(crate) fn all_entries() -> Vec<(&'static str, &'static str)> {
+            vec![$($( (concat!($dll, ".dll"), $name) ),+),*]
+        }
+    };
+}
+
+/// Features whose glue needs the glue of other features.
+pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
+    let has = |f: &BTreeSet<Feature>, x: Feature| f.contains(&x);
+    if has(features, Feature::Process) {
+        features.insert(Feature::ProcessEnv);
+        features.insert(Feature::SyncPrimitives);
+    }
+    if has(features, Feature::Sockets) || has(features, Feature::Security) {
+        features.insert(Feature::SyncPrimitives);
+    }
+    if has(features, Feature::SystemInfo) {
+        features.insert(Feature::ProcessEnv);
+        features.insert(Feature::Heap);
+    }
+    // Kernel objects share the handle table and CloseHandle with files.
+    if has(features, Feature::SyncPrimitives)
+        || has(features, Feature::Threading)
+        || has(features, Feature::Sockets)
+        || has(features, Feature::Process)
+        || has(features, Feature::Security)
+        || has(features, Feature::SystemInfo)
+    {
+        features.insert(Feature::SyncPrimitives);
+        features.insert(Feature::FileIo);
+        features.insert(Feature::StdIoHandles);
+        features.insert(Feature::Heap);
+    }
+}
+
+/// Names of the ws2_32.dll exports that apps import by ordinal (the Winsock 1.1 numbering,
+/// which ws2_32 keeps).
+pub(crate) fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
+    if dll != "ws2_32.dll" && dll != "wsock32.dll" {
+        return None;
+    }
+    Some(match ord {
+        1 => "accept",
+        2 => "bind",
+        3 => "closesocket",
+        4 => "connect",
+        5 => "getpeername",
+        6 => "getsockname",
+        7 => "getsockopt",
+        8 => "htonl",
+        9 => "htons",
+        10 => "ioctlsocket",
+        11 => "inet_addr",
+        12 => "inet_ntoa",
+        13 => "listen",
+        14 => "ntohl",
+        15 => "ntohs",
+        16 => "recv",
+        17 => "recvfrom",
+        18 => "select",
+        19 => "send",
+        20 => "sendto",
+        21 => "setsockopt",
+        22 => "shutdown",
+        23 => "socket",
+        51 => "gethostbyaddr",
+        52 => "gethostbyname",
+        53 => "getprotobyname",
+        54 => "getprotobynumber",
+        55 => "getservbyname",
+        56 => "getservbyport",
+        57 => "gethostname",
+        101 => "WSAAsyncSelect",
+        102 => "WSAAsyncGetHostByAddr",
+        103 => "WSAAsyncGetHostByName",
+        104 => "WSAAsyncGetProtoByNumber",
+        105 => "WSAAsyncGetProtoByName",
+        106 => "WSAAsyncGetServByPort",
+        107 => "WSAAsyncGetServByName",
+        108 => "WSACancelAsyncRequest",
+        109 => "WSASetBlockingHook",
+        110 => "WSAUnhookBlockingHook",
+        111 => "WSAGetLastError",
+        112 => "WSASetLastError",
+        113 => "WSACancelBlockingCall",
+        114 => "WSAIsBlocking",
+        115 => "WSAStartup",
+        116 => "WSACleanup",
+        151 => "__WSAFDIsSet",
+        _ => return None,
+    })
+}
+
+sys_table! {
+    // --- Kernel objects: events, mutexes, semaphores, waitable timers and waits ---
+    "kernel32": "CreateEventA" => SyncPrimitives, "rt_api_create_event_a", "kernel event object";
+    "kernel32": "CreateEventW" => SyncPrimitives, "rt_api_create_event_w", "kernel event object";
+    "kernel32": "CreateEventExA" => SyncPrimitives, "rt_api_create_event_ex_a", "kernel event object";
+    "kernel32": "CreateEventExW" => SyncPrimitives, "rt_api_create_event_ex_w", "kernel event object";
+    "kernel32": "OpenEventA" => SyncPrimitives, "rt_api_open_event_a", "named event lookup";
+    "kernel32": "OpenEventW" => SyncPrimitives, "rt_api_open_event_w", "named event lookup";
+    "kernel32": "SetEvent" => SyncPrimitives, "rt_api_set_event", "signal event, wake waiters";
+    "kernel32": "ResetEvent" => SyncPrimitives, "rt_api_reset_event", "clear event";
+    "kernel32": "PulseEvent" => SyncPrimitives, "rt_api_pulse_event", "wake current waiters, clear event";
+    "kernel32": "CreateMutexA" => SyncPrimitives, "rt_api_create_mutex_a", "kernel mutex object";
+    "kernel32": "CreateMutexW" => SyncPrimitives, "rt_api_create_mutex_w", "kernel mutex object";
+    "kernel32": "CreateMutexExA" => SyncPrimitives, "rt_api_create_mutex_ex_a", "kernel mutex object";
+    "kernel32": "CreateMutexExW" => SyncPrimitives, "rt_api_create_mutex_ex_w", "kernel mutex object";
+    "kernel32": "OpenMutexA" => SyncPrimitives, "rt_api_open_mutex_a", "named mutex lookup";
+    "kernel32": "OpenMutexW" => SyncPrimitives, "rt_api_open_mutex_w", "named mutex lookup";
+    "kernel32": "ReleaseMutex" => SyncPrimitives, "rt_api_release_mutex", "release owned mutex";
+    "kernel32": "CreateSemaphoreA" => SyncPrimitives, "rt_api_create_semaphore_a", "kernel semaphore object";
+    "kernel32": "CreateSemaphoreW" => SyncPrimitives, "rt_api_create_semaphore_w", "kernel semaphore object";
+    "kernel32": "CreateSemaphoreExA" => SyncPrimitives, "rt_api_create_semaphore_ex_a", "kernel semaphore object";
+    "kernel32": "CreateSemaphoreExW" => SyncPrimitives, "rt_api_create_semaphore_ex_w", "kernel semaphore object";
+    "kernel32": "OpenSemaphoreA" => SyncPrimitives, "rt_api_open_semaphore_a", "named semaphore lookup";
+    "kernel32": "OpenSemaphoreW" => SyncPrimitives, "rt_api_open_semaphore_w", "named semaphore lookup";
+    "kernel32": "ReleaseSemaphore" => SyncPrimitives, "rt_api_release_semaphore", "raise semaphore count";
+    "kernel32": "CreateWaitableTimerA" => SyncPrimitives, "rt_api_create_waitable_timer_a", "waitable timer object";
+    "kernel32": "CreateWaitableTimerW" => SyncPrimitives, "rt_api_create_waitable_timer_w", "waitable timer object";
+    "kernel32": "CreateWaitableTimerExA" => SyncPrimitives, "rt_api_create_waitable_timer_ex_a", "waitable timer object";
+    "kernel32": "CreateWaitableTimerExW" => SyncPrimitives, "rt_api_create_waitable_timer_ex_w", "waitable timer object";
+    "kernel32": "OpenWaitableTimerW" => SyncPrimitives, "rt_api_open_waitable_timer_w", "named timer lookup";
+    "kernel32": "SetWaitableTimer" => SyncPrimitives, "rt_api_set_waitable_timer", "arm timer (due time, period, APC)";
+    "kernel32": "SetWaitableTimerEx" => SyncPrimitives, "rt_api_set_waitable_timer_ex", "arm timer (due time, period, APC)";
+    "kernel32": "CancelWaitableTimer" => SyncPrimitives, "rt_api_cancel_waitable_timer", "disarm timer";
+    "kernel32": "WaitForSingleObject" => SyncPrimitives, "rt_api_wait_for_single_object", "wait on any waitable handle";
+    "kernel32": "WaitForSingleObjectEx" => SyncPrimitives, "rt_api_wait_for_single_object_ex", "alertable wait on any waitable handle";
+    "kernel32": "WaitForMultipleObjects" => SyncPrimitives, "rt_api_wait_for_multiple_objects", "wait-any / wait-all with timeout";
+    "kernel32": "WaitForMultipleObjectsEx" => SyncPrimitives, "rt_api_wait_for_multiple_objects_ex", "alertable wait-any / wait-all";
+    "kernel32": "SignalObjectAndWait" => SyncPrimitives, "rt_api_signal_object_and_wait", "signal one handle, wait on another";
+    "kernel32": "SleepEx" => SyncPrimitives, "rt_api_sleep_ex", "alertable sleep (runs queued APCs)";
+    "kernel32": "QueueUserAPC" => SyncPrimitives, "rt_api_queue_user_apc", "per-thread APC queue";
+    "kernel32": "DuplicateHandle" => SyncPrimitives, "rt_api_duplicate_handle", "dup(fd) / new handle to the same object";
+    "kernel32": "SetHandleInformation" => SyncPrimitives, "rt_api_set_handle_information", "FD_CLOEXEC / handle flags";
+    "kernel32": "GetHandleInformation" => SyncPrimitives, "rt_api_get_handle_information", "FD_CLOEXEC / handle flags";
+    // --- Condition variables, SRW locks, one-time init, address waits, interlocked ---
+    "kernel32": "InitializeConditionVariable" => SyncPrimitives, "rt_api_init_condition_variable", "lazy pthread_cond_t";
+    "kernel32": "SleepConditionVariableCS" => SyncPrimitives, "rt_api_sleep_condition_variable_cs", "condition wait on a critical section";
+    "kernel32": "SleepConditionVariableSRW" => SyncPrimitives, "rt_api_sleep_condition_variable_srw", "condition wait on an SRW lock";
+    "kernel32": "WakeConditionVariable" => SyncPrimitives, "rt_api_wake_condition_variable", "wake one waiter";
+    "kernel32": "WakeAllConditionVariable" => SyncPrimitives, "rt_api_wake_all_condition_variable", "wake all waiters";
+    "kernel32": "AcquireSRWLockShared" => SyncPrimitives, "rt_api_acquire_srw_shared", "pthread_rwlock_rdlock";
+    "kernel32": "TryAcquireSRWLockShared" => SyncPrimitives, "rt_api_try_acquire_srw_shared", "pthread_rwlock_tryrdlock";
+    "kernel32": "ReleaseSRWLockShared" => SyncPrimitives, "rt_api_release_srw_shared", "pthread_rwlock_unlock";
+    "kernel32": "SetCriticalSectionSpinCount" => SyncPrimitives, "rt_api_set_cs_spin_count", "spin count is advisory: return previous (0)";
+    "kernel32": "InitOnceInitialize" => SyncPrimitives, "rt_api_init_once_initialize", "INIT_ONCE = 0";
+    "kernel32": "InitOnceBeginInitialize" => SyncPrimitives, "rt_api_init_once_begin", "one-time init state machine";
+    "kernel32": "InitOnceComplete" => SyncPrimitives, "rt_api_init_once_complete", "one-time init state machine";
+    "kernel32": "InitOnceExecuteOnce" => SyncPrimitives, "rt_api_init_once_execute", "one-time init with guest callback";
+    "kernel32": "WaitOnAddress" => SyncPrimitives, "rt_api_wait_on_address", "hashed condition variables";
+    "kernel32": "WakeByAddressSingle" => SyncPrimitives, "rt_api_wake_by_address", "hashed condition variables";
+    "kernel32": "WakeByAddressAll" => SyncPrimitives, "rt_api_wake_by_address", "hashed condition variables";
+    "kernel32": "InterlockedIncrement" => Direct, "rt_api_interlocked_increment", "__atomic_add_fetch";
+    "kernel32": "InterlockedDecrement" => Direct, "rt_api_interlocked_decrement", "__atomic_sub_fetch";
+    "kernel32": "InterlockedExchange" => Direct, "rt_api_interlocked_exchange", "__atomic_exchange_n";
+    "kernel32": "InterlockedExchangeAdd" => Direct, "rt_api_interlocked_exchange_add", "__atomic_fetch_add";
+    "kernel32": "InterlockedCompareExchange" => Direct, "rt_api_interlocked_compare_exchange", "__atomic_compare_exchange_n";
+    "kernel32": "InterlockedCompareExchange64" => Direct, "rt_api_interlocked_compare_exchange64", "__atomic_compare_exchange_n";
+    "kernel32": "InterlockedPopEntrySList" => SyncPrimitives, "rt_api_pop_slist", "locked singly linked list";
+    "kernel32": "QueryDepthSList" => SyncPrimitives, "rt_api_query_depth_slist", "locked singly linked list";
+    "kernel32": "RtlFirstEntrySList" => SyncPrimitives, "rt_api_first_entry_slist", "locked singly linked list";
+    // --- Thread pool work items and thread queries ---
+    "kernel32": "CreateThreadpoolWork" => Threading, "rt_api_create_threadpool_work", "work item run on a new thread";
+    "kernel32": "SubmitThreadpoolWork" => Threading, "rt_api_submit_threadpool_work", "work item run on a new thread";
+    "kernel32": "WaitForThreadpoolWorkCallbacks" => Threading, "rt_api_wait_threadpool_work", "wait for submitted callbacks";
+    "kernel32": "CloseThreadpoolWork" => Threading, "rt_api_close_threadpool_work", "free work item";
+    "kernel32": "FreeLibraryWhenCallbackReturns" => Threading, "rt_api_noop_void", "DLLs are linked statically: nothing to unload";
+    "kernel32": "TrySubmitThreadpoolCallback" => Threading, "rt_api_try_submit_threadpool_callback", "callback run on a new thread";
+    "kernel32": "ResumeThread" => Threading, "rt_api_resume_thread", "start a CREATE_SUSPENDED thread";
+    "kernel32": "GetExitCodeThread" => Threading, "rt_api_get_exit_code_thread", "thread exit code / STILL_ACTIVE";
+    "kernel32": "GetThreadId" => Threading, "rt_api_get_thread_id", "Windows thread ID of a handle";
+    "kernel32": "OpenThread" => Threading, "rt_api_open_thread", "new handle to a CreateThread thread";
+    "kernel32": "SwitchToThread" => Direct, "rt_api_switch_to_thread", "sched_yield";
+    "kernel32": "SetThreadPriority" => Threading, "rt_api_set_thread_priority", "recorded priority (advisory)";
+    "kernel32": "GetThreadPriority" => Threading, "rt_api_get_thread_priority", "recorded priority (advisory)";
+    "kernel32": "SetThreadStackGuarantee" => Direct, "rt_api_set_thread_stack_guarantee", "ERROR_CALL_NOT_IMPLEMENTED";
+    "kernel32": "TerminateThread" => Threading, "rt_api_terminate_thread", "ERROR_NOT_SUPPORTED (threads cannot be killed safely)";
+    "kernel32": "SuspendThread" => Threading, "rt_api_suspend_thread", "ERROR_NOT_SUPPORTED";
+    "kernel32": "GetThreadContext" => Threading, "rt_api_get_thread_context", "ERROR_NOT_SUPPORTED";
+    "kernel32": "SetThreadContext" => Threading, "rt_api_set_thread_context", "ERROR_NOT_SUPPORTED";
+    "kernel32": "CreateRemoteThread" => Threading, "rt_api_create_remote_thread", "CreateThread for the current process";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lookup_api;
+    use rosettost_pe::ImportSymbol;
+
+    #[test]
+    fn ws2_32_ordinals_resolve_to_named_lowerings() {
+        for (ord, name) in [
+            (19u16, "send"),
+            (111, "WSAGetLastError"),
+            (115, "WSAStartup"),
+        ] {
+            assert_eq!(ordinal_name("ws2_32.dll", ord), Some(name));
+        }
+        assert_eq!(ordinal_name("kernel32.dll", 19), None);
+        assert_eq!(ordinal_name("ws2_32.dll", 9999), None);
+    }
+
+    #[test]
+    fn every_catalog_entry_resolves_through_lookup_api() {
+        for (dll, name) in all_entries() {
+            let spec = lookup_api(dll, &ImportSymbol::ByName(name.to_string()))
+                .unwrap_or_else(|| panic!("{dll}!{name} does not resolve"));
+            assert!(spec.lowering_symbol.starts_with("rt_api_"), "{dll}!{name}");
+        }
+    }
+
+    #[test]
+    fn api_set_dlls_fold_into_kernel32() {
+        let spec = lookup_api(
+            "api-ms-win-core-synch-l1-2-0.dll",
+            &ImportSymbol::ByName("WaitOnAddress".into()),
+        )
+        .unwrap();
+        assert_eq!(spec.lowering_symbol, "rt_api_wait_on_address");
+    }
+}

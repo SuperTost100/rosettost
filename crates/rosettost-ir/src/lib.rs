@@ -22,6 +22,14 @@ pub enum Feature {
     SyncPrimitives,
     Threading,
     DynamicLoader,
+    /// Child processes, process handles and named pipes (posix_spawn, waitpid, Unix sockets).
+    Process,
+    /// Winsock 2 (BSD sockets with Windows layouts and constants).
+    Sockets,
+    /// Tokens, SIDs, security descriptors, random numbers and hashes.
+    Security,
+    /// System information, version, resources, environment and time conversions.
+    SystemInfo,
 }
 
 impl Feature {
@@ -201,13 +209,20 @@ macro_rules! glue {
     };
 }
 
-pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
-    let ImportSymbol::ByName(name) = symbol else {
-        return None;
-    };
-    let dll = normalize_dll(dll_lower);
+mod sys_catalog;
+pub use sys_catalog::sys_lowering_symbols;
 
-    match (dll, name.as_str()) {
+pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
+    let dll = normalize_dll(dll_lower);
+    let name = match symbol {
+        ImportSymbol::ByName(name) => name.as_str(),
+        ImportSymbol::ByOrdinal(ord) => sys_catalog::ordinal_name(dll, *ord)?,
+    };
+    if let Some(spec) = sys_catalog::lookup(dll, name) {
+        return Some(spec);
+    }
+
+    match (dll, name) {
         // --- Direct inline kernel32 / process / time / SEH / pointers ---
         ("kernel32.dll", "ExitProcess") => {
             direct!(
@@ -464,12 +479,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::FileIo,
             "close(fd)",
             "rt_api_close_handle"
-        ),
-        ("kernel32.dll", "DuplicateHandle") => glue!(
-            "kernel32!DuplicateHandle",
-            Feature::FileIo,
-            "dup(fd)",
-            "rt_api_duplicate_handle"
         ),
         ("kernel32.dll", "CreatePipe") => glue!(
             "kernel32!CreatePipe",
@@ -976,23 +985,11 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "pthread_exit",
             "rt_api_exit_thread"
         ),
-        ("kernel32.dll", "ResumeThread") => glue!(
-            "kernel32!ResumeThread",
-            Feature::Threading,
-            "return 0",
-            "rt_api_return_zero"
-        ),
         ("kernel32.dll", "FreeLibraryAndExitThread") => glue!(
             "kernel32!FreeLibraryAndExitThread",
             Feature::Threading,
             "pthread_exit",
             "rt_api_exit_thread"
-        ),
-        ("kernel32.dll", "WaitForSingleObject" | "WaitForSingleObjectEx") => glue!(
-            "kernel32!WaitForSingleObject",
-            Feature::Threading,
-            "pthread_join / WAIT_OBJECT_0",
-            "rt_api_wait_for_single_object"
         ),
 
         // --- Locale & Codepages ---
@@ -1625,6 +1622,7 @@ pub fn audit_pe_graph(
         audit_module_imports(dll);
     }
 
+    sys_catalog::add_implied_features(&mut required_features);
     if required_features.contains(&Feature::FileIo)
         || required_features.contains(&Feature::Console)
         || required_features.contains(&Feature::FileMapping)

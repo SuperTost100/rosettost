@@ -1,0 +1,87 @@
+//! End-to-end tests for the system API lowerings: kernel objects and waits, child processes
+//! and pipes, file system calls, system information, sockets and security. Each test
+//! cross-compiles a `tests/fixtures/glue_*.c` fixture with MinGW, translates it to a host
+//! binary and runs it. Fixtures print `ok <check>` or `FAIL <check>` per check.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn fresh_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("rosettost_sys_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Compiles `tests/fixtures/<fixture>.c` and translates it to a host binary in `dir`.
+/// Returns `None` when MinGW is missing and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
+fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return None;
+    }
+    let exe = dir.join(format!("{fixture}.exe"));
+    let src = repo_root().join(format!("tests/fixtures/{fixture}.c"));
+    let status = Command::new("x86_64-w64-mingw32-gcc")
+        .args(["-O2", "-nostdlib", "-e", "entry"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&exe)
+        .args(libs)
+        .arg("-lkernel32")
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to compile {}", src.display());
+
+    let bin = dir.join(fixture);
+    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    Some(bin)
+}
+
+fn assert_all_checks_passed(out: &Output, done_marker: &str) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("FAIL") && stdout.contains(done_marker),
+        "fixture reported failures (exit {:?}):\n{stdout}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "exit {:?}: {stdout}",
+        out.status.code()
+    );
+}
+
+#[test]
+fn kernel_objects_and_waits_behave_like_windows() {
+    let tmp = fresh_dir("sync");
+    let Some(bin) = build_fixture(&tmp, "glue_sync_win64", &["-lsynchronization"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_sync=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -855,14 +855,23 @@ static bool rt_tty_write(int fd, const char *buf, size_t len) {
 
 /* Dispatch CloseHandle for non-fd typed handles (file mappings and threads). */
 typedef bool (*RtTypedCloser)(uint64_t h);
-static RtTypedCloser g_typed_closers[4];
+#define RT_MAX_TYPED_CLOSERS 8
+static RtTypedCloser g_typed_closers[RT_MAX_TYPED_CLOSERS];
 static int g_typed_closer_count = 0;
+static pthread_mutex_t g_typed_closers_mu = PTHREAD_MUTEX_INITIALIZER;
 static void rt_register_typed_closer(RtTypedCloser fn) {
-    for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i] == fn) return;
-    if (g_typed_closer_count < 4) g_typed_closers[g_typed_closer_count++] = fn;
+    pthread_mutex_lock(&g_typed_closers_mu);
+    bool known = false;
+    for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i] == fn) known = true;
+    if (!known && g_typed_closer_count < RT_MAX_TYPED_CLOSERS) {
+        g_typed_closers[g_typed_closer_count] = fn;
+        __atomic_store_n(&g_typed_closer_count, g_typed_closer_count + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_typed_closers_mu);
 }
 static bool rt_try_close_typed_handle(uint64_t h) {
-    for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i](h)) return true;
+    int n = __atomic_load_n(&g_typed_closer_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (g_typed_closers[i](h)) return true;
     return false;
 }
 
@@ -2306,23 +2315,24 @@ static void rt_win_delete_cs(void *slot) {
     if (cs) { pthread_mutex_destroy(&cs->mu); free(cs); memset(slot, 0, sizeof(cs)); }
 }
 
-static pthread_mutex_t *rt_ensure_srw(void *slot) {
-    pthread_mutex_t *m = NULL; memcpy(&m, slot, sizeof(m));
+/* An SRWLOCK (pointer-sized, SRWLOCK_INIT is 0) holds a lazily created reader/writer lock. */
+static pthread_rwlock_t *rt_ensure_srw(void *slot) {
+    pthread_rwlock_t *m = NULL; memcpy(&m, slot, sizeof(m));
     if (!m) {
         pthread_mutex_lock(&g_srw_init_mu);
         memcpy(&m, slot, sizeof(m));
         if (!m) {
-            m = (pthread_mutex_t*)calloc(1, sizeof(pthread_mutex_t));
-            pthread_mutex_init(m, NULL);
+            m = (pthread_rwlock_t*)calloc(1, sizeof(pthread_rwlock_t));
+            pthread_rwlock_init(m, NULL);
             memcpy(slot, &m, sizeof(m));
         }
         pthread_mutex_unlock(&g_srw_init_mu);
     }
     return m;
 }
-static void rt_win_acquire_srw(void *slot) { if (slot) pthread_mutex_lock(rt_ensure_srw(slot)); }
-static uint64_t rt_win_try_acquire_srw(void *slot) { return (slot && pthread_mutex_trylock(rt_ensure_srw(slot)) == 0) ? 1ULL : 0ULL; }
-static void rt_win_release_srw(void *slot) { if (slot) pthread_mutex_unlock(rt_ensure_srw(slot)); }
+static void rt_win_acquire_srw(void *slot) { if (slot) pthread_rwlock_wrlock(rt_ensure_srw(slot)); }
+static uint64_t rt_win_try_acquire_srw(void *slot) { return (slot && pthread_rwlock_trywrlock(rt_ensure_srw(slot)) == 0) ? 1ULL : 0ULL; }
+static void rt_win_release_srw(void *slot) { if (slot) pthread_rwlock_unlock(rt_ensure_srw(slot)); }
 
 static uint64_t rt_win_push_slist(void *head, void *entry) {
     if (!head || !entry) return 0;
@@ -2347,7 +2357,7 @@ static uint64_t rt_win_flush_slist(void *head) {
 pub const GLUE_THREADING_C: &str = r#"
 #define RT_MAX_TLS 128
 #define RT_HANDLE_THREAD_OFFSET 0x300000ULL
-#define RT_MAX_THREADS 64
+#define RT_MAX_THREADS 256
 
 static bool g_tls_used[RT_MAX_TLS];
 static pthread_key_t g_tls_keys[RT_MAX_TLS];
@@ -2388,8 +2398,15 @@ typedef struct {
     bool in_use;
     bool finished;
     bool handle_closed;
+    bool suspended;          /* CREATE_SUSPENDED until ResumeThread */
+    uint32_t handle_refs;    /* open handles (DuplicateHandle and OpenThread add one) */
+    uint32_t exit_code;
+    int32_t priority;        /* SetThreadPriority value (advisory) */
     uint64_t start_va;
     uint64_t param;
+    uint64_t arg2, arg3;     /* second and third start arguments (thread pool callbacks) */
+    void (*on_exit)(void *); /* runs after the start routine returns */
+    void *on_exit_arg;
     uint32_t win_tid;
     pthread_t tid;
     pthread_mutex_t mu;
@@ -2420,21 +2437,27 @@ static bool rt_close_thread_handle(uint64_t h) {
         pthread_mutex_unlock(&g_threads_mu);
         return false;
     }
-    g_threads[idx].handle_closed = true;
-    rt_maybe_reap_thread_locked(&g_threads[idx]);
+    if (g_threads[idx].handle_refs > 0) g_threads[idx].handle_refs--;
+    if (g_threads[idx].handle_refs == 0) {
+        g_threads[idx].handle_closed = true;
+        rt_maybe_reap_thread_locked(&g_threads[idx]);
+    }
     pthread_mutex_unlock(&g_threads_mu);
     return true;
 }
 
 /* Mark a CreateThread thread finished and wake its waiters. */
 static void rt_finish_thread(RtThreadSlot *slot) {
+    if (slot->on_exit) slot->on_exit(slot->on_exit_arg);
     pthread_mutex_lock(&g_threads_mu);
     pthread_mutex_lock(&slot->mu);
     slot->finished = true;
     pthread_cond_broadcast(&slot->cv);
+    uint32_t win_tid = slot->win_tid;
     pthread_mutex_unlock(&slot->mu);
     rt_maybe_reap_thread_locked(slot);
     pthread_mutex_unlock(&g_threads_mu);
+    rt_ko_thread_exited(win_tid); /* abandon its mutexes, wake WaitForMultipleObjects callers */
 }
 
 /* ExitThread: release the guest stack and signal waiters like a normal return, then stop. */
@@ -2442,12 +2465,15 @@ static void rt_win_exit_thread(uint32_t code) {
     if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
     RtThreadSlot *slot = g_cur_thread_slot;
     g_cur_thread_slot = NULL;
-    if (slot) rt_finish_thread(slot);
+    if (slot) { slot->exit_code = code; rt_finish_thread(slot); }
     pthread_exit((void*)(uintptr_t)code);
 }
 
 static void *rt_thread_trampoline(void *p) {
     RtThreadSlot *slot = (RtThreadSlot*)p;
+    pthread_mutex_lock(&slot->mu);
+    while (slot->suspended) pthread_cond_wait(&slot->cv, &slot->mu);
+    pthread_mutex_unlock(&slot->mu);
     const size_t stack_size = RT_GUEST_STACK_SIZE;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     g_cur_thread_id = slot->win_tid;
@@ -2459,15 +2485,20 @@ static void *rt_thread_trampoline(void *p) {
     cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.x[18] = rt_teb_base();
     cpu.x[0] = slot->param;
+    cpu.x[1] = slot->arg2;
+    cpu.x[2] = slot->arg3;
     rt_a64_thread_start();
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.x[0];
 #else
     cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
     cpu.rcx = slot->param;
+    cpu.rdx = slot->arg2;
+    cpu.r8 = slot->arg3;
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.rax;
 #endif
+    slot->exit_code = (uint32_t)ret_val;
     munmap(stack, stack_size);
     g_cur_guest_stack = NULL;
     g_cur_thread_slot = NULL;
@@ -2475,7 +2506,10 @@ static void *rt_thread_trampoline(void *p) {
     return (void*)(uintptr_t)ret_val;
 }
 
-static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
+/* CreateThread with the extra start arguments and exit hook the thread pool uses.
+   flags: CREATE_SUSPENDED (4) holds the thread until ResumeThread. */
+static uint64_t rt_win_create_thread_ex(uint64_t start_va, uint64_t param, uint64_t arg2, uint64_t arg3, uint32_t flags,
+                                        void (*on_exit)(void *), void *on_exit_arg, uint32_t *tid_out) {
 #if defined(RT_HANDLE_FD_OFFSET)
     rt_register_typed_closer(rt_close_thread_handle);
 #endif
@@ -2488,8 +2522,14 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
     RtThreadSlot *slot = &g_threads[idx];
     memset(slot, 0, sizeof(*slot));
     slot->in_use = true;
+    slot->handle_refs = 1;
+    slot->suspended = (flags & 4u) != 0;
     slot->start_va = start_va;
     slot->param = param;
+    slot->arg2 = arg2;
+    slot->arg3 = arg3;
+    slot->on_exit = on_exit;
+    slot->on_exit_arg = on_exit_arg;
     slot->win_tid = rt_alloc_thread_id();
     uint32_t win_tid = slot->win_tid;
     pthread_mutex_init(&slot->mu, NULL);
@@ -2499,6 +2539,7 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
         pthread_cond_destroy(&slot->cv);
         slot->in_use = false;
         pthread_mutex_unlock(&g_threads_mu);
+        g_last_error = 8;
         return 0;
     }
     pthread_detach(slot->tid);
@@ -2507,37 +2548,88 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
     return RT_HANDLE_THREAD_OFFSET + idx;
 }
 
-static uint64_t rt_win_wait_single(uint64_t h, uint32_t ms) {
-    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) {
-        g_last_error = 6; return 0xFFFFFFFFULL;
-    }
-    size_t idx = (size_t)(h - RT_HANDLE_THREAD_OFFSET);
+static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
+    return rt_win_create_thread_ex(start_va, param, 0, 0, 0, NULL, NULL, tid_out);
+}
+
+/* The slot index a thread handle value encodes, or -1. */
+static int rt_thread_handle_index(uint64_t h) {
+    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) return -1;
+    return (int)(h - RT_HANDLE_THREAD_OFFSET);
+}
+
+/* The slot a thread handle names, with g_threads_mu held, or NULL (lock released). */
+static RtThreadSlot *rt_thread_slot_lock(uint64_t h) {
+    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) return NULL;
     pthread_mutex_lock(&g_threads_mu);
-    RtThreadSlot *slot = &g_threads[idx];
-    if (!slot->in_use || slot->handle_closed) {
-        pthread_mutex_unlock(&g_threads_mu);
-        g_last_error = 6; return 0xFFFFFFFFULL;
-    }
+    RtThreadSlot *slot = &g_threads[h - RT_HANDLE_THREAD_OFFSET];
+    if (!slot->in_use || slot->handle_closed) { pthread_mutex_unlock(&g_threads_mu); return NULL; }
+    return slot;
+}
+
+/* -1: not a thread handle; 0: running; 1: finished (exit code in *code). */
+static int rt_thread_handle_state(uint64_t h, uint32_t *code, uint32_t *tid) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return -1;
     pthread_mutex_lock(&slot->mu);
+    int st = slot->finished ? 1 : 0;
+    if (code) *code = slot->exit_code;
+    if (tid) *tid = slot->win_tid;
+    pthread_mutex_unlock(&slot->mu);
     pthread_mutex_unlock(&g_threads_mu);
-    if (ms == 0xFFFFFFFFu) {
-        while (!slot->finished) pthread_cond_wait(&slot->cv, &slot->mu);
-        pthread_mutex_unlock(&slot->mu);
-        return 0; /* WAIT_OBJECT_0 */
-    }
-    if (!slot->finished && ms > 0) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)(ms % 1000u) * 1000000ULL;
-        ts.tv_sec += (time_t)(ms / 1000u + ns / 1000000000ULL);
-        ts.tv_nsec = (long)(ns % 1000000000ULL);
-        while (!slot->finished) {
-            if (pthread_cond_timedwait(&slot->cv, &slot->mu, &ts) == ETIMEDOUT) break;
+    return st;
+}
+
+/* A second handle to the same thread. shortcut: every handle to one thread has the same value,
+   counted in handle_refs; give each its own value if an app ever compares them. */
+static bool rt_thread_handle_addref(uint64_t h) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return false;
+    slot->handle_refs++;
+    pthread_mutex_unlock(&g_threads_mu);
+    return true;
+}
+
+/* A new handle to the calling thread when CreateThread started it, else 0. */
+static uint64_t rt_thread_current_handle(void) {
+    RtThreadSlot *cur = g_cur_thread_slot;
+    if (!cur) return 0;
+    uint64_t h = RT_HANDLE_THREAD_OFFSET + (uint64_t)(cur - g_threads);
+    return rt_thread_handle_addref(h) ? h : 0;
+}
+
+static uint64_t rt_thread_open_by_tid(uint32_t tid) {
+    pthread_mutex_lock(&g_threads_mu);
+    for (size_t i = 0; i < RT_MAX_THREADS; i++) {
+        if (g_threads[i].in_use && !g_threads[i].handle_closed && g_threads[i].win_tid == tid) {
+            g_threads[i].handle_refs++;
+            pthread_mutex_unlock(&g_threads_mu);
+            return RT_HANDLE_THREAD_OFFSET + i;
         }
     }
-    bool done = slot->finished;
+    pthread_mutex_unlock(&g_threads_mu);
+    return 0;
+}
+
+/* ResumeThread: the previous suspend count (1 or 0), or -1 for a bad handle. */
+static int64_t rt_thread_resume(uint64_t h) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return -1;
+    pthread_mutex_lock(&slot->mu);
+    int64_t prev = slot->suspended ? 1 : 0;
+    slot->suspended = false;
+    pthread_cond_broadcast(&slot->cv);
     pthread_mutex_unlock(&slot->mu);
-    return done ? 0ULL : 258ULL; /* WAIT_OBJECT_0 : WAIT_TIMEOUT */
+    pthread_mutex_unlock(&g_threads_mu);
+    return prev;
+}
+
+static bool rt_thread_priority(uint64_t h, bool set, int32_t *prio) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return false;
+    if (set) slot->priority = *prio; else *prio = slot->priority;
+    pthread_mutex_unlock(&g_threads_mu);
+    return true;
 }
 "#;
 

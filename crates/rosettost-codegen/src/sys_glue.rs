@@ -1,0 +1,177 @@
+//! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`,
+//! `sysinfo_glue`, `net_glue`, `security_glue`) and finds their lowering bodies.
+
+use crate::sync_glue;
+use rosettost_ir::Feature;
+use std::collections::BTreeSet;
+
+/// Whether the kernel object table (and the waits over it) is compiled in.
+fn needs_kobj(f: &BTreeSet<Feature>) -> bool {
+    [
+        Feature::SyncPrimitives,
+        Feature::Threading,
+        Feature::Process,
+        Feature::Sockets,
+        Feature::Security,
+        Feature::SystemInfo,
+    ]
+    .iter()
+    .any(|x| f.contains(x))
+}
+
+/// Glue that must precede the threading glue: the kernel object table.
+pub fn emit_before_threading(out: &mut String, f: &BTreeSet<Feature>) {
+    if f.contains(&Feature::Threading) {
+        out.push_str("#define RT_HAVE_THREADS 1\n");
+    }
+    if needs_kobj(f) {
+        out.push_str(sync_glue::GLUE_KOBJ_C);
+    }
+}
+
+/// Glue that builds on every other runtime piece.
+pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
+    if f.contains(&Feature::Threading) {
+        out.push_str(sync_glue::GLUE_THREADPOOL_C);
+    }
+}
+
+/// The C body of a system API lowering, when one of the families implements it.
+pub fn api_body(sym: &str) -> Option<&'static str> {
+    sync_glue::api_body(sym)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_ir::{
+        CompatibilityReport, LiftedFunction, ResolvedImport, TranslatedModule, sys_lowering_symbols,
+    };
+    use rosettost_pe::{Architecture, Subsystem};
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn every_catalog_symbol_has_a_body() {
+        for sym in sys_lowering_symbols() {
+            let mut out = String::new();
+            crate::apis::emit_known_api_fn(&mut out, sym);
+            assert!(
+                !out.contains("missing lowering implementation"),
+                "{sym} has no body"
+            );
+        }
+    }
+
+    /// A module importing every system API lowering, with every feature enabled.
+    fn module_with_all_apis(arch: Architecture) -> TranslatedModule {
+        let mut iat_lowerings = std::collections::BTreeMap::new();
+        for (i, sym) in sys_lowering_symbols().into_iter().enumerate() {
+            iat_lowerings.insert(
+                0x3000 + 8 * i as u32,
+                ResolvedImport {
+                    dll: "kernel32.dll".to_string(),
+                    symbol: sym.to_string(),
+                    lowering_symbol: sym.to_string(),
+                    is_stub: false,
+                    macos_equivalent: String::new(),
+                },
+            );
+        }
+        let features: BTreeSet<Feature> = [
+            Feature::StdIoHandles,
+            Feature::FileIo,
+            Feature::FileMapping,
+            Feature::Console,
+            Feature::Heap,
+            Feature::ProcessEnv,
+            Feature::Locale,
+            Feature::GuiAlerts,
+            Feature::Registry,
+            Feature::SyncPrimitives,
+            Feature::Threading,
+            Feature::DynamicLoader,
+            Feature::Process,
+            Feature::Sockets,
+            Feature::Security,
+            Feature::SystemInfo,
+        ]
+        .into_iter()
+        .collect();
+        TranslatedModule {
+            app_name: "fixture".to_string(),
+            architecture: arch,
+            subsystem: Subsystem::Console,
+            image_base: 0x1_4000_0000,
+            entry_point_rva: 0x1000,
+            virtual_image: vec![0; 16],
+            relocations: Vec::new(),
+            loaded_modules: Vec::new(),
+            functions: vec![LiftedFunction {
+                rva: 0x1000,
+                name: "fn_1000".to_string(),
+                body_statements: vec!["return;".to_string()],
+                label_rvas: Vec::new(),
+            }],
+            iat_lowerings,
+            iat_patches: Default::default(),
+            required_features: features.clone(),
+            report: CompatibilityReport {
+                architecture: arch,
+                architecture_supported: true,
+                subsystem: Subsystem::Console,
+                is_dll: false,
+                is_dotnet: false,
+                relocs_stripped: false,
+                has_tls: false,
+                has_delay_imports: false,
+                entry_point_executable: true,
+                entry_point_rva: 0x1000,
+                total_imports: 0,
+                supported_imports: 0,
+                unsupported_imports: Vec::new(),
+                supported_details: Vec::new(),
+                required_features: features,
+                companion_dlls: Vec::new(),
+                warnings: Vec::new(),
+            },
+        }
+    }
+
+    /// The system API glue must compile, warning-free, for every guest architecture.
+    #[test]
+    fn system_api_glue_compiles_for_every_architecture() {
+        for arch in [Architecture::X64, Architecture::Arm64, Architecture::X86] {
+            let src = crate::emit_c_source(&module_with_all_apis(arch));
+            let mut clang = Command::new("clang")
+                .args([
+                    "-fsyntax-only",
+                    "-Wall",
+                    "-Werror",
+                    "-Wno-unused-function",
+                    "-Wno-unused-variable",
+                    "-Wno-unused-label",
+                    "-Wno-unused-but-set-variable",
+                    "-x",
+                    "c",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("clang is required to build Rosettost output");
+            use std::io::Write as _;
+            clang
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(src.as_bytes())
+                .unwrap();
+            let out = clang.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{arch:?} runtime with every system API does not compile:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

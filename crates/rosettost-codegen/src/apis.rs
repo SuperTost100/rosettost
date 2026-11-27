@@ -1,6 +1,14 @@
 use std::fmt::Write as _;
 
 pub fn emit_known_api_fn(out: &mut String, sym: &str) {
+    if let Some(body) = crate::sys_glue::api_body(sym) {
+        writeln!(
+            out,
+            "void {sym}(CpuState *c) {{\n    (void)c;\n    {body}\n}}\n"
+        )
+        .unwrap();
+        return;
+    }
     let body = match sym {
         "rt_api_exit_process" => {
             "rt_detach_dlls(); fflush(NULL); rt_run_exit_hook(); _exit((int)(uint32_t)c->rcx);"
@@ -87,9 +95,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_create_file_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_close_handle" => "c->rax = rt_win_close_handle(c->rcx);",
-        "rt_api_duplicate_handle" => {
-            "c->rax = rt_win_duplicate_handle(c->rdx, (uint64_t*)(uintptr_t)c->r9);"
-        }
         "rt_api_create_pipe" => {
             "c->rax = rt_win_create_pipe((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx);"
         }
@@ -255,11 +260,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_tls_free" => "c->rax = rt_win_tls_free((uint32_t)c->rcx);",
         "rt_api_tls_get_value" => "c->rax = rt_win_tls_get((uint32_t)c->rcx);",
         "rt_api_tls_set_value" => "c->rax = rt_win_tls_set((uint32_t)c->rcx, c->rdx);",
-        "rt_api_create_thread" => {
-            "c->rax = rt_win_create_thread(c->r8, c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28));"
-        }
         "rt_api_exit_thread" => "rt_win_exit_thread((uint32_t)c->rcx);",
-        "rt_api_wait_for_single_object" => "c->rax = rt_win_wait_single(c->rcx, (uint32_t)c->rdx);",
 
         // --- Locale & Strings ---
         "rt_api_mb_to_wc" => {

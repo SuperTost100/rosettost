@@ -3,6 +3,8 @@ mod arm64_glue;
 mod glue;
 mod gui_glue;
 mod registry_glue;
+mod sync_glue;
+mod sys_glue;
 mod x86_bridge;
 
 use rosettost_ir::{Feature, TranslatedModule};
@@ -831,6 +833,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     if f.contains(&Feature::SyncPrimitives) {
         out.push_str(glue::GLUE_SYNC_C);
     }
+    sys_glue::emit_before_threading(&mut out, f);
     if f.contains(&Feature::Threading) {
         out.push_str(glue::GLUE_THREADING_C);
     }
@@ -840,6 +843,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     if f.contains(&Feature::DynamicLoader) {
         out.push_str(glue::GLUE_DYNAMIC_LOADER_C);
     }
+    sys_glue::emit_late(&mut out, f);
 
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_RUNTIME_C);
