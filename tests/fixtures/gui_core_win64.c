@@ -143,6 +143,29 @@ static void test_message_order(void) {
     g_logging = 0;
 }
 
+/* ShowWindow's minimize and restore: one WM_SIZE each, with SIZE_MINIMIZED (1) and
+   SIZE_RESTORED (0), and IsIconic follows. A minimized top-level window stays visible. */
+static char g_sizes[32];
+static DWORD g_sizes_len;
+static LRESULT CALLBACK size_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SIZE && g_sizes_len < sizeof g_sizes - 1) { g_sizes[g_sizes_len++] = (char)('0' + (int)w); g_sizes[g_sizes_len] = 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_minimize(void) {
+    register_class(L"RtSizes", size_proc);
+    HWND h = CreateWindowExW(0, L"RtSizes", L"sizes", WS_OVERLAPPEDWINDOW, 10, 10, 200, 100, NULL, NULL,
+                             GetModuleHandleW(NULL), NULL);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    ShowWindow(h, SW_MINIMIZE);
+    check("minimize_iconic", IsIconic(h) && IsWindowVisible(h) && (GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE));
+    ShowWindow(h, SW_MINIMIZE);
+    ShowWindow(h, SW_RESTORE);
+    check("restore_not_iconic", !IsIconic(h) && !(GetWindowLongW(h, GWL_STYLE) & WS_MINIMIZE));
+    check("minimize_restore_sizes", seq(g_sizes, "010"));
+    if (!seq(g_sizes, "010")) { put("  got "); put(g_sizes); put("\n"); }
+    DestroyWindow(h);
+}
+
 static void test_queue(void) {
     register_class(L"RtQueue", queue_proc);
     HWND h = CreateWindowExW(0, L"RtQueue", L"queue", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 200, 100, NULL,
@@ -631,6 +654,7 @@ static void test_async_select(void) {
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
+    test_minimize();
     test_queue();
     test_default_paint();
     test_async_select();

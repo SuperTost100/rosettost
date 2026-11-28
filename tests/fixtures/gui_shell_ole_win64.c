@@ -338,17 +338,23 @@ static void test_shell_folder(void) {
     check("shgetnewlinkinfo_link_must_copy", ok && must);
     check_w("shgetnewlinkinfo_link_name", name, want);
 
-    /* AssocQueryString: Launch Services knows what opens .txt on every Mac */
+    /* AssocQueryString: Launch Services knows what opens .txt on every Mac. Other hosts have
+       no associations, so the test runner sets ROSETTOST_TEST_NO_ASSOC there. */
     static WCHAR exe[MAX_PATH];
-    DWORD cch = 0;
-    hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".txt", NULL, NULL, &cch);
-    DWORD need = cch;
-    check_num("assoc_size_query", hr == S_FALSE && need > 3, (unsigned long)hr);
-    cch = MAX_PATH;
-    hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".txt", NULL, exe, &cch);
-    check("assoc_executable", hr == S_OK && cch == need && wlen(exe) == (int)need - 1 && exe[1] == ':');
-    cch = 2;
-    check_hr("assoc_notruncate", AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, L".txt", NULL, exe, &cch), E_POINTER);
+    DWORD cch = MAX_PATH;
+    if (GetEnvironmentVariableW(L"ROSETTOST_TEST_NO_ASSOC", NULL, 0)) {
+        put("skip assoc_executable: no file associations on this host\n");
+    } else {
+        cch = 0;
+        hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".txt", NULL, NULL, &cch);
+        DWORD need = cch;
+        check_num("assoc_size_query", hr == S_FALSE && need > 3, (unsigned long)hr);
+        cch = MAX_PATH;
+        hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".txt", NULL, exe, &cch);
+        check("assoc_executable", hr == S_OK && cch == need && wlen(exe) == (int)need - 1 && exe[1] == ':');
+        cch = 2;
+        check_hr("assoc_notruncate", AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, L".txt", NULL, exe, &cch), E_POINTER);
+    }
     cch = MAX_PATH;
     check_hr("assoc_unknown_extension", AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".rosettost-none", NULL, exe, &cch), HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION));
 }

@@ -21,6 +21,7 @@
      windows                    list the current window's child windows on stderr
      shot <file.png>            the current window's client area
      close                      the window's close button
+     minimize | restore         the minimize button, and bringing the window back from the Dock
      quit                       Quit from the app menu
      env <NAME>=<value>         set an environment variable, such as a ROSETTOST_TEST_* answer
                                 for the next common dialog (gui/comdlg.c)
@@ -317,6 +318,14 @@ static void *rt_script_thread(void *arg) {
             rt_script_on_main(^{
                 RtWnd *w = rt_wnd(rt_script_current());
                 if (w && w->ns_window) [(__bridge NSWindow *)w->ns_window performClose:nil];
+            });
+        } else if (!strcmp(cmd, "minimize") || !strcmp(cmd, "restore")) {
+            bool mini = !strcmp(cmd, "minimize");
+            rt_script_on_main(^{
+                RtWnd *w = rt_wnd(rt_script_current());
+                if (!w || !w->ns_window) return;
+                NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
+                if (mini) [nsw miniaturize:nil]; else [nsw deminiaturize:nil];
             });
         } else if (!strcmp(cmd, "quit")) {
             rt_script_on_main(^{ [NSApp terminate:nil]; });

@@ -134,12 +134,17 @@ static void icons(void) {
     DeleteObject(mi.hbmMask); DeleteObject(mi.hbmColor);
     DestroyIcon(m);
 
-    /* PNG-compressed image: top half magenta, bottom half transparent */
-    HICON p = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_PNG), IMAGE_ICON, 64, 64, 0);
-    check("png_icon", p && icon_size(p, &w, &h, NULL) && w == 64);
-    check_color("png_opaque", draw_and_read(p, 0, 0, DI_NORMAL, RGB(0, 0, 255), 10, 10), 255, 0, 255);
-    check_color("png_transparent", draw_and_read(p, 0, 0, DI_NORMAL, RGB(0, 0, 255), 10, 50), 0, 0, 255);
-    DestroyIcon(p);
+    /* PNG-compressed image: top half magenta, bottom half transparent. The glue decodes PNG
+       with AppKit, so the test runner sets ROSETTOST_TEST_NO_PNG on other hosts. */
+    if (GetEnvironmentVariableW(L"ROSETTOST_TEST_NO_PNG", NULL, 0)) {
+        put("skip png_icon: no PNG decoder on this host\n");
+    } else {
+        HICON p = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(IDI_PNG), IMAGE_ICON, 64, 64, 0);
+        check("png_icon", p && icon_size(p, &w, &h, NULL) && w == 64);
+        check_color("png_opaque", draw_and_read(p, 0, 0, DI_NORMAL, RGB(0, 0, 255), 10, 10), 255, 0, 255);
+        check_color("png_transparent", draw_and_read(p, 0, 0, DI_NORMAL, RGB(0, 0, 255), 10, 50), 0, 0, 255);
+        DestroyIcon(p);
+    }
 
     /* monochrome cursor with its hot spot */
     HCURSOR cur = LoadCursorW(g_inst, MAKEINTRESOURCEW(IDC_HOT));

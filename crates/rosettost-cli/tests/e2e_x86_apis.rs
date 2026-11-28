@@ -167,7 +167,8 @@ fn x86_threads_critical_sections_events_and_tls_slots() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-const SYSTEM_EXPECTED: &str = "file put=10 pos=4 got=456 size=10 links=1
+const SYSTEM_EXPECTED: &str = "modules ws=1 same=1 proc=1 none=1 err=127 free=1
+file put=10 pos=4 got=456 size=10 links=1
 find=2 size=10 dir=1
 fullpath part=b.txt inside=1 len_ok=1
 move=1
