@@ -413,6 +413,29 @@ pub fn build_output(
     }
 }
 
+/// Whether the runtime of `module` is compiled as Objective-C. The windowing glue uses AppKit
+/// behind `__APPLE__`, so it needs Objective-C whenever the output or the host is macOS.
+fn runtime_is_objc(module: &TranslatedModule, macos_arm64: bool) -> bool {
+    module.required_features.contains(&Feature::GuiWindowing)
+        && (macos_arm64 || cfg!(target_os = "macos"))
+}
+
+/// clang arguments for a syntax check of `emit_c_source(module)` on this host: the language
+/// and, on macOS, the deployment target, matching what [`compile_chunked_binary`] passes for a
+/// real build (APIs deprecated after macOS 13 are fine to use there).
+#[cfg(test)]
+pub(crate) fn syntax_check_args(module: &TranslatedModule) -> Vec<&'static str> {
+    let mut args = if runtime_is_objc(module, false) {
+        vec!["-x", "objective-c", "-fobjc-arc"]
+    } else {
+        vec!["-x", "c"]
+    };
+    if cfg!(target_os = "macos") {
+        args.push("-mmacosx-version-min=13.0");
+    }
+    args
+}
+
 fn compile_chunked_binary(
     module: &TranslatedModule,
     bin_path: &Path,
@@ -432,8 +455,7 @@ fn compile_chunked_binary(
         fs::write(&img_c, emit_image_c(module, false))?;
         compile_jobs.push((img_c, scratch.join("rt_image.o"), "-O0"));
 
-        let use_objc = module.required_features.contains(&Feature::GuiWindowing)
-            && (macos_arm64 || cfg!(target_os = "macos"));
+        let use_objc = runtime_is_objc(module, macos_arm64);
         let rt_c = scratch.join(if use_objc {
             "rt_runtime.m"
         } else {
@@ -973,6 +995,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str(glue::GLUE_SYNC_C);
     }
     sys_glue::emit_before_threading(&mut out, f);
+    if f.contains(&Feature::GuiWindowing) {
+        out.push_str(gui_glue::GLUE_GUI_MSG_WAIT_C);
+    }
     if f.contains(&Feature::Threading) {
         out.push_str(glue::GLUE_THREADING_C);
     }
@@ -1576,7 +1601,9 @@ mod tests {
                 assert_eq!(src.matches(needle).count(), 1, "{arch:?}: {needle}");
             }
             let mut clang = Command::new("clang")
-                .args(["-fsyntax-only", "-Wno-unused-function", "-x", "c", "-"])
+                .args(["-fsyntax-only", "-Wno-unused-function"])
+                .args(syntax_check_args(&module_with_dll(arch)))
+                .arg("-")
                 .stdin(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
