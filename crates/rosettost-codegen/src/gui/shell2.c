@@ -385,7 +385,7 @@ RT_GUI_API(rt_api_sh_get_data_from_id_list_w) {
         if (cb < 20) { GRET(RT_E_INVALIDARG_HR); return; }
         struct stat st;
         bool dir = stat(host, &st) == 0 && S_ISDIR(st.st_mode);
-        uint32_t id = dir ? 6u : 5u; /* SHDID_FS_DIRECTORY, SHDID_FS_FILE */
+        uint32_t id = dir ? 3u : 2u; /* SHDID_FS_DIRECTORY, SHDID_FS_FILE */
         memset(pv, 0, 20);
         memcpy(pv, &id, 4);
         GRET(RT_S_OK_HR);
@@ -740,7 +740,30 @@ static void rt_collision_name(char *dst, size_t cap) {
 
 typedef struct { uint64_t hwnd; uint32_t func, flags; bool aborted; } RtFileOp;
 
-/* One source onto one destination. Returns a Win32 (or DE_*) code; 0 when done or skipped. */
+/* A free name next to `dst` for staging a replacement ("dst.~rt1", "dst.~rt2", ...). */
+static bool rt_fileop_temp_name(const char *dst, char *out, size_t cap) {
+    struct stat st;
+    for (int i = 1; i < 1000; i++) {
+        snprintf(out, cap, "%s.~rt%d", dst, i);
+        if (lstat(out, &st) != 0) return true;
+    }
+    return false;
+}
+/* Put `staged` in the place of `dst`, which exists. A file replaces a file in one rename; when the
+   kinds differ, `dst` is moved aside first and put back if the rename fails. */
+static int rt_fileop_replace(const char *staged, const char *dst, bool kinds_differ) {
+    if (!kinds_differ) return rename(staged, dst) == 0 ? 0 : errno;
+    char aside[4096];
+    if (!rt_fileop_temp_name(dst, aside, sizeof(aside))) return EEXIST;
+    if (rename(dst, aside) != 0) return errno;
+    if (rename(staged, dst) != 0) { int e = errno; rename(aside, dst); return e; }
+    rt_remove_tree(aside);
+    return 0;
+}
+
+/* One source onto one destination. Returns a Win32 (or DE_*) code; 0 when done or skipped.
+   An existing destination is only removed once its replacement is in place, so a copy or move
+   that fails leaves it as it was. */
 static uint32_t rt_fileop_one(RtFileOp *op, const char *src, const char *dst_given, bool dst_is_dir) {
     struct stat sst;
     if (lstat(src, &sst) != 0) return 2; /* ERROR_FILE_NOT_FOUND */
@@ -751,6 +774,8 @@ static uint32_t rt_fileop_one(RtFileOp *op, const char *src, const char *dst_giv
             if (r == 2) { op->aborted = true; return RT_ERROR_CANCELLED; }
             if (r != 6) return 0;
         }
+        /* FOF_NORECURSION: a folder goes only when it is empty */
+        if ((op->flags & RT_FOF_NORECURSION) && S_ISDIR(sst.st_mode)) return rmdir(src) == 0 ? 0 : rt_errno_to_win32(errno);
         int e = rt_remove_tree(src);
         return e ? rt_errno_to_win32(e) : 0;
     }
@@ -759,14 +784,20 @@ static uint32_t rt_fileop_one(RtFileOp *op, const char *src, const char *dst_giv
         const char *base = strrchr(src, '/');
         snprintf(dst, sizeof(dst), "%s/%s", dst_given, base ? base + 1 : src);
     } else snprintf(dst, sizeof(dst), "%s", dst_given);
-    if (strcmp(src, dst) == 0) {
-        if (op->func == RT_FO_COPY && (op->flags & RT_FOF_RENAMEONCOLLISION)) rt_collision_name(dst, sizeof(dst));
-        else return RT_DE_SAMEFILE;
+    struct stat dst_st;
+    bool dst_exists = lstat(dst, &dst_st) == 0;
+    /* the same file, whatever the spelling (case on a case-insensitive volume, links, ..) */
+    if (strcmp(src, dst) == 0 || (dst_exists && dst_st.st_dev == sst.st_dev && dst_st.st_ino == sst.st_ino)) {
+        if (op->func == RT_FO_COPY && (op->flags & RT_FOF_RENAMEONCOLLISION)) { rt_collision_name(dst, sizeof(dst)); dst_exists = false; }
+        else if (op->func == RT_FO_RENAME && strcmp(src, dst) != 0) {
+            /* a rename that only changes the case of the name */
+            return rename(src, dst) == 0 ? 0 : rt_errno_to_win32(errno);
+        } else return RT_DE_SAMEFILE;
     }
     size_t sl = strlen(src);
     if (S_ISDIR(sst.st_mode) && strncmp(dst, src, sl) == 0 && dst[sl] == '/') return RT_DE_DESTSUBTREE;
-    struct stat dst_st;
-    if (lstat(dst, &dst_st) == 0) {
+    bool replace = false, kinds_differ = false;
+    if (dst_exists) {
         if (op->func == RT_FO_RENAME) return 183; /* ERROR_ALREADY_EXISTS */
         if (op->flags & RT_FOF_RENAMEONCOLLISION) rt_collision_name(dst, sizeof(dst));
         else {
@@ -775,21 +806,39 @@ static uint32_t rt_fileop_one(RtFileOp *op, const char *src, const char *dst_giv
                 if (r == 2) { op->aborted = true; return RT_ERROR_CANCELLED; }
                 if (r != 6) return 0;
             }
-            if (S_ISDIR(dst_st.st_mode) != S_ISDIR(sst.st_mode) || !S_ISDIR(dst_st.st_mode)) {
-                int e = rt_remove_tree(dst);
-                if (e) return rt_errno_to_win32(e);
-            }
+            kinds_differ = S_ISDIR(dst_st.st_mode) != S_ISDIR(sst.st_mode);
+            /* a folder onto a folder merges into it; anything else replaces the destination */
+            replace = kinds_differ || !S_ISDIR(dst_st.st_mode);
         }
     }
+    bool norecurse = (op->flags & RT_FOF_NORECURSION) != 0;
     if (op->func == RT_FO_COPY) {
-        int e = rt_copy_tree(src, dst, (op->flags & RT_FOF_NORECURSION) != 0);
+        if (!replace) { int e = rt_copy_tree(src, dst, norecurse); return e ? rt_errno_to_win32(e) : 0; }
+        char staged[4096];
+        if (!rt_fileop_temp_name(dst, staged, sizeof(staged))) return rt_errno_to_win32(EEXIST);
+        int e = rt_copy_tree(src, staged, norecurse);
+        if (!e) e = rt_fileop_replace(staged, dst, kinds_differ);
+        if (e) rt_remove_tree(staged);
         return e ? rt_errno_to_win32(e) : 0;
     }
-    /* move and rename */
-    if (rename(src, dst) == 0) return 0;
-    if (errno != EXDEV || op->func == RT_FO_RENAME) return rt_errno_to_win32(errno);
-    int e = rt_copy_tree(src, dst, false);
-    if (!e) e = rt_remove_tree(src);
+    /* move and rename: rename replaces a file in place, and fails without touching anything */
+    if (!kinds_differ && rename(src, dst) == 0) return 0;
+    if (!kinds_differ && (errno != EXDEV || op->func == RT_FO_RENAME)) return rt_errno_to_win32(errno);
+    if (kinds_differ && op->func == RT_FO_RENAME) return 183;
+    /* another volume, or a different kind of item in the way: stage a copy next to dst */
+    int e;
+    char staged[4096];
+    if (!rt_fileop_temp_name(dst, staged, sizeof(staged))) return rt_errno_to_win32(EEXIST);
+    /* make sure the source can go before anything is created or replaced */
+    char parent[4096];
+    snprintf(parent, sizeof(parent), "%s", src);
+    char *slash = strrchr(parent, '/');
+    if (slash) *slash = 0;
+    if (access(slash ? parent : ".", W_OK) != 0) return rt_errno_to_win32(errno);
+    e = rt_copy_tree(src, staged, false);
+    if (!e) e = replace || dst_exists ? rt_fileop_replace(staged, dst, kinds_differ) : (rename(staged, dst) == 0 ? 0 : errno);
+    if (e) { rt_remove_tree(staged); return rt_errno_to_win32(e); }
+    e = rt_remove_tree(src);
     return e ? rt_errno_to_win32(e) : 0;
 }
 
@@ -882,6 +931,8 @@ static uint32_t rt_sh_file_operation(uint8_t *fo) {
                 snprintf(full, sizeof(full), "%s/%s", dir_h, de->d_name);
                 struct stat st;
                 if ((op.flags & RT_FOF_FILESONLY) && stat(full, &st) == 0 && S_ISDIR(st.st_mode)) continue;
+                /* FOF_NORECURSION keeps a delete to the folder's own files */
+                if (op.func == RT_FO_DELETE && (op.flags & RT_FOF_NORECURSION) && lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) continue;
                 uint32_t e = rt_fileop_one(&op, full, dst_i, dst_i_dir);
                 if (e && !r) r = e;
             }

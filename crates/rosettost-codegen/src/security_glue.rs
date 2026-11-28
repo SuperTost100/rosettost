@@ -791,21 +791,25 @@ static uint64_t rt_win_lookup_account_sid(const uint8_t *sid, void *name, uint32
 #define RT_TRUST_E_SUBJECT_FORM_UNKNOWN 0x800B0003u
 #define RT_TRUST_E_SUBJECT_NOT_TRUSTED 0x800B0004u
 #define RT_TRUST_E_NOSIGNATURE 0x800B0100u
-/* Whether the PE file at `host` has a certificate table, or -1 when it cannot be read. */
+/* Whether the PE file at `host` has a certificate table: 1 yes, 0 no, -1 when it cannot be
+   read, -2 when its headers end before the certificate directory entry (not a PE it knows). */
 static int rt_pe_has_certificates(const char *host) {
     int fd = open(host, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     uint8_t h[0x400];
     ssize_t n = pread(fd, h, sizeof(h), 0);
-    int r = 0;
+    int r = -2;
     if (n >= 0x40 && h[0] == 'M' && h[1] == 'Z') {
         uint32_t pe; memcpy(&pe, h + 0x3C, 4);
         uint8_t nt[0x108];
-        if (pread(fd, nt, sizeof(nt), pe) >= 0x98 && memcmp(nt, "PE\0\0", 4) == 0) {
-            uint16_t magic; memcpy(&magic, nt + 24, 2);
-            /* the data directories start 96 (PE32) or 112 (PE32+) bytes into the optional header */
-            size_t dir = 24 + (magic == 0x20B ? 112u : 96u) + 4 * 8; /* IMAGE_DIRECTORY_ENTRY_SECURITY */
-            if (dir + 8 <= sizeof(nt)) {
+        ssize_t got = pread(fd, nt, sizeof(nt), pe);
+        if (got >= 26 && memcmp(nt, "PE\0\0", 4) == 0) {
+            uint16_t magic, opt_size; memcpy(&magic, nt + 24, 2); memcpy(&opt_size, nt + 20, 2);
+            /* the data directories start 96 (PE32) or 112 (PE32+) bytes into the optional header;
+               the entry must lie inside both the optional header and the bytes read */
+            size_t entry = (magic == 0x20B ? 112u : 96u) + 4 * 8; /* IMAGE_DIRECTORY_ENTRY_SECURITY */
+            size_t dir = 24 + entry;
+            if ((magic == 0x10B || magic == 0x20B) && entry + 8 <= opt_size && dir + 8 <= (size_t)got) {
                 uint32_t off, size; memcpy(&off, nt + dir, 4); memcpy(&size, nt + dir + 4, 4);
                 r = (off && size) ? 1 : 0;
             }
@@ -831,6 +835,7 @@ static uint32_t rt_win_verify_trust(const uint8_t *action, uint8_t *wd) {
     char win[2048], host[2048];
     if (!path || !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)path, win, sizeof(win)) || !rt_map_win_path(win, host, sizeof(host))) return 0x80070002u;
     int certs = rt_pe_has_certificates(host);
+    if (certs == -2) return RT_TRUST_E_SUBJECT_FORM_UNKNOWN;
     if (certs < 0) return errno == ENOENT ? 0x80070002u : 0x80070005u;
     return certs ? RT_TRUST_E_SUBJECT_NOT_TRUSTED : RT_TRUST_E_NOSIGNATURE;
 }

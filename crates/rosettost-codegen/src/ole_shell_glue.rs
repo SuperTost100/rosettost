@@ -461,9 +461,16 @@ static uint64_t rt_shell_execute_ex_w(uint8_t *sei) {
     if (!verb[0] || strcasecmp(verb, "open") == 0 || strcasecmp(verb, "edit") == 0) {
         /* the default verb */
     } else if (strcasecmp(verb, "explore") == 0) {
-        /* only folders explore */
+        /* only folders explore; a relative one is in lpDirectory, for the check and the open */
         char host[2048]; struct stat st;
         if (rt_shell_is_url(file)) { g_last_error = 1155; inst = 31; goto fail; }
+        bool absolute = file[0] == '\\' || file[0] == '/' || (isalpha((unsigned char)file[0]) && file[1] == ':');
+        if (dir[0] && !absolute) {
+            char joined[2048];
+            int jn = snprintf(joined, sizeof(joined), "%s\\%s", dir, file);
+            if (jn < 0 || (size_t)jn >= sizeof(joined)) { g_last_error = 206; inst = 2; goto fail; }
+            memcpy(file, joined, (size_t)jn + 1);
+        }
         if (!rt_map_existing(file, host, sizeof(host), &st)) { if (g_last_error != 3) g_last_error = 2; inst = g_last_error; goto fail; }
         if (!S_ISDIR(st.st_mode)) { g_last_error = 1155; inst = 31; goto fail; }
     } else if (strcasecmp(verb, "runas") == 0) {

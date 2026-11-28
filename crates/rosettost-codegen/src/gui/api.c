@@ -568,11 +568,11 @@ RT_GUI_API(rt_api_get_message_pos) { RtQueue *q = rt_myq(); GRET(RT_MAKELONG(q->
 RT_GUI_API(rt_api_get_message_extra_info) { GRET(rt_myq()->extra_info); }
 RT_GUI_API(rt_api_set_message_extra_info) { RtQueue *q = rt_myq(); uint64_t o = q->extra_info; q->extra_info = GA(0); GRET(o); }
 RT_GUI_API(rt_api_in_send_message) { GRET(rt_myq()->cur_sent != NULL); }
-RT_GUI_API(rt_api_in_send_message_ex) { GRET(rt_myq()->cur_sent ? 1u : 0u); /* ISMEX_SEND */ }
-RT_GUI_API(rt_api_reply_message) { GRET(rt_myq()->cur_sent != NULL); }
+RT_GUI_API(rt_api_in_send_message_ex) { RtQueue *q = rt_myq(); GRET(q->cur_sent ? q->cur_ismex : 0u); /* ISMEX_NOSEND 0 */ }
+RT_GUI_API(rt_api_reply_message) { GRET(rt_reply_message(GA(0))); }
 RT_GUI_API(rt_api_wait_message) { rt_wait_message(); GRET(1); }
 RT_GUI_API(rt_api_get_queue_status) { GRET(rt_queue_status(GU(0))); }
-RT_GUI_API(rt_api_get_input_state) { GRET((rt_queue_status(0x7u) & 0x7u) != 0); }
+RT_GUI_API(rt_api_get_input_state) { GRET(((rt_queue_status(0x7u) >> 16) & 0x7u) != 0); }
 RT_GUI_API(rt_api_register_window_message_a) {
     uint16_t *w = rt_arg_wstr(GA(0), false);
     GRET(w ? rt_global_atom_add(w) : 0);
@@ -1434,11 +1434,15 @@ RT_GUI_API(rt_api_load_cursor_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false,
 RT_GUI_API(rt_api_load_cursor_w) { GRET(rt_load_cursor_icon(GA(0), GA(1), true, true)); }
 RT_GUI_API(rt_api_load_icon_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false, false)); }
 RT_GUI_API(rt_api_load_icon_w) { GRET(rt_load_cursor_icon(GA(0), GA(1), true, false)); }
-/* Copy `w` x `h` of bitmap `b` scaled into bitmap `n` (both locked by the caller). */
-static void rt_copy_bitmap_pixels(RtBitmap *b, RtBitmap *n) {
+/* Copy bitmap `b` (handle hb) scaled into bitmap `n` (handle hn), both locked by the caller.
+   The DCs are memory DCs holding the bitmaps, so a copy into a monochrome bitmap converts
+   colors as a blit does: the source DC's background color (white) becomes white, the rest
+   black. */
+static void rt_copy_bitmap_pixels(uint64_t hb, RtBitmap *b, uint64_t hn, RtBitmap *n) {
     RtDC s, d; memset(&s, 0, sizeof(s)); memset(&d, 0, sizeof(d));
-    s.kind = d.kind = RT_DC_INFO; s.surf = b->surf; d.surf = n->surf;
+    s.kind = d.kind = RT_DC_MEMORY; s.surf = b->surf; d.surf = n->surf;
     rt_dc_state_default(&s.st); rt_dc_state_default(&d.st);
+    s.st.bitmap = hb; d.st.bitmap = hn;
     rt_rgn_init(&d.vis); rt_rgn_set_rect(&d.vis, rt_rect(0, 0, n->w, n->h)); rt_rgn_init(&d.eff); rt_rgn_init(&s.vis); rt_rgn_init(&s.eff);
     if (b->dib) rt_dib_section_pull(b);
     rt_gdi_stretch_blt(&d, 0, 0, n->w, n->h, &s, 0, 0, b->w, b->h, 0x00CC0020u);
@@ -1486,12 +1490,13 @@ static uint64_t rt_copy_bitmap(uint64_t hsrc, int cx, int cy, uint32_t flags) {
         b = rt_bmp_get(hsrc);
     } else {
         nb = rt_bmp_new_ddb(w, h, mono || b->bpp == 1 ? 1 : 32);
+        if (!nb) { rt_gdi_unlock(); return 0; } /* the original stays, LR_COPYDELETEORG or not */
     }
     RtBitmap *n = rt_bmp_get(nb);
     if (n && b) {
         if (n->dib && b->dib && n->w == b->w && n->h == b->h && n->bpp == b->bpp && n->width_bytes == b->width_bytes)
             memcpy(n->bits, b->bits, (size_t)n->width_bytes * (size_t)n->h);
-        else rt_copy_bitmap_pixels(b, n);
+        else rt_copy_bitmap_pixels(hsrc, b, nb, n);
     }
     rt_gdi_unlock();
     if (flags & RT_LR_COPYDELETEORG) rt_gdi_delete(hsrc);

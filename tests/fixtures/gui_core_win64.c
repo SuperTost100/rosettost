@@ -99,6 +99,21 @@ static DWORD WINAPI sender(LPVOID arg) {
     return 0;
 }
 
+/* Paints green over far more than its own area. */
+static LRESULT CALLBACK overpaint_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PRINTCLIENT || m == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC dc = m == WM_PAINT ? BeginPaint(h, &ps) : (HDC)w;
+        RECT big = { -1000, -1000, 1000, 1000 };
+        HBRUSH g = CreateSolidBrush(RGB(0, 255, 0));
+        FillRect(dc, &big, g);
+        DeleteObject(g);
+        if (m == WM_PAINT) EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
 static int g_erases;
 static LRESULT CALLBACK erase_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_ERASEBKGND) g_erases++;
@@ -486,6 +501,19 @@ static void test_pixels(void) {
     zero(&bmc, sizeof bmc);
     check("copyimage_ddb", plain && GetObjectW(plain, sizeof bmc, &bmc) && bmc.bmBits == NULL);
     DeleteObject(copy); DeleteObject(mono); DeleteObject(plain);
+    /* a copy that can't be made leaves the original alone, even with LR_COPYDELETEORG */
+    check("copyimage_failure_keeps_original", CopyImage(src, IMAGE_BITMAP, -5, -5, LR_COPYDELETEORG) == NULL && GetObjectType(src) == OBJ_BITMAP);
+    /* LR_MONOCHROME converts: the DC's background color (white) becomes white, the rest black */
+    DWORD *mp = NULL;
+    HBITMAP colored = make_dib(2, 1, &mp);
+    mp[0] = 0x00FF0000u; mp[1] = 0x00FFFFFFu;
+    HBITMAP mono2 = (HBITMAP)CopyImage(colored, IMAGE_BITMAP, 0, 0, LR_MONOCHROME);
+    HDC mdc = CreateCompatibleDC(NULL);
+    HGDIOBJ mold = SelectObject(mdc, mono2);
+    check_num("copyimage_monochrome_pixels", mono2 && GetPixel(mdc, 0, 0) == RGB(0, 0, 0) && GetPixel(mdc, 1, 0) == RGB(255, 255, 255), GetPixel(mdc, 0, 0));
+    SelectObject(mdc, mold);
+    DeleteDC(mdc);
+    DeleteObject(mono2); DeleteObject(colored);
     HBITMAP gone = (HBITMAP)CopyImage(src, IMAGE_BITMAP, 0, 0, LR_COPYDELETEORG);
     check("copyimage_deleteorg", gone && GetObjectType(src) == 0);
     DeleteObject(gone);
@@ -548,6 +576,15 @@ static void test_default_paint(void) {
     check_num("print_parent", GetPixel(mem, 2, 2) == RGB(255, 0, 0), GetPixel(mem, 2, 2));
     check_num("print_child_at_its_place", GetPixel(mem, 12, 22) == RGB(0, 0, 255) && GetPixel(mem, 41, 22) == RGB(255, 0, 0),
               GetPixel(mem, 12, 22));
+    /* a child that paints past its edges is clipped to them */
+    wc.lpfnWndProc = overpaint_proc;
+    wc.lpszClassName = L"RtOverpaint";
+    wc.hbrBackground = NULL;
+    RegisterClassW(&wc);
+    CreateWindowExW(0, L"RtOverpaint", L"", WS_CHILD | WS_VISIBLE, 50, 5, 10, 10, h, NULL, GetModuleHandleW(NULL), NULL);
+    SendMessageW(h, WM_PRINT, (WPARAM)mem, PRF_ERASEBKGND | PRF_CLIENT | PRF_CHILDREN);
+    check_num("print_child_clipped", GetPixel(mem, 55, 10) == RGB(0, 255, 0) && GetPixel(mem, 65, 10) == RGB(255, 0, 0) && GetPixel(mem, 12, 22) == RGB(0, 0, 255),
+              GetPixel(mem, 65, 10));
     SendMessageW(h, WM_PRINT, (WPARAM)mem, PRF_ERASEBKGND | PRF_CHECKVISIBLE);
     SelectObject(mem, pold);
     DeleteObject(pbm);

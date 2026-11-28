@@ -63,6 +63,7 @@ static void rt_platform_beep(void) {}
 static void rt_platform_popup_menu(uint64_t hmenu, uint64_t hwnd, int x, int y, uint32_t flags, uint64_t *chosen) { (void)hmenu; (void)hwnd; (void)x; (void)y; (void)flags; *chosen = 0; }
 static void rt_platform_menus_changed(uint64_t hwnd) { (void)hwnd; }
 static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)hwnd; (void)msg; (void)wp; (void)lp; return false; }
+static void rt_nsapp_ensure(void) {}
 #else
 
 static bool g_ns_ready = false;
