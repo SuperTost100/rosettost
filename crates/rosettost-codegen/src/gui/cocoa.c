@@ -144,6 +144,8 @@ static void rt_input_key(RtWnd *top, NSEvent *ev, bool down, RtGuiView *view);
 /* shell.c: files dropped from Finder become WM_DROPFILES */
 static uint64_t rt_drop_target(uint64_t top, NSPoint p);
 static BOOL rt_drop_perform(uint64_t top, NSPoint p, NSPasteboard *pb);
+/* ole_dnd.c: drags over windows with an OLE drop target */
+static bool rt_ole_appkit_drag(uint64_t top, int kind, NSPoint p, id<NSDraggingInfo> info, NSDragOperation *op);
 static void rt_platform_accept_files(RtWnd *w);
 
 static _Thread_local uint16_t g_text_buf[64];
@@ -247,13 +249,22 @@ static _Thread_local int g_text_n = -1; /* >= 0 while a keyDown's interpretKeyEv
     return wr;
 }
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
-/* NSDraggingDestination: registered only for windows that accept files */
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s {
-    return rt_drop_target(self.hwnd, [self convertPoint:[s draggingLocation] fromView:nil]) ? NSDragOperationCopy : NSDragOperationNone;
+/* NSDraggingDestination: registered for windows that accept files or have an OLE drop target.
+   An OLE drop target under the pointer comes first (ole_dnd.c), then WM_DROPFILES. */
+- (NSDragOperation)rtDrag:(id<NSDraggingInfo>)s kind:(int)kind {
+    NSPoint p = [self convertPoint:[s draggingLocation] fromView:nil];
+    NSDragOperation op;
+    if (rt_ole_appkit_drag(self.hwnd, kind, p, s, &op)) return op;
+    return rt_drop_target(self.hwnd, p) ? NSDragOperationCopy : NSDragOperationNone;
 }
-- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)s { return [self draggingEntered:s]; }
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s { return [self rtDrag:s kind:0]; }
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)s { return [self rtDrag:s kind:1]; }
+- (void)draggingExited:(id<NSDraggingInfo>)s { NSDragOperation op; rt_ole_appkit_drag(self.hwnd, 2, NSZeroPoint, s, &op); }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)s {
-    return rt_drop_perform(self.hwnd, [self convertPoint:[s draggingLocation] fromView:nil], [s draggingPasteboard]);
+    NSPoint p = [self convertPoint:[s draggingLocation] fromView:nil];
+    NSDragOperation op;
+    if (rt_ole_appkit_drag(self.hwnd, 3, p, s, &op)) return op != NSDragOperationNone;
+    return rt_drop_perform(self.hwnd, p, [s draggingPasteboard]);
 }
 @end
 

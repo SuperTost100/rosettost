@@ -1343,6 +1343,212 @@ static uint32_t rt_wsa_str_to_addr(const char *str, int32_t af, uint8_t *sa, int
     g_last_error = 10047;
     return RT_SOCKET_ERROR;
 }
+
+/* --- wininet InternetCrackUrl ---
+   URL_COMPONENTSW (104 bytes): dwStructSize 0, lpszScheme 8 / dwSchemeLength 16, nScheme 20,
+   lpszHostName 24 / dwHostNameLength 32, nPort 36 (WORD), lpszUserName 40 / 48, lpszPassword
+   56 / 64, lpszUrlPath 72 / 80, lpszExtraInfo 88 / 96. A part with length 0 is not wanted; a
+   NULL pointer with a nonzero length gets a pointer into the URL and its length; a buffer gets a
+   NUL-terminated copy (decoded with ICU_DECODE or ICU_ESCAPE), and the length becomes the
+   characters copied, or the size needed with ERROR_INSUFFICIENT_BUFFER. */
+static int32_t rt_inet_scheme_id(const uint16_t *s, size_t n) {
+    static const char *names[] = { "ftp", "gopher", "http", "https", "file", "news", "mailto", "socks", "javascript", "vbscript", "res" };
+    for (int i = 0; i < 11; i++) {
+        size_t l = strlen(names[i]);
+        if (l != n) continue;
+        bool eq = true;
+        for (size_t k = 0; k < n && eq; k++) { uint16_t ch = s[k]; if (ch >= 'A' && ch <= 'Z') ch += 32; eq = ch == (uint16_t)names[i][k]; }
+        if (eq) return i + 1; /* INTERNET_SCHEME_FTP 1 .. INTERNET_SCHEME_RES 11 */
+    }
+    return -1; /* INTERNET_SCHEME_UNKNOWN */
+}
+static int rt_inet_hex(uint16_t ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+/* One part into the caller's choice of form. Returns false with g_last_error set. */
+static bool rt_inet_part(uint8_t *uc, int ptr_off, int len_off, const uint16_t *src, size_t n, bool decode) {
+    uint32_t want; memcpy(&want, uc + len_off, 4);
+    uint64_t buf; memcpy(&buf, uc + ptr_off, 8);
+    if (want == 0) return true;
+    if (!buf) {
+        uint64_t p = (uint64_t)(uintptr_t)src; /* an absent part points at its place, with length 0 */
+        uint32_t l = (uint32_t)n;
+        memcpy(uc + ptr_off, &p, 8); memcpy(uc + len_off, &l, 4);
+        return true;
+    }
+    uint16_t *out = (uint16_t *)(uintptr_t)buf;
+    size_t k = 0;
+    /* first the decoded length, then the copy */
+    uint16_t *tmp = (uint16_t *)malloc((n + 1) * 2);
+    if (!tmp) { g_last_error = 8; return false; }
+    for (size_t i = 0; i < n; i++) {
+        if (decode && src[i] == '%' && i + 2 < n && rt_inet_hex(src[i + 1]) >= 0 && rt_inet_hex(src[i + 2]) >= 0) {
+            tmp[k++] = (uint16_t)(rt_inet_hex(src[i + 1]) * 16 + rt_inet_hex(src[i + 2]));
+            i += 2;
+        } else tmp[k++] = src[i];
+    }
+    if (k + 1 > want) {
+        uint32_t need = (uint32_t)k + 1;
+        memcpy(uc + len_off, &need, 4);
+        free(tmp);
+        g_last_error = 122; /* ERROR_INSUFFICIENT_BUFFER */
+        return false;
+    }
+    memcpy(out, tmp, k * 2);
+    out[k] = 0;
+    uint32_t l = (uint32_t)k;
+    memcpy(uc + len_off, &l, 4);
+    free(tmp);
+    return true;
+}
+static uint64_t rt_internet_crack_url_w(const uint16_t *url, uint32_t url_len, uint32_t flags, uint8_t *uc) {
+    uint32_t cb = 0;
+    if (uc) memcpy(&cb, uc, 4);
+    if (!url || !uc || cb != 104u) { g_last_error = 87; return 0; }
+    size_t n = url_len;
+    if (n == 0) while (url[n]) n++;
+    bool decode = (flags & 0x90000000u) != 0; /* ICU_DECODE, ICU_ESCAPE */
+    size_t colon = 0;
+    while (colon < n && url[colon] != ':') colon++;
+    if (colon == 0 || colon >= n) { g_last_error = 12006; return 0; } /* ERROR_INTERNET_UNRECOGNIZED_SCHEME */
+    for (size_t i = 0; i < colon; i++) {
+        uint16_t ch = url[i];
+        bool okc = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (i && ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.'));
+        if (!okc) { g_last_error = 12006; return 0; }
+    }
+    int32_t scheme = rt_inet_scheme_id(url, colon);
+    size_t pos = colon + 1;
+    const uint16_t *host = url + pos, *user = url + pos, *pass = url + pos;
+    size_t host_n = 0, user_n = 0, pass_n = 0;
+    uint32_t port = 0;
+    bool explicit_port = false;
+    if (pos + 1 < n && url[pos] == '/' && url[pos + 1] == '/') {
+        pos += 2;
+        size_t end = pos;
+        while (end < n && url[end] != '/' && url[end] != '?' && url[end] != '#' && url[end] != '\\') end++;
+        size_t at = end;
+        for (size_t i = end; i > pos; i--) if (url[i - 1] == '@') { at = i - 1; break; }
+        size_t hstart = pos;
+        if (at < end) {
+            size_t c2 = pos;
+            while (c2 < at && url[c2] != ':') c2++;
+            user = url + pos; user_n = c2 - pos;
+            if (c2 < at) { pass = url + c2 + 1; pass_n = at - c2 - 1; }
+            hstart = at + 1;
+        }
+        size_t hend = end, pcolon = end;
+        size_t i = hstart;
+        if (i < end && url[i] == '[') { while (i < end && url[i] != ']') i++; } /* an IPv6 literal keeps its colons */
+        for (; i < end; i++) if (url[i] == ':') { pcolon = i; break; }
+        if (pcolon < end) {
+            hend = pcolon;
+            if (pcolon + 1 == end) { g_last_error = 12005; return 0; } /* ERROR_INTERNET_INVALID_URL */
+            for (size_t k = pcolon + 1; k < end; k++) {
+                if (url[k] < '0' || url[k] > '9') { g_last_error = 12005; return 0; }
+                port = port * 10 + (url[k] - '0');
+                if (port > 65535) { g_last_error = 12005; return 0; }
+            }
+            explicit_port = true;
+        }
+        host = url + hstart; host_n = hend - hstart;
+        pos = end;
+    }
+    if (!explicit_port) port = scheme == 3 ? 80 : scheme == 4 ? 443 : scheme == 1 ? 21 : scheme == 2 ? 70 : 0;
+    size_t q = pos;
+    while (q < n && url[q] != '?' && url[q] != '#') q++;
+    if (!rt_inet_part(uc, 8, 16, url, colon, false)) return 0;
+    if (!rt_inet_part(uc, 24, 32, host, host_n, decode)) return 0;
+    if (!rt_inet_part(uc, 40, 48, user, user_n, decode)) return 0;
+    if (!rt_inet_part(uc, 56, 64, pass, pass_n, decode)) return 0;
+    if (!rt_inet_part(uc, 72, 80, url + pos, q - pos, decode)) return 0;
+    if (!rt_inet_part(uc, 88, 96, url + q, n - q, decode)) return 0;
+    memcpy(uc + 20, &scheme, 4);
+    uint16_t p16 = (uint16_t)port;
+    memcpy(uc + 36, &p16, 2);
+    g_last_error = 0;
+    return 1;
+}
+
+/* --- SensApi ---
+   IsNetworkAlive(&flags): an interface that is up and running, not the loopback, with an IPv4
+   or a routable IPv6 address. NETWORK_ALIVE_LAN 1 for Ethernet and Wi-Fi, NETWORK_ALIVE_WAN 2
+   for point-to-point links (PPP, VPN tunnels). FALSE with ERROR_SUCCESS means no network.
+   IsDestinationReachable(name, QOCINFO *): the name resolves and the routing table has a route
+   to it (a UDP connect, which sends nothing). QOCINFO gets the interface flags and its link
+   speed in bytes per second when the system reports one. */
+#include <ifaddrs.h>
+#define RT_SENS_MIN(a, b) ((a) < (b) ? (a) : (b))
+static uint32_t rt_sens_alive_flags(void) {
+    struct ifaddrs *ifs = NULL, *i;
+    uint32_t f = 0;
+    if (getifaddrs(&ifs) != 0) return 0;
+    for (i = ifs; i; i = i->ifa_next) {
+        if (!i->ifa_addr || !(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+        int fam = i->ifa_addr->sa_family;
+        if (fam == AF_INET6) {
+            const uint8_t *a = ((const struct sockaddr_in6 *)(const void *)i->ifa_addr)->sin6_addr.s6_addr;
+            if (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) continue; /* link-local only */
+        } else if (fam != AF_INET) continue;
+        f |= (i->ifa_flags & IFF_POINTOPOINT) ? 2u : 1u;
+    }
+    freeifaddrs(ifs);
+    return f;
+}
+static uint64_t rt_is_network_alive(uint32_t *flags) {
+    if (!flags) { g_last_error = 87; return 0; }
+    uint32_t f = rt_sens_alive_flags();
+    *flags = f;
+    g_last_error = 0;
+    return f ? 1 : 0;
+}
+static uint64_t rt_is_destination_reachable(const char *name, uint8_t *qoc) {
+    if (!name || !*name) { g_last_error = 87; return 0; }
+    if (qoc) { uint32_t cb; memcpy(&cb, qoc, 4); if (cb < 16) { g_last_error = 87; return 0; } }
+    /* "http://host/..." names a host too */
+    char host[1024];
+    const char *h = strstr(name, "://");
+    h = h ? h + 3 : name;
+    size_t k = 0;
+    while (h[k] && h[k] != '/' && h[k] != ':' && h[k] != '?' && k + 1 < sizeof(host)) { host[k] = h[k]; k++; }
+    host[k] = 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_DGRAM;
+    if (!host[0] || getaddrinfo(host, "9", &hints, &res) != 0 || !res) { g_last_error = 1232; return 0; } /* ERROR_HOST_UNREACHABLE */
+    bool reach = false;
+    for (struct addrinfo *a = res; a && !reach; a = a->ai_next) {
+        int s = socket(a->ai_family, SOCK_DGRAM, 0);
+        if (s < 0) continue;
+        if (connect(s, a->ai_addr, a->ai_addrlen) == 0) reach = true;
+        close(s);
+    }
+    freeaddrinfo(res);
+    if (!reach) { g_last_error = 1232; return 0; }
+    if (qoc) {
+        uint32_t flags = rt_sens_alive_flags(), in = 0;
+#ifdef __APPLE__
+        struct ifaddrs *ifs = NULL;
+        if (getifaddrs(&ifs) == 0) {
+            for (struct ifaddrs *i = ifs; i; i = i->ifa_next) {
+                if (!i->ifa_addr || i->ifa_addr->sa_family != AF_LINK || !i->ifa_data) continue;
+                if (!(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING) || (i->ifa_flags & IFF_LOOPBACK)) continue;
+                uint64_t bps = ((const struct if_data *)i->ifa_data)->ifi_baudrate;
+                if (bps / 8 > in) in = (uint32_t)RT_SENS_MIN(bps / 8, 0xFFFFFFFFull);
+            }
+            freeifaddrs(ifs);
+        }
+#endif
+        memcpy(qoc + 4, &flags, 4);
+        memcpy(qoc + 8, &in, 4);
+        memcpy(qoc + 12, &in, 4);
+    }
+    g_last_error = 0;
+    return 1;
+}
+
 "#;
 
 /// Lowering bodies for Winsock.
@@ -1352,6 +1558,15 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_wsa_startup((uint32_t)c->rcx & 0xFFFFu, (uint8_t*)(uintptr_t)c->rdx);"
         }
         "rt_api_ws_cleanup" => "c->rax = rt_wsa_cleanup();",
+        // InternetCrackUrlW(url, len, flags, URL_COMPONENTSW *).
+        "rt_api_internet_crack_url_w" => {
+            "c->rax = rt_internet_crack_url_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint8_t*)(uintptr_t)c->r9);"
+        }
+        // IsNetworkAlive(LPDWORD), IsDestinationReachableW(name, QOCINFO *).
+        "rt_api_is_network_alive" => "c->rax = rt_is_network_alive((uint32_t*)(uintptr_t)c->rcx);",
+        "rt_api_is_destination_reachable_w" => {
+            "char _n[1024]; if (!c->rcx || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else c->rax = rt_is_destination_reachable(_n, (uint8_t*)(uintptr_t)c->rdx);"
+        }
         "rt_api_ws_get_last_error" => "c->rax = g_last_error;",
         "rt_api_ws_set_last_error" => "g_last_error = (uint32_t)c->rcx;",
         "rt_api_ws_socket" => {

@@ -982,12 +982,20 @@ sys_table! {
     "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
     "ole32": "CoTaskMemFree" => SystemInfo, "rt_api_co_task_mem_free", "heap block";
+    "ole32": "CLSIDFromProgID" => SystemInfo, "rt_api_clsid_from_prog_id", "CO_E_CLASSSTRING: no registered ProgIDs";
+    "ole32": "StringFromGUID2" => SystemInfo, "rt_api_string_from_guid2", "{XXXXXXXX-...} text";
+    "ole32": "CoCreateGuid" => SystemInfo, "rt_api_co_create_guid", "arc4random_buf version 4 GUID";
 
     // --- Loader, shell and the user32 string helpers ---
     "kernel32": "LoadLibraryExA" => DynamicLoader, "rt_api_load_library_ex_a", "statically linked module handle or NULL";
     "kernel32": "LoadLibraryExW" => DynamicLoader, "rt_api_load_library_ex_w", "statically linked module handle or NULL";
     "shell32": "ShellExecuteA" => Process, "rt_api_shell_execute_a", "posix_spawn open / xdg-open";
     "shell32": "ShellExecuteW" => Process, "rt_api_shell_execute_w", "posix_spawn open / xdg-open";
+    "shell32": "ShellExecuteExW" => Process, "rt_api_shell_execute_ex_w", "open(1) for documents, CreateProcess for programs";
+    "wininet": "InternetCrackUrlW" => Sockets, "rt_api_internet_crack_url_w", "URL parser with wininet's rules";
+    "sensapi": "IsNetworkAlive" => Sockets, "rt_api_is_network_alive", "getifaddrs(3)";
+    "sensapi": "IsDestinationReachableW" => Sockets, "rt_api_is_destination_reachable_w", "getaddrinfo(3) + route check";
+    "wintrust": "WinVerifyTrust" => Security, "rt_api_win_verify_trust", "no Authenticode: NOSIGNATURE / SUBJECT_NOT_TRUSTED";
     "user32": "CharUpperA" => Direct, "rt_api_char_upper_a", "ASCII upper-casing in place";
     "user32": "CharUpperW" => Direct, "rt_api_char_upper_w", "ASCII upper-casing in place";
     "user32": "CharLowerA" => Direct, "rt_api_char_lower_a", "ASCII lower-casing in place";
