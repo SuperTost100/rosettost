@@ -28,18 +28,25 @@ fn fresh_dir(name: &str) -> PathBuf {
 /// to a host binary in `dir`. Returns `None` when MinGW is missing and
 /// ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
-    if !common::require_tool("x86_64-w64-mingw32-gcc")
-        || !common::require_tool("x86_64-w64-mingw32-windres")
-    {
+    build_fixture_for("x86_64", dir, fixture, libs)
+}
+
+/// build_fixture for a MinGW target: "x86_64" (Win64) or "i686" (32-bit x86).
+fn build_fixture_for(arch: &str, dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
+    let gcc = format!("{arch}-w64-mingw32-gcc");
+    let windres = format!("{arch}-w64-mingw32-windres");
+    if !common::require_tool(&gcc) || !common::require_tool(&windres) {
         return None;
     }
+    // 32-bit C symbols carry a leading underscore.
+    let entry = if arch == "i686" { "_entry" } else { "entry" };
     let exe = dir.join(format!("{fixture}.exe"));
     let src = repo_root().join(format!("tests/fixtures/{fixture}.c"));
     let rc = repo_root().join(format!("tests/fixtures/{fixture}.rc"));
     let mut objects = Vec::new();
     if rc.exists() {
         let res = dir.join(format!("{fixture}_res.o"));
-        let status = Command::new("x86_64-w64-mingw32-windres")
+        let status = Command::new(&windres)
             .arg(&rc)
             .args(["-O", "coff", "-o"])
             .arg(&res)
@@ -48,8 +55,8 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
         assert!(status.success(), "failed to compile {}", rc.display());
         objects.push(res);
     }
-    let status = Command::new("x86_64-w64-mingw32-gcc")
-        .args(["-O2", "-nostdlib", "-mwindows", "-e", "entry"])
+    let status = Command::new(&gcc)
+        .args(["-O2", "-nostdlib", "-mwindows", "-e", entry])
         .arg(&src)
         .args(&objects)
         .arg("-o")
@@ -102,6 +109,19 @@ fn run_headless(bin: &Path) -> Output {
 fn windows_dialogs_text_and_pixels_behave_like_win32() {
     let tmp = fresh_dir("core");
     let Some(bin) = build_fixture(&tmp, "gui_core_win64", &["-lws2_32"]) else {
+        return;
+    };
+    assert_all_checks_passed(&run_headless(&bin), "gui_core=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The same checks through the x86 adapters: 32-bit arguments, structures and messages.
+#[test]
+fn x86_windows_dialogs_text_and_pixels_behave_like_win32() {
+    let tmp = fresh_dir("core_x86");
+    // i686 GCC turns a byte loop into a strlen call, which msvcrt provides.
+    let Some(bin) = build_fixture_for("i686", &tmp, "gui_core_win64", &["-lws2_32", "-lmsvcrt"])
+    else {
         return;
     };
     assert_all_checks_passed(&run_headless(&bin), "gui_core=ok");

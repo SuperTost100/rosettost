@@ -307,7 +307,9 @@ pub fn parse_x86_sig(sym: &str, text: &str) -> Result<X86Sig, String> {
             _ => true,
         };
         if !ok {
-            return Err(format!("`mw` must come right before `ml`, after the window and the message, in `{text}`"));
+            return Err(format!(
+                "`mw` must come right before `ml`, after the window and the message, in `{text}`"
+            ));
         }
     }
     let ret = parse_ret(ret)?;

@@ -1161,7 +1161,7 @@ static bool rt_gdi_delete(uint64_t h) {
         /* A bitmap selected into a DC is not deleted. */
         if (o->u.bmp.selected_dc && rt_dc_get(o->u.bmp.selected_dc)) { rt_gdi_unlock(); return false; }
         rt_surf_free(o->u.bmp.surf);
-        if (o->u.bmp.dib && o->u.bmp.bits && !o->u.bmp.section) munmap(o->u.bmp.bits, (size_t)o->u.bmp.width_bytes * (size_t)o->u.bmp.h);
+        if (o->u.bmp.dib && o->u.bmp.bits && !o->u.bmp.section) free(o->u.bmp.bits);
         break;
     case RT_GO_BRUSH:
         rt_surf_free(o->u.brush.pat);
@@ -1325,6 +1325,15 @@ static int rt_gdi_get_object_bitmap(RtBitmap *b, int cb, uint8_t *out) {
 static void rt_dib_section_pull(RtBitmap *b); /* bits -> shadow */
 static void rt_dib_section_push(RtBitmap *b); /* shadow -> bits */
 
+/* DIB section bits: zeroed and page-aligned, from the heap, which for x86 guests is the guest
+   arena, so the address CreateDIBSection returns is one the guest can use. */
+static void *rt_dib_bits_alloc(size_t bytes) {
+    size_t n = (RT_MAX(bytes, (size_t)1) + 4095u) & ~(size_t)4095u;
+    void *p = aligned_alloc(4096, n);
+    if (p) memset(p, 0, n);
+    return p;
+}
+
 static uint64_t rt_gdi_create_dib_section(uint64_t hdc, const uint8_t *bi, uint32_t usage, uint64_t *ppbits, uint64_t section, uint32_t offset) {
     (void)hdc;
     RtDibInfo di;
@@ -1334,16 +1343,16 @@ static uint64_t rt_gdi_create_dib_section(uint64_t hdc, const uint8_t *bi, uint3
     if (section) {
         /* shortcut: a file-mapping section is not mapped into the bitmap; the bits are private
            memory, add the mapping when an app shares DIB bits through a section. */
-        bits = mmap(NULL, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        bits = rt_dib_bits_alloc(bytes);
         (void)offset;
     } else {
-        bits = mmap(NULL, bytes ? bytes : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        bits = rt_dib_bits_alloc(bytes);
     }
-    if (bits == MAP_FAILED) { g_last_error = 8; return 0; }
+    if (!bits) { g_last_error = 8; return 0; }
     rt_gdi_lock();
     RtGdiObj *o;
     uint64_t hb = rt_gdi_alloc(RT_GO_BITMAP, &o);
-    if (!o) { rt_gdi_unlock(); munmap(bits, bytes ? bytes : 1); return 0; }
+    if (!o) { rt_gdi_unlock(); free(bits); return 0; }
     RtBitmap *b = &o->u.bmp;
     b->dib = true; b->bits = bits; b->bpp = di.bpp; b->w = di.w; b->h = di.h; b->width_bytes = di.stride;
     b->section = 0;

@@ -1024,3 +1024,17 @@ static void rt_x86_get_object(CpuState *c, void (*fn)(CpuState *)) {
 }
 RT_X86_GUI_ADAPTER(rt_api_get_object_a) { rt_x86_get_object(c, rt_api_get_object_a); }
 RT_X86_GUI_ADAPTER(rt_api_get_object_w) { rt_x86_get_object(c, rt_api_get_object_w); }
+
+/* LoadStringW(hinst, id, buf, 0) stores a read-only pointer to the resource string in buf: a
+   4-byte guest address for an x86 guest, where the lowering writes 8 bytes. */
+RT_X86_GUI_ADAPTER(rt_api_load_string_w) {
+    uint32_t esp = (uint32_t)c->rsp;
+    uint32_t buf = rd32_x86(esp + 8u);
+    int32_t cap = (int32_t)rd32_x86(esp + 12u);
+    c->rsp = (uint32_t)(esp + 16u);
+    uint64_t slot = 0;
+    uint64_t v[4] = { rt_x86_hmod_in(rd32_x86(esp)), rd32_x86(esp + 4u), 0, (uint64_t)(int64_t)cap };
+    if (buf) v[2] = cap == 0 ? (uint64_t)(uintptr_t)&slot : rt_x86_buf(buf, cap > 0 ? (uint64_t)cap * 2u : 0u);
+    c->rax = (uint32_t)rt_x86_run(rt_api_load_string_w, v, 4, esp);
+    if (buf && cap == 0) wr32_x86(buf, slot ? rt_x86_ptr_out(slot) : 0u);
+}

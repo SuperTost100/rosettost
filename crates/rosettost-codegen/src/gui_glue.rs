@@ -71,9 +71,11 @@ pub const GUI_X86_C: &str = include_str!("gui/x86.c");
 
 /// Appends the x86 part of the GUI glue.
 pub fn emit_gui_x86(out: &mut String) {
-    out.push_str("
+    out.push_str(
+        "
 /* ---- gui/x86.c ---- */
-");
+",
+    );
     out.push_str(GUI_X86_C);
 }
 
