@@ -1,12 +1,13 @@
 //! Lifted functions written out as C while they are lifted, so the translator never holds a
 //! big program's C in memory: ffmpeg's 105 MB of x64 code becomes gigabytes of C.
 
-use crate::{SiteScanner, UnsupportedSites, emitted_len, make_scratch_dir, write_function};
+use crate::{SCRATCH_COUNTER, SiteScanner, UnsupportedSites, emitted_len, write_function};
 use rosettost_ir::LiftedFunction;
-use std::fs::{self, File};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
 /// Whether `f` reads or writes the ARM64 FPSR, which makes the build keep FP exceptions exact.
 pub(crate) fn touches_fpsr(f: &LiftedFunction) -> bool {
@@ -15,12 +16,55 @@ pub(crate) fn touches_fpsr(f: &LiftedFunction) -> bool {
         .any(|s| s.contains("rt_a64_get_fpsr(") || s.contains("rt_a64_set_fpsr("))
 }
 
-/// A private scratch directory, removed with everything in it when dropped.
-struct ScratchDir(PathBuf);
+/// A scratch file in `dir` that only this process can reach. On Unix its name is removed as
+/// soon as it is open, so the system frees it when the process ends, even when Ctrl-C ends the
+/// conversion.
+/// shortcut: elsewhere the file keeps its name and is removed when dropped, so an interrupted
+/// conversion leaves it behind; use a delete-on-close file if Rosettost runs on Windows.
+struct ScratchFile {
+    file: File,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
 
-impl Drop for ScratchDir {
+impl ScratchFile {
+    fn create_in(dir: &Path) -> io::Result<Self> {
+        let seq = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        for attempt in 0..1000u32 {
+            let path = dir.join(format!(".rosettost-lifted-{pid}-{seq}-{attempt}.c"));
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    {
+                        std::fs::remove_file(&path)?;
+                        return Ok(ScratchFile { file });
+                    }
+                    #[cfg(not(unix))]
+                    return Ok(ScratchFile { file, path });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create a scratch file for the lifted code",
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for ScratchFile {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -35,7 +79,7 @@ pub(crate) struct WrittenFunction {
 /// Takes lifted functions one at a time (a lifter's sink) and appends their C to a scratch
 /// file, keeping only their addresses, names and sizes.
 pub struct LiftedCodeWriter {
-    dir: ScratchDir,
+    scratch: ScratchFile,
     out: BufWriter<File>,
     functions: Vec<WrittenFunction>,
     sites: SiteScanner,
@@ -43,11 +87,18 @@ pub struct LiftedCodeWriter {
 }
 
 impl LiftedCodeWriter {
+    /// A writer whose scratch file is in the temporary folder.
     pub fn new() -> io::Result<Self> {
-        let dir = ScratchDir(make_scratch_dir()?);
-        let out = BufWriter::with_capacity(1 << 20, File::create(dir.0.join("functions.c"))?);
+        Self::new_in(&std::env::temp_dir())
+    }
+
+    /// A writer whose scratch file is in `dir`. The file grows to the size of the program's
+    /// C, so `dir` should be on the filesystem the output goes to.
+    pub fn new_in(dir: &Path) -> io::Result<Self> {
+        let scratch = ScratchFile::create_in(dir)?;
+        let out = BufWriter::with_capacity(1 << 20, scratch.file.try_clone()?);
         Ok(LiftedCodeWriter {
-            dir,
+            scratch,
             out,
             functions: Vec::new(),
             sites: SiteScanner::default(),
@@ -77,9 +128,9 @@ impl LiftedCodeWriter {
             offsets.push(end);
         }
         self.functions.shrink_to_fit();
+        drop(self.out);
         Ok(LiftedCode {
-            path: self.dir.0.join("functions.c"),
-            _dir: self.dir,
+            scratch: self.scratch,
             functions: self.functions,
             offsets,
             sites: self.sites.finish(),
@@ -88,12 +139,10 @@ impl LiftedCodeWriter {
     }
 }
 
-/// The C of every lifted function of a module, in lift order, in a scratch file that is
-/// removed when this is dropped. Codegen reads it back unit by unit in place of
-/// `TranslatedModule::functions`.
+/// The C of every lifted function of a module, in lift order, in a scratch file that goes away
+/// with this. Codegen reads it back unit by unit in place of `TranslatedModule::functions`.
 pub struct LiftedCode {
-    path: PathBuf,
-    _dir: ScratchDir,
+    scratch: ScratchFile,
     pub(crate) functions: Vec<WrittenFunction>,
     /// Start of each function's C in the file, and the file's length last.
     offsets: Vec<u64>,
@@ -117,11 +166,13 @@ impl LiftedCode {
         &self.sites
     }
 
-    /// Copies the C of the functions in `range` to `out`.
+    /// Copies the C of the functions in `range` to `out`. The file has one position, so
+    /// copies don't run at the same time (`&mut self` is not needed only because `File` reads
+    /// through a shared reference).
     pub(crate) fn copy_to(&self, range: Range<usize>, out: &mut dyn Write) -> io::Result<()> {
         let start = self.offsets[range.start];
         let len = self.offsets[range.end] - start;
-        let mut file = File::open(&self.path)?;
+        let mut file = &self.scratch.file;
         file.seek(SeekFrom::Start(start))?;
         let copied = io::copy(&mut file.take(len), out)?;
         if copied != len {
@@ -138,27 +189,38 @@ impl LiftedCode {
 mod tests {
     use super::*;
 
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The scratch file has no name in its folder while the program is lifted, so a conversion
+    /// stopped with Ctrl-C (which runs no destructors) leaves nothing behind.
+    #[cfg(unix)]
     #[test]
-    fn the_scratch_file_goes_away_with_the_code() {
+    fn the_scratch_file_has_no_name_while_lifting() {
+        let dir = crate::make_scratch_dir().unwrap();
         let f = LiftedFunction {
             rva: 0x1000,
             name: "fn_1000".to_string(),
             body_statements: vec!["return;".to_string()],
             label_rvas: Vec::new(),
         };
-        let mut writer = LiftedCodeWriter::new().unwrap();
+        let mut writer = LiftedCodeWriter::new_in(&dir).unwrap();
         writer.push(&f).unwrap();
-        let dir = writer.dir.0.clone();
+        assert_eq!(names_in(&dir), Vec::<String>::new());
         let code = writer.finish().unwrap();
-        assert!(code.path.is_file());
+        assert_eq!(names_in(&dir), Vec::<String>::new());
         assert!(!code.touches_fpsr);
+        let mut c = Vec::new();
+        code.copy_to(0..1, &mut c).unwrap();
+        assert_eq!(
+            c,
+            b"void fn_1000(CpuState *c) {\n    (void)c;\n    return;\n}\n\n"
+        );
         drop(code);
-        assert!(!dir.exists());
-
-        // A lift that fails drops the writer unfinished.
-        let writer = LiftedCodeWriter::new().unwrap();
-        let dir = writer.dir.0.clone();
-        drop(writer);
-        assert!(!dir.exists());
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

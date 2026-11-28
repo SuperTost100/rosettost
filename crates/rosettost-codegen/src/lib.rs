@@ -44,7 +44,7 @@ use thiserror::Error;
 pub use build::CompileProgress;
 pub use lifted_code::{LiftedCode, LiftedCodeWriter};
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum CodegenError {

@@ -396,8 +396,15 @@ fn cmd_convert(
         .context("adding the DLLs named by --load-dll")?;
     let app_name = app_name_for(input);
 
-    let (module, code) = lift_to_code(&pe, main_exe_name, &dlls, &app_name, allow_stubs)
-        .with_context(|| format!("lifting {}", input.display()))?;
+    let (module, code) = lift_to_code(
+        &pe,
+        main_exe_name,
+        &dlls,
+        &app_name,
+        allow_stubs,
+        &staging_dir(output),
+    )
+    .with_context(|| format!("lifting {}", input.display()))?;
     note_moved_image(&pe, &module, main_exe_name.unwrap_or("the program"));
 
     let target = if emit_only {
@@ -471,16 +478,17 @@ fn timing_summary(lift: Duration, build: Duration, result: &EmitResult) -> Strin
     )
 }
 
-/// Lifts the program with its functions written out as C while they are lifted, so a big
-/// program's C is never all in memory.
+/// Lifts the program with its functions written out as C to a scratch file in `staging` while
+/// they are lifted, so a big program's C is never all in memory.
 fn lift_to_code(
     pe: &PeFile,
     main_exe_name: Option<&str>,
     dlls: &[(String, PeFile)],
     app_name: &str,
     allow_stubs: bool,
+    staging: &Path,
 ) -> Result<(TranslatedModule, LiftedCode), LiftError> {
-    let mut writer = LiftedCodeWriter::new().map_err(LiftError::Output)?;
+    let mut writer = LiftedCodeWriter::new_in(staging).map_err(LiftError::Output)?;
     let module = lift_pe_to_sink(
         pe,
         main_exe_name,
@@ -490,6 +498,23 @@ fn lift_to_code(
         &mut |f| writer.push(&f).map_err(LiftError::Output),
     )?;
     Ok((module, writer.finish().map_err(LiftError::Output)?))
+}
+
+/// Where the lifted C waits while `output` is built: the closest folder above `output` that
+/// exists, so the C, which can take gigabytes, goes on the output's filesystem and not on a
+/// temporary one that may be small.
+fn staging_dir(output: &Path) -> PathBuf {
+    let mut dir = output;
+    while let Some(parent) = dir.parent() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if parent.is_dir() {
+            return parent.to_path_buf();
+        }
+        dir = parent;
+    }
+    PathBuf::from(".")
 }
 
 fn build_with_progress(
@@ -657,9 +682,17 @@ fn cmd_run(
         // Progress is erased when it drops here, before the translated app writes anything.
         let progress = Progress::new();
         progress.phase("lifting");
-        let (module, code) = lift_to_code(&pe, main_exe_name, &dlls, &app_name, allow_stubs)
-            .with_context(|| format!("lifting {}", input.display()))?;
-        build_with_progress(&module, &code, &dir.join(&out_name), target, &progress)
+        let out = dir.join(&out_name);
+        let (module, code) = lift_to_code(
+            &pe,
+            main_exe_name,
+            &dlls,
+            &app_name,
+            allow_stubs,
+            &staging_dir(&out),
+        )
+        .with_context(|| format!("lifting {}", input.display()))?;
+        build_with_progress(&module, &code, &out, target, &progress)
             .with_context(|| format!("building runnable output for {}", input.display()))?;
         Ok(())
     };
@@ -924,6 +957,18 @@ fn make_private_dir(base: &Path, prefix: &str) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use rosettost_codegen::BuildStats;
+
+    #[test]
+    fn lifted_code_waits_in_the_closest_existing_folder_above_the_output() {
+        let tmp = std::env::temp_dir();
+        assert_eq!(staging_dir(&tmp.join("App.app")), tmp);
+        assert_eq!(staging_dir(&tmp.join("no/such/dir/App.app")), tmp);
+        assert_eq!(staging_dir(Path::new("App.app")), PathBuf::from("."));
+        assert_eq!(
+            staging_dir(Path::new("no-such-dir/App.app")),
+            PathBuf::from(".")
+        );
+    }
 
     fn result(stats: BuildStats) -> EmitResult {
         EmitResult {
