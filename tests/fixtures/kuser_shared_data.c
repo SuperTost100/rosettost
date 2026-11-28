@@ -212,7 +212,13 @@ void entry(void) {
     u16 windir[260];
     u32 len = GetWindowsDirectoryW(windir, 260);
     u32 same = len > 0;
-    for (u32 i = 0; same && i <= len; i++) same = KU16(0x30 + 2 * i) == windir[i];
+    /* The barrier keeps GCC from addressing windir as an offset from the page's address
+       (windir - 0x7FFE0030 + p), arithmetic the lifters can't follow (see x64.rs). */
+    const volatile u16 *root = (const volatile u16 *)(KUSER + 0x30);
+    for (u32 i = 0; same && i <= len; i++) {
+        __asm__ volatile("" : "+r"(root));
+        same = root[i] == windir[i];
+    }
     check("nt_system_root", same, len);
 
     u32 forms = asm_forms();
