@@ -33,6 +33,7 @@ static uint64_t rt_tv_to_100ns(struct timeval tv) { return (uint64_t)tv.tv_sec *
 typedef struct {
     uint64_t creation_ft, exit_ft, kernel_100ns, user_100ns;
     bool terminated;     /* TerminateProcess chose the exit code */
+    bool new_group;      /* started with CREATE_NEW_PROCESS_GROUP: its pid is a group ID */
     uint32_t term_code;
     char image[1024];    /* host path of the program */
 } RtProcExt;
@@ -248,7 +249,13 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint
     if (!app && !cmdline) { g_last_error = 87; return 0; }
     if (flags & 4u) { g_last_error = 50; return 0; } /* CREATE_SUSPENDED: a native child cannot start suspended here */
     int argc = 0;
-    char **argv = rt_win_cmdline_to_argv(cmdline ? cmdline : app, &argc);
+    char **argv;
+    if (cmdline) argv = rt_win_cmdline_to_argv(cmdline, &argc);
+    else {
+        /* Only the application name: it is the whole program path, spaces included. */
+        argv = (char**)calloc(2, sizeof(char*));
+        if (argv) { argv[0] = strdup(app); argc = argv[0] ? 1 : 0; }
+    }
     if (!argv) { g_last_error = 8; return 0; }
     if (argc == 0) { rt_free_argv(argv); g_last_error = 87; return 0; }
     char prog[2048];
@@ -323,6 +330,7 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint
     if (rc != 0) { free(x); g_last_error = (rc == ENOENT) ? 2u : (rc == ENOEXEC) ? 193u : rt_errno_to_win32(rc); return 0; }
 
     x->creation_ft = rt_now_ft();
+    x->new_group = (flags & 0x200u) != 0;
     snprintf(x->image, sizeof(x->image), "%s", prog);
     RtKObj *o = NULL;
     uint64_t hp = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
@@ -383,26 +391,39 @@ static uint64_t rt_win_get_exit_code_process(uint64_t h, uint32_t *code) {
     return 1;
 }
 
-static uint64_t rt_win_open_process(uint32_t pid) {
-    if (pid == 0) { g_last_error = 87; return 0; }
-    if (pid == (uint32_t)getpid()) return rt_ko_self_process_handle();
+/* OpenProcess: the handle keeps the rights asked for (GENERIC_ALL and MAXIMUM_ALLOWED give all).
+   IDs that are not positive host PIDs name no process: kill() would read them as groups. */
+static void rt_set_handle_access(uint64_t h, uint32_t access) {
+    if (!h || h < RT_HANDLE_KOBJ_OFFSET) return;
+    if (access & 0x12000000u) access = 0x1FFFFFu;
     pthread_mutex_lock(&g_ko_mu);
-    for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
-        if (g_kobjs[i].type == RT_KO_PROCESS && g_kobjs[i].pid == (int)pid && !g_kobjs[i].foreign) {
-            uint64_t h = rt_ko_add_handle_locked(&g_kobjs[i]);
-            pthread_mutex_unlock(&g_ko_mu);
-            return h;
+    g_khandle_access[h - RT_HANDLE_KOBJ_OFFSET] = access;
+    pthread_mutex_unlock(&g_ko_mu);
+}
+
+static uint64_t rt_win_open_process(uint32_t access, uint32_t pid) {
+    if (pid == 0 || pid > 0x7FFFFFFFu) { g_last_error = 87; return 0; }
+    uint64_t h = 0;
+    if (pid == (uint32_t)getpid()) h = rt_ko_self_process_handle();
+    else {
+        pthread_mutex_lock(&g_ko_mu);
+        for (size_t i = 0; i < RT_MAX_KOBJS && !h; i++) {
+            if (g_kobjs[i].type == RT_KO_PROCESS && g_kobjs[i].pid == (int)pid && !g_kobjs[i].foreign) h = rt_ko_add_handle_locked(&g_kobjs[i]);
+        }
+        pthread_mutex_unlock(&g_ko_mu);
+        if (!h) {
+            if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) { g_last_error = 87; return 0; }
+            RtKObj *o = NULL;
+            h = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
+            if (h) { pthread_mutex_lock(&g_ko_mu); o->pid = (int)pid; o->foreign = true; pthread_mutex_unlock(&g_ko_mu); }
         }
     }
-    pthread_mutex_unlock(&g_ko_mu);
-    if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) { g_last_error = 87; return 0; }
-    RtKObj *o = NULL;
-    uint64_t h = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
-    if (h) { pthread_mutex_lock(&g_ko_mu); o->pid = (int)pid; o->foreign = true; pthread_mutex_unlock(&g_ko_mu); }
+    rt_set_handle_access(h, access);
     return h;
 }
 
 static uint64_t rt_win_terminate_process(uint64_t h, uint32_t code) {
+    if (!(rt_ko_handle_access(h) & 0x1u)) { g_last_error = 5; return 0; } /* PROCESS_TERMINATE not granted */
     /* Like Windows, terminating this process runs no DLL detach and flushes no CRT buffers. */
     if (rt_is_self_process(h)) { rt_run_exit_hook(); _exit((int)code); }
     pthread_mutex_lock(&g_ko_mu);
@@ -410,6 +431,7 @@ static uint64_t rt_win_terminate_process(uint64_t h, uint32_t code) {
     if (!o) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
     if (o->signaled) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 5; return 0; } /* already ended */
     int pid = o->pid;
+    if (pid <= 0) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; } /* never signal a group */
     RtProcExt *x = (RtProcExt*)o->ext;
     if (x) { x->terminated = true; x->term_code = code; }
     if (kill(pid, SIGKILL) != 0) {
@@ -565,15 +587,24 @@ static uint64_t rt_win_rw_process_memory(uint64_t h, uint8_t *dst, const uint8_t
 }
 
 /* CTRL_C_EVENT / CTRL_BREAK_EVENT. Group 0 reaches this process's children (this process's own
-   console handler is not modeled); a group ID made with CREATE_NEW_PROCESS_GROUP reaches it. */
+   console handler is not modeled); a nonzero group must be a running child this process started
+   with CREATE_NEW_PROCESS_GROUP, so no unrelated job or shell is signalled. */
 static uint64_t rt_win_generate_ctrl_event(uint32_t ev, uint32_t group) {
     if (ev > 1) { g_last_error = 87; return 0; }
     int sig = ev == 0 ? SIGINT : SIGQUIT;
+    pthread_mutex_lock(&g_ko_mu);
     if (group != 0) {
-        if (kill(-(pid_t)group, sig) != 0) { g_last_error = 87; return 0; }
+        bool found = false;
+        for (size_t i = 0; i < RT_MAX_KOBJS && !found; i++) {
+            RtKObj *o = &g_kobjs[i];
+            RtProcExt *x = (o->type == RT_KO_PROCESS && !o->foreign && !o->signaled && o->pid > 0) ? (RtProcExt*)o->ext : NULL;
+            if (x && x->new_group && (uint32_t)o->pid == group) found = true;
+        }
+        int rc = found ? kill(-(pid_t)group, sig) : -1;
+        pthread_mutex_unlock(&g_ko_mu);
+        if (rc != 0) { g_last_error = 87; return 0; }
         return 1;
     }
-    pthread_mutex_lock(&g_ko_mu);
     for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
         RtKObj *o = &g_kobjs[i];
         if (o->type == RT_KO_PROCESS && !o->foreign && o->pid > 0 && o->pid != (int)getpid() && !o->signaled) kill(o->pid, sig);
@@ -1125,7 +1156,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_exit_code_process" => {
             "c->rax = rt_win_get_exit_code_process(c->rcx, (uint32_t*)(uintptr_t)c->rdx);"
         }
-        "rt_api_open_process" => "c->rax = rt_win_open_process((uint32_t)c->r8);",
+        "rt_api_open_process" => "c->rax = rt_win_open_process((uint32_t)c->rcx, (uint32_t)c->r8);",
         "rt_api_terminate_process" => {
             "c->rax = rt_win_terminate_process(c->rcx, (uint32_t)c->rdx);"
         }

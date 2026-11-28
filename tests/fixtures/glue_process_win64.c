@@ -148,6 +148,43 @@ void entry(void) {
         CloseHandle(again); CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
 
+    /* Handle rights, process IDs that are not host PIDs, and console control groups. */
+    {
+        HANDLE q = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+        SetLastError(0);
+        check_num("terminate_needs_terminate_right", q && !TerminateProcess(q, 3) && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+        CloseHandle(q);
+        SetLastError(0);
+        check_num("negative_host_pid_rejected", OpenProcess(PROCESS_TERMINATE, FALSE, 0x80000005u) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+        SetLastError(0);
+        check_num("untracked_group_not_signalled", !GenerateConsoleCtrlEvent(CTRL_C_EVENT, 1) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+        STARTUPINFOA si; zero(&si, sizeof(si)); si.cb = sizeof(si);
+        PROCESS_INFORMATION pi;
+        char cmd[] = "/bin/sleep 30";
+        check("spawn_group_leader", CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NEW_PROCESS_GROUP, NULL, NULL, &si, &pi));
+        Sleep(50);
+        check("ctrl_c_to_child_group", GenerateConsoleCtrlEvent(CTRL_C_EVENT, pi.dwProcessId));
+        DWORD c3 = 0;
+        check_num("child_group_interrupted", WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &c3) && c3 == 130, c3);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+
+    /* An application name with spaces and no command line is one argument. */
+    {
+        CreateDirectoryA("sp ace", NULL);
+        CreateSymbolicLinkA("sp ace\\s h", "/bin/sh", 0);
+        char full[MAX_PATH];
+        GetFullPathNameA("sp ace\\s h", MAX_PATH, full, NULL);
+        STARTUPINFOA si; zero(&si, sizeof(si)); si.cb = sizeof(si);
+        PROCESS_INFORMATION pi;
+        BOOL ok = CreateProcessA(full, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        DWORD c4 = 99;
+        if (ok) { WaitForSingleObject(pi.hProcess, 5000); GetExitCodeProcess(pi.hProcess, &c4); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+        check_num("application_name_with_spaces", ok && c4 == 0, c4);
+        DeleteFileA("sp ace\\s h");
+        RemoveDirectoryA("sp ace");
+    }
+
     /* This process. */
     HANDLE self = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
     FILETIME ct, et, kt, ut;

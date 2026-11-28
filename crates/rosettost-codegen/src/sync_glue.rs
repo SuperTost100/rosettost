@@ -104,6 +104,7 @@ typedef struct {
 static RtKObj g_kobjs[RT_MAX_KOBJS];
 static int32_t g_khandle_obj[RT_MAX_KHANDLES]; /* object index + 1, 0 when free */
 static uint8_t g_khandle_flags[RT_MAX_KHANDLES];
+static uint32_t g_khandle_access[RT_MAX_KHANDLES]; /* granted rights; handles start with all of them */
 static pthread_mutex_t g_ko_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ko_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t g_ko_armed_timers = 0;
@@ -134,12 +135,22 @@ static uint64_t rt_ko_add_handle_locked(RtKObj *o) {
         if (g_khandle_obj[i] == 0) {
             g_khandle_obj[i] = (int32_t)(o - g_kobjs) + 1;
             g_khandle_flags[i] = 0;
+            g_khandle_access[i] = 0x1FFFFFu;
             o->refs++;
             return RT_HANDLE_KOBJ_OFFSET + i;
         }
     }
     g_last_error = 4; /* ERROR_TOO_MANY_OPEN_FILES */
     return 0;
+}
+
+/* The rights a handle was opened with (pseudo handles and non-object handles have all). */
+static uint32_t rt_ko_handle_access(uint64_t h) {
+    if (h < RT_HANDLE_KOBJ_OFFSET || h >= RT_HANDLE_KOBJ_OFFSET + RT_MAX_KHANDLES) return 0x1FFFFFu;
+    pthread_mutex_lock(&g_ko_mu);
+    uint32_t a = g_khandle_obj[h - RT_HANDLE_KOBJ_OFFSET] ? g_khandle_access[h - RT_HANDLE_KOBJ_OFFSET] : 0x1FFFFFu;
+    pthread_mutex_unlock(&g_ko_mu);
+    return a;
 }
 
 static void rt_ko_unref_locked(RtKObj *o) {
@@ -700,6 +711,7 @@ static uint64_t rt_win_duplicate_handle_any(uint64_t src_proc, uint64_t src, uin
         pthread_mutex_lock(&g_ko_mu);
         RtKObj *o = rt_ko_get_locked(src);
         if (o) out = rt_ko_add_handle_locked(o);
+        if (out) g_khandle_access[out - RT_HANDLE_KOBJ_OFFSET] = g_khandle_access[src - RT_HANDLE_KOBJ_OFFSET]; /* same access */
         pthread_mutex_unlock(&g_ko_mu);
         if (!o) {
 #ifdef RT_HAVE_THREADS
