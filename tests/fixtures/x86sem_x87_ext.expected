@@ -1,0 +1,162 @@
+div_1_3_near=3ffdaaaaaaaaaaaaaaab sw=0200
+div_1_3_down=3ffdaaaaaaaaaaaaaaaa sw=0000
+div_1_3_up=3ffdaaaaaaaaaaaaaaab sw=0200
+div_1_3_chop=3ffdaaaaaaaaaaaaaaaa sw=0000
+div_1_3_pc53_near=3ffdaaaaaaaaaaaaa800 sw=0000
+div_1_3_pc53_down=3ffdaaaaaaaaaaaaa800 sw=0000
+div_1_3_pc53_up=3ffdaaaaaaaaaaaab000 sw=0200
+div_1_3_pc53_chop=3ffdaaaaaaaaaaaaa800 sw=0000
+div_1_3_pc24_near=3ffdaaaaab0000000000 sw=0200
+div_1_3_pc24_down=3ffdaaaaaa0000000000 sw=0000
+div_1_3_pc24_up=3ffdaaaaab0000000000 sw=0200
+div_1_3_pc24_chop=3ffdaaaaaa0000000000 sw=0000
+div_2_m3_near=bffeaaaaaaaaaaaaaaab sw=0200
+div_2_m3_down=bffeaaaaaaaaaaaaaaab sw=0200
+div_2_m3_up=bffeaaaaaaaaaaaaaaaa sw=0000
+div_2_m3_chop=bffeaaaaaaaaaaaaaaaa sw=0000
+sqrt_2_near=3fffb504f333f9de6484 sw=0000
+sqrt_2_down=3fffb504f333f9de6484 sw=0000
+sqrt_2_up=3fffb504f333f9de6485 sw=0200
+sqrt_2_chop=3fffb504f333f9de6484 sw=0000
+sqrt_3_pc53_near=3fffddb3d742c2655000 sw=0000
+sqrt_3_pc53_down=3fffddb3d742c2655000 sw=0000
+sqrt_3_pc53_up=3fffddb3d742c2655800 sw=0200
+sqrt_3_pc53_chop=3fffddb3d742c2655000 sw=0000
+mul_ulp_ulp_near=3fff8000000000000002 sw=0000
+mul_ulp_ulp_down=3fff8000000000000002 sw=0000
+mul_ulp_ulp_up=3fff8000000000000003 sw=0200
+mul_ulp_ulp_chop=3fff8000000000000002 sw=0000
+mul_ones_ones_near=4000fffffffffffffffe sw=0000
+mul_ones_ones_down=4000fffffffffffffffe sw=0000
+mul_ones_ones_up=4000ffffffffffffffff sw=0200
+mul_ones_ones_chop=4000fffffffffffffffe sw=0000
+mul_ones_ones_pc53_near=40018000000000000000 sw=0200
+mul_ones_ones_pc53_down=4000fffffffffffff800 sw=0000
+mul_ones_ones_pc53_up=40018000000000000000 sw=0200
+mul_ones_ones_pc53_chop=4000fffffffffffff800 sw=0000
+sub_1_tiny70_near=3fff8000000000000000 sw=0200
+sub_1_tiny70_down=3ffeffffffffffffffff sw=0000
+sub_1_tiny70_up=3fff8000000000000000 sw=0200
+sub_1_tiny70_chop=3ffeffffffffffffffff sw=0000
+add_ulp_pc53_near=3fff8000000000000000 sw=0000
+add_ulp_pc53_down=3fff8000000000000000 sw=0000
+add_ulp_pc53_up=3fff8000000000000800 sw=0200
+add_ulp_pc53_chop=3fff8000000000000000 sw=0000
+add_ulp_pc24_near=3fff8000010000000000 sw=0200
+add_ulp_pc24_down=3fff8000000000000000 sw=0000
+add_ulp_pc24_up=3fff8000010000000000 sw=0200
+add_ulp_pc24_chop=3fff8000000000000000 sw=0000
+add_zero_pc24_near=40008000000000000000 sw=0200
+add_zero_pc24_down=3fffffffff0000000000 sw=0000
+add_zero_pc24_up=40008000000000000000 sw=0200
+add_zero_pc24_chop=3fffffffff0000000000 sw=0000
+sub_cancel_near=00000000000000000000 sw=0000
+sub_cancel_down=80000000000000000000 sw=0000
+sub_cancel_up=00000000000000000000 sw=0000
+sub_cancel_chop=00000000000000000000 sw=0000
+sub_ulp_1_near=3fc08000000000000000 sw=0000
+sub_ulp_1_down=3fc08000000000000000 sw=0000
+sub_ulp_1_up=3fc08000000000000000 sw=0000
+sub_ulp_1_chop=3fc08000000000000000 sw=0000
+mul_min_half_near=00004000000000000000 sw=0000
+mul_min_half_down=00004000000000000000 sw=0000
+mul_min_half_up=00004000000000000000 sw=0000
+mul_min_half_chop=00004000000000000000 sw=0000
+mul_minodd_half_near=00006000000000000000 sw=0000
+mul_minodd_half_down=00006000000000000000 sw=0000
+mul_minodd_half_up=00006000000000000001 sw=0200
+mul_minodd_half_chop=00006000000000000000 sw=0000
+mul_min_min_near=00000000000000000000 sw=0000
+mul_min_min_down=00000000000000000000 sw=0000
+mul_min_min_up=00000000000000000001 sw=0200
+mul_min_min_chop=00000000000000000000 sw=0000
+mul_max_2_near=7fff8000000000000000 sw=0200
+mul_max_2_down=7ffeffffffffffffffff sw=0000
+mul_max_2_up=7fff8000000000000000 sw=0200
+mul_max_2_chop=7ffeffffffffffffffff sw=0000
+mul_max_2_pc53_near=7fff8000000000000000 sw=0200
+mul_max_2_pc53_down=7ffefffffffffffff800 sw=0000
+mul_max_2_pc53_up=7fff8000000000000000 sw=0200
+mul_max_2_pc53_chop=7ffefffffffffffff800 sw=0000
+add_denorm_denorm=00000000000000000006 sw=0000
+div_denorm_min=3fc1c000000000000000 sw=0000
+div_min_max=00000000000000000000 sw=0000
+div_1_0=7fff8000000000000000 sw=0004
+div_m1_0=ffff8000000000000000 sw=0004
+div_0_0=ffffc000000000000000 sw=0001
+sqrt_m1=ffffc000000000000000 sw=0001
+sqrt_m0=80000000000000000000 sw=0000
+add_unnormal=ffffc000000000000000 sw=0001
+mul_0_inf=ffffc000000000000000 sw=0001
+nan_q_1=7fffc000000000000001 sw=0000
+nan_1_q=7fffc000000000000001 sw=0000
+nan_qs_qb=7fffc000000000000100 sw=0000
+nan_qb_qs=7fffc000000000000100 sw=0000
+nan_qs_sb=7fffc000000000000001 sw=0001
+nan_sb_qs=7fffc000000000000001 sw=0001
+nan_ss_sb=7fffc000000000001000 sw=0001
+nan_s_1=7fffc000000000000010 sw=0001
+fxam_unnormal=3fff4000000000000000 sw=0000
+fxam_m_unnormal=bfff4000000000000000 sw=0200
+fxam_pseudo_denormal=00008000000000000000 sw=4400
+fxam_pseudo_inf=7fff0000000000000000 sw=0000
+fxam_pseudo_nan=7fff4000000000000000 sw=0000
+fxam_snan=7fff8000000000000010 sw=0100
+fcom_m0_0=80000000000000000000 sw=4000
+fcom_1_ulp=3fff8000000000000000 sw=0100
+fcom_ulp_1=3fff8000000000000001 sw=0000
+fucom_nan=7fffc000000000000001 sw=4500
+ftst_denorm=80000000000000000010 sw=0100
+fprem1_3_4=bfff8000000000000000 sw=0200
+fprem1_5_2=3fff8000000000000000 sw=4000
+fprem_m7_5_2=bfffc000000000000000 sw=4200
+fprem_ulp_1=3fc08000000000000000 sw=0200
+fprem_ones_ulp=3ffe8000000000000004 sw=4100
+fprem_denorm=00000000000200000000 sw=0400
+fscale_2_9=40018000000000000000 sw=0000
+fscale_m0_5=4000c000000000000000 sw=0000
+fscale_denorm=00000000000800000000 sw=0000
+fscale_round_up=00000000000800000001 sw=0200
+fxtract_denorm_sig=3fffc000000000000000 sw=0000
+fxtract_denorm_exp=c00d8078000000000000 sw=0000
+fxtract_0=ffff8000000000000000 sw=0004
+frndint_tie_even=40008000000000000000 sw=0000
+frndint_near_tie=4000c000000000000000 sw=0200
+frndint_denorm_up=3fff8000000000000000 sw=0200
+frndint_m_denorm_up=80000000000000000000 sw=0000
+fst_between_near=3f800000 3ff0000000400000 sw=0000
+fst_between_down=3f800000 3ff0000000400000 sw=0000
+fst_between_up=3f800001 3ff0000000400001 sw=0200
+fst_between_chop=3f800000 3ff0000000400000 sw=0000
+fst_fden_near=00000300 3738000000000000 sw=0000
+fst_fden_down=00000300 3738000000000000 sw=0000
+fst_fden_up=00000301 3738000000000001 sw=0200
+fst_fden_chop=00000300 3738000000000000 sw=0000
+fst_dden_near=00000000 0000000000000014 sw=0000
+fst_dden_down=00000000 0000000000000014 sw=0000
+fst_dden_up=00000001 0000000000000014 sw=0000
+fst_dden_chop=00000000 0000000000000014 sw=0000
+fst_huge_near=7f800000 7ff0000000000000 sw=0200
+fst_huge_down=7f7fffff 7fefffffffffffff sw=0000
+fst_huge_up=7f800000 7ff0000000000000 sw=0200
+fst_huge_chop=7f7fffff 7fefffffffffffff sw=0000
+fst_mbetween_near=bf800000 bff0000000400000 sw=0000
+fst_mbetween_down=bf800001 bff0000000400001 sw=0200
+fst_mbetween_up=bf800000 bff0000000400000 sw=0000
+fst_mbetween_chop=bf800000 bff0000000400000 sw=0000
+fst_snan=7fc00000 7ff8000000000000 sw=0001
+fst_unnormal=ffc00000 fff8000000000000 sw=0001
+fist_2_5=0002 00000002 0000000000000002 sw=0000
+fist_m3_5=fffc fffffffc fffffffffffffffc sw=0200
+fist_2p31_m_half_near=8000 80000000 0000000080000000 sw=0201
+fist_2p31_m_half_chop=8000 7fffffff 000000007fffffff sw=0001
+fist_m32768_5_up=8000 ffff8000 ffffffffffff8000 sw=0000
+fist_m2p63=8000 80000000 8000000000000000 sw=0001
+fist_2p63=8000 80000000 8000000000000000 sw=0001
+fist_qnan=8000 80000000 8000000000000000 sw=0001
+fist_m_tiny_down=ffff ffffffff ffffffffffffffff sw=0200
+fild_m16_min=c00e8000000000000000 sw=0000
+fild_m32_min=c01e8000000000000000 sw=0000
+fild_m64_min=c03e8000000000000000 sw=0000
+fld_f32_snan=7fffc000010000000000 sw=0001
+fld_f64_denorm=3bcec000000000000000 sw=0000

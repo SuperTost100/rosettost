@@ -148,6 +148,40 @@ fn lifted_x86_instructions_match_known_answers() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The x87's 80-bit arithmetic, which the lifter computes in software on every host:
+/// `tests/fixtures/x86sem_x87_ext.c` must print `x86sem_x87_ext.expected`, its output on an
+/// x86-64 CPU (the fixture's header shows the command). It covers rounding in every mode and
+/// precision control, denormals, overflow, NaN propagation, unsupported encodings, FPREM and
+/// FPREM1, FSCALE, FXTRACT, FST, FIST and FILD.
+#[test]
+fn lifted_x87_extended_precision_matches_known_answers() {
+    let dir = scratch_dir("x86sem_x87_ext");
+    let src = repo_root().join("tests/fixtures/x86sem_x87_ext.c");
+    let Some(lifted) = lift_x86(&src, &dir, &[]) else {
+        return;
+    };
+    let actual = run(&lifted);
+    let expected =
+        fs::read_to_string(repo_root().join("tests/fixtures/x86sem_x87_ext.expected")).unwrap();
+    let (got, want): (Vec<&str>, Vec<&str>) =
+        (actual.lines().collect(), expected.lines().collect());
+    let mismatches: Vec<String> = want
+        .iter()
+        .zip(got.iter())
+        .filter(|(w, a)| w != a)
+        .map(|(w, a)| format!("  expected {w}\n  lifted   {a}"))
+        .collect();
+    assert!(
+        mismatches.is_empty() && got.len() == want.len(),
+        "{} of {} lines differ ({} lifted lines):\n{}",
+        mismatches.len(),
+        want.len(),
+        got.len(),
+        mismatches.join("\n")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The lifted CPUID reports exactly what the x86 lifter implements: SSE through SSE4.2, AES,
 /// PCLMULQDQ, SHA, POPCNT, LZCNT, BMI1, BMI2, ADX, MOVBE and FXSR, and no MMX, AVX or XSAVE,
 /// so XCR0 holds only x87 and SSE state.
