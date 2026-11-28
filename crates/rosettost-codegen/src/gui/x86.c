@@ -56,10 +56,11 @@ static uint64_t rt_x86_gptr(uint32_t v) {
     if (v >= RT_X86_NULL_GUARD && v < RT_X86_ARENA_SIZE) return (uint64_t)(uintptr_t)(g_x86_mem + v);
     return (uint64_t)(int64_t)(int32_t)v;
 }
-/* A guest HINSTANCE: the image, the kernel32 pseudo-module, or a value kept as it is
-   (HINST_COMMCTRL is -1). */
+/* A guest HINSTANCE: the image, a system DLL's handle (kernel32's, or kernel32's plus
+   0x100 * (index + 1) for the others), or a value kept as it is (HINST_COMMCTRL is -1). */
 static uint64_t rt_x86_ghmod(uint32_t v) {
-    if (v == RT_X86_K32_HMOD || (v >= RT_X86_SYSMOD_VA && v < RT_X86_SYSMOD_VA + 0x100u)) return rt_x86_hmod_in(v);
+    uint32_t d = v - RT_X86_K32_HMOD;
+    if (v >= RT_X86_K32_HMOD && d < 0x10000u && d % 0x100u == 0) return rt_x86_hmod_in(v);
     return rt_x86_gptr(v);
 }
 static uint32_t rt_x86_nhmod(uint64_t v) {

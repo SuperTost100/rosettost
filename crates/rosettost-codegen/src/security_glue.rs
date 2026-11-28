@@ -1,9 +1,10 @@
 //! advapi32 security (tokens for the current user, SIDs, security descriptors, privileges),
 //! random numbers and hashes (advapi32 CryptoAPI, bcrypt), userenv profile folders, dbghelp
-//! ImageNtHeader, vectored exception handler registration, and the documented failures of SSPI
-//! (secur32) and the certificate stores (crypt32).
+//! ImageNtHeader, vectored exception handler registration, the documented failures of SSPI
+//! (secur32), and the crypt32 certificate stores (ROOT serves the host's trust anchors).
 
 pub const GLUE_SECURITY_C: &str = r##"
+#include <stddef.h>
 #include <pwd.h>
 #include <grp.h>
 #if defined(__linux__)
@@ -840,6 +841,554 @@ static uint32_t rt_win_verify_trust(const uint8_t *action, uint8_t *wd) {
     return certs ? RT_TRUST_E_SUBJECT_NOT_TRUSTED : RT_TRUST_E_NOSIGNATURE;
 }
 
+/* --- crypt32 certificate stores. The ROOT system store serves the host's trust anchors with
+   Windows x64 CERT_CONTEXT and CERT_INFO layouts; every other system store opens empty.
+   shortcut: x86 guests cannot open stores (the open and enumerate calls have no x86 signature,
+   because the x86 CERT_CONTEXT and CERT_INFO hold 4-byte pointers); build x86 layouts when an
+   x86 app needs the system roots. --- */
+typedef struct { uint32_t cbData, _pad; uint64_t pbData; } RtWinBlob;
+typedef struct { uint32_t cbData, _pad; uint64_t pbData; uint32_t cUnusedBits, _pad2; } RtWinBitBlob;
+typedef struct { uint64_t pszObjId; RtWinBlob Parameters; } RtWinAlgId;
+typedef struct { uint64_t pszObjId; uint32_t fCritical, _pad; RtWinBlob Value; } RtWinCertExt;
+typedef struct {
+    uint32_t dwVersion, _pad;
+    RtWinBlob SerialNumber;
+    RtWinAlgId SignatureAlgorithm;
+    RtWinBlob Issuer;
+    uint64_t NotBefore, NotAfter; /* FILETIME */
+    RtWinBlob Subject;
+    RtWinAlgId SpkiAlgorithm;
+    RtWinBitBlob SpkiPublicKey;
+    RtWinBitBlob IssuerUniqueId, SubjectUniqueId;
+    uint32_t cExtension, _pad2;
+    uint64_t rgExtension;
+} RtWinCertInfo;
+typedef struct { uint32_t dwCertEncodingType, _pad; uint64_t pbCertEncoded; uint32_t cbCertEncoded, _pad2; uint64_t pCertInfo, hCertStore; } RtWinCertContext;
+_Static_assert(sizeof(RtWinCertInfo) == 208 && offsetof(RtWinCertInfo, NotBefore) == 64 && offsetof(RtWinCertInfo, Subject) == 80 && offsetof(RtWinCertInfo, IssuerUniqueId) == 144 && offsetof(RtWinCertInfo, rgExtension) == 200, "CERT_INFO layout");
+_Static_assert(sizeof(RtWinCertContext) == 40 && offsetof(RtWinCertContext, pCertInfo) == 24 && offsetof(RtWinCertContext, hCertStore) == 32, "CERT_CONTEXT layout");
+#define RT_PTR64(p) ((uint64_t)(uintptr_t)(p))
+
+/* A bounds-checked DER reader over [p, p + n). */
+typedef struct { const uint8_t *p; size_t n; } RtDer;
+
+/* Reads one element with tag `want` from the front of *in: its contents into val and its whole
+   encoding into whole (either may be NULL). Fails on another tag, a multi-byte tag, an
+   indefinite length or a length past the end. */
+static bool rt_der_read(RtDer *in, uint8_t want, RtDer *val, RtDer *whole) {
+    if (in->n < 2 || in->p[0] != want || (want & 0x1F) == 0x1F) return false;
+    size_t hdr = 2, len = in->p[1];
+    if (len & 0x80) {
+        size_t k = len & 0x7F;
+        if (k == 0 || k > 4 || k > in->n - 2) return false;
+        len = 0;
+        for (size_t i = 0; i < k; i++) len = (len << 8) | in->p[2 + i];
+        hdr += k;
+    }
+    if (len > in->n - hdr) return false;
+    if (whole) { whole->p = in->p; whole->n = hdr + len; }
+    if (val) { val->p = in->p + hdr; val->n = len; }
+    in->p += hdr + len; in->n -= hdr + len;
+    return true;
+}
+static bool rt_der_peek(const RtDer *in, uint8_t tag) { return in->n > 0 && in->p[0] == tag; }
+
+/* An OBJECT IDENTIFIER's contents in dotted form ("2.5.29.15"). */
+static bool rt_oid_format(RtDer oid, char *out, size_t cap) {
+    if (!oid.n || !cap || (oid.p[oid.n - 1] & 0x80)) return false;
+    size_t o = 0; uint64_t v = 0; bool first = true;
+    for (size_t i = 0; i < oid.n; i++) {
+        if (v > (UINT64_MAX >> 7)) return false;
+        v = (v << 7) | (oid.p[i] & 0x7Fu);
+        if (oid.p[i] & 0x80) continue;
+        int w;
+        if (first) { unsigned a = v < 40 ? 0 : v < 80 ? 1 : 2; w = snprintf(out + o, cap - o, "%u.%llu", a, (unsigned long long)(v - 40u * a)); first = false; }
+        else w = snprintf(out + o, cap - o, ".%llu", (unsigned long long)v);
+        if (w < 0 || (size_t)w >= cap - o) return false;
+        o += (size_t)w; v = 0;
+    }
+    return true;
+}
+static char *rt_oid_dup(RtDer oid) {
+    char b[160];
+    if (!rt_oid_format(oid, b, sizeof(b))) return NULL;
+    size_t n = strlen(b) + 1;
+    char *s = (char*)malloc(n);
+    if (s) memcpy(s, b, n);
+    return s;
+}
+
+static int64_t rt_days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153u * (m > 2 ? m - 3 : m + 9) + 2u) / 5u + d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+static unsigned rt_d2(const uint8_t *p) { return (unsigned)(p[0] - '0') * 10u + (unsigned)(p[1] - '0'); }
+
+/* An X.509 Time (UTCTime YYMMDDHHMMSSZ or GeneralizedTime YYYYMMDDHHMMSSZ) as a FILETIME. */
+static bool rt_der_time(RtDer *in, uint64_t *ft) {
+    RtDer v; size_t yl;
+    if (rt_der_read(in, 0x17, &v, NULL)) yl = 2;
+    else if (rt_der_read(in, 0x18, &v, NULL)) yl = 4;
+    else return false;
+    if (v.n != yl + 11 || v.p[v.n - 1] != 'Z') return false;
+    for (size_t i = 0; i + 1 < v.n; i++) if (v.p[i] < '0' || v.p[i] > '9') return false;
+    int64_t year = yl == 2 ? rt_d2(v.p) : rt_d2(v.p) * 100 + rt_d2(v.p + 2);
+    if (yl == 2) year += year >= 50 ? 1900 : 2000; /* RFC 5280: YY >= 50 is 19YY */
+    unsigned mon = rt_d2(v.p + yl), day = rt_d2(v.p + yl + 2), hh = rt_d2(v.p + yl + 4), mi = rt_d2(v.p + yl + 6), ss = rt_d2(v.p + yl + 8);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mi > 59 || ss > 60) return false;
+    int64_t t = rt_days_from_civil(year, mon, day) * 86400 + hh * 3600 + mi * 60 + ss + 11644473600LL; /* seconds since 1601 */
+    *ft = t < 0 ? 0 : (uint64_t)t * 10000000ULL;
+    return true;
+}
+
+static bool rt_der_alg_id(RtDer *in, RtWinAlgId *out) {
+    RtDer seq, oid;
+    if (!rt_der_read(in, 0x30, &seq, NULL) || !rt_der_read(&seq, 0x06, &oid, NULL)) return false;
+    char *s = rt_oid_dup(oid);
+    if (!s) return false;
+    out->pszObjId = RT_PTR64(s);
+    out->Parameters.cbData = (uint32_t)seq.n; /* the encoded parameters, NULL included */
+    out->Parameters.pbData = seq.n ? RT_PTR64(seq.p) : 0;
+    return true;
+}
+static bool rt_der_bit_blob(RtDer v, RtWinBitBlob *out) {
+    if (!v.n || v.p[0] > 7) return false;
+    out->cUnusedBits = v.p[0];
+    out->cbData = (uint32_t)(v.n - 1);
+    out->pbData = v.n > 1 ? RT_PTR64(v.p + 1) : 0;
+    return true;
+}
+
+static void rt_cert_info_free(RtWinCertInfo *ci) {
+    free((void*)(uintptr_t)ci->SerialNumber.pbData);
+    free((void*)(uintptr_t)ci->SignatureAlgorithm.pszObjId);
+    free((void*)(uintptr_t)ci->SpkiAlgorithm.pszObjId);
+    RtWinCertExt *x = (RtWinCertExt*)(uintptr_t)ci->rgExtension;
+    for (uint32_t i = 0; x && i < ci->cExtension; i++) free((void*)(uintptr_t)x[i].pszObjId);
+    free(x);
+    memset(ci, 0, sizeof(*ci));
+}
+
+/* Fills a CERT_INFO from a DER certificate; its blobs point into der. The certificate must be
+   one SEQUENCE spanning all n bytes. */
+static bool rt_cert_parse(const uint8_t *der, size_t n, RtWinCertInfo *ci) {
+    RtDer all = { der, n }, cert, tbs, v, w, spki, exts, scan, e, oid, val, b;
+    memset(ci, 0, sizeof(*ci));
+    if (!rt_der_read(&all, 0x30, &cert, NULL) || all.n || !rt_der_read(&cert, 0x30, &tbs, NULL)) return false;
+    if (rt_der_peek(&tbs, 0xA0)) {
+        if (!rt_der_read(&tbs, 0xA0, &v, NULL) || !rt_der_read(&v, 0x02, &w, NULL) || w.n != 1 || w.p[0] > 2) return false;
+        ci->dwVersion = w.p[0];
+    }
+    if (!rt_der_read(&tbs, 0x02, &v, NULL) || !v.n) return false;
+    uint8_t *serial = (uint8_t*)malloc(v.n);
+    if (!serial) return false;
+    for (size_t i = 0; i < v.n; i++) serial[i] = v.p[v.n - 1 - i]; /* Windows keeps serial numbers little-endian */
+    ci->SerialNumber.cbData = (uint32_t)v.n; ci->SerialNumber.pbData = RT_PTR64(serial);
+    if (!rt_der_alg_id(&tbs, &ci->SignatureAlgorithm) || !rt_der_read(&tbs, 0x30, NULL, &w)) goto fail;
+    ci->Issuer.cbData = (uint32_t)w.n; ci->Issuer.pbData = RT_PTR64(w.p);
+    if (!rt_der_read(&tbs, 0x30, &v, NULL) || !rt_der_time(&v, &ci->NotBefore) || !rt_der_time(&v, &ci->NotAfter) || v.n) goto fail;
+    if (!rt_der_read(&tbs, 0x30, NULL, &w)) goto fail;
+    ci->Subject.cbData = (uint32_t)w.n; ci->Subject.pbData = RT_PTR64(w.p);
+    if (!rt_der_read(&tbs, 0x30, &spki, NULL) || !rt_der_alg_id(&spki, &ci->SpkiAlgorithm) || !rt_der_read(&spki, 0x03, &v, NULL) || !rt_der_bit_blob(v, &ci->SpkiPublicKey)) goto fail;
+    if (rt_der_peek(&tbs, 0x81) && (!rt_der_read(&tbs, 0x81, &v, NULL) || !rt_der_bit_blob(v, &ci->IssuerUniqueId))) goto fail;
+    if (rt_der_peek(&tbs, 0x82) && (!rt_der_read(&tbs, 0x82, &v, NULL) || !rt_der_bit_blob(v, &ci->SubjectUniqueId))) goto fail;
+    if (rt_der_peek(&tbs, 0xA3)) {
+        if (!rt_der_read(&tbs, 0xA3, &v, NULL) || !rt_der_read(&v, 0x30, &exts, NULL) || v.n) goto fail;
+        size_t count = 0;
+        for (scan = exts; scan.n; count++) if (!rt_der_read(&scan, 0x30, NULL, NULL)) goto fail;
+        RtWinCertExt *arr = (RtWinCertExt*)calloc(count ? count : 1, sizeof(RtWinCertExt));
+        if (!arr) goto fail;
+        ci->rgExtension = RT_PTR64(arr);
+        while (exts.n) {
+            RtWinCertExt *x = &arr[ci->cExtension];
+            if (!rt_der_read(&exts, 0x30, &e, NULL) || !rt_der_read(&e, 0x06, &oid, NULL)) goto fail;
+            if (rt_der_peek(&e, 0x01)) {
+                if (!rt_der_read(&e, 0x01, &b, NULL) || b.n != 1) goto fail;
+                x->fCritical = b.p[0] != 0;
+            }
+            if (!rt_der_read(&e, 0x04, &val, NULL) || e.n) goto fail;
+            char *s = rt_oid_dup(oid);
+            if (!s) goto fail;
+            x->pszObjId = RT_PTR64(s);
+            x->Value.cbData = (uint32_t)val.n; x->Value.pbData = val.n ? RT_PTR64(val.p) : 0;
+            ci->cExtension++;
+        }
+    }
+    if (tbs.n) goto fail;
+    return true;
+fail:
+    rt_cert_info_free(ci);
+    return false;
+}
+
+static int rt_b64_value(char ch) {
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+    return -1;
+}
+/* Decodes the base64 body of one PEM block into out (at least n bytes). White space is
+   skipped; any other character, or data after the padding, fails with 0. */
+static size_t rt_b64_decode(const char *s, size_t n, uint8_t *out) {
+    uint32_t acc = 0; int bits = 0; size_t o = 0; bool pad = false;
+    for (size_t i = 0; i < n; i++) {
+        char ch = s[i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch == '=') { pad = true; continue; }
+        int v = rt_b64_value(ch);
+        if (v < 0 || pad) return 0;
+        acc = ((acc << 6) | (uint32_t)v) & 0xFFFFu; bits += 6;
+        if (bits >= 8) { bits -= 8; out[o++] = (uint8_t)(acc >> bits); }
+    }
+    return o;
+}
+
+/* The host's PEM bundle of trust anchors: SSL_CERT_FILE when set, else the system bundle.
+   On macOS this is /etc/ssl/cert.pem, the bundle macOS ships for its LibreSSL and updates with
+   the system, rather than the Security framework's anchors: it needs no framework link and
+   shares the Linux code path.
+   shortcut: anchors added only to the macOS keychain (enterprise roots) are missing; read
+   SecTrustCopyAnchorCertificates and the admin trust settings when an app needs them. */
+static const char *rt_cert_bundle_path(void) {
+    const char *env = getenv("SSL_CERT_FILE");
+    if (env && *env && access(env, R_OK) == 0) return env;
+    static const char *const paths[] = {
+#ifdef __APPLE__
+        "/etc/ssl/cert.pem",
+#else
+        "/etc/ssl/certs/ca-certificates.crt",               /* Debian, Ubuntu, Arch */
+        "/etc/pki/tls/certs/ca-bundle.crt",                 /* Fedora, RHEL */
+        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* newer RHEL */
+        "/etc/ssl/ca-bundle.pem",                           /* openSUSE */
+        "/etc/ssl/cert.pem",                                /* Alpine */
+#endif
+        NULL };
+    for (size_t i = 0; paths[i]; i++) if (access(paths[i], R_OK) == 0) return paths[i];
+    return NULL;
+}
+
+/* The anchors, parsed once on the first ROOT open and kept for the life of the process, so
+   the CERT_INFO and encoded bytes every context points at never move. */
+typedef struct { uint8_t *der; uint32_t cb; RtWinCertInfo info; } RtCertAnchor;
+static pthread_mutex_t g_cert_mu = PTHREAD_MUTEX_INITIALIZER;
+static RtCertAnchor *g_cert_anchors;
+static size_t g_cert_anchor_count;
+static bool g_cert_anchors_loaded;
+
+static void rt_cert_load_anchors_locked(void) {
+    if (g_cert_anchors_loaded) return;
+    g_cert_anchors_loaded = true;
+    const char *path = rt_cert_bundle_path();
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) return;
+    size_t cap = 1u << 20, len = 0;
+    char *text = (char*)malloc(cap + 1);
+    while (text) {
+        len += fread(text + len, 1, cap - len, f);
+        if (len < cap || cap >= (64u << 20)) break; /* end of file, or larger than any real bundle */
+        char *bigger = (char*)realloc(text, cap * 2 + 1);
+        if (!bigger) { free(text); text = NULL; break; }
+        text = bigger; cap *= 2;
+    }
+    fclose(f);
+    if (!text) return;
+    text[len] = '\0';
+    static const char begin[] = "-----BEGIN CERTIFICATE-----", end[] = "-----END CERTIFICATE-----";
+    size_t have = 0;
+    for (char *p = text; (p = strstr(p, begin)) != NULL; ) {
+        char *body = p + sizeof(begin) - 1, *stop = strstr(body, end);
+        if (!stop) break;
+        size_t n = (size_t)(stop - body);
+        p = stop + sizeof(end) - 1;
+        uint8_t *der = (uint8_t*)malloc(n ? n : 1);
+        size_t dl = der ? rt_b64_decode(body, n, der) : 0;
+        RtWinCertInfo ci;
+        if (!dl || dl > UINT32_MAX || !rt_cert_parse(der, dl, &ci)) { free(der); continue; }
+        if (g_cert_anchor_count == have) {
+            size_t nh = have ? have * 2 : 256;
+            RtCertAnchor *na = (RtCertAnchor*)realloc(g_cert_anchors, nh * sizeof(RtCertAnchor));
+            if (!na) { rt_cert_info_free(&ci); free(der); break; }
+            g_cert_anchors = na; have = nh;
+        }
+        g_cert_anchors[g_cert_anchor_count].der = der;
+        g_cert_anchors[g_cert_anchor_count].cb = (uint32_t)dl;
+        g_cert_anchors[g_cert_anchor_count].info = ci;
+        g_cert_anchor_count++;
+    }
+    free(text);
+}
+
+/* A store and its contexts. A context's CERT_CONTEXT comes first, so the pointer the guest
+   holds is the context itself. Every outstanding context reference also holds its store, as
+   on Windows: CertCloseStore drops the open reference and the store goes away with the last
+   context. */
+typedef struct RtCertStore RtCertStore;
+typedef struct { RtWinCertContext ctx; RtCertStore *store; uint32_t refs; } RtCertCtx;
+struct RtCertStore { RtCertStore *next; uint32_t refs; bool closed; size_t n; RtCertCtx *certs; };
+static RtCertStore *g_cert_stores;
+
+/* Handles are matched against the live stores without reading what the guest passed. */
+static RtCertStore *rt_cert_store_locked(uint64_t h) {
+    for (RtCertStore *s = g_cert_stores; s; s = s->next) if (RT_PTR64(s) == h && !s->closed) return s;
+    return NULL;
+}
+static RtCertCtx *rt_cert_ctx_locked(uint64_t p) {
+    for (RtCertStore *s = g_cert_stores; s; s = s->next) {
+        uint64_t lo = RT_PTR64(s->certs), hi = RT_PTR64(s->certs + s->n);
+        if (s->n && p >= lo && p < hi && (p - lo) % sizeof(RtCertCtx) == 0) return (RtCertCtx*)(uintptr_t)p;
+    }
+    return NULL;
+}
+static void rt_cert_store_release_locked(RtCertStore *s) {
+    if (--s->refs) return;
+    for (RtCertStore **pp = &g_cert_stores; *pp; pp = &(*pp)->next) if (*pp == s) { *pp = s->next; break; }
+    free(s->certs);
+    free(s);
+}
+
+/* CertOpenSystemStore: ROOT lists the host's anchors. The host bundle holds trust anchors
+   only, so CA (the intermediates Windows caches), MY and every other name open empty, as a
+   fresh Windows store would. Names are case-insensitive. */
+static uint64_t rt_cert_store_open(const char *name) {
+    if (!name) { g_last_error = 0x80070057u; return 0; } /* E_INVALIDARG */
+    pthread_mutex_lock(&g_cert_mu);
+    bool root = strcasecmp(name, "ROOT") == 0;
+    if (root) rt_cert_load_anchors_locked();
+    size_t n = root ? g_cert_anchor_count : 0;
+    RtCertStore *s = (RtCertStore*)calloc(1, sizeof(RtCertStore));
+    if (s && n && !(s->certs = (RtCertCtx*)calloc(n, sizeof(RtCertCtx)))) { free(s); s = NULL; }
+    if (!s) { pthread_mutex_unlock(&g_cert_mu); g_last_error = 14; return 0; } /* ERROR_OUTOFMEMORY */
+    s->n = n; s->refs = 1;
+    for (size_t i = 0; i < n; i++) {
+        RtCertCtx *c = &s->certs[i];
+        c->store = s;
+        c->ctx.dwCertEncodingType = 0x10001u; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
+        c->ctx.pbCertEncoded = RT_PTR64(g_cert_anchors[i].der);
+        c->ctx.cbCertEncoded = g_cert_anchors[i].cb;
+        c->ctx.pCertInfo = RT_PTR64(&g_cert_anchors[i].info);
+        c->ctx.hCertStore = RT_PTR64(s);
+    }
+    s->next = g_cert_stores; g_cert_stores = s;
+    pthread_mutex_unlock(&g_cert_mu);
+    return RT_PTR64(s);
+}
+static uint64_t rt_cert_store_open_w(const uint16_t *wname) {
+    char name[256];
+    if (!wname) return rt_cert_store_open(NULL);
+    if (!rt_utf16_to_utf8(wname, name, sizeof(name))) return rt_cert_store_open("");
+    return rt_cert_store_open(name);
+}
+/* CertOpenStore: only the system store providers. */
+static uint64_t rt_cert_open_store(uint64_t provider, uint32_t flags, uint64_t para) {
+    if (!(flags & 0x80000000u)) { /* not CERT_SYSTEM_STORE_RELOCATE_FLAG */
+        if (provider == 9) return rt_cert_store_open((const char*)(uintptr_t)para);       /* CERT_STORE_PROV_SYSTEM_A */
+        if (provider == 10) return rt_cert_store_open_w((const uint16_t*)(uintptr_t)para); /* CERT_STORE_PROV_SYSTEM_W */
+    }
+    g_last_error = 2; /* memory, file, PKCS #7 and registry providers are not provided */
+    return 0;
+}
+
+static uint64_t rt_cert_store_close(uint64_t h, uint32_t flags) {
+    if (!h) return 1;
+    pthread_mutex_lock(&g_cert_mu);
+    RtCertStore *s = rt_cert_store_locked(h);
+    if (!s) { pthread_mutex_unlock(&g_cert_mu); g_last_error = 6; return 0; }
+    bool pending = s->refs > 1;
+    s->closed = true;
+    rt_cert_store_release_locked(s);
+    pthread_mutex_unlock(&g_cert_mu);
+    /* CERT_CLOSE_STORE_FORCE_FLAG closes like a plain close: outstanding contexts stay valid. */
+    if (pending && (flags & 2u)) { g_last_error = 0x8009200Fu; return 0; } /* CHECK_FLAG: CRYPT_E_PENDING_CLOSE */
+    return 1;
+}
+
+/* CertEnumCertificatesInStore: frees prev and returns the next context, or NULL with
+   CRYPT_E_NOT_FOUND after the last. */
+static uint64_t rt_cert_enum(uint64_t h, uint64_t prev) {
+    pthread_mutex_lock(&g_cert_mu);
+    RtCertStore *s = rt_cert_store_locked(h);
+    RtCertCtx *p = prev ? rt_cert_ctx_locked(prev) : NULL;
+    if (!s || (prev && (!p || p->store != s))) { pthread_mutex_unlock(&g_cert_mu); g_last_error = 0x80070057u; return 0; }
+    size_t next = p ? (size_t)(p - s->certs) + 1 : 0;
+    if (p && p->refs) { p->refs--; s->refs--; } /* the open reference keeps s alive */
+    uint64_t r = 0;
+    if (next < s->n) { s->certs[next].refs++; s->refs++; r = RT_PTR64(&s->certs[next]); }
+    pthread_mutex_unlock(&g_cert_mu);
+    if (!r) g_last_error = 0x80092004u; /* CRYPT_E_NOT_FOUND */
+    return r;
+}
+
+static uint64_t rt_cert_free_ctx(uint64_t p) {
+    if (!p) return 1;
+    pthread_mutex_lock(&g_cert_mu);
+    RtCertCtx *c = rt_cert_ctx_locked(p);
+    if (c && c->refs) { c->refs--; rt_cert_store_release_locked(c->store); }
+    pthread_mutex_unlock(&g_cert_mu);
+    return 1;
+}
+static uint64_t rt_cert_dup_ctx(uint64_t p) {
+    if (!p) return 0;
+    pthread_mutex_lock(&g_cert_mu);
+    RtCertCtx *c = rt_cert_ctx_locked(p);
+    if (c) { c->refs++; c->store->refs++; }
+    pthread_mutex_unlock(&g_cert_mu);
+    return p;
+}
+
+/* CertFindCertificateInStore. shortcut: only CERT_FIND_ANY matches; subject, issuer and hash
+   searches find nothing. Add them when an app looks certificates up. */
+static uint64_t rt_cert_find(uint64_t h, uint32_t type, uint64_t prev) {
+    if (type == 0) return rt_cert_enum(h, prev);
+    rt_cert_free_ctx(prev);
+    g_last_error = 0x80092004u;
+    return 0;
+}
+
+/* The CERT_INFO of a context from one of our stores, or NULL. */
+static const RtWinCertInfo *rt_cert_ctx_info(uint64_t p) {
+    pthread_mutex_lock(&g_cert_mu);
+    RtCertCtx *c = rt_cert_ctx_locked(p);
+    const RtWinCertInfo *ci = c ? (const RtWinCertInfo*)(uintptr_t)c->ctx.pCertInfo : NULL;
+    pthread_mutex_unlock(&g_cert_mu);
+    return ci;
+}
+static const RtWinCertExt *rt_cert_ext(const RtWinCertInfo *ci, const char *oid) {
+    const RtWinCertExt *x = ci ? (const RtWinCertExt*)(uintptr_t)ci->rgExtension : NULL;
+    for (uint32_t i = 0; x && i < ci->cExtension; i++)
+        if (x[i].pszObjId && strcmp((const char*)(uintptr_t)x[i].pszObjId, oid) == 0) return &x[i];
+    return NULL;
+}
+static RtDer rt_blob_der(RtWinBlob b) {
+    RtDer d = { (const uint8_t*)(uintptr_t)b.pbData, b.pbData ? b.cbData : 0 };
+    return d;
+}
+
+/* CertGetIntendedKeyUsage: the keyUsage extension's bit bytes, or FALSE with last error 0
+   when the certificate has none. */
+static uint64_t rt_cert_intended_usage(uint64_t info, uint8_t *out, uint32_t cb) {
+    if (out && cb) memset(out, 0, cb);
+    const RtWinCertExt *x = rt_cert_ext((const RtWinCertInfo*)(uintptr_t)info, "2.5.29.15");
+    if (!x) { g_last_error = 0; return 0; }
+    RtDer in = rt_blob_der(x->Value), bits;
+    if (!rt_der_read(&in, 0x03, &bits, NULL) || in.n || !bits.n || bits.p[0] > 7) { g_last_error = 0x8009310Bu; return 0; } /* CRYPT_E_ASN1_BADTAG */
+    for (size_t i = 1; out && i < bits.n && i - 1 < cb; i++) out[i - 1] = bits.p[i];
+    return 1;
+}
+
+/* CertGetEnhancedKeyUsage: a CERT_ENHKEY_USAGE (count, pointer array, strings) in the caller's
+   buffer. Without the extension it holds no identifiers and the last error is
+   CRYPT_E_NOT_FOUND, which means good for every use; an extension that lists nothing leaves
+   last error 0, which means no use. No context has usage properties, so
+   CERT_FIND_PROP_ONLY_ENHKEY_USAGE_FLAG finds nothing. */
+static uint64_t rt_cert_enhanced_usage(uint64_t ctx, uint32_t flags, uint8_t *out, uint32_t *cb) {
+    const RtWinCertInfo *ci = rt_cert_ctx_info(ctx);
+    if (!ci || !cb) { g_last_error = 0x80070057u; return 0; }
+    const RtWinCertExt *x = (flags & 4u) ? NULL : rt_cert_ext(ci, "2.5.29.37");
+    RtDer seq = { NULL, 0 }, scan, oid;
+    size_t n = 0, strbytes = 0;
+    char b[160];
+    if (x) {
+        RtDer in = rt_blob_der(x->Value);
+        if (!rt_der_read(&in, 0x30, &seq, NULL) || in.n) { g_last_error = 0x8009310Bu; return 0; }
+        for (scan = seq; scan.n; n++) {
+            if (!rt_der_read(&scan, 0x06, &oid, NULL) || !rt_oid_format(oid, b, sizeof(b))) { g_last_error = 0x8009310Bu; return 0; }
+            strbytes += strlen(b) + 1;
+        }
+    }
+    size_t need = 16 + 8 * n + strbytes;
+    uint32_t have = *cb;
+    *cb = (uint32_t)need;
+    if (out) {
+        if (have < need) { g_last_error = 234; return 0; } /* ERROR_MORE_DATA */
+        uint32_t count = (uint32_t)n;
+        uint64_t arr = n ? RT_PTR64(out + 16) : 0;
+        memset(out, 0, 16);
+        memcpy(out, &count, 4);
+        memcpy(out + 8, &arr, 8);
+        char *s = (char*)out + 16 + 8 * n;
+        scan = seq;
+        for (size_t i = 0; i < n; i++) {
+            rt_der_read(&scan, 0x06, &oid, NULL);
+            rt_oid_format(oid, s, (size_t)((char*)out + need - s));
+            uint64_t sp = RT_PTR64(s);
+            memcpy(out + 16 + 8 * i, &sp, 8);
+            s += strlen(s) + 1;
+        }
+    }
+    g_last_error = x ? 0 : 0x80092004u;
+    return 1;
+}
+
+/* A directory string value as UTF-8 (BMPString is UTF-16BE; the others are copied). */
+static bool rt_der_string(uint8_t tag, RtDer v, char *out, size_t cap) {
+    if (tag == 0x1E) {
+        uint16_t w[256];
+        size_t n = v.n / 2 < 255 ? v.n / 2 : 255;
+        for (size_t i = 0; i < n; i++) w[i] = (uint16_t)((v.p[2 * i] << 8) | v.p[2 * i + 1]);
+        w[n] = 0;
+        return rt_utf16_to_utf8(w, out, cap);
+    }
+    if (tag != 0x0C && tag != 0x13 && tag != 0x14 && tag != 0x16 && tag != 0x1A) return false;
+    size_t n = v.n < cap - 1 ? v.n : cap - 1;
+    memcpy(out, v.p, n);
+    out[n] = '\0';
+    return true;
+}
+/* The first value of attribute `oid` (dotted) in an encoded Name. */
+static bool rt_cert_name_attr(RtDer name, const char *oid, char *out, size_t cap) {
+    RtDer rdns, rdn, atv, type, val;
+    char b[160];
+    if (!rt_der_read(&name, 0x30, &rdns, NULL)) return false;
+    while (rdns.n) {
+        if (!rt_der_read(&rdns, 0x31, &rdn, NULL)) return false;
+        while (rdn.n) {
+            if (!rt_der_read(&rdn, 0x30, &atv, NULL) || !rt_der_read(&atv, 0x06, &type, NULL) || atv.n < 2) return false;
+            uint8_t tag = atv.p[0];
+            if (!rt_der_read(&atv, tag, &val, NULL)) return false;
+            if (rt_oid_format(type, b, sizeof(b)) && strcmp(b, oid) == 0) return rt_der_string(tag, val, out, cap);
+        }
+    }
+    return false;
+}
+
+/* CertGetNameString for the subject (or the issuer with CERT_NAME_ISSUER_FLAG): the simple and
+   friendly display names (CN, else OU, else O, else e-mail; no friendly-name properties exist),
+   one attribute by OID, or the e-mail attribute. Returns the characters written with the NUL,
+   or the size needed when there is no buffer.
+   shortcut: RDN, DNS, URL and UPN names and subjectAltName e-mail come back empty; add them
+   when an app shows them. */
+static uint64_t rt_cert_name_string(uint64_t ctx, uint32_t type, uint32_t flags, uint64_t para, void *buf, uint32_t cch, bool wide) {
+    char name[512] = "";
+    const RtWinCertInfo *ci = rt_cert_ctx_info(ctx);
+    if (ci) {
+        RtDer nm = rt_blob_der((flags & 1u) ? ci->Issuer : ci->Subject);
+        static const char *const display[] = { "2.5.4.3", "2.5.4.11", "2.5.4.10", "1.2.840.113549.1.9.1" };
+        if (type == 4 || type == 5) {
+            for (size_t i = 0; i < 4; i++) {
+                if (rt_cert_name_attr(nm, display[i], name, sizeof(name)) && name[0]) break;
+                name[0] = '\0';
+            }
+        } else if ((type == 3 && para && !rt_cert_name_attr(nm, (const char*)(uintptr_t)para, name, sizeof(name))) || (type == 1 && !rt_cert_name_attr(nm, display[3], name, sizeof(name)))) {
+            name[0] = '\0';
+        }
+    }
+    size_t need = wide ? rt_utf8_to_utf16_n(name, -1, NULL, 0) : strlen(name) + 1;
+    if (!buf || !cch) return need;
+    if (wide) {
+        size_t n = rt_utf8_to_utf16_n(name, -1, (uint16_t*)buf, cch);
+        if (n > cch) { ((uint16_t*)buf)[cch - 1] = 0; n = cch; }
+        return n;
+    }
+    size_t n = need <= cch ? need : cch;
+    memcpy(buf, name, n);
+    ((char*)buf)[n - 1] = '\0';
+    return n;
+}
 "##;
 
 /// Lowering bodies for the security family.
@@ -1055,7 +1604,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_image_nt_header" => {
             "uint64_t _b = c->rcx; c->rax = 0; if (_b && rd16(_b) == 0x5A4D) { uint32_t _o = rd32(_b + 0x3C); if (_o < 0x1000 && rd32(_b + _o) == 0x4550) c->rax = _b + _o; }"
         }
-        // --- secur32 and crypt32: no providers or stores ---
+        // --- secur32 (no providers) and crypt32 (certificate stores) ---
         "rt_api_init_security_interface_a" => "c->rax = rt_win_init_security_interface(false);",
         "rt_api_init_security_interface_w" => "c->rax = rt_win_init_security_interface(true);",
         "rt_api_sspi_no_package" => "c->rax = 0x80090305u; /* SEC_E_SECPKG_NOT_FOUND */",
@@ -1064,20 +1613,34 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "if (c->rcx) wr32(c->rcx, 0); if (c->rdx) wr64(c->rdx, 0); c->rax = 0;"
         }
         "rt_api_free_context_buffer" => "free((void*)(uintptr_t)c->rcx); c->rax = 0;",
-        "rt_api_cert_open_store_fail" => {
-            "g_last_error = 2; c->rax = 0; /* no Windows certificate stores exist */"
+        "rt_api_cert_open_system_store_a" => {
+            "c->rax = rt_cert_store_open((const char*)(uintptr_t)c->rdx);"
         }
-        "rt_api_cert_close_store" => "c->rax = c->rcx ? (g_last_error = 6, 0) : 1;",
-        "rt_api_cert_not_found_ptr" => {
-            "g_last_error = 0x80092004u; c->rax = 0; /* CRYPT_E_NOT_FOUND */"
+        "rt_api_cert_open_system_store_w" => {
+            "c->rax = rt_cert_store_open_w((const uint16_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_cert_open_store" => {
+            "c->rax = rt_cert_open_store(c->rcx, (uint32_t)c->r9, rd64(c->rsp + 0x20));"
+        }
+        "rt_api_cert_close_store" => "c->rax = rt_cert_store_close(c->rcx, (uint32_t)c->rdx);",
+        "rt_api_cert_enum_certificates" => "c->rax = rt_cert_enum(c->rcx, c->rdx);",
+        "rt_api_cert_find_certificate" => {
+            "c->rax = rt_cert_find(c->rcx, (uint32_t)c->r9, rd64(c->rsp + 0x28));"
         }
         "rt_api_cert_not_found_bool" => "g_last_error = 0x80092004u; c->rax = 0;",
-        "rt_api_cert_free_context" => "c->rax = 1;",
-        "rt_api_cert_empty_name" => {
-            "uint64_t _buf = rd64(c->rsp + 0x20); uint32_t _cap = (uint32_t)rd64(c->rsp + 0x28); if (_buf && _cap) wr8(_buf, 0); c->rax = 1; /* nothing found: the empty string */"
+        "rt_api_cert_free_context" => "c->rax = rt_cert_free_ctx(c->rcx);",
+        "rt_api_cert_duplicate_context" => "c->rax = rt_cert_dup_ctx(c->rcx);",
+        "rt_api_cert_get_enhanced_key_usage" => {
+            "c->rax = rt_cert_enhanced_usage(c->rcx, (uint32_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9);"
         }
-        "rt_api_cert_empty_name_w" => {
-            "uint64_t _buf = rd64(c->rsp + 0x20); uint32_t _cap = (uint32_t)rd64(c->rsp + 0x28); if (_buf && _cap) wr16(_buf, 0); c->rax = 1;"
+        "rt_api_cert_get_intended_key_usage" => {
+            "c->rax = rt_cert_intended_usage(c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9);"
+        }
+        "rt_api_cert_get_name_string_a" => {
+            "c->rax = rt_cert_name_string(c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), false);"
+        }
+        "rt_api_cert_get_name_string_w" => {
+            "c->rax = rt_cert_name_string(c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), true);"
         }
         "rt_api_cert_name_to_str_w" => {
             "if (c->r9 && (uint32_t)rd64(c->rsp + 0x20)) wr16(c->r9, 0); c->rax = 1;"

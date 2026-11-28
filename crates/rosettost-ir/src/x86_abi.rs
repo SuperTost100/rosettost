@@ -398,6 +398,14 @@ pub fn is_x86_supported_lowering(sym: &str) -> bool {
         || x86_sig_text(sym).is_some()
 }
 
+/// True when `sym` is a cdecl API outside the C runtime (wsprintf, wldap32), marked `c:` in its
+/// signature: the guest's own call site pops its arguments, as it does on Windows. C runtime
+/// lowerings are cdecl too, but kernel32 imports such as lstrlenA reuse them as stdcall
+/// functions, so their import decides.
+pub fn x86_adapter_is_cdecl(sym: &str) -> bool {
+    x86_sig_text(sym).is_some_and(|t| t.starts_with("c:"))
+}
+
 /// True when the adapter for `sym` pops its own stdcall arguments, so a call site that
 /// imports it pops nothing.
 pub fn x86_adapter_pops(sym: &str) -> bool {
@@ -517,7 +525,10 @@ pub fn lookup_x86_api(
     let spec = spec.filter(|s| is_x86_supported_lowering(s.lowering_symbol))?;
     // A stdcall import whose adapter leaves the arguments needs its argument size at the call
     // site; without one it would trap when called, so it counts as unsupported.
-    if !crt_dll && !x86_adapter_pops(spec.lowering_symbol) {
+    if !crt_dll
+        && !x86_adapter_pops(spec.lowering_symbol)
+        && !x86_adapter_is_cdecl(spec.lowering_symbol)
+    {
         let n = name?;
         if !crate::is_cdecl_mangled_name(n) && x86_stdcall_arg_bytes(n).is_none() {
             return None;
@@ -538,7 +549,8 @@ pub fn x86_import_extra_pop(dll: &str, symbol: &str, lowering: &str, is_stub: bo
         || dll.starts_with("ucrtbase")
         || dll.starts_with("vcruntime");
     let caller_pops = is_stub || !x86_adapter_pops(lowering);
-    if !caller_pops || cdecl_dll || is_cdecl_mangled_name(symbol) {
+    if !caller_pops || cdecl_dll || x86_adapter_is_cdecl(lowering) || is_cdecl_mangled_name(symbol)
+    {
         return Some(0);
     }
     x86_stdcall_arg_bytes(symbol)
@@ -844,6 +856,7 @@ mod tests {
                 };
                 if !is_x86_supported_lowering(spec.lowering_symbol)
                     || x86_adapter_pops(spec.lowering_symbol)
+                    || x86_adapter_is_cdecl(spec.lowering_symbol)
                 {
                     continue;
                 }
@@ -881,23 +894,5 @@ mod tests {
             Some("rt_api_crt__time32")
         );
         assert_eq!(x86_crt_override("ucrtbase.dll", "time"), None);
-    }
-}
-#[cfg(test)]
-mod tmp_probe {
-    #[test]
-    #[ignore]
-    fn probe_names() {
-        let names = std::fs::read_to_string(std::env::var("NAMES").unwrap()).unwrap();
-        for n in names.lines() {
-            let sym = rosettost_pe::ImportSymbol::ByName(n.to_string());
-            for &dll in crate::SYSTEM_DLLS {
-                let a = crate::lookup_api_for_arch(rosettost_pe::Architecture::X64, dll, &sym);
-                let b = crate::lookup_api_for_arch(rosettost_pe::Architecture::X86, dll, &sym);
-                if let (Some(a), None) = (a, b) {
-                    println!("MISSING {dll} {n} {}", a.lowering_symbol);
-                }
-            }
-        }
     }
 }

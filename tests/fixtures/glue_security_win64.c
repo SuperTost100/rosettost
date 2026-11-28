@@ -1,6 +1,7 @@
 /* Security and crypto: tokens for the current user, SIDs, security descriptors and SDDL,
    privileges, random numbers, CryptoAPI and bcrypt hashes (known test vectors), profile
-   folders, IsTextUnicode, ImageNtHeader, vectored handler registration and SSPI failures. */
+   folders, IsTextUnicode, ImageNtHeader, vectored handler registration, SSPI failures and the
+   certificate stores. */
 #include "glue_common.h"
 #include <sddl.h>
 #include <aclapi.h>
@@ -50,6 +51,139 @@ static int crypt_digest(ALG_ID id, const char *msg, unsigned char *out, DWORD ou
     CryptDestroyHash(h);
     CryptReleaseContext(p, 0);
     return ok;
+}
+
+/* The length of the DER element at d (header and contents), or 0 when its header is malformed. */
+static DWORD der_len(const BYTE *d, DWORD n) {
+    if (n < 2) return 0;
+    DWORD len = d[1], hdr = 2;
+    if (len & 0x80) {
+        DWORD k = len & 0x7F;
+        if (k == 0 || k > 4 || n < 2 + k) return 0;
+        len = 0;
+        for (DWORD i = 0; i < k; i++) len = (len << 8) | d[2 + i];
+        hdr += k;
+    }
+    return hdr + len;
+}
+static int has_ext(const CERT_INFO *ci, const char *oid) {
+    for (DWORD i = 0; i < ci->cExtension; i++) if (seq(ci->rgExtension[i].pszObjId, oid)) return 1;
+    return 0;
+}
+static int is_oid(const char *s) {
+    if (!s || *s < '0' || *s > '9') return 0;
+    for (; *s; s++) if ((*s < '0' || *s > '9') && *s != '.') return 0;
+    return 1;
+}
+static DWORD count_certs(HCERTSTORE st) {
+    DWORD n = 0;
+    PCCERT_CONTEXT c = NULL;
+    while (st && (c = CertEnumCertificatesInStore(st, c)) != NULL) n++;
+    return n;
+}
+
+static BYTE g_eku[4096];
+
+/* ROOT serves the host's trust anchors with Windows semantics; MY opens empty. The Rust test
+   sets ROSETTOST_NO_CA_BUNDLE when the host has no bundle, which skips the content checks. */
+static void cert_store_checks(void) {
+    char env[8];
+    int have_bundle = GetEnvironmentVariableA("ROSETTOST_NO_CA_BUNDLE", env, sizeof(env)) == 0;
+    HCERTSTORE root = CertOpenSystemStoreA(0, "ROOT");
+    check("root_store_opens", root != NULL);
+    DWORD certs = 0, der_bad = 0, layout_bad = 0, time_bad = 0, eku_bad = 0, ku_bad = 0, no_eku = 0, ku_sign = 0, named = 0, name_bad = 0;
+    PCCERT_CONTEXT ctx = NULL;
+    while (root && (ctx = CertEnumCertificatesInStore(root, ctx)) != NULL) {
+        certs++;
+        const CERT_INFO *ci = ctx->pCertInfo;
+        if (ctx->dwCertEncodingType != (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING) || ctx->hCertStore != root || !ci
+            || !ci->Subject.cbData || ci->Subject.pbData[0] != 0x30 || !ci->Issuer.cbData || ci->Issuer.pbData[0] != 0x30) {
+            layout_bad++;
+            continue;
+        }
+        if (!ctx->pbCertEncoded || ctx->pbCertEncoded[0] != 0x30 || der_len(ctx->pbCertEncoded, ctx->cbCertEncoded) != ctx->cbCertEncoded) der_bad++;
+        if (CompareFileTime(&ci->NotBefore, &ci->NotAfter) >= 0) time_bad++;
+
+        /* Enhanced key usage: no extension means good for all uses (CRYPT_E_NOT_FOUND). */
+        DWORD sz = 0, sz2 = sizeof(g_eku);
+        CERT_ENHKEY_USAGE *u = (CERT_ENHKEY_USAGE *)g_eku;
+        SetLastError(5);
+        if (!CertGetEnhancedKeyUsage(ctx, 0, NULL, &sz) || sz < sizeof(CERT_ENHKEY_USAGE) || sz > sizeof(g_eku)) eku_bad++;
+        else {
+            SetLastError(5);
+            BOOL ok = CertGetEnhancedKeyUsage(ctx, 0, u, &sz2);
+            DWORD err = GetLastError();
+            if (!ok || sz2 != sz) eku_bad++;
+            else if (!has_ext(ci, szOID_ENHANCED_KEY_USAGE)) {
+                if (u->cUsageIdentifier != 0 || err != (DWORD)CRYPT_E_NOT_FOUND) eku_bad++;
+                else no_eku++;
+            } else {
+                if (u->cUsageIdentifier == 0 && err != 0) eku_bad++;
+                for (DWORD i = 0; i < u->cUsageIdentifier; i++) {
+                    BYTE *s = (BYTE *)u->rgpszUsageIdentifier[i];
+                    if (s < g_eku || s >= g_eku + sz || !is_oid((const char *)s)) eku_bad++;
+                }
+            }
+        }
+
+        /* Intended key usage: the keyUsage bits, or FALSE with last error 0 without one. */
+        BYTE ku[2] = { 0xFF, 0xFF };
+        SetLastError(5);
+        BOOL kok = CertGetIntendedKeyUsage(ctx->dwCertEncodingType, (PCERT_INFO)ci, ku, sizeof(ku));
+        if (has_ext(ci, szOID_KEY_USAGE)) {
+            if (!kok) ku_bad++;
+            else if (ku[0] & CERT_KEY_CERT_SIGN_KEY_USAGE) ku_sign++;
+        } else if (kok || GetLastError() != 0 || ku[0] || ku[1]) ku_bad++;
+
+        DWORD need = CertGetNameStringA(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, NULL, 0);
+        DWORD got = CertGetNameStringA(ctx, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, g_s, sizeof(g_s));
+        if (need != got || got != slen(g_s) + 1) name_bad++;
+        else if (got > 1) named++;
+    }
+    check("root_enum_ends_not_found", root && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND);
+    if (have_bundle) {
+        check_num("root_has_certificates", certs > 0, certs);
+        check_num("root_context_layout", !layout_bad, layout_bad);
+        check_num("root_der_sequence_length", !der_bad, der_bad);
+        check_num("root_not_before_after", !time_bad, time_bad);
+        check_num("root_enhanced_key_usage", !eku_bad, eku_bad);
+        check_num("root_no_eku_good_for_all", no_eku > 0, no_eku);
+        check_num("root_intended_key_usage", !ku_bad, ku_bad);
+        check_num("root_key_cert_sign", ku_sign > 0, ku_sign);
+        check_num("root_display_names", !name_bad && named > 0, name_bad);
+    } else {
+        put("skip root store contents: the host has no CA bundle\n");
+    }
+
+    /* Contexts are reference counted and keep their store alive past CertCloseStore. */
+    if (root && certs) {
+        PCCERT_CONTEXT first = CertEnumCertificatesInStore(root, NULL);
+        PCCERT_CONTEXT dup = CertDuplicateCertificateContext(first);
+        check("duplicate_same_context", first && dup == first);
+        PCCERT_CONTEXT second = CertEnumCertificatesInStore(root, first);
+        check("enum_frees_previous", certs == 1 || second != NULL);
+        CertFreeCertificateContext(second);
+        DWORD small = 4;
+        check("eku_more_data", !CertGetEnhancedKeyUsage(dup, 0, (CERT_ENHKEY_USAGE *)g_eku, &small) && GetLastError() == ERROR_MORE_DATA && small >= sizeof(CERT_ENHKEY_USAGE));
+        SetLastError(0);
+        check("close_pending", !CertCloseStore(root, CERT_CLOSE_STORE_CHECK_FLAG) && GetLastError() == (DWORD)CRYPT_E_PENDING_CLOSE);
+        check("context_outlives_store", dup->pbCertEncoded[0] == 0x30 && CertGetNameStringA(dup, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, g_s, sizeof(g_s)) >= 1);
+        check("free_last_context", CertFreeCertificateContext(dup));
+    } else if (root) {
+        check("close_root", CertCloseStore(root, 0));
+    }
+
+    /* The same anchors through the wide name (any case) and CertOpenStore. */
+    HCERTSTORE rootw = CertOpenSystemStoreW(0, L"root");
+    DWORD wn = count_certs(rootw);
+    check_num("root_store_wide_name", rootw && wn == certs && CertCloseStore(rootw, 0), wn);
+    HCERTSTORE sys = CertOpenStore(CERT_STORE_PROV_SYSTEM_A, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG, "ROOT");
+    DWORD sn = count_certs(sys);
+    check_num("root_store_open_store", sys && sn == certs && CertCloseStore(sys, 0), sn);
+
+    HCERTSTORE my = CertOpenSystemStoreA(0, "MY");
+    SetLastError(0);
+    check("my_store_empty", my && CertEnumCertificatesInStore(my, NULL) == NULL && GetLastError() == (DWORD)CRYPT_E_NOT_FOUND && CertCloseStore(my, 0));
 }
 
 void entry(void) {
@@ -164,10 +298,11 @@ void entry(void) {
     PVOID veh = AddVectoredExceptionHandler(1, (PVECTORED_EXCEPTION_HANDLER)entry);
     check("vectored_handler", veh && RemoveVectoredExceptionHandler(veh) && !RemoveVectoredExceptionHandler(veh));
 
-    /* SSPI and certificate stores fail with their documented codes. */
+    /* SSPI fails with its documented code. */
     CredHandle cred; TimeStamp ts;
     check("sspi_no_package", AcquireCredentialsHandleA(NULL, "Negotiate", SECPKG_CRED_OUTBOUND, NULL, NULL, NULL, NULL, &cred, &ts) == SEC_E_SECPKG_NOT_FOUND);
-    check("no_cert_store", CertOpenSystemStoreA(0, "ROOT") == NULL);
+
+    cert_store_checks();
 
     FreeSid(everyone);
     finish("glue_security");

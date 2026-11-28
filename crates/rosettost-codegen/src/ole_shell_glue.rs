@@ -246,6 +246,99 @@ static uint64_t rt_co_task_mem_realloc(uint64_t p, size_t n) {
 }
 "#;
 
+/// The DLL search directories (AddDllDirectory, SetDllDirectory, SetDefaultDllDirectories).
+/// Every module is linked in at conversion time, so they change no lookup, but the calls check
+/// their arguments and keep their state as Windows does. Emitted with the file glue, which brings
+/// path mapping.
+pub const GLUE_DLL_DIRS_C: &str = r#"
+/* --- DLL search directories --- */
+#define RT_MAX_DLL_DIRS 64
+static char *g_dll_dirs[RT_MAX_DLL_DIRS];
+static char *g_dll_directory; /* SetDllDirectory; NULL restores the default order */
+static uint32_t g_dll_default_flags = 0;
+static pthread_mutex_t g_dll_dirs_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* A fully qualified path: "X:\..." or "\\server\share...". */
+static bool rt_dll_dir_absolute(const char *p) {
+    if (!p) return false;
+    if (((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':' && (p[2] == '\\' || p[2] == '/')) return true;
+    return (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/');
+}
+
+/* AddDllDirectory: a cookie for an existing directory given by a fully qualified path. The
+   cookie is the slot number plus one, which fits the 32-bit cookies of x86 guests. */
+static uint64_t rt_win_add_dll_directory(const char *dir) {
+    if (!rt_dll_dir_absolute(dir)) { g_last_error = 87; return 0; }
+    char host[2048];
+    if (!rt_map_win_path(dir, host, sizeof(host))) return 0;
+    struct stat st;
+    if (stat(host, &st) != 0) { g_last_error = (errno == ENOENT) ? 2u : rt_errno_to_win32(errno); return 0; }
+    if (!S_ISDIR(st.st_mode)) { g_last_error = 267; return 0; } /* ERROR_DIRECTORY */
+    char *copy = strdup(dir);
+    if (!copy) { g_last_error = 8; return 0; }
+    pthread_mutex_lock(&g_dll_dirs_mu);
+    for (size_t i = 0; i < RT_MAX_DLL_DIRS; i++) {
+        if (!g_dll_dirs[i]) { g_dll_dirs[i] = copy; pthread_mutex_unlock(&g_dll_dirs_mu); return (uint64_t)i + 1u; }
+    }
+    pthread_mutex_unlock(&g_dll_dirs_mu);
+    free(copy);
+    g_last_error = 8;
+    return 0;
+}
+
+static uint64_t rt_win_remove_dll_directory(uint64_t cookie) {
+    if (cookie == 0 || cookie > RT_MAX_DLL_DIRS) { g_last_error = 87; return 0; }
+    size_t i = (size_t)(cookie - 1u);
+    pthread_mutex_lock(&g_dll_dirs_mu);
+    char *old = g_dll_dirs[i];
+    g_dll_dirs[i] = NULL;
+    pthread_mutex_unlock(&g_dll_dirs_mu);
+    if (!old) { g_last_error = 87; return 0; }
+    free(old);
+    return 1;
+}
+
+/* SetDefaultDllDirectories: a combination of the LOAD_LIBRARY_SEARCH_* directory flags. */
+static uint64_t rt_win_set_default_dll_directories(uint32_t flags) {
+    const uint32_t valid = 0x200u | 0x400u | 0x800u | 0x1000u;
+    if (flags == 0 || (flags & ~valid)) { g_last_error = 87; return 0; }
+    g_dll_default_flags = flags;
+    return 1;
+}
+
+/* SetDllDirectory(path): NULL restores the default search order, "" removes the current
+   directory from it, anything else must name a directory. */
+static uint64_t rt_win_set_dll_directory(const char *dir) {
+    char *copy = NULL;
+    if (dir && *dir) {
+        char host[2048];
+        if (!rt_map_win_path(dir, host, sizeof(host))) return 0;
+        struct stat st;
+        if (stat(host, &st) != 0 || !S_ISDIR(st.st_mode)) { g_last_error = 2; return 0; }
+    }
+    if (dir && !(copy = strdup(dir))) { g_last_error = 8; return 0; }
+    pthread_mutex_lock(&g_dll_dirs_mu);
+    free(g_dll_directory);
+    g_dll_directory = copy;
+    pthread_mutex_unlock(&g_dll_dirs_mu);
+    return 1;
+}
+
+/* GetDllDirectory(nBufferLength, lpBuffer): the length copied without the terminator, or the
+   size needed with it when the buffer is too small. */
+static uint64_t rt_win_get_dll_directory(uint32_t cap, void *buf, bool wide) {
+    char cur[2048] = "";
+    pthread_mutex_lock(&g_dll_dirs_mu);
+    if (g_dll_directory) snprintf(cur, sizeof(cur), "%s", g_dll_directory);
+    pthread_mutex_unlock(&g_dll_dirs_mu);
+    size_t need = wide ? rt_utf8_to_utf16_n(cur, -1, NULL, 0) : strlen(cur) + 1;
+    if (!buf || cap < need) { if (buf && cap) { if (wide) ((uint16_t *)buf)[0] = 0; else ((char *)buf)[0] = 0; } return (uint64_t)need; }
+    if (wide) rt_utf8_to_utf16_n(cur, -1, (uint16_t *)buf, cap);
+    else memcpy(buf, cur, need);
+    return (uint64_t)(need - 1);
+}
+"#;
+
 /// ShellExecute glue. Emitted with the process glue, which brings path mapping and the file
 /// system error codes.
 pub const GLUE_SHELL_EXECUTE_C: &str = r#"
@@ -392,7 +485,7 @@ static uint64_t rt_shell_execute_ex_w(uint8_t *sei) {
         uint8_t pi[24]; memset(pi, 0, sizeof(pi));
         uint8_t si[104]; memset(si, 0, sizeof(si));
         uint32_t sicb = 104; memcpy(si, &sicb, 4);
-        uint64_t ok = rt_win_create_process(NULL, cmd, 0, NULL, dir[0] ? dir : NULL, si, pi);
+        uint64_t ok = rt_win_create_process(NULL, cmd, false, 0, NULL, dir[0] ? dir : NULL, si, pi);
         free(cmd);
         if (!ok) { inst = g_last_error == 193 ? 11 : g_last_error < 32 ? g_last_error : 31; goto fail; }
         uint64_t hp, ht; memcpy(&hp, pi, 8); memcpy(&ht, pi + 8, 8);
@@ -476,6 +569,28 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // ShellExecuteExW(SHELLEXECUTEINFOW *).
         "rt_api_shell_execute_ex_w" => {
             "c->rax = rt_shell_execute_ex_w((uint8_t*)(uintptr_t)c->rcx);"
+        }
+        // AddDllDirectory(NewDirectory), RemoveDllDirectory(Cookie),
+        // SetDefaultDllDirectories(DirectoryFlags), SetDllDirectory(lpPathName),
+        // GetDllDirectory(nBufferLength, lpBuffer).
+        "rt_api_add_dll_directory" => {
+            "char _d[2048]; if (!c->rcx || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _d, sizeof(_d))) { g_last_error = 87; c->rax = 0; return; } c->rax = rt_win_add_dll_directory(_d);"
+        }
+        "rt_api_remove_dll_directory" => "c->rax = rt_win_remove_dll_directory(c->rcx);",
+        "rt_api_set_default_dll_directories" => {
+            "c->rax = rt_win_set_default_dll_directories((uint32_t)c->rcx);"
+        }
+        "rt_api_set_dll_directory_a" => {
+            "c->rax = rt_win_set_dll_directory((const char*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_set_dll_directory_w" => {
+            "char _d[2048]; if (c->rcx && !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _d, sizeof(_d))) { g_last_error = 206; c->rax = 0; return; } c->rax = rt_win_set_dll_directory(c->rcx ? _d : NULL);"
+        }
+        "rt_api_get_dll_directory_a" => {
+            "c->rax = rt_win_get_dll_directory((uint32_t)c->rcx, (void*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_get_dll_directory_w" => {
+            "c->rax = rt_win_get_dll_directory((uint32_t)c->rcx, (void*)(uintptr_t)c->rdx, true);"
         }
         // ShellExecute(hwnd, lpOperation, lpFile, lpParameters, lpDirectory at [rsp+0x20],
         // nShowCmd at [rsp+0x28]).

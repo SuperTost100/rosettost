@@ -229,7 +229,7 @@ int main(void) {{
     }
 
     /// A module importing every GUI lowering, for the compile checks.
-    pub(super) fn module_with_every_gui_lowering(
+    fn module_with_every_gui_lowering(
         arch: rosettost_pe::Architecture,
     ) -> rosettost_ir::TranslatedModule {
         use rosettost_ir::{
@@ -282,6 +282,7 @@ int main(void) {{
                 label_rvas: Vec::new(),
             }],
             iat_lowerings,
+            dynamic_lowerings: Vec::new(),
             iat_patches: Default::default(),
             required_features: features.clone(),
             report: CompatibilityReport {
@@ -380,14 +381,5 @@ int main(void) {{
             "`!:` signatures and RT_X86_GUI_ADAPTER definitions differ"
         );
         assert_compiles(&module, &src, "the x86 GUI glue with every adapter");
-    }
-}
-#[cfg(test)]
-mod dump {
-    #[test]
-    #[ignore]
-    fn dump_x86_gui_source() {
-        let m = super::tests::module_with_every_gui_lowering(rosettost_pe::Architecture::X86);
-        std::fs::write(std::env::var("DUMP").unwrap(), crate::emit_c_source(&m)).unwrap();
     }
 }
