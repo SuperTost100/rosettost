@@ -1,0 +1,4 @@
+; shlwapi exports that older import libraries only have by ordinal (Wine's shlwapi.spec).
+LIBRARY shlwapi.dll
+EXPORTS
+StrCmpICA @157 NONAME

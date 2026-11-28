@@ -7,6 +7,8 @@
 #    another table of 200 offsets to code 20 KiB away.
 # 2. MSVC: a two-level switch (bounds check, byte table, image-relative targets) in .text,
 #    followed by 200 image-relative addresses of the same far code.
+# 3. The same with the byte table read through the base register, [index + IMAGEBASE*1 + bytes],
+#    as MSVC also writes it (Notepad3).
 #
 # The image-relative displacements assume .text starts at RVA 0x1000, as MinGW lays it out.
 	.text
@@ -44,8 +46,24 @@ msvc_default:
 msvc_case:
 	leaq	msg_msvc(%rip), %rcx
 	call	print
+
+	# --- 3: MSVC two-level switch, index in the base register of the byte load ---
+	movl	g_msvc(%rip), %eax
+	cmpl	$3, %eax
+	ja	msvc2_default
+	cltq
+	movzbl	(msvc2_bytes - text_start + 0x1000)(%rax,%r10,1), %eax
+	movl	(msvc2_targets - text_start + 0x1000)(%r10,%rax,4), %ecx
+	addq	%r10, %rcx
+	jmpq	*%rcx
+msvc2_case:
+	leaq	msg_msvc2(%rip), %rcx
+	call	print
 	xorl	%ecx, %ecx
 	callq	*__imp_ExitProcess(%rip)
+msvc2_default:
+	leaq	msg_bad(%rip), %rcx
+	jmp	fail
 
 fail:
 	call	print
@@ -94,6 +112,19 @@ msvc_targets:
 	.set	k, k + 1
 	.endr
 
+	.p2align 2
+msvc2_bytes:
+	.byte	0, 1, 0, 0
+	.p2align 2
+msvc2_targets:
+	.rva	msvc2_default
+	.rva	msvc2_case
+	.set	k, 0
+	.rept	200
+	.rva	sled + k * 16
+	.set	k, k + 1
+	.endr
+
 	.skip	0x5000, 0xcc
 
 # Far code the stray entries point at: 200 small functions nothing calls.
@@ -120,6 +151,8 @@ msg_gcc:
 	.asciz	"bounds_gcc=ok\n"
 msg_msvc:
 	.asciz	"bounds_msvc=ok\n"
+msg_msvc2:
+	.asciz	"bounds_msvc2=ok\n"
 msg_bad:
 	.asciz	"bounds=default\n"
 

@@ -550,6 +550,26 @@ RT_GUI_API(rt_api_post_message) {
     uint32_t m = GU(1);
     GRET(rt_msg_post(GA(0), m, GA(2), GA(3)));
 }
+/* SetWindowCompositionAttribute(hwnd, WINDOWCOMPOSITIONATTRIBDATA *): { Attrib, pvData, cbData }.
+   Windows draw the classic light way, so asking for light colours (WCA_USEDARKMODECOLORS 26 with
+   FALSE) is what happens already; anything else fails with ERROR_NOT_SUPPORTED. */
+RT_GUI_API(rt_api_set_window_composition_attribute) {
+    uint8_t *d = GP(1);
+    if (!rt_wnd(GA(0))) { g_last_error = 1400; GRET(0); return; }
+    if (!d) { g_last_error = 87; GRET(0); return; }
+    uint32_t attr, cb; uint64_t pv;
+    memcpy(&attr, d, 4); memcpy(&pv, d + 8, 8); memcpy(&cb, d + 16, 4);
+    uint32_t on = 0;
+    if (pv && cb >= 4) memcpy(&on, (void *)(uintptr_t)pv, 4);
+    if (attr == 26 && pv && cb >= 4 && !on) { GRET(1); return; }
+    g_last_error = 50; GRET(0);
+}
+/* LockSetForegroundWindow(uLockCode): LSFW_LOCK 1 or LSFW_UNLOCK 2. No other process can take the
+   foreground from a converted app, so there is nothing to lock out. */
+RT_GUI_API(rt_api_lock_set_foreground_window) {
+    if (GU(0) != 1u && GU(0) != 2u) { g_last_error = 87; GRET(0); return; }
+    GRET(1);
+}
 RT_GUI_API(rt_api_post_thread_message) {
     RtQueue *q = rt_queue_of(GU(0), false);
     if (!q) { g_last_error = 1444; GRET(0); return; } /* ERROR_INVALID_THREAD_ID */

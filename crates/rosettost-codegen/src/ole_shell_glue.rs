@@ -143,6 +143,59 @@ static uint32_t rt_variant_clear(CpuState *c, uint64_t v) {
     return RT_S_OK;
 }
 
+/* PropVariantClear(pvar): frees what the PROPVARIANT owns, then zeroes it. Beyond VARIANT's types
+   it holds CoTaskMemAlloc'd strings, CLSIDs, blobs and clipboard data, stream and storage
+   objects, and counted vectors (VT_VECTOR) of them. A NULL pointer is fine, and an array or a type
+   PROPVARIANT doesn't have is refused with DISP_E_BADVARTYPE and left as it is. */
+static void rt_propvariant_free_elem(CpuState *c, uint16_t t, uint64_t at) {
+    if (t == RT_VT_BSTR) rt_bstr_free(RT_OLE_RDP(at));
+    else if (t == 30 || t == 31 || t == 72) { uint64_t p = RT_OLE_RDP(at); if (p) RT_OLE_FREE(p); } /* VT_LPSTR, VT_LPWSTR, VT_CLSID */
+    else if (t == RT_VT_UNKNOWN || t == RT_VT_DISPATCH) { uint64_t p = RT_OLE_RDP(at); if (p) rt_com_call(c, p, 2); }
+}
+static uint32_t rt_propvariant_clear(CpuState *c, uint64_t v) {
+    if (!v) return RT_S_OK;
+    uint16_t vt = RT_OLE_RD16(v);
+    uint64_t val = v + 8u;
+    const size_t size = RT_OLE_PTRSZ == 8 ? 24u : 16u;
+    uint16_t base = vt & 0x0FFFu;
+    bool known = base <= 31u || (base >= 64u && base <= 72u);
+    if (!known || (vt & 0x8000u) || ((vt & RT_VT_BYREF) && (vt & 0x1000u))) return RT_DISP_E_BADVARTYPE;
+    if (vt & RT_VT_BYREF) { memset((void*)(uintptr_t)v, 0, size); return RT_S_OK; }
+    if (vt & RT_VT_ARRAY) return RT_DISP_E_BADVARTYPE;
+    if (vt & 0x1000u) { /* VT_VECTOR: { ULONG cElems; T *pElems } */
+        uint32_t n = RT_OLE_RD32(val);
+        uint64_t elems = RT_OLE_RDP(val + RT_OLE_PTRSZ);
+        size_t es = (base == RT_VT_BSTR || base == 30 || base == 31 || base == RT_VT_UNKNOWN || base == RT_VT_DISPATCH) ? RT_OLE_PTRSZ : 0;
+        for (uint32_t i = 0; es && elems && i < n; i++) rt_propvariant_free_elem(c, base, elems + (uint64_t)i * es);
+        if (elems) RT_OLE_FREE(elems);
+    } else switch (base) {
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 10: case 11: case 14:
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 64: /* scalars, FILETIME */
+        break;
+    case RT_VT_BSTR: case 30: case 31: case 72: case RT_VT_UNKNOWN: case RT_VT_DISPATCH:
+        rt_propvariant_free_elem(c, base, val);
+        break;
+    case 66: case 67: case 68: case 69: { /* VT_STREAM, VT_STORAGE, VT_STREAMED_OBJECT, VT_STORED_OBJECT */
+        uint64_t p = RT_OLE_RDP(val);
+        if (p) rt_com_call(c, p, 2);
+        break;
+    }
+    case 65: case 70: { /* VT_BLOB, VT_BLOB_OBJECT: { ULONG cbSize; BYTE *pBlobData } */
+        uint64_t p = RT_OLE_RDP(val + RT_OLE_PTRSZ);
+        if (p) RT_OLE_FREE(p);
+        break;
+    }
+    case 71: { /* VT_CF: CLIPDATA * { ULONG cbSize; LONG ulClipFmt; BYTE *pClipData } */
+        uint64_t cd = RT_OLE_RDP(val);
+        if (cd) { uint64_t p = RT_OLE_RDP(cd + 8u); if (p) RT_OLE_FREE(p); RT_OLE_FREE(cd); }
+        break;
+    }
+    default: return RT_DISP_E_BADVARTYPE;
+    }
+    memset((void*)(uintptr_t)v, 0, size);
+    return RT_S_OK;
+}
+
 /* Clears dst, copies src into it, then gives dst its own BSTR or its own object reference. */
 static uint32_t rt_variant_copy(CpuState *c, uint64_t dst, uint64_t src) {
     if (!dst || !src) return RT_OLE_E_INVALIDARG;
@@ -635,6 +688,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // VariantInit(pvarg), VariantClear(pvarg), VariantCopy(pvargDest, pvargSrc).
         "rt_api_variant_init" => "if (c->rcx) RT_OLE_WR16(c->rcx, RT_VT_EMPTY);",
         "rt_api_variant_clear" => "c->rax = rt_variant_clear(c, c->rcx);",
+        "rt_api_prop_variant_clear" => "c->rax = rt_propvariant_clear(c, c->rcx);",
         "rt_api_variant_copy" => "c->rax = rt_variant_copy(c, c->rcx, c->rdx);",
         // SafeArrayCreateVector(vt, lLbound, cElements), SafeArrayPutElement(psa, rgIndices, pv),
         // SafeArrayDestroy(psa).

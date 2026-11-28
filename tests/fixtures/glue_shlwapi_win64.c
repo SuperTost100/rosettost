@@ -486,6 +486,33 @@ static void pathcch_checks(void) {
     check("alloc_canon_long_refused", PathAllocCanonicalize(g_long, 0, &out) == E_RANGE_HR && out == NULL);
 }
 
+/* The shlwapi calls Notepad3 imports. StrCmpICA comes in by ordinal (157). */
+int WINAPI StrCmpICA(LPCSTR a, LPCSTR b);
+static void notepad3_checks(void) {
+    int v = 7;
+    check("str_to_int_ex", StrToIntExW(L"  -42x", STIF_DEFAULT, &v) && v == -42);
+    check("str_to_int_ex_hex", StrToIntExW(L"0x1F", STIF_SUPPORT_HEX, &v) && v == 31 && StrToIntExA("0x1F", STIF_DEFAULT, &v) && v == 0);
+    check("str_to_int_ex_none", !StrToIntExW(L"abc", STIF_DEFAULT, &v) && v == 0 && StrToIntW(L"12abc") == 12);
+    check("str_spn", StrSpnW(L"abcxyz", L"cba") == 3 && StrCSpnA("hello,world", ",") == 5 && StrCSpnW(L"abc", L"z") == 3);
+    check("str_cmp_logical", StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file9") > 0
+          && StrCmpLogicalW(L"a", L"A") == 0 && StrCmpLogicalW(L"x01", L"x1") >= 0);
+    check("str_cmp_ica", StrCmpICA("Hello", "hELLO") == 0 && StrCmpICA("abc", "abd") < 0);
+    PWSTR dup = NULL;
+    check("sh_str_dup", SHStrDupW(L"dup", &dup) == S_OK && dup && dup[0] == 'd' && dup[3] == 0);
+    CoTaskMemFree(dup);
+    check("sh_str_dup_null", SHStrDupW(NULL, &dup) == E_INVALIDARG && dup == NULL);
+    static WCHAR url[128];
+    DWORD n = 128;
+    check("url_from_path", UrlCreateFromPathW(L"C:\\a b\\c.txt", url, &n, 0) == S_OK && wseq(url, L"file:///C:/a%20b/c.txt") && n == 22);
+    n = 4;
+    check("url_from_path_small", UrlCreateFromPathW(L"C:\\a b\\c.txt", url, &n, 0) == E_POINTER && n == 23);
+    check("url_is", UrlIsW(L"file:///C:/x", URLIS_FILEURL) && UrlIsW(L"mailto:a@b.c", URLIS_OPAQUE) && !UrlIsW(L"http://x/", URLIS_OPAQUE)
+          && UrlIsW(L"http://x/?q=1", URLIS_HASQUERY) && UrlIsW(L"http://x/", URLIS_URL) && !UrlIsW(L"not a url", URLIS_URL));
+    static WCHAR sz[32];
+    check("byte_size_round", StrFormatByteSizeEx(1535, SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT, sz, 32) == S_OK && wseq(sz, L"1.50 KB"));
+    check("byte_size_truncate", StrFormatByteSizeEx(1535, SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS, sz, 32) == S_OK && wseq(sz, L"1.49 KB"));
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_quote = (QuoteFn)(void *)PathQuoteSpacesW;
@@ -496,5 +523,6 @@ void entry(void) {
     w_only_checks();
     string_checks();
     pathcch_checks();
+    notepad3_checks();
     finish("glue_shlwapi");
 }

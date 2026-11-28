@@ -5,6 +5,7 @@
 #include <oleauto.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <propidl.h>
 
 typedef char variant_is_24_bytes[sizeof(VARIANT) == 24 ? 1 : -1];
 
@@ -212,6 +213,25 @@ static void char_checks(void) {
     check("upper_buff_zero", CharUpperBuffW(g_buf_w, 0) == 0 && wseq(g_buf_w, L"ABc"));
 }
 
+/* PropVariantClear frees the PROPVARIANT's own memory, then zeroes it. */
+static void propvariant_checks(void) {
+    PROPVARIANT pv;
+    zero(&pv, sizeof pv);
+    pv.vt = VT_LPWSTR;
+    pv.pwszVal = (LPWSTR)CoTaskMemAlloc(8);
+    check("propvariant_clear_string", pv.pwszVal && PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && pv.pwszVal == NULL);
+    pv.vt = VT_VECTOR | VT_LPWSTR;
+    pv.calpwstr.cElems = 2;
+    pv.calpwstr.pElems = (LPWSTR *)CoTaskMemAlloc(2 * sizeof(LPWSTR));
+    pv.calpwstr.pElems[0] = (LPWSTR)CoTaskMemAlloc(4);
+    pv.calpwstr.pElems[1] = (LPWSTR)CoTaskMemAlloc(4);
+    check("propvariant_clear_vector", PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && pv.calpwstr.pElems == NULL);
+    pv.vt = VT_I4; pv.lVal = 5;
+    check("propvariant_clear_scalar", PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && pv.lVal == 0 && PropVariantClear(NULL) == S_OK);
+    pv.vt = 0x7FFF;
+    check("propvariant_clear_bad_type", PropVariantClear(&pv) == DISP_E_BADVARTYPE && pv.vt == 0x7FFF);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     bstr_checks();
@@ -225,5 +245,6 @@ void entry(void) {
     check("get_error_info_none", GetErrorInfo(0, &err_info) == S_FALSE && err_info == NULL);
     check("get_error_info_reserved", GetErrorInfo(1, &err_info) == E_INVALIDARG);
 
+    propvariant_checks();
     finish("glue_ole");
 }

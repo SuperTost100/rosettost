@@ -117,6 +117,14 @@ pub(crate) fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
     if dll == "oleaut32.dll" {
         return oleaut32_ordinal_name(ord);
     }
+    if dll == "shlwapi.dll" {
+        // Wine's shlwapi.spec: exports Windows gives no name in older import libraries.
+        return match ord {
+            157 => Some("StrCmpICA"),
+            158 => Some("StrCmpICW"),
+            _ => None,
+        };
+    }
     if dll != "ws2_32.dll" && dll != "wsock32.dll" {
         return None;
     }
@@ -594,6 +602,15 @@ sys_table! {
     "kernel32": "GetLocaleInfoW" => SystemInfo, "rt_api_get_locale_info_w", "en-US locale data";
     "kernel32": "GetLocaleInfoEx" => SystemInfo, "rt_api_get_locale_info_ex", "en-US locale data";
     "kernel32": "GetUserDefaultLocaleName" => SystemInfo, "rt_api_get_locale_name", "en-US";
+    "kernel32": "GetUserPreferredUILanguages" => SystemInfo, "rt_api_get_user_preferred_ui_languages", "en-US";
+    "kernel32": "SetThreadUILanguage" => SystemInfo, "rt_api_set_thread_ui_language", "the language asked for";
+    "kernel32": "SetProcessPreferredUILanguages" => SystemInfo, "rt_api_set_process_preferred_ui_languages", "accepted; resources stay en-US";
+    "kernel32": "LocaleNameToLCID" => SystemInfo, "rt_api_locale_name_to_lcid", "common locales";
+    "kernel32": "LCIDToLocaleName" => SystemInfo, "rt_api_lcid_to_locale_name", "common locales";
+    "kernel32": "IsValidLocaleName" => SystemInfo, "rt_api_is_valid_locale_name", "common locales";
+    "kernel32": "ResolveLocaleName" => SystemInfo, "rt_api_resolve_locale_name", "common locales";
+    "kernel32": "GetLogicalProcessorInformationEx" => SystemInfo, "rt_api_get_logical_processor_information_ex", "cores, package, NUMA node, group";
+    "ntdll": "RtlGetNtVersionNumbers" => SystemInfo, "rt_api_rtl_get_nt_version_numbers", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetSystemDefaultLocaleName" => SystemInfo, "rt_api_get_locale_name", "en-US";
     "kernel32": "GetUserDefaultLangID" => SystemInfo, "rt_api_get_lang_id", "0x0409";
     "kernel32": "GetSystemDefaultLangID" => SystemInfo, "rt_api_get_lang_id", "0x0409";
@@ -957,6 +974,24 @@ sys_table! {
     "shlwapi": "StrStrIW" => FileIo, "rt_api_str_str_i_w", "case-insensitive wcsstr";
     "shlwapi": "StrDupA" => FileIo, "rt_api_str_dup_a", "LocalAlloc'd copy";
     "shlwapi": "StrDupW" => FileIo, "rt_api_str_dup_w", "LocalAlloc'd copy";
+    "shlwapi": "StrToIntExA" => FileIo, "rt_api_str_to_int_ex_a", "decimal, or hex with STIF_SUPPORT_HEX";
+    "shlwapi": "StrToIntExW" => FileIo, "rt_api_str_to_int_ex_w", "decimal, or hex with STIF_SUPPORT_HEX";
+    "shlwapi": "StrToIntA" => FileIo, "rt_api_str_to_int_a", "decimal";
+    "shlwapi": "StrToIntW" => FileIo, "rt_api_str_to_int_w", "decimal";
+    "shlwapi": "StrSpnA" => FileIo, "rt_api_str_spn_a", "prefix length";
+    "shlwapi": "StrSpnW" => FileIo, "rt_api_str_spn_w", "prefix length";
+    "shlwapi": "StrCSpnA" => FileIo, "rt_api_str_cspn_a", "prefix length";
+    "shlwapi": "StrCSpnW" => FileIo, "rt_api_str_cspn_w", "prefix length";
+    "shlwapi": "StrCmpLogicalW" => FileIo, "rt_api_str_cmp_logical_w", "numbers by value, as Explorer sorts";
+    "shlwapi": "StrCmpICA" => FileIo, "rt_api_str_cmp_ic_a", "ASCII case folding";
+    "shlwapi": "StrCmpICW" => FileIo, "rt_api_str_cmp_ic_w", "ASCII case folding";
+    "shlwapi": "SHStrDupA" => FileIo, "rt_api_sh_str_dup_a", "CoTaskMemAlloc'd UTF-16 copy";
+    "shlwapi": "SHStrDupW" => FileIo, "rt_api_sh_str_dup_w", "CoTaskMemAlloc'd UTF-16 copy";
+    "shlwapi": "UrlCreateFromPathA" => FileIo, "rt_api_url_create_from_path_a", "file:/// URLs";
+    "shlwapi": "UrlCreateFromPathW" => FileIo, "rt_api_url_create_from_path_w", "file:/// URLs";
+    "shlwapi": "UrlIsA" => FileIo, "rt_api_url_is_a", "scheme, file URL, directory, query";
+    "shlwapi": "UrlIsW" => FileIo, "rt_api_url_is_w", "scheme, file URL, directory, query";
+    "shlwapi": "StrFormatByteSizeEx" => FileIo, "rt_api_str_format_byte_size_ex", "rounded or truncated";
     "shlwapi": "StrCpyW" => FileIo, "rt_api_str_cpy_w", "wcscpy";
     "shlwapi": "StrCpyNW" => FileIo, "rt_api_str_cpy_n_w", "bounded copy, always terminated";
     "shlwapi": "StrCatW" => FileIo, "rt_api_str_cat_w", "wcscat";
@@ -1007,6 +1042,7 @@ sys_table! {
     "oleaut32": "SysStringByteLen" => SystemInfo, "rt_api_sys_string_byte_len", "length prefix";
     "oleaut32": "VariantInit" => SystemInfo, "rt_api_variant_init", "vt = VT_EMPTY";
     "oleaut32": "VariantClear" => SystemInfo, "rt_api_variant_clear", "free the BSTR or Release the object";
+    "ole32": "PropVariantClear" => SystemInfo, "rt_api_prop_variant_clear", "free strings, blobs, vectors; Release objects";
     "oleaut32": "VariantCopy" => SystemInfo, "rt_api_variant_copy", "copy the BSTR or AddRef the object";
     "oleaut32": "SafeArrayCreateVector" => SystemInfo, "rt_api_safe_array_create_vector", "descriptor and data in one heap block";
     "oleaut32": "SafeArrayPutElement" => SystemInfo, "rt_api_safe_array_put_element", "copy, AddRef or VariantCopy into the element";

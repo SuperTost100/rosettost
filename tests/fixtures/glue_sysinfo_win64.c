@@ -16,6 +16,42 @@ HRESULT WINAPI WerGetFlags(HANDLE process, PDWORD flags);
 static WCHAR g_wbuf[1024];
 static char g_buf[1024];
 
+/* Locale names, preferred UI languages, the processor layout and RtlGetNtVersionNumbers. */
+void WINAPI RtlGetNtVersionNumbers(DWORD *major, DWORD *minor, DWORD *build);
+static void locale_names_and_processors(void) {
+    static WCHAR nm[LOCALE_NAME_MAX_LENGTH];
+    check("locale_name_to_lcid", LocaleNameToLCID(L"de-DE", 0) == 0x0407 && LocaleNameToLCID(L"xx-YY", 0) == 0);
+    check("lcid_to_locale_name", LCIDToLocaleName(0x040C, nm, LOCALE_NAME_MAX_LENGTH, 0) == 6 && wseq(nm, L"fr-FR"));
+    check("is_valid_locale_name", IsValidLocaleName(L"en-US") && IsValidLocaleName(L"ja-JP") && !IsValidLocaleName(L"xx-YY"));
+    check("resolve_locale_name", ResolveLocaleName(L"de", nm, LOCALE_NAME_MAX_LENGTH) == 6 && wseq(nm, L"de-DE"));
+    ULONG num = 0, cch = 0;
+    check("preferred_ui_languages_size", GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num, NULL, &cch) && num == 1 && cch == 7);
+    static WCHAR langs[16];
+    cch = 16;
+    check("preferred_ui_languages", GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num, langs, &cch) && wseq(langs, L"en-US") && langs[6] == 0);
+    check("set_thread_ui_language", SetThreadUILanguage(0) == 0x0409 && SetThreadUILanguage(0x0407) == 0x0407);
+    DWORD len = 0;
+    SetLastError(0);
+    check_num("lpi_ex_size", !GetLogicalProcessorInformationEx(RelationAll, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0, len);
+    static BYTE lpi[16384];
+    len = sizeof lpi;
+    BOOL ok = GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)lpi, &len);
+    DWORD cores = 0, groups = 0, active = 0, at = 0;
+    unsigned long long bits = 0;
+    while (ok && at < len) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *r = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(lpi + at);
+        if (r->Relationship == RelationProcessorCore) { cores++; bits |= r->Processor.GroupMask[0].Mask; }
+        if (r->Relationship == RelationGroup) { groups++; active = r->Group.GroupInfo[0].ActiveProcessorCount; }
+        at += r->Size;
+    }
+    DWORD logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS), set = 0;
+    for (; bits; bits &= bits - 1) set++;
+    check_num("lpi_ex_layout", ok && cores >= 1 && groups == 1 && active == logical && set == logical, cores);
+    DWORD maj = 0, mnr = 0, bld = 0;
+    RtlGetNtVersionNumbers(&maj, &mnr, &bld);
+    check("rtl_get_nt_version_numbers", maj == 10 && mnr == 0 && (bld & 0xFFFF) == 19045 && (bld >> 28) == 0xF);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
 
@@ -346,5 +382,6 @@ void entry(void) {
         check_num("binary_type_fifo", !GetBinaryTypeA("binary_type_fifo", &kind) && GetLastError() == ERROR_BAD_EXE_FORMAT, GetLastError());
     }
 
+    locale_names_and_processors();
     finish("glue_sysinfo");
 }

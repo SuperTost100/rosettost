@@ -879,7 +879,7 @@ fn switch_tables_are_read_only_to_their_end() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(
         String::from_utf8_lossy(&run.stdout),
-        "bounds_gcc=ok\nbounds_msvc=ok\n"
+        "bounds_gcc=ok\nbounds_msvc=ok\nbounds_msvc2=ok\n"
     );
     let _ = fs::remove_dir_all(&tmp);
 }
