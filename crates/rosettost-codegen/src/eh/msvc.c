@@ -338,6 +338,11 @@ static void rt_cxx_catch_it(CpuState *c, uint64_t here, const RtExcRec *rec, RtC
                             uint64_t frame, uint64_t est, uint64_t ht, uint64_t ct, uint32_t try_index, int in_catch,
                             const RtCtx *self) {
     uint64_t base = d->ImageBase, tmap = base + rd32(fi + 16);
+    if (rt_eh_tracing()) {
+        uint32_t dtype = rd32(ht + 4);
+        fprintf(stderr, "[eh] catch in try %u: handler type %s, adjectives 0x%x\n", try_index,
+                dtype ? (const char *)(uintptr_t)(base + dtype + 16) : "...", rd32(ht));
+    }
     if (ct) rt_cxx_build_catch_object(c, rec, est, ht, ct, self);
     RtExcRec cr;
     memset(&cr, 0, sizeof(cr));
@@ -411,6 +416,9 @@ static uint32_t rt_cxx_frame_handler3(CpuState *c, uint64_t here, RtExcRec *rec,
     int found_any = 0;
     if (ntry) {
         int state = in_try >= 0 ? rt_cxx_state_from_ip(base, fi, d->ControlPc) : rt_cxx_current_state(est, d, fi);
+        if (rt_eh_tracing())
+            fprintf(stderr, "[eh] C++ frame 0x%llx: state %d, %u try blocks, in catch of try %d\n",
+                    (unsigned long long)(d->ControlPc - base), state, ntry, in_try);
         for (uint32_t t = 0; t < ntry; t++) {
             uint64_t te = tmap + 20u * t;
             int low = (int32_t)rd32(te), high = (int32_t)rd32(te + 4);

@@ -113,6 +113,13 @@ typedef struct RtEhCall {
 } RtEhCall;
 static _Thread_local RtEhCall *g_eh_calls = NULL;
 
+/* ROSETTOST_TRACE_EH=1 prints every frame the dispatcher and the unwinder walk, and every resume. */
+static int g_eh_trace = -1;
+static int rt_eh_tracing(void) {
+    if (g_eh_trace < 0) g_eh_trace = getenv("ROSETTOST_TRACE_EH") != NULL;
+    return g_eh_trace;
+}
+
 /* ---- modules and .pdata ---- */
 typedef struct { uint64_t base; uint32_t size; uint32_t pdata_rva, pdata_size; int index; } RtEhMod;
 typedef struct RtEhDynTable { struct RtEhDynTable *next; uint64_t table; uint32_t count; uint64_t base; } RtEhDynTable;
@@ -465,6 +472,11 @@ __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
         rt_run_exit_hook();
         _exit(125);
     }
+    if (rt_eh_tracing()) {
+        char at[160];
+        rt_eh_describe(ctx->Rip, at, sizeof(at));
+        fprintf(stderr, "[eh] resume at %s rsp=0x%llx\n", at, (unsigned long long)RT_RSP(ctx));
+    }
     rt_eh_load(f->cpu, ctx);
     rt_eh_drop_native_below(f);
 #ifdef RT_CRT_GLUE
@@ -502,14 +514,11 @@ void rt_eh_continue_at(CpuState *c, uint64_t rip) {
 /* ---- virtual unwinding across native calls ----
    Fills the DISPATCHER_CONTEXT fields of the frame at ctx and moves ctx to its caller. Returns
    0 at the bottom of the guest stack. *call is set when the frame is a native call record. */
-/* ROSETTOST_TRACE_EH=1 prints every frame the dispatcher and the unwinder walk. */
-static int g_eh_trace = -1;
 static int rt_eh_unwind_frame_inner(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtEhCall **call);
 static int rt_eh_unwind_frame(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtEhCall **call) {
-    if (g_eh_trace < 0) g_eh_trace = getenv("ROSETTOST_TRACE_EH") != NULL;
     uint64_t pc = ctx->Rip, sp = RT_RSP(ctx);
     int r = rt_eh_unwind_frame_inner(type, d, ctx, call);
-    if (g_eh_trace) {
+    if (rt_eh_tracing()) {
         char at[160];
         rt_eh_describe(pc, at, sizeof(at));
         fprintf(stderr, "[eh] %s frame pc=%s rsp=0x%llx -> est=0x%llx handler=0x%llx call=%d next pc=0x%llx rsp=0x%llx\n",
@@ -633,7 +642,7 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
                 uint64_t frame;
                 *context = new_ctx = *RT_U2P(RtCtx, d.ContextRecord);
                 d.ContextRecord = RT_P2U(context);
-                rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &new_ctx, NULL, &frame, 0);
+                if (d.FunctionEntry) rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &new_ctx, NULL, &frame, 0);
                 rec->ExceptionFlags |= RT_EH_COLLIDED_UNWIND;
                 goto unwind_done;
             }
@@ -762,7 +771,7 @@ static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCt
                 uint64_t frame;
                 context = *RT_U2P(RtCtx, d.ContextRecord);
                 d.ContextRecord = RT_P2U(&context);
-                rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &context, NULL, &frame, 0);
+                if (d.FunctionEntry) rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &context, NULL, &frame, 0);
                 goto unwind_done;
             }
             default:
@@ -893,6 +902,14 @@ void rt_eh_fast_fail(CpuState *c, uint64_t rip) {
     rt_eh_describe(rip, at, sizeof(at));
     fflush(stdout);
     fprintf(stderr, "[rosettost] fast fail (code %llu) at %s\n", (unsigned long long)(uint32_t)c->rcx, at);
+    if (rt_eh_tracing()) {
+        _Alignas(16) RtCtx x;
+        RtDispCtx d;
+        RtEhCall *k;
+        rt_eh_capture(c, rip, &x);
+        memset(&d, 0, sizeof(d));
+        for (int i = 0; i < 64 && rt_eh_unwind_frame(0, &d, &x, &k); i++) {}
+    }
     rt_run_exit_hook();
     _exit((int)RT_STATUS_STACK_BUFFER_OVERRUN);
 }
@@ -915,6 +932,7 @@ static void rt_eh_restore(CpuState *c, uint64_t here, RtCtx *ctx, RtExcRec *rec)
         memcpy(&ctx->Xmm[6], (const void *)(uintptr_t)(jb + 0x60), 10 * 16);
     } else if (rec && rec->ExceptionCode == RT_STATUS_UNWIND_CONSOLIDATE && rec->NumberParameters >= 1) {
         uint64_t cb = rec->ExceptionInformation[0];
+        if (rt_eh_tracing()) fprintf(stderr, "[eh] consolidate callback 0x%llx\n", (unsigned long long)cb);
         if (cb == RT_P2U(&g_eh_native_consolidate_tag)) {
             ctx->Rip = rt_eh_native_consolidate(c, rec, ctx);
         } else {
