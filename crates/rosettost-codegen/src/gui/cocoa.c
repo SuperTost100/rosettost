@@ -167,7 +167,9 @@ static _Thread_local int g_text_n = -1; /* >= 0 while a keyDown's interpretKeyEv
     int x1 = RT_MIN(s->w, (int)ceil((dirty.origin.x + dirty.size.width) * sc)), y1 = RT_MIN(s->h, (int)ceil((dirty.origin.y + dirty.size.height) * sc));
     if (x1 > x0 && y1 > y0) {
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, rt_surf_row(s, y0) + x0, (size_t)(y1 - y0) * (size_t)s->stride * 4, NULL);
+        /* rows y0..y1-1 from column x0: the last row ends at x1, not at the end of the stride */
+        size_t len = ((size_t)(y1 - y0 - 1) * (size_t)s->stride + (size_t)(x1 - x0)) * 4;
+        CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, rt_surf_row(s, y0) + x0, len, NULL);
         CGImageRef img = CGImageCreate((size_t)(x1 - x0), (size_t)(y1 - y0), 8, 32, (size_t)s->stride * 4, cs,
                                        (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little, dp, NULL, false, kCGRenderingIntentDefault);
         if (img) {
