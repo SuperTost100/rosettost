@@ -133,6 +133,47 @@ fn child_processes_pipes_and_named_pipes() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// The guest sees PATH as a Windows list and finds native programs under their .exe names, as
+/// Rust's Command searches for them; children start suspended until ResumeThread or
+/// NtResumeProcess (hyperfine), and job objects count, limit and end their processes.
+#[test]
+fn path_search_suspended_children_and_job_objects() {
+    let tmp = fresh_dir("jobs");
+    let Some(bin) = build_fixture(&tmp, "glue_jobs_win64", &[]) else {
+        return;
+    };
+    let out = output_within(
+        Command::new(&bin)
+            .current_dir(&tmp)
+            .env("PATH", "/usr/bin:/bin:tools:"),
+        120,
+    );
+    assert_all_checks_passed(&out, "glue_jobs=ok");
+    // The fixture joined a kill-on-close job and left a child in it: ending the fixture closed
+    // the job's last handle, which ends the child.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let pid = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("jobs_self_child="))
+        .expect("the fixture prints its child's pid")
+        .trim()
+        .to_string();
+    let gone = (0..40).any(|_| {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        let ended = stat.trim().is_empty() || stat.trim().starts_with('Z');
+        if !ended {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        ended
+    });
+    assert!(gone, "the kill-on-close job left child {pid} running");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 /// ninja reads its subprocess pipes through a completion port, and Rust's std makes its pipes
 /// with NtCreateNamedPipeFile and NtOpenFile.
 #[test]

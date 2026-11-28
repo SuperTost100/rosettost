@@ -308,6 +308,14 @@ fn startup_environment_exit_handlers_signals_threads_and_setjmp() {
     let ex = run(&bin, &tmp, &["execvpe"], &[], "");
     assert_eq!(String::from_utf8_lossy(&ex.stdout), "env=from-envp\n");
 
+    // PATH is a Windows list in the CRT's environment and goes back to host form for a child.
+    let path = run(&bin, &tmp, &["path"], &[("PATH", "/usr/bin:/bin")], "");
+    assert_eq!(
+        String::from_utf8_lossy(&path.stdout),
+        "crt=C:\\usr\\bin;C:\\bin\nwide=C:\\usr\\bin;C:\\bin\npathext=.COM;.EXE;.BAT;.CMD\n\
+         set=C:\\bin;C:\\usr\\bin\nchild=/bin:/usr/bin\nrc=0\n"
+    );
+
     // A host SIGINT runs the guest handler on a thread of its own.
     let mut child = Command::new(&bin)
         .arg("ctrl-c")
