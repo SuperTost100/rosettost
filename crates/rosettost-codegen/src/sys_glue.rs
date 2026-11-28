@@ -1,10 +1,12 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`, `comm_glue`,
-//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, `ole_shell_glue`, `idn_glue`, and
-//! the late registry pieces of `registry_glue`) and finds their lowering bodies.
+//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `ldap_glue`, `security_glue`, `netapi_glue`,
+//! `ole_shell_glue`, `idn_glue`, `console_ui_glue`, and the late registry pieces of
+//! `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, console_ui_glue, files_glue, idn_glue, net_glue, netapi_glue, ole_shell_glue,
-    process_glue, registry_glue, security_glue, shlwapi_glue, sync_glue, sysinfo_glue,
+    comm_glue, console_ui_glue, files_glue, idn_glue, ldap_glue, net_glue, netapi_glue,
+    ole_shell_glue, process_glue, registry_glue, security_glue, shlwapi_glue, sync_glue,
+    sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -66,6 +68,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     }
     if f.contains(&Feature::Sockets) {
         out.push_str(net_glue::GLUE_NET_C);
+        out.push_str(ldap_glue::GLUE_LDAP_C);
     }
     if f.contains(&Feature::Security) {
         if f.contains(&Feature::DynamicLoader) {
@@ -93,6 +96,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| files_glue::api_body(sym))
         .or_else(|| sysinfo_glue::api_body(sym))
         .or_else(|| net_glue::api_body(sym))
+        .or_else(|| ldap_glue::api_body(sym))
         .or_else(|| security_glue::api_body(sym))
         .or_else(|| comm_glue::api_body(sym))
         .or_else(|| registry_glue::api_body(sym))

@@ -980,6 +980,37 @@ sys_table! {
     "kernel32": "IdnToAscii" => Locale, "rt_api_idn_to_ascii", "UTS #46 mapping, NFC and Punycode";
     "kernel32": "IdnToUnicode" => Locale, "rt_api_idn_to_unicode", "Punycode decoding with UTS #46 checks";
     "kernel32": "IdnToNameprepUnicode" => Locale, "rt_api_idn_to_nameprep_unicode", "UTS #46 mapping and NFC";
+    // --- wldap32 LDAP ---
+    "wldap32": "ldap_init" | "ldap_initA" => Sockets, "rt_api_ldap_init", "LDAP session, connected on first use";
+    "wldap32": "ldap_initW" => Sockets, "rt_api_ldap_init_w", "LDAP session, connected on first use";
+    "wldap32": "ldap_sslinit" | "ldap_sslinitA" => Sockets, "rt_api_ldap_sslinit", "LDAP session; ldaps fails with LDAP_NOT_SUPPORTED (no TLS)";
+    "wldap32": "ldap_sslinitW" => Sockets, "rt_api_ldap_sslinit_w", "LDAP session; ldaps fails with LDAP_NOT_SUPPORTED (no TLS)";
+    "wldap32": "ldap_set_option" | "ldap_set_optionW" => Sockets, "rt_api_ldap_set_option", "session and default options";
+    "wldap32": "ldap_simple_bind_s" | "ldap_simple_bind_sA" => Sockets, "rt_api_ldap_simple_bind_s", "BER BindRequest (simple) over TCP";
+    "wldap32": "ldap_simple_bind_sW" => Sockets, "rt_api_ldap_simple_bind_s_w", "BER BindRequest (simple) over TCP";
+    "wldap32": "ldap_bind_s" | "ldap_bind_sA" => Sockets, "rt_api_ldap_bind_s", "simple bind; Negotiate with no credentials binds anonymously";
+    "wldap32": "ldap_bind_sW" => Sockets, "rt_api_ldap_bind_s_w", "simple bind; Negotiate with no credentials binds anonymously";
+    "wldap32": "ldap_search_s" | "ldap_search_sA" => Sockets, "rt_api_ldap_search_s", "BER SearchRequest with an RFC 4515 filter";
+    "wldap32": "ldap_search_sW" => Sockets, "rt_api_ldap_search_s_w", "BER SearchRequest with an RFC 4515 filter";
+    "wldap32": "ldap_first_entry" => Sockets, "rt_api_ldap_first_entry", "walk the LDAPMessage chain";
+    "wldap32": "ldap_next_entry" => Sockets, "rt_api_ldap_next_entry", "walk the LDAPMessage chain";
+    "wldap32": "ldap_get_dn" | "ldap_get_dnA" => Sockets, "rt_api_ldap_get_dn", "copy of the entry's DN";
+    "wldap32": "ldap_get_dnW" => Sockets, "rt_api_ldap_get_dn_w", "copy of the entry's DN";
+    "wldap32": "ldap_first_attribute" | "ldap_first_attributeA" => Sockets, "rt_api_ldap_first_attribute", "BerElement attribute iterator";
+    "wldap32": "ldap_first_attributeW" => Sockets, "rt_api_ldap_first_attribute_w", "BerElement attribute iterator";
+    "wldap32": "ldap_next_attribute" | "ldap_next_attributeA" => Sockets, "rt_api_ldap_next_attribute", "BerElement attribute iterator";
+    "wldap32": "ldap_next_attributeW" => Sockets, "rt_api_ldap_next_attribute_w", "BerElement attribute iterator";
+    "wldap32": "ldap_get_values_len" | "ldap_get_values_lenA" => Sockets, "rt_api_ldap_get_values_len", "berval array in one block";
+    "wldap32": "ldap_get_values_lenW" => Sockets, "rt_api_ldap_get_values_len_w", "berval array in one block";
+    "wldap32": "ldap_value_free_len" => Sockets, "rt_api_ldap_value_free_len", "free";
+    "wldap32": "ldap_memfree" | "ldap_memfreeA" | "ldap_memfreeW" => Sockets, "rt_api_ldap_memfree", "free";
+    "wldap32": "ber_free" => Sockets, "rt_api_ber_free", "free the attribute iterator";
+    "wldap32": "ldap_msgfree" => Sockets, "rt_api_ldap_msgfree", "free the LDAPMessage chain";
+    "wldap32": "ldap_err2string" | "ldap_err2stringA" => Sockets, "rt_api_ldap_err2string", "wldap32 message strings";
+    "wldap32": "ldap_err2stringW" => Sockets, "rt_api_ldap_err2string_w", "wldap32 message strings";
+    "wldap32": "ldap_unbind_s" => Sockets, "rt_api_ldap_unbind_s", "UnbindRequest, close the socket";
+    "wldap32": "LdapGetLastError" => Sockets, "rt_api_ldap_get_last_error", "thread's last LDAP code";
+    "wldap32": "LdapMapErrorToWin32" => Sockets, "rt_api_ldap_map_error_to_win32", "LDAP code to Win32 error";
 
     // --- Loader, shell and the user32 string helpers ---
     "kernel32": "LoadLibraryExA" => DynamicLoader, "rt_api_load_library_ex_a", "statically linked module handle or NULL";
@@ -1109,6 +1140,28 @@ mod tests {
         }
         assert!(lookup_api("oleaut32.dll", &ImportSymbol::ByOrdinal(1)).is_none());
         assert!(lookup_api("ole32.dll", &ImportSymbol::ByOrdinal(2)).is_none());
+    }
+
+    #[test]
+    fn wldap32_imports_resolve_as_cdecl_on_x86() {
+        for name in [
+            "ldap_init",
+            "ldap_search_s",
+            "ldap_err2string",
+            "ber_free",
+            "ldap_get_values_lenW",
+        ] {
+            let sym = ImportSymbol::ByName(name.into());
+            let spec = lookup_api("wldap32.dll", &sym).unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                crate::lookup_api_for_arch(rosettost_pe::Architecture::X86, "wldap32.dll", &sym)
+                    .is_some(),
+                "{name} on x86"
+            );
+            // wldap32 exports are cdecl (LDAPAPI): the caller pops their arguments itself, so
+            // the call site pops nothing more.
+            assert!(crate::x86_adapter_is_cdecl(spec.lowering_symbol), "{name}");
+        }
     }
 
     #[test]

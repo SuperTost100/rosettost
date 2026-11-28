@@ -8,6 +8,7 @@ mod files_glue;
 mod glue;
 mod gui_glue;
 mod idn_glue;
+mod ldap_glue;
 mod loader_glue;
 mod net_glue;
 mod netapi_glue;

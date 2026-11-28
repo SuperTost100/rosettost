@@ -184,6 +184,50 @@ fn idn_conversions_behave_like_normaliz() {
 }
 
 #[test]
+fn ldap_behaves_like_wldap32() {
+    // The fixture runs its own LDAP server on 127.0.0.1, so nothing outside the test is needed.
+    let tmp = fresh_dir("ldap");
+    let Some(bin) = build_fixture(&tmp, "glue_ldap_win64", &["-lwldap32", "-lws2_32"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_ldap=ok");
+
+    // The same program as a 32-bit app: the cdecl calls and the x86 layouts of LDAP,
+    // LDAPMessage and berval. -fno-builtin keeps GCC from turning the fixture's string loops
+    // into calls to a C library it doesn't link.
+    if !common::require_tool("i686-w64-mingw32-gcc") {
+        return;
+    }
+    let exe = tmp.join("glue_ldap_x86.exe");
+    let status = Command::new("i686-w64-mingw32-gcc")
+        .args(["-O2", "-fno-builtin", "-nostdlib", "-e", "_entry"])
+        .arg(repo_root().join("tests/fixtures/glue_ldap_win64.c"))
+        .arg("-o")
+        .arg(&exe)
+        .args(["-lwldap32", "-lws2_32", "-lkernel32"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to compile the x86 LDAP fixture");
+    let bin = tmp.join("glue_ldap_x86");
+    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_ldap=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn security_tokens_descriptors_and_hashes() {
     let tmp = fresh_dir("security");
     let libs = [
