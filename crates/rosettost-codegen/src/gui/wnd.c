@@ -626,9 +626,16 @@ static bool rt_ctl_string_msg(RtWnd *w, uint32_t msg); /* controls.c */
 static bool rt_msg_has_text_lp(RtWnd *w, uint32_t msg) { return rt_ctl_string_msg(w, msg); }
 
 /* Deliver a message to the window's procedure on this thread. */
+/* Messages the glue sends itself, from AppKit's main thread to the thread that owns a
+   window. They never reach the window procedure or hooks. */
+#define RT_WM_PRIVATE_FIRST 0x7FFE0000u
+#define RT_WM_PRIVATE_LAST 0x7FFEFFFFu
+static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp); /* cocoa.c */
+
 static uint64_t rt_wnd_deliver(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) return 0;
+    if (msg >= RT_WM_PRIVATE_FIRST && msg <= RT_WM_PRIVATE_LAST) return rt_platform_private_msg(hwnd, msg, wp, lp);
     uint64_t proc = w->proc;
     bool pu = w->unicode;
     rt_hook_callwndproc(hwnd, msg, wp, lp, msg_unicode);
@@ -1041,6 +1048,22 @@ static bool rt_wnd_show(RtWnd *w, int cmd) {
     }
     return was;
 }
+/* Minimize, or end the minimized state, and tell the window procedure with WM_SIZE as Windows
+   does. Runs on the window's own thread: ShowWindow calls it there, and AppKit's minimize
+   button and Dock reach it through rt_platform_private_msg. Returns whether anything changed,
+   so a minimize the guest started doesn't send a second WM_SIZE when AppKit reports it. */
+static bool rt_wnd_set_minimized(RtWnd *w, bool on) {
+    if (!w || w->minimized == on) return false;
+    uint64_t hwnd = w->hwnd;
+    w->minimized = on;
+    if (on) { w->maximized = false; w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE; }
+    else w->style &= ~WS_MINIMIZE;
+    rt_msg_send(hwnd, WM_SIZE, on ? 1 : 0, on ? 0 : RT_MAKELONG(w->cr.r - w->cr.l, w->cr.b - w->cr.t), true);
+    w = rt_wnd(hwnd);
+    if (w && !on) rt_wnd_invalidate(w, NULL, true, true);
+    return true;
+}
+
 static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
     if (!w) return false;
     uint64_t hwnd = w->hwnd;
@@ -1056,7 +1079,13 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
     case 0: flags |= SWP_HIDEWINDOW | SWP_NOACTIVATE; break;
     case 2: case 6: case 7: /* minimize */
         flags |= SWP_SHOWWINDOW | SWP_NOACTIVATE;
-        w->minimized = true; w->maximized = false; w->style |= WS_MINIMIZE; w->style &= ~WS_MAXIMIZE;
+        if (rt_wnd_is_child(w)) {
+            w->minimized = true; w->maximized = false; w->style |= WS_MINIMIZE; w->style &= ~WS_MAXIMIZE;
+            break;
+        }
+        rt_wnd_set_minimized(w, true);
+        w = rt_wnd(hwnd);
+        if (!w) return was;
         break;
     case 3: { /* maximize */
         RtRect work; rt_screen_work_area(&work);
@@ -1077,7 +1106,12 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
             RtRect n = w->normal_rect;
             if (!rt_rect_empty(n)) { rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t, SWP_NOZORDER | SWP_SHOWWINDOW); return was; }
         }
-        w->minimized = false; w->style &= ~WS_MINIMIZE;
+        if (rt_wnd_is_child(w)) { w->minimized = false; w->style &= ~WS_MINIMIZE; }
+        else {
+            rt_wnd_set_minimized(w, false);
+            w = rt_wnd(hwnd);
+            if (!w) return was;
+        }
         flags |= SWP_SHOWWINDOW;
         break;
     default: flags |= SWP_SHOWWINDOW; break;
