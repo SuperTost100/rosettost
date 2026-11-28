@@ -13,10 +13,11 @@
      move <x> <y> | click <x> <y> | dblclick <x> <y> | rclick <x> <y>
      drag <x1> <y1> <x2> <y2> [steps]
      type <text>                the rest of the line, typed on a US layout
-     key <combo>                enter, tab, esc, backspace, delete, up, down, left, right, home,
+     key <combo>                enter, tab, esc, backspace, delete, insert, up, down, left, right, home,
                                 end, pgup, pgdn, f1-f12, space, a letter or digit; with ctrl+,
                                 shift+, alt+ or cmd+ in front
      menu <path>                a menu bar item, such as File/Save (& and trailing ... ignored)
+     menus                      list the menu bar on stderr (opening each menu, as a user would)
      shot <file.png>            the current window's client area
      close                      the window's close button
      quit                       Quit from the app menu
@@ -25,6 +26,7 @@
      log <text>                 a line on stderr */
 #ifdef __APPLE__
 static uint64_t g_script_hwnd;
+static void rt_ns_set_menu_bar(RtWnd *w); /* menu.c */
 
 /* The top-level window whose title contains `want` (UTF-8), or 0. Main thread. */
 static uint64_t rt_script_find(const char *want) {
@@ -115,7 +117,7 @@ static void rt_script_type_char(char c) {
 static void rt_script_key_combo(char *combo) {
     static const struct { const char *name; unsigned short kc; unichar ch; } named[] = {
         { "enter", 0x24, '\r' }, { "tab", 0x30, '\t' }, { "esc", 0x35, 0x1B }, { "backspace", 0x33, 0x7F },
-        { "delete", 0x75, 0xF728 }, { "up", 0x7E, 0xF700 }, { "down", 0x7D, 0xF701 }, { "left", 0x7B, 0xF702 },
+        { "delete", 0x75, 0xF728 }, { "insert", 0x72, 0xF727 }, { "up", 0x7E, 0xF700 }, { "down", 0x7D, 0xF701 }, { "left", 0x7B, 0xF702 },
         { "right", 0x7C, 0xF703 }, { "home", 0x73, 0xF729 }, { "end", 0x77, 0xF72B }, { "pgup", 0x74, 0xF72C },
         { "pgdn", 0x79, 0xF72D }, { "space", 0x31, ' ' }, { "f1", 0x7A, 0xF704 }, { "f2", 0x78, 0xF705 },
         { "f3", 0x63, 0xF706 }, { "f4", 0x76, 0xF707 }, { "f5", 0x60, 0xF708 }, { "f6", 0x61, 0xF709 },
@@ -147,7 +149,11 @@ static void rt_script_key_combo(char *combo) {
     while (nheld--) rt_script_modifier(mods[held[nheld]].kc, mods[held[nheld]].flag, false);
 }
 
-/* A menu title as the user reads it: without '&', the accelerator text and a trailing "...". */
+/* A menu item's title as the user reads it: without '&', the accelerator text and a trailing
+   "...". A menu bar item shows its submenu's title. */
+static NSString *rt_script_item_title(NSMenuItem *it) {
+    return [[it title] length] || ![it submenu] ? [it title] : [[it submenu] title];
+}
 static NSString *rt_script_plain_title(NSString *t) {
     t = [t stringByReplacingOccurrencesOfString:@"&" withString:@""];
     NSRange tab = [t rangeOfString:@"\t"];
@@ -156,7 +162,15 @@ static NSString *rt_script_plain_title(NSString *t) {
     return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
 }
 
+/* The menu bar follows the key window, and a scripted app runs in the background without one:
+   show the current window's menus, as clicking on it would. */
+static void rt_script_window_menus(void) {
+    RtWnd *w = rt_wnd(rt_script_current());
+    if (w) rt_ns_set_menu_bar(w);
+}
+
 static void rt_script_menu(const char *path) {
+    rt_script_window_menus();
     NSArray<NSString *> *parts = [[NSString stringWithUTF8String:path] componentsSeparatedByString:@"/"];
     NSMenu *m = [NSApp mainMenu];
     for (NSUInteger i = 0; i < [parts count] && m; i++) {
@@ -168,7 +182,7 @@ static void rt_script_menu(const char *path) {
             if ([dg respondsToSelector:@selector(menuWillOpen:)]) [dg menuWillOpen:m];
         }
         for (NSMenuItem *it in [m itemArray]) {
-            if ([rt_script_plain_title([it title]) caseInsensitiveCompare:rt_script_plain_title(parts[i])] == NSOrderedSame) { found = it; break; }
+            if ([rt_script_plain_title(rt_script_item_title(it)) caseInsensitiveCompare:rt_script_plain_title(parts[i])] == NSOrderedSame) { found = it; break; }
         }
         if (!found) { fprintf(stderr, "[rosettost script] no menu item %s\n", [parts[i] UTF8String]); return; }
         if (i + 1 == [parts count]) {
@@ -177,6 +191,19 @@ static void rt_script_menu(const char *path) {
             return;
         }
         m = [found submenu];
+    }
+}
+
+static void rt_script_list_menu(NSMenu *m, int depth) {
+    for (NSMenuItem *it in [m itemArray]) {
+        if ([it isSeparatorItem]) continue;
+        fprintf(stderr, "[rosettost script] %*s%s%s\n", depth * 2, "", [rt_script_plain_title(rt_script_item_title(it)) UTF8String], [it isEnabled] ? "" : " (disabled)");
+        NSMenu *sub = [it submenu];
+        if (!sub) continue;
+        id<NSMenuDelegate> dg = [sub delegate];
+        if ([dg respondsToSelector:@selector(menuNeedsUpdate:)]) [dg menuNeedsUpdate:sub];
+        if ([dg respondsToSelector:@selector(menuWillOpen:)]) [dg menuWillOpen:sub];
+        rt_script_list_menu(sub, depth + 1);
     }
 }
 
@@ -270,6 +297,8 @@ static void *rt_script_thread(void *arg) {
             rt_script_on_main(^{ rt_script_key_combo(cp); });
         } else if (!strcmp(cmd, "menu")) {
             rt_script_on_main(^{ rt_script_menu(rest); });
+        } else if (!strcmp(cmd, "menus")) {
+            rt_script_on_main(^{ rt_script_window_menus(); rt_script_list_menu([NSApp mainMenu], 0); });
         } else if (!strcmp(cmd, "shot")) {
             rt_script_on_main(^{ rt_script_shot(rest); });
         } else if (!strcmp(cmd, "close")) {

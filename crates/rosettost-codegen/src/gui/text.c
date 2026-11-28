@@ -409,16 +409,6 @@ static void rt_text_draw_run(RtDC *dc, RtFontObj *f, const uint16_t *s, int n, c
 #else
     (void)glyph_index; (void)sc; (void)s;
 #endif
-    if (rt_gui_trace_on()) {
-        int nz = 0; for (int i = 0; i < bw * bh; i++) nz += mask[i] != 0;
-        RT_GUI_TRACE("text run n=%d at (%d,%d) box=(%d,%d,%d,%d) mask=%dx%d nonzero=%d font=%p", n, x, y, bpx.l, bpx.t, bpx.r, bpx.b, bw, bh, nz,
-#ifdef __APPLE__
-                     (void *)f->ct
-#else
-                     (void *)0
-#endif
-                     );
-    }
     uint32_t tc = rt_cr_to_px(dc->st.text_color);
     RtSurf *surf = dc->surf;
     bool locked = surf->hwnd != 0;

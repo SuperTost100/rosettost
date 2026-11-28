@@ -173,13 +173,20 @@ static int64_t g_clip_seen_change = -1;
 
 
 #ifdef __APPLE__
-static NSInteger rt_pb_change(void) { return rt_gui_headless() ? 0 : [[NSPasteboard generalPasteboard] changeCount]; }
+/* The clipboard is the general pasteboard. ROSETTOST_TEST_PASTEBOARD=<name> uses a private
+   named pasteboard instead, so tests don't overwrite the user's clipboard. */
+static NSPasteboard *rt_pb(void) {
+    const char *name = getenv("ROSETTOST_TEST_PASTEBOARD");
+    if (name && *name) return [NSPasteboard pasteboardWithName:[NSString stringWithUTF8String:name]];
+    return [NSPasteboard generalPasteboard];
+}
+static NSInteger rt_pb_change(void) { return rt_gui_headless() ? 0 : [rt_pb() changeCount]; }
 #endif
 /* Text on the Mac pasteboard as UTF-16 (caller frees), or NULL. */
 static uint16_t *rt_pb_get_text(void) {
 #ifdef __APPLE__
     if (rt_gui_headless()) return NULL;
-    NSString *s = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+    NSString *s = [rt_pb() stringForType:NSPasteboardTypeString];
     if (!s) return NULL;
     /* Windows text uses CR LF line ends */
     s = [[s stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"] stringByReplacingOccurrencesOfString:@"\n" withString:@"\r\n"];
@@ -197,7 +204,7 @@ static void rt_pb_set_text(const uint16_t *w, size_t n) {
     if (rt_gui_headless()) return;
     NSString *s = [NSString stringWithCharacters:(const unichar *)w length:n];
     s = [s stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"];
-    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSPasteboard *pb = rt_pb();
     [pb clearContents];
     [pb setString:s forType:NSPasteboardTypeString];
     g_clip_seen_change = (int64_t)[pb changeCount];
@@ -234,7 +241,7 @@ static bool rt_clip_empty(void) {
     g_clip_owner = g_clip_open;
     g_clip_seq++;
 #ifdef __APPLE__
-    if (!rt_gui_headless()) { [[NSPasteboard generalPasteboard] clearContents]; g_clip_seen_change = rt_pb_change(); }
+    if (!rt_gui_headless()) { [rt_pb() clearContents]; g_clip_seen_change = rt_pb_change(); }
 #endif
     return true;
 }
@@ -292,7 +299,7 @@ static bool rt_clip_available(uint32_t fmt) {
     for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == fmt) return true;
     if (fmt == 13 || fmt == 1 || fmt == 7) {
 #ifdef __APPLE__
-        if (!rt_gui_headless()) return [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString] != nil;
+        if (!rt_gui_headless()) return [rt_pb() stringForType:NSPasteboardTypeString] != nil;
 #endif
     }
     return false;
