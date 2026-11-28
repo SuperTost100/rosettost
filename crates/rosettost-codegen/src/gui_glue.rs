@@ -236,6 +236,7 @@ int main(void) {{
                 Feature::Heap,
                 Feature::FileIo,
                 Feature::ProcessEnv,
+                Feature::Registry,
                 Feature::StdIoHandles,
             ]
             .into_iter()

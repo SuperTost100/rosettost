@@ -739,8 +739,15 @@ static bool rt_gp_family_exists(const uint16_t *name) {
     return ok;
 }
 #else
-/* Off macOS fonts have fallback metrics only, and CreateFont never fails there either. */
-static bool rt_gp_family_exists(const uint16_t *name) { (void)name; return true; }
+/* Off macOS fonts have fallback metrics only; the families are those of a stock Windows install. */
+static bool rt_gp_family_exists(const uint16_t *name) {
+    static const char *stock[] = { "Arial", "Courier New", "Times New Roman", "Microsoft Sans Serif", "MS Shell Dlg",
+                                   "MS Shell Dlg 2", "Segoe UI", "Tahoma", "Verdana", "Georgia", "Trebuchet MS",
+                                   "Consolas", "Lucida Console", "Calibri", "Cambria", "Symbol", "Wingdings" };
+    for (size_t i = 0; i < sizeof stock / sizeof stock[0]; i++)
+        if (rt_face_is(name, stock[i])) return true;
+    return false;
+}
 #endif
 
 static GpFontFamily *rt_gp_family_new(const uint16_t *name) {
