@@ -277,7 +277,9 @@ static inline uint64_t rt_x86_overlapped_in(uint32_t va, uint8_t native[32]) {
     return (uint64_t)(uintptr_t)native;
 }
 static inline void rt_x86_overlapped_out(uint32_t va, const uint8_t native[32]) {
-    if (va) memcpy(rt_x86_ptr(va + 4u, 4), native + 8, 4);
+    if (!va) return;
+    memcpy(rt_x86_ptr(va, 4), native, 4);
+    memcpy(rt_x86_ptr(va + 4u, 4), native + 8, 4);
 }
 
 /* Calls a shared native lowering with already-translated arguments (Win64 register/stack layout),
@@ -352,6 +354,8 @@ fn bridge_spec(sym: &str) -> Option<(&'static [Arg], u32, u32)> {
         | "rt_api_tls_free"
         | "rt_api_is_valid_code_page" => (&[Val], 4, 0),
         "rt_api_get_std_handle" => (&[SVal], 4, 0),
+        // GetCurrentThread is 0xFFFFFFFE in the guest.
+        "rt_api_resume_thread" => (&[SVal], 4, 0),
         "rt_api_get_tick_count64" => (&[], 0, 1),
         // rt_api_return_* stand in for stdcall APIs with different argument counts, so they pop
         // nothing and the lifter pops the import's arguments at the call site.
@@ -512,6 +516,26 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
             writeln!(
                 out,
                 "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t ptr = rd32_x86(esp + 0u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_free(ptr);\n}}\n"
+            )
+            .unwrap();
+            return;
+        }
+        "rt_api_virtual_protect" => {
+            // shortcut: x86 guest memory is one read-write arena, so the call checks its arguments
+            // and reports PAGE_READWRITE without changing anything; track per-page protection here
+            // if a 32-bit app depends on a read-only page faulting.
+            writeln!(
+                out,
+                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t va = rd32_x86(esp), sz = rd32_x86(esp + 4u), old_va = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    if (va < RT_X86_NULL_GUARD || va >= RT_X86_ARENA_SIZE || sz > RT_X86_ARENA_SIZE - va) {{ g_last_error = 487; c->rax = 0; return; }}\n    if (!old_va) {{ g_last_error = 998; c->rax = 0; return; }}\n    wr32_x86(old_va, 0x04u); c->rax = 1;\n}}\n"
+            )
+            .unwrap();
+            return;
+        }
+        "rt_api_get_overlapped_result" => {
+            // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4.
+            writeln!(
+                out,
+                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    uint8_t ov[32]; memset(ov, 0, sizeof(ov));\n    if (ov_va) {{ uint64_t st = rd32_x86(ov_va), n = rd32_x86(ov_va + 4u); memcpy(ov, &st, 8); memcpy(ov + 8, &n, 8); }}\n    c->rax = (uint32_t)rt_win_overlapped_result((uint64_t)(int64_t)(int32_t)h, ov_va ? ov : NULL, (uint32_t*)(uintptr_t)rt_x86_buf(n_va, 4), wait != 0);\n}}\n"
             )
             .unwrap();
             return;
