@@ -164,7 +164,53 @@ void entry(void) {
     PostMessageW(hwnd, WM_APP + 7, 0, 0);
     wait_ok = wait_ok && MsgWaitForMultipleObjects(1, &ev, FALSE, 1000, QS_POSTMESSAGE) == WAIT_OBJECT_0 + 1;
     wait_ok = wait_ok && MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, 0) == WAIT_OBJECT_0;
+
+    /* A signaled handle wins over queued input (WM_APP + 7 is still queued). */
+    SetEvent(ev);
+    int order_ok = MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_POSTMESSAGE) == WAIT_OBJECT_0;
+    ResetEvent(ev);
+
+    /* A key message the guest posts is posted input, not keyboard input. */
+    PostMessageW(hwnd, WM_KEYDOWN, 'A', 0);
+    int class_ok = MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_KEY) == WAIT_TIMEOUT
+        && MsgWaitForMultipleObjects(0, NULL, FALSE, 0, QS_POSTMESSAGE) == WAIT_OBJECT_0;
+    MSG drop;
+    while (PeekMessageW(&drop, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE)) {}
+
+    /* Wait-all takes nothing until every handle is signaled and input has arrived. */
+    HANDLE auto_ev = CreateEventW(NULL, FALSE, TRUE, NULL);
+    HANDLE sem = CreateSemaphoreW(NULL, 1, 1, NULL);
+    HANDLE pair[2] = { auto_ev, sem };
+    int all_ok = MsgWaitForMultipleObjects(2, pair, TRUE, 0, QS_KEY) == WAIT_TIMEOUT
+        && WaitForSingleObject(auto_ev, 0) == WAIT_OBJECT_0
+        && WaitForSingleObject(sem, 0) == WAIT_OBJECT_0;
+    SetEvent(auto_ev);
+    ReleaseSemaphore(sem, 1, NULL);
+    all_ok = all_ok && MsgWaitForMultipleObjects(2, pair, TRUE, 0, QS_POSTMESSAGE) == WAIT_OBJECT_0
+        && WaitForSingleObject(auto_ev, 0) == WAIT_TIMEOUT
+        && WaitForSingleObject(sem, 0) == WAIT_TIMEOUT;
+    CloseHandle(auto_ev);
+    CloseHandle(sem);
+
+    /* A timer that comes due during the wait wakes it, even in the wait's last moments. */
+    SetTimer(hwnd, 77, 10, NULL);
+    int timer_ok = MsgWaitForMultipleObjects(1, &ev, FALSE, 15, QS_TIMER) == WAIT_OBJECT_0 + 1;
+    KillTimer(hwnd, 77);
+    while (PeekMessageW(&drop, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE)) {}
     CloseHandle(ev);
+    wait_ok = wait_ok && order_ok && class_ok && all_ok && timer_ok;
+    if (!order_ok) write_str(GetStdHandle(STD_OUTPUT_HANDLE), "win32_gui_msgwait_order=fail\n");
+    if (!class_ok) write_str(GetStdHandle(STD_OUTPUT_HANDLE), "win32_gui_msgwait_class=fail\n");
+    if (!all_ok) write_str(GetStdHandle(STD_OUTPUT_HANDLE), "win32_gui_msgwait_all=fail\n");
+    if (!timer_ok) write_str(GetStdHandle(STD_OUTPUT_HANDLE), "win32_gui_msgwait_timer=fail\n");
+
+    /* ShowWindow(SW_MINIMIZE) makes the window iconic; it stays visible, and SW_RESTORE undoes it. */
+    ShowWindow(hwnd, SW_MINIMIZE);
+    int iconic_ok = IsIconic(hwnd) && IsWindowVisible(hwnd);
+    ShowWindow(hwnd, SW_RESTORE);
+    iconic_ok = iconic_ok && !IsIconic(hwnd);
+    if (!iconic_ok) write_str(GetStdHandle(STD_OUTPUT_HANDLE), "win32_gui_iconic=fail\n");
+    vis_ok = vis_ok && iconic_ok;
 
     /* CreateWindow's size is the outer window size: GetWindowRect reports it back, the client
        area is smaller by the title bar, and MoveWindow with the same numbers keeps the size. */
