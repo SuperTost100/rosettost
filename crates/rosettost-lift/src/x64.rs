@@ -633,8 +633,14 @@ fn decode_function_pass(
             // The bounds check gives the entry count when it sits right before the jump. The
             // register feeding the jump gives the table. Without either, every table candidate
             // is tried, each read only up to the next candidate.
-            let count = two_level_table_count(pe, &insns, jmp_rva)
-                .or_else(|| jump_table_entry_count(&insns, jmp_rva));
+            let count = two_level_table_count(pe, &insns, jmp_rva).or_else(|| {
+                // The byte-register bound is only trusted for MSVC tables, which sit in
+                // the code section: elsewhere a too-large count reads past the table into
+                // unrelated data and invents cases.
+                let msvc_table =
+                    jump_table_base(pe, &insns, jmp_rva).is_some_and(|t| is_exec_rva(pe, t));
+                jump_table_entry_count(&insns, jmp_rva, msvc_table)
+            });
             // Without unwind data the window also reaches past the jump: a function can run on
             // into blocks far from its entry (code it jumps to that nothing calls, such as the
             // second half of curl's setopt switch), and their switches dispatch near them.
@@ -710,8 +716,12 @@ fn decode_function_pass(
 /// index (`and idx, 3`: 4 entries). The compare or mask must be on the register that indexes
 /// the table load (or one copied into it), so an unrelated check right before the dispatch is
 /// not taken as the bound.
-fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> Option<usize> {
-    entry_count_from(insns, jmp_rva, Vec::new())
+fn jump_table_entry_count(
+    insns: &BTreeMap<u32, Instruction>,
+    jmp_rva: u32,
+    byte_bound: bool,
+) -> Option<usize> {
+    entry_count_from(insns, jmp_rva, Vec::new(), byte_bound)
 }
 
 /// The entry count of the second table of an MSVC two-level switch: a byte table maps the
@@ -767,7 +777,8 @@ fn two_level_table_count(
                     return None;
                 }
                 let bytes_rva = u32::try_from(prev.memory_displacement64()).ok()?;
-                let n = entry_count_from(insns, rva, vec![prev.memory_index().full_register()])?;
+                let n =
+                    entry_count_from(insns, rva, vec![prev.memory_index().full_register()], false)?;
                 let off = pe.rva_to_offset(bytes_rva)?;
                 let bytes = pe.raw.get(off..off.checked_add(n)?)?;
                 return bytes.iter().max().map(|&m| usize::from(m) + 1);
@@ -781,10 +792,12 @@ fn two_level_table_count(
 
 /// The bounds check before `start` on the switch index: `index_regs` are the registers known to
 /// hold the index at `start` (more are found from the table loads walking back).
+/// `byte_bound` accepts an index zero-extended from a byte register as the bound (256).
 fn entry_count_from(
     insns: &BTreeMap<u32, Instruction>,
     start: u32,
     mut index_regs: Vec<Register>,
+    byte_bound: bool,
 ) -> Option<usize> {
     let prev_of = |rva: u32| {
         insns
@@ -811,7 +824,8 @@ fn entry_count_from(
                     if let Some(pos) = index_regs.iter().position(|r| *r == dst) {
                         // An index zero-extended from a byte register has 256 values: MSVC
                         // dispatches Python's opcodes this way, with no compare.
-                        if prev.mnemonic() == Mnemonic::Movzx
+                        if byte_bound
+                            && prev.mnemonic() == Mnemonic::Movzx
                             && prev.op1_kind() == OpKind::Register
                             && prev.op1_register().size() == 1
                         {
@@ -1075,9 +1089,10 @@ fn recover_jump_table(
         {
             return split;
         }
-    } else if known_base {
+    } else if known_base && is_exec_rva(pe, table_rva) {
         // No bounds check next to the dispatch (MSVC can test the index in another fragment
-        // of the function), but the code that indexes the table names it. Its cases can sit
+        // of the function), but the code that indexes the table names it, and the table sits
+        // in the code section as MSVC puts it. Its cases can sit
         // in the function's other .pdata fragments and its cold section, so read entries while
         // they point at code; the next table and the int3 padding after the table stop it.
         let any_code = |rva: u32| is_exec_rva(pe, rva);
