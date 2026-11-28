@@ -107,6 +107,38 @@ static void rt_mem_totals(uint64_t *total, uint64_t *avail) {
 }
 
 /* MEMORYSTATUSEX (64 bytes) when ex, MEMORYSTATUS (56 bytes) otherwise. */
+/* NtQuerySystemInformation. SystemBasicInformation holds what GetSystemInfo and
+   GlobalMemoryStatusEx report.
+   shortcut: other classes get STATUS_INVALID_INFO_CLASS (callers treat it as "not available");
+   answer a class when an app needs its data. */
+static uint32_t rt_nt_query_system_information(uint32_t cls, uint8_t *buf, uint32_t len, uint64_t ret_len) {
+    if (cls != 0) return 0xC0000003u; /* STATUS_INVALID_INFO_CLASS */
+    if (ret_len) wr32(ret_len, 0x40u);
+    if (len != 0x40u) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    if (!buf) return 0xC0000005u;
+    uint8_t si[48];
+    rt_win_get_system_info(si);
+    uint64_t total = 0, avail = 0;
+    rt_mem_totals(&total, &avail);
+    uint32_t page, gran, pages;
+    memcpy(&page, si + 4, 4);
+    memcpy(&gran, si + 40, 4);
+    pages = (uint32_t)(total / (page ? page : 4096u));
+    uint32_t timer = 156250u, lowest = 1u; /* 15.625 ms in 100 ns units */
+    memset(buf, 0, 0x40);
+    memcpy(buf + 4, &timer, 4);
+    memcpy(buf + 8, &page, 4);
+    memcpy(buf + 0xC, &pages, 4);
+    memcpy(buf + 0x10, &lowest, 4);
+    memcpy(buf + 0x14, &pages, 4);
+    memcpy(buf + 0x18, &gran, 4);
+    memcpy(buf + 0x20, si + 8, 8);  /* lowest and highest user address */
+    memcpy(buf + 0x28, si + 16, 8);
+    memcpy(buf + 0x30, si + 24, 8); /* active processor mask */
+    buf[0x38] = si[32];             /* processor count */
+    return 0;
+}
+
 static uint64_t rt_win_memory_status(uint8_t *m, bool ex) {
     if (!m) return 0;
     if (ex) { uint32_t len = 0; memcpy(&len, m, 4); if (len != 64) { g_last_error = 87; return 0; } }
@@ -1827,6 +1859,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_global_memory_status_ex" => {
             "c->rax = rt_win_memory_status((uint8_t*)(uintptr_t)c->rcx, true);"
+        }
+        "rt_api_nt_query_system_information" => {
+            "c->rax = rt_nt_query_system_information((uint32_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, c->r9);"
         }
         "rt_api_get_large_page_minimum" => "c->rax = 0; /* no large pages */",
         "rt_api_get_active_processor_count" => {
