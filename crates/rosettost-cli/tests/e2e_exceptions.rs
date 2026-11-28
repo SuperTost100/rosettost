@@ -481,6 +481,12 @@ fn mingw_i686_dw2_cxx_exceptions_reach_their_landing_pads() {
     if !common::require_tool("i686-w64-mingw32-g++") {
         return;
     }
+    // A compiler built for SJLJ exceptions (Homebrew's) can't produce the program this test is
+    // about, so it counts as a missing DWARF-2 toolchain.
+    if common::mingw_uses_sjlj_exceptions("i686-w64-mingw32-g++") {
+        common::tool_missing("a DWARF-2 i686-w64-mingw32-g++ (this one throws with SJLJ)");
+        return;
+    }
     let dir = fresh_dir("mingw_i686_cxx");
     let exe = dir.join("eh_cxx_mingw.exe");
     let cc = Command::new("i686-w64-mingw32-g++")

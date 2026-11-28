@@ -27,7 +27,7 @@ These are the official Windows builds, translated and run with `rosettost run` (
 | Ninja 1.13.2                | x64           | Builds a two-step `build.ninja` whose rules run native programs, then finds nothing to do on the second run   |
 | just 1.59.0                 | x64           | Lists a justfile's recipes and runs recipes with arguments through `/bin/sh`, or through `sh` found on `PATH` |
 | hyperfine 2.0.0             | x64           | Benchmarks `sleep 0.01` and a shell loop, with the user and system times of each run                        |
-| bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting (with `--allow-stubs`, see below)                                   |
+| bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting                                                                     |
 | Perl 5.32 (Strawberry Perl) | x64           | `perl -e` scripts, and ExifTool 13.64 reading the size and comment of a PNG (with `--allow-stubs`, see below) |
 
 Python loads its extension modules by name, so pass the ones a script needs with `--load-dll`:
@@ -45,7 +45,7 @@ for m in Fcntl POSIX File/Glob List/Util Cwd Encode Time/HiRes Data/Dumper Diges
 rosettost run --allow-stubs $DLLS $E/perl.exe -- $E/exiftool.pl photo.png
 ```
 
-bat and Perl import a few calls that belong to the GUI lowerings, which don't have them yet: `user32` keyboard-layout and window-owner queries in bat (`GetKeyboardLayout`, `ToUnicodeEx`, `GetWindowThreadProcessId`), and `InitCommonControls`, `CallMsgFilterA` and `PostThreadMessageA` in Perl, which also imports `WSCEnumProtocols` and msvcrt's `__pioinfo` table. `--allow-stubs` links them as stubs, and neither app calls them for the tasks above.
+Perl imports `WSCEnumProtocols` and msvcrt's `__pioinfo` table, which Rosettost doesn't lower yet. `--allow-stubs` links them as stubs, and Perl doesn't use them for the tasks above.
 
 ### GUI apps
 
@@ -84,7 +84,7 @@ The lifted CPUID reports exactly the x64 set above, so code behind a CPUID check
 
 ## Programs and DLLs
 
-- **x64 executables without base relocations** (old MinGW builds such as the official Lua and Perl ones) load at their preferred base, which their code and data hold as constants. Windows itself doesn't load ARM64 images without relocations, so Rosettost refuses those. A Mac reserves the low 4 GB of every process, so there only executables based above 4 GB can load; this hasn't been checked on a Mac yet.
+- **x64 executables without base relocations** (old MinGW builds such as the official Lua and Perl ones) load at their preferred base when it's free, which their code and data hold as constants. On a Mac it isn't free below 4 GB, because macOS reserves the low 4 GB of every 64-bit process, so the official Lua and Perl x64 builds (based at `0x400000`) load elsewhere: the translator finds their own addresses in their code and data and patches them, and `convert` says how many. This finds addresses by their values, so `inspect` lists the places it couldn't settle for sure (see [Executables without relocations](scope.md#executables-without-relocations)). Windows itself doesn't load ARM64 images without relocations, so Rosettost refuses those.
 - **Companion DLLs** next to the `.exe` are found recursively and linked into one image, with export forwarders, `DllMain` attach and detach (thread notifications included), and `LoadLibrary` and `GetProcAddress`. A DLL the program only loads by name goes in with `--load-dll`.
 - **Static TLS** (`__declspec(thread)`, `thread_local`) gets a block per thread and module, and TLS callbacks run for process and thread attach and detach.
 - **Delay-loaded imports** are resolved at startup like normal imports.

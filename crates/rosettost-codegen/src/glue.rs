@@ -320,6 +320,9 @@ static inline void rt_arm64_call_api(CpuState *c, void (*api_fn)(CpuState *)) {
 
 pub const CORE_RUNTIME_C: &str = r#"
 uint64_t g_image_base = 0;
+/* An image without relocations that couldn't load at its preferred base: the range it was
+   linked for (see rt_map_at_preferred_base). */
+uint64_t g_image_moved_from = 0, g_image_moved_size = 0;
 static _Thread_local uint32_t g_last_error = 0;
 static _Thread_local uint8_t g_teb_buf[4096];
 static uint8_t g_peb_buf[1024];
