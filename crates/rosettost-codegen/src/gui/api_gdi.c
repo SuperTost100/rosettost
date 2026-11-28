@@ -1302,7 +1302,11 @@ RT_GUI_API(rt_api_get_outline_text_metrics_w) { g_last_error = 87; GRET(0); }
 RT_GUI_API(rt_api_get_kerning_pairs_w) { GRET(0); }
 RT_GUI_API(rt_api_get_font_unicode_ranges) { GRET(0); }
 RT_GUI_API(rt_api_get_font_data) { g_last_error = 87; GRET((uint32_t)-1); } /* GDI_ERROR: no font tables */
+/* shortcut: GetGlyphOutline has no CoreText outline extraction behind it and fails with
+   GDI_ERROR for every format; build GLYPHMETRICS and the bitmap or curve data from CTFont paths
+   when a program draws text through it. */
 RT_GUI_API(rt_api_get_glyph_outline_w) { g_last_error = 87; GRET((uint32_t)-1); }
+RT_GUI_API(rt_api_get_glyph_outline_a) { g_last_error = 87; GRET((uint32_t)-1); }
 RT_GUI_API(rt_api_get_font_language_info) { GRET(0); }
 /* TranslateCharsetInfo(src, CHARSETINFO *, flags): TCI_SRCCHARSET 1, TCI_SRCCODEPAGE 2 */
 RT_GUI_API(rt_api_translate_charset_info) {

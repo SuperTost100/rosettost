@@ -1,4 +1,5 @@
 pub mod arm64;
+pub mod fixed_base;
 pub mod x64;
 pub mod x86;
 
@@ -323,7 +324,7 @@ pub fn lift_pe_to_sink(
     let main_name_lower = main_exe_name
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| format!("{}.exe", app_name.to_ascii_lowercase()));
-    let report = audit_pe_graph(Some(&main_name_lower), pe, companion_dlls);
+    let mut report = audit_pe_graph(Some(&main_name_lower), pe, companion_dlls);
     if report.is_dotnet {
         return Err(LiftError::DotNetUnsupported);
     }
@@ -409,7 +410,16 @@ pub fn lift_pe_to_sink(
         &mut stub_counter,
         &mut required_features,
     );
-    lifter.lift(pe, 0, app_name, &main_local_iats, sink)?;
+    // An x64 image without relocations gets the relocations it needs to move (fixed_base.rs).
+    let mut planner = (pe.architecture == Architecture::X64 && pe.relocs_stripped)
+        .then(|| fixed_base::MovePlanner::new(combined_image.len()));
+    lifter.lift(pe, 0, app_name, &main_local_iats, &mut |f| {
+        if let Some(planner) = planner.as_mut() {
+            planner.add(pe, &f);
+        }
+        sink(f)
+    })?;
+    let move_plan = planner.map(|p| p.finish(pe, &combined_image));
     for (local_rva, resolved) in main_local_iats {
         combined_iat_lowerings.insert(local_rva, resolved);
     }
@@ -422,10 +432,18 @@ pub fn lift_pe_to_sink(
         image_size: pe.size_of_image,
         preferred_base: pe.image_base,
         dll_main_rva: None,
-        relocations: pe.relocations.clone(),
+        relocations: match &move_plan {
+            Some(plan) => plan.data_relocations.clone(),
+            None => pe.relocations.clone(),
+        },
         exports: collect_module_exports(pe, 0, &dll_lookup),
         tls: pe.tls.clone(),
     });
+    if let Some(plan) = &move_plan {
+        // The plan says what happens instead of "only runs at its preferred base".
+        report.warnings.retain(|w| w.kind != "relocs_stripped");
+        report.warnings.extend(plan.warnings(pe));
+    }
 
     // Lift each companion DLL in topological order.
     for ((dll_name, dll), &rva_offset) in companion_dlls.iter().zip(dll_offsets.iter()) {

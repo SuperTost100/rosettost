@@ -26,6 +26,20 @@ pub fn tool_missing(tool: &str) {
     );
 }
 
+/// Whether the MinGW C++ `compiler` throws exceptions with setjmp/longjmp (SJLJ) instead of
+/// DWARF-2 or SEH unwind tables. Homebrew's i686 MinGW is built for SJLJ; Ubuntu's uses DWARF-2.
+#[allow(dead_code)]
+pub fn mingw_uses_sjlj_exceptions(compiler: &str) -> bool {
+    let Ok(out) = Command::new(compiler)
+        .args(["-dM", "-E", "-x", "c++", "-"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout).contains("__USING_SJLJ_EXCEPTIONS__")
+}
+
 /// Extra flags that make the MinGW `compiler` (gcc or g++) link a fixture against msvcrt.dll.
 /// Ubuntu's MinGW defaults to msvcrt.dll and needs none; Homebrew's defaults to the UCRT, so
 /// it gets the msvcrt headers and import library instead.
