@@ -634,9 +634,19 @@ fn decode_function_pass(
             // register feeding the jump gives the table. Without either, every table candidate
             // is tried, each read only up to the next candidate.
             let count = jump_table_entry_count(&insns, jmp_rva);
+            // Without unwind data the window also reaches past the jump: a function can run on
+            // into blocks far from its entry (code it jumps to that nothing calls, such as the
+            // second half of curl's setopt switch), and their switches dispatch near them.
+            let (jlo, jhi) = match region {
+                Some(r) if r.from_pdata => (table_lo, table_hi),
+                _ => {
+                    let hi = table_hi.max(jmp_rva.saturating_add(0x4000));
+                    (table_lo, region.map_or(hi, |r| hi.min(r.hi)))
+                }
+            };
             let read = |t: u32| {
                 let stop_at = candidates.range(t.saturating_add(1)..).next().copied();
-                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at)
+                recover_jump_table(pe, t, jlo, jhi, count, stop_at)
             };
             let exact = jump_table_base(pe, &insns, jmp_rva)
                 .map(|t| (t, read(t)))

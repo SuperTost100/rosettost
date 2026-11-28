@@ -717,6 +717,37 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
 }
 
 #[test]
+fn switch_far_from_the_function_entry_keeps_its_cases() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_far_sw_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("switch_far_win64.exe");
+    let src = repo_root().join("tests/fixtures/switch_far_win64.s");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+    let native_bin = tmp.join("switch_far_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "far_switch=c2");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn far_branches_through_memory_trap_instead_of_breaking_the_build() {
     let tmp = std::env::temp_dir().join(format!("rosettost_e2e_far_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
