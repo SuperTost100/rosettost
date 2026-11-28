@@ -280,7 +280,7 @@ fn x86_bridge_review_regressions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// div/idiv raise #DE like the x64 lifter (here a trap naming the exception), fences order host
+/// div/idiv raise #DE like the x64 lifter (EXCEPTION_INT_DIVIDE_BY_ZERO or _OVERFLOW), fences order host
 /// memory, and a segment register operand traps instead of reading EAX.
 #[test]
 fn x86_divide_errors_fences_and_unmodelled_registers() {
@@ -301,15 +301,17 @@ fn x86_divide_errors_fences_and_unmodelled_registers() {
         "div=-3 udiv=1333333333 flag=2\n",
         "x86 divide",
     );
-    for (arg, exception) in [
-        ("zero", "EXCEPTION_INT_DIVIDE_BY_ZERO (0xC0000094)"),
-        ("overflow", "EXCEPTION_INT_OVERFLOW (0xC0000095)"),
-        ("segment", "unsupported register at RVA"),
+    // The divide errors are raised as Windows exceptions; nothing handles them, so the process
+    // ends with the exception code (the host keeps its low byte), as on Windows.
+    for (arg, code, message) in [
+        ("zero", 0x94, "unhandled exception 0xC0000094"),
+        ("overflow", 0x95, "unhandled exception 0xC0000095"),
+        ("segment", 125, "unsupported register at RVA"),
     ] {
         let out = run(&bin, &dir, &[arg]);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(125), "{arg}: {stderr}");
-        assert!(stderr.contains(exception), "{arg}: {stderr}");
+        assert_eq!(out.status.code(), Some(code), "{arg}: {stderr}");
+        assert!(stderr.contains(message), "{arg}: {stderr}");
     }
     let app = dir.join("divide.app");
     let emit = Command::new(env!("CARGO_BIN_EXE_rosettost"))

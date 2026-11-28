@@ -700,9 +700,7 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     if crt_glue::uses_crt(module) {
         out.push_str(crt_glue::CRT_HEADER_H);
     }
-    if eh_glue::uses_eh(module) {
-        out.push_str(eh_glue::EH_HEADER_H);
-    }
+    out.push_str(eh_glue::EH_HEADER_H);
 
     out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);\n");
     out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target);\n");
@@ -993,9 +991,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         }
     }
     sys_glue::emit_late(&mut out, f);
-    if eh_glue::uses_eh(module) {
-        eh_glue::emit_eh_runtime(&mut out, module);
-    }
+    eh_glue::emit_eh_runtime(&mut out, module);
 
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_RUNTIME_C);
@@ -1044,9 +1040,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str("    rt_x86_teb_fill(RT_X86_MAIN_TEB_VA, RT_X86_HEAP_END, RT_X86_STACK_TOP + 0x100u, (uint32_t)rt_thread_id());\n");
         out.push_str("    rt_x86_peb_fill();\n");
     }
-    if eh_glue::uses_eh(module) {
-        out.push_str("    rt_eh_install_fault_handler();\n");
-    }
+    out.push_str("    rt_eh_install_fault_handler();\n");
     if module.required_features.contains(&Feature::ProcessEnv) {
         out.push_str("    rt_init_cmdline(argc, argv);\n");
         if x86 {
@@ -1204,9 +1198,22 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
                 "        case {idx}ULL: rt_eh_ret = ret_va; {sym}(c); return;"
             ),
             Architecture::X64 => writeln!(out, "        case {idx}ULL: {sym}(c); return;"),
+            // BLR links x30 for an API too; a tail jump keeps the caller's.
+            Architecture::Arm64 if !tail => writeln!(
+                out,
+                "        case {idx}ULL: c->x[30] = ret_va; rt_arm64_call_api(c, {sym}); return;"
+            ),
             Architecture::Arm64 => writeln!(
                 out,
                 "        case {idx}ULL: rt_arm64_call_api(c, {sym}); return;"
+            ),
+            Architecture::X86 if eh_ret && tail => writeln!(
+                out,
+                "        case {idx}u: rt_eh_ret = rd32_x86((uint32_t)c->rsp - 4u); x86_{sym}(c); return;"
+            ),
+            Architecture::X86 if eh_ret => writeln!(
+                out,
+                "        case {idx}u: rt_eh_ret = ret_va; x86_{sym}(c); return;"
             ),
             Architecture::X86 => writeln!(out, "        case {idx}u: x86_{sym}(c); return;"),
         }
@@ -1250,6 +1257,11 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
             Architecture::Arm64 => out.push_str("    c->x[30] = ret_va;\n"),
             Architecture::X86 => out.push_str("    c->rsp = (uint32_t)(c->rsp - 4u); wr32_x86((uint32_t)c->rsp, (uint32_t)ret_va);\n"),
         }
+    }
+    // x86 code that continues an exception jumps into the body of a live function (to an
+    // __except block or a catch continuation) instead of calling it.
+    if x86 && tail {
+        out.push_str("    if (rt_eh_top) rt_eh_x86_jump_into(c, t32);\n");
     }
     out.push_str("    switch (rva) {\n");
     for f in &module.functions {

@@ -312,10 +312,15 @@ typedef struct RtA64SjFrame {
     struct RtA64SjFrame *outer;
     struct RtA64SjEntry *entries;
     int active;
+    /* The lowest address of the function's frame records when it also has an exception resume
+       record (see eh/header.h); null means this record. */
+    const void *low;
 } RtA64SjFrame;
 jmp_buf *rt_a64_sj_prepare(uint64_t guest_buf, RtA64SjFrame *frame);
 void rt_a64_sj_frame_end(RtA64SjFrame *frame);
 _Noreturn void rt_a64_sj_jump(uint64_t guest_buf);
+/* Frames deeper on the native stack than `limit` are gone: an exception resumed an outer frame. */
+void rt_a64_sj_drop_below(const void *limit);
 /* Read-only registry keys Windows provides about the CPU (HKLM\HARDWARE\...\CentralProcessor). */
 bool rt_a64_reg_builtin(const char *entry_key, uint32_t *type_out, uint8_t **data_out, size_t *len_out);
 "#;
@@ -714,6 +719,14 @@ void rt_a64_sj_frame_end(RtA64SjFrame *frame) {
     rt_a64_sj_drop(frame);
     frame->active = 0;
 }
+void rt_a64_sj_drop_below(const void *limit) {
+    while (g_a64_sj_top && (g_a64_sj_top->low ? g_a64_sj_top->low : (const void *)g_a64_sj_top) < limit) {
+        RtA64SjFrame *dead = g_a64_sj_top;
+        g_a64_sj_top = dead->outer;
+        rt_a64_sj_drop(dead);
+        dead->active = 0;
+    }
+}
 _Noreturn void rt_a64_sj_jump(uint64_t guest_buf) {
     for (RtA64SjFrame *f = g_a64_sj_top; f; f = f->outer) {
         for (RtA64SjEntry *e = f->entries; e; e = e->next) {
@@ -725,6 +738,8 @@ _Noreturn void rt_a64_sj_jump(uint64_t guest_buf) {
                 rt_a64_sj_drop(dead);
                 dead->active = 0;
             }
+            /* So are the exception resume points of the lifted functions above it. */
+            rt_eh_drop_native_below(f->low ? f->low : (const void *)f);
             longjmp(e->env, 1);
         }
     }

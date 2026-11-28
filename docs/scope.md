@@ -57,7 +57,6 @@ Text mode does not translate `"\n"` to `"\r\n"` when writing, nor back when read
 
 These parts are not done yet:
 
-- `__CxxFrameHandler4` (`vcruntime140_1.dll`, the default of `/MD` C++ apps built with Visual Studio 2019 and later) is not lowered yet: an exception that reaches a frame using it stops the app with a message. `__CxxFrameHandler3` and the `/MT` copy of `__CxxFrameHandler4` work (see [Exceptions](#exceptions)).
 - `setjmp` in ARM64 guests and `setjmp` reached through a function pointer stop the app with a message.
 - x86 guests: positional `printf` arguments (`%1$d`, the `_p` functions) stop the app with a message, and so does a `setjmp` reached through a function pointer.
 - A program that starts itself (busybox's pipes and `$(...)`) fails, because it checks its own file for the `MZ` header and the converted program is a Mac binary.
@@ -65,16 +64,20 @@ These parts are not done yet:
 
 ## Exceptions
 
-x64 guests get Windows exception handling with the Windows algorithms, working on the guest's own state. Lifted code keeps the real return addresses and saved registers on the guest stack, so the modules' `.pdata` and `UNWIND_INFO` unwind guest frames exactly as on Windows. The runtime is in `crates/rosettost-codegen/src/eh/`:
+All three architectures get Windows exception handling with the Windows algorithms, working on the guest's own state. Lifted code keeps the real return addresses and saved registers on the guest stack, so guest frames look exactly as on Windows. The runtime is in `crates/rosettost-codegen/src/eh/`.
+
+x64 and ARM64 unwind with the modules' `.pdata`: `UNWIND_INFO` on x64, and on ARM64 the `.xdata` unwind codes (prolog and epilog scopes, `save_next`, `end_c` fragments, the custom-stack codes), packed unwind data and `.pdata` link records. On ARM64 the establisher frame is the stack pointer at entry, a return address is looked up at the call before it (`ControlPcIsUnwound`), and funclets run with the nonvolatile registers of their frame, as on Windows.
 
 | Part | What it does |
 |---|---|
-| ntdll primitives | `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`, `RtlVirtualUnwind` (every unwind code, chained info, epilog detection), `RtlUnwind`/`RtlUnwindEx` (termination handlers, target unwind, collided unwinds), `RtlRestoreContext` (`setjmp` buffers and consolidation callbacks), `RtlAddFunctionTable` and `RtlCaptureStackBackTrace` |
+| ntdll primitives (x64, ARM64) | `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`, `RtlVirtualUnwind`, `RtlUnwind`/`RtlUnwindEx` (termination handlers, target unwind, collided unwinds), `RtlRestoreContext` (`setjmp` buffers and consolidation callbacks), `RtlAddFunctionTable` and `RtlCaptureStackBackTrace` |
+| ntdll primitives (x86) | The `fs:[0]` chain of `EXCEPTION_REGISTRATION_RECORD`s: `RaiseException` calls each handler, `RtlUnwind` calls them again with `EH_UNWINDING` and unlinks them. Native code that calls a guest handler links a guard record for the call, as ntdll does, so nested exceptions and collided unwinds behave as on Windows. Exception records and contexts live in guest memory with 32-bit pointers |
 | Dispatch | `RaiseException` and `RtlRaiseException` call vectored handlers, then frame handlers (with nested exceptions), then vectored continue handlers. With no handler, the top-level filter from `SetUnhandledExceptionFilter` runs. If it does not continue, the app prints the exception code and address and exits with the code, as Windows Error Reporting ends it |
-| vcruntime | `__C_specific_handler`, `__CxxFrameHandler3` (and `__CxxFrameHandler`, `__GSHandlerCheck_EH`), `_CxxThrowException` and `_local_unwind` |
-| Raised by translated code | `div`/`idiv` raise `EXCEPTION_INT_DIVIDE_BY_ZERO` or `EXCEPTION_INT_OVERFLOW`, `int3` raises `EXCEPTION_BREAKPOINT`, `ud2` raises `EXCEPTION_ILLEGAL_INSTRUCTION`; `__fastfail` ends the process with `STATUS_STACK_BUFFER_OVERRUN` without running handlers, as Windows does |
+| vcruntime (x64, ARM64) | `__C_specific_handler`, `__CxxFrameHandler3` (and `__CxxFrameHandler`, `__GSHandlerCheck_EH`), `__CxxFrameHandler4` (and `__GSHandlerCheck_EH4`) with the compressed `FuncInfo4` tables, `_CxxThrowException` and `_local_unwind` |
+| C runtime (x86) | `_except_handler3`, `_except_handler4_common`, `_global_unwind2`, `_local_unwind2`, `_local_unwind4`, `__CxxFrameHandler`/`__CxxFrameHandler3` (with `FuncInfo` in eax), `_CxxThrowException` and `__current_exception` |
+| Raised by translated code | `div`/`idiv` raise `EXCEPTION_INT_DIVIDE_BY_ZERO` or `EXCEPTION_INT_OVERFLOW`, `int3` raises `EXCEPTION_BREAKPOINT`, `ud2` raises `EXCEPTION_ILLEGAL_INSTRUCTION`. On ARM64, `brk #0xf000` (`__debugbreak`) raises `EXCEPTION_BREAKPOINT`, `brk #0xf004` (MSVC's divide check) `EXCEPTION_INT_DIVIDE_BY_ZERO` and `brk #0xf001` `STATUS_ASSERTION_FAILURE`. `__fastfail` (`int 0x29`, `brk #0xf003`) ends the process with `STATUS_STACK_BUFFER_OVERRUN` without running handlers, as Windows does |
 
-Exceptions continue in functions whose C frame is still live (a GCC landing pad, an `__except` block, a catch continuation). The lifter finds those addresses in the unwind data (GCC's LSDA, scope tables, `FuncInfo` and `FuncInfo4`, and the `lea` a catch funclet returns its continuation with), decodes them, and gives the functions that contain them a native jump point at entry. Other functions pay nothing.
+Exceptions continue in functions whose C frame is still live (a GCC landing pad, an `__except` block, a catch continuation). The lifter finds those addresses in the exception data, decodes them, and gives the functions that contain them a native jump point at entry. Other functions pay nothing. On x64 and ARM64 the data is in `.pdata`: GCC's LSDA, scope tables, `FuncInfo`, `FuncInfo4`, and the `lea` (x64) or `adrp`/`add` (ARM64) a catch funclet returns its continuation with. x86 has no tables, so the lifter reads what the code registers: the scope tables and C++ handler thunks a function stores, the `mov eax, offset` its catch funclets return, and for MinGW the landing pads of the LSDAs in `.eh_frame`. MinGW i686 uses DWARF-2 unwinding, whose unwinder is libgcc guest code. Its `__builtin_eh_return` (a `ret` right after `mov esp, reg`) and the static CRT's `jmp` to an `__except` block or continuation reach the live frame that resumes at the target.
 
 Limits:
 
@@ -82,7 +85,9 @@ Limits:
 - An exception thrown in a guest callback that native glue calls (a `qsort` comparator, a window procedure) counts as unhandled there instead of unwinding into the code that called the API.
 - `longjmp` from a statically linked MSVC CRT continues at its `setjmp` only if the lifter gave that call a resume point, which it does not do yet.
 - `RtlRestoreContext` can continue at a context `RtlCaptureContext` took only when the capture was a direct call: a call through a function pointer gets no resume point, because giving one to every indirect call would put a jump point in most functions.
-- ARM64 and x86 guests keep the old behaviour: the unwinding APIs are no-ops and `RaiseException` stops the app with a message.
+- ARM64 unwind codes for SVE state (`alloc_z`, `save_zreg`, `save_preg`) and the kernel-only custom stacks (`MSFT_OP_TRAP_FRAME`, `MSFT_OP_EC_CONTEXT`) stop the app with a message.
+- `FuncInfo4` tables were checked against the x64 tables MSVC writes (Notepad++). ARM64 `FuncInfo4` reads IP offsets in bytes like x64, which no MSVC-built ARM64 test binary has confirmed yet.
+- x86: the SAFESEH table and the cookies `_except_handler4` checks are not checked. The `/MT` path (the static CRT's own `_except_handler4` and `__CxxFrameHandler3`) has no test, because building one needs the MSVC CRT. MinGW's setjmp/longjmp-based (sjlj) exceptions are not handled, only DWARF-2.
 
 ## Unsupported APIs and binaries
 

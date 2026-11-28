@@ -630,6 +630,8 @@
     ("rt_api_crt_nearbyintf", "f>f"),
     ("rt_api_crt_nextafter", "d,d>d"),
     ("rt_api_crt_nextafterf", "f,f>f"),
+    ("rt_api_crt_operator_delete", "a>v"),
+    ("rt_api_crt_operator_new", "u>p"),
     ("rt_api_crt_perror", "s>v"),
     ("rt_api_crt_pow", "d,d>d"),
     ("rt_api_crt_powf", "f,f>f"),

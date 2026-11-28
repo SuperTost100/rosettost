@@ -91,17 +91,17 @@ pub(crate) fn scan(pe: &PeFile, pdata_ranges: &BTreeMap<u32, u32>) -> EhTables {
 }
 
 #[derive(Default)]
-struct EhData {
-    roots: Vec<u32>,
-    targets: Vec<u32>,
+pub(crate) struct EhData {
+    pub(crate) roots: Vec<u32>,
+    pub(crate) targets: Vec<u32>,
 }
 
-fn read_u32(pe: &PeFile, rva: u32) -> Option<u32> {
+pub(crate) fn read_u32(pe: &PeFile, rva: u32) -> Option<u32> {
     pe.read_bytes_at_rva(rva, 4)
         .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
-fn is_exec(pe: &PeFile, rva: u32) -> bool {
+pub(crate) fn is_exec(pe: &PeFile, rva: u32) -> bool {
     pe.section_containing_rva(rva)
         .is_some_and(|s| s.executable && pe.rva_to_offset(rva).is_some())
 }
@@ -113,7 +113,13 @@ fn is_data(pe: &PeFile, rva: u32) -> bool {
 /// `__C_specific_handler`'s SCOPE_TABLE: a count, then `{ Begin, End, Handler, JumpTarget }`.
 /// Handler is a filter or `__finally` RVA, or 1 for `__except(EXCEPTION_EXECUTE_HANDLER)`;
 /// JumpTarget is the `__except` block, or 0 for a `__finally`.
-fn parse_scope_table(pe: &PeFile, data: u32, lo: u32, hi: u32, out: &mut EhData) -> bool {
+pub(crate) fn parse_scope_table(
+    pe: &PeFile,
+    data: u32,
+    lo: u32,
+    hi: u32,
+    out: &mut EhData,
+) -> bool {
     let Some(count) = read_u32(pe, data) else {
         return false;
     };
@@ -157,7 +163,7 @@ fn parse_scope_table(pe: &PeFile, data: u32, lo: u32, hi: u32, out: &mut EhData)
 
 /// MSVC's C++ `FuncInfo` (x64): the handler data holds its RVA. Catch funclets and unwind
 /// actions are code only the frame handler calls. Continuations come from the funclets' `lea`.
-fn parse_fh3(pe: &PeFile, data: u32, out: &mut EhData) -> bool {
+pub(crate) fn parse_fh3(pe: &PeFile, data: u32, out: &mut EhData) -> bool {
     let Some(fi) = read_u32(pe, data) else {
         return false;
     };
@@ -261,7 +267,14 @@ impl Cursor<'_> {
 
 /// GCC's LSDA, which `__gxx_personality_seh0` reads from the handler data: a header, then a
 /// call-site table whose landing pads are offsets from the function start.
-fn parse_lsda(pe: &PeFile, data: u32, fn_begin: u32, lo: u32, hi: u32, out: &mut EhData) -> bool {
+pub(crate) fn parse_lsda(
+    pe: &PeFile,
+    data: u32,
+    fn_begin: u32,
+    lo: u32,
+    hi: u32,
+    out: &mut EhData,
+) -> bool {
     let mut c = Cursor { pe, rva: data };
     let parse = |c: &mut Cursor| -> Option<Vec<u32>> {
         if c.u8()? != 0xff {
@@ -310,7 +323,7 @@ fn parse_lsda(pe: &PeFile, data: u32, fn_begin: u32, lo: u32, hi: u32, out: &mut
 
 /// MSVC's compressed `FuncInfo4` (`__CxxFrameHandler4`): catch funclets and the continuation
 /// addresses the try-block handler map keeps for them.
-fn parse_fh4(pe: &PeFile, data: u32, fn_begin: u32, out: &mut EhData) -> bool {
+pub(crate) fn parse_fh4(pe: &PeFile, data: u32, fn_begin: u32, out: &mut EhData) -> bool {
     let Some(fi) = read_u32(pe, data) else {
         return false;
     };
