@@ -129,7 +129,11 @@ fn shell_ole_and_user32_extras_behave_like_win32() {
     let trash = tmp.join("trash");
     fs::create_dir_all(&work).unwrap();
     fs::create_dir_all(&trash).unwrap();
-    let out = Command::new(&bin)
+    let mut run = Command::new(&bin);
+    if !cfg!(target_os = "macos") {
+        run.env("ROSETTOST_TEST_NO_ASSOC", "1");
+    }
+    let out = run
         .current_dir(&work)
         .env("ROSETTOST_HEADLESS_GUI", "1")
         .env("ROSETTOST_TEST_TRASH_DIR", &trash)
