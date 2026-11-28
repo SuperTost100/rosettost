@@ -7,7 +7,7 @@ typedef int (WINAPI *WSAStartupFn)(WORD, LPWSADATA);
 typedef int (WINAPI *WSACleanupFn)(void);
 typedef SOCKET (WINAPI *SocketFn)(int, int, int);
 typedef int (WINAPI *CloseSocketFn)(SOCKET);
-typedef int (WINAPI *GetSystemMetricsFn)(int);
+typedef DWORD (WINAPI *CharUpperBuffAFn)(LPSTR, DWORD);
 
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -30,8 +30,10 @@ void entry(void) {
     SetLastError(0);
     check_num("wrong_dll_fails", GetProcAddress(ws, "GetSystemMetrics") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, GetLastError());
     HMODULE user = LoadLibraryA("user32");
-    GetSystemMetricsFn gsm = user ? (GetSystemMetricsFn)(void *)GetProcAddress(user, "GetSystemMetrics") : NULL;
-    check("user32_by_name", gsm && gsm(SM_CXVSCROLL) > 0);
+    /* a console app only finds the user32 functions that need no window server */
+    CharUpperBuffAFn upper = user ? (CharUpperBuffAFn)(void *)GetProcAddress(user, "CharUpperBuffA") : NULL;
+    char word[] = "abc";
+    check("user32_by_name", upper && upper(word, 2) == 2 && word[0] == 'A' && word[1] == 'B' && word[2] == 'c');
     /* a name two DLLs export is found through each of them */
     HMODULE nt = LoadLibraryA("ntdll.dll");
     check("ntdll_export", nt && GetProcAddress(nt, "VerSetConditionMask") != NULL);

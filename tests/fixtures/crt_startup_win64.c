@@ -68,8 +68,10 @@ int main(int argc, char **argv) {
         abort();
     }
     if (argc == 2 && strcmp(argv[1], "execvpe") == 0) {
-        /* _execvpe searches PATH and still uses the environment it was given. */
-        const char *args[] = { "sh", "-c", "echo env=$CRT_ENV", NULL };
+        /* _execvpe searches PATH and still uses the environment it was given. msvcrt joins the
+           arguments with spaces and doesn't quote them, so an argument with a space carries its
+           own quotes, as on Windows. */
+        const char *args[] = { "sh", "-c", "\"echo env=$CRT_ENV\"", NULL };
         const char *env[] = { "CRT_ENV=from-envp", NULL };
         fflush(stdout);
         _execvpe("sh", args, env);

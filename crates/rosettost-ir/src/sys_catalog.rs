@@ -796,18 +796,19 @@ sys_table! {
     "secur32": "EnumerateSecurityPackagesA" => Security, "rt_api_sspi_enumerate_packages", "no packages";
     "secur32": "EnumerateSecurityPackagesW" => Security, "rt_api_sspi_enumerate_packages", "no packages";
     "secur32": "FreeContextBuffer" => Security, "rt_api_free_context_buffer", "free";
-    "crypt32": "CertOpenSystemStoreA" => Security, "rt_api_cert_open_store_fail", "no Windows certificate stores";
-    "crypt32": "CertOpenSystemStoreW" => Security, "rt_api_cert_open_store_fail", "no Windows certificate stores";
-    "crypt32": "CertOpenStore" => Security, "rt_api_cert_open_store_fail", "no Windows certificate stores";
-    "crypt32": "CertCloseStore" => Security, "rt_api_cert_close_store", "no stores to close";
-    "crypt32": "CertEnumCertificatesInStore" => Security, "rt_api_cert_not_found_ptr", "CRYPT_E_NOT_FOUND";
-    "crypt32": "CertFindCertificateInStore" => Security, "rt_api_cert_not_found_ptr", "CRYPT_E_NOT_FOUND";
-    "crypt32": "CertFreeCertificateContext" => Security, "rt_api_cert_free_context", "nothing to free";
-    "crypt32": "CertGetEnhancedKeyUsage" => Security, "rt_api_cert_not_found_bool", "CRYPT_E_NOT_FOUND";
-    "crypt32": "CertGetIntendedKeyUsage" => Security, "rt_api_cert_not_found_bool", "CRYPT_E_NOT_FOUND";
+    "crypt32": "CertOpenSystemStoreA" => Security, "rt_api_cert_open_system_store_a", "ROOT holds the host's trust anchors, other stores are empty";
+    "crypt32": "CertOpenSystemStoreW" => Security, "rt_api_cert_open_system_store_w", "ROOT holds the host's trust anchors, other stores are empty";
+    "crypt32": "CertOpenStore" => Security, "rt_api_cert_open_store", "system store providers only";
+    "crypt32": "CertCloseStore" => Security, "rt_api_cert_close_store", "drop the open reference";
+    "crypt32": "CertEnumCertificatesInStore" => Security, "rt_api_cert_enum_certificates", "next reference-counted context";
+    "crypt32": "CertFindCertificateInStore" => Security, "rt_api_cert_find_certificate", "CERT_FIND_ANY only";
+    "crypt32": "CertFreeCertificateContext" => Security, "rt_api_cert_free_context", "drop a context reference";
+    "crypt32": "CertDuplicateCertificateContext" => Security, "rt_api_cert_duplicate_context", "add a context reference";
+    "crypt32": "CertGetEnhancedKeyUsage" => Security, "rt_api_cert_get_enhanced_key_usage", "EKU extension OIDs";
+    "crypt32": "CertGetIntendedKeyUsage" => Security, "rt_api_cert_get_intended_key_usage", "keyUsage extension bits";
     "crypt32": "CertGetCertificateContextProperty" => Security, "rt_api_cert_not_found_bool", "CRYPT_E_NOT_FOUND";
-    "crypt32": "CertGetNameStringA" => Security, "rt_api_cert_empty_name", "empty name";
-    "crypt32": "CertGetNameStringW" => Security, "rt_api_cert_empty_name_w", "empty name";
+    "crypt32": "CertGetNameStringA" => Security, "rt_api_cert_get_name_string_a", "display name or attribute from the DER name";
+    "crypt32": "CertGetNameStringW" => Security, "rt_api_cert_get_name_string_w", "display name or attribute from the DER name";
     "crypt32": "CertNameToStrW" => Security, "rt_api_cert_name_to_str_w", "empty name";
     "crypt32": "CryptQueryObject" => Security, "rt_api_crypt_query_object", "CRYPT_E_NO_MATCH";
     "crypt32": "CryptMsgGetParam" => Security, "rt_api_cert_not_found_bool", "CRYPT_E_NOT_FOUND";
@@ -983,6 +984,45 @@ sys_table! {
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
     "ole32": "CoTaskMemFree" => SystemInfo, "rt_api_co_task_mem_free", "heap block";
 
+    // --- normaliz IDN ---
+    "normaliz": "IdnToAscii" => Locale, "rt_api_idn_to_ascii", "UTS #46 mapping, NFC and Punycode";
+    "normaliz": "IdnToUnicode" => Locale, "rt_api_idn_to_unicode", "Punycode decoding with UTS #46 checks";
+    "normaliz": "IdnToNameprepUnicode" => Locale, "rt_api_idn_to_nameprep_unicode", "UTS #46 mapping and NFC";
+    "kernel32": "IdnToAscii" => Locale, "rt_api_idn_to_ascii", "UTS #46 mapping, NFC and Punycode";
+    "kernel32": "IdnToUnicode" => Locale, "rt_api_idn_to_unicode", "Punycode decoding with UTS #46 checks";
+    "kernel32": "IdnToNameprepUnicode" => Locale, "rt_api_idn_to_nameprep_unicode", "UTS #46 mapping and NFC";
+    // --- wldap32 LDAP ---
+    "wldap32": "ldap_init" | "ldap_initA" => Sockets, "rt_api_ldap_init", "LDAP session, connected on first use";
+    "wldap32": "ldap_initW" => Sockets, "rt_api_ldap_init_w", "LDAP session, connected on first use";
+    "wldap32": "ldap_sslinit" | "ldap_sslinitA" => Sockets, "rt_api_ldap_sslinit", "LDAP session; ldaps fails with LDAP_NOT_SUPPORTED (no TLS)";
+    "wldap32": "ldap_sslinitW" => Sockets, "rt_api_ldap_sslinit_w", "LDAP session; ldaps fails with LDAP_NOT_SUPPORTED (no TLS)";
+    "wldap32": "ldap_set_option" | "ldap_set_optionW" => Sockets, "rt_api_ldap_set_option", "session and default options";
+    "wldap32": "ldap_simple_bind_s" | "ldap_simple_bind_sA" => Sockets, "rt_api_ldap_simple_bind_s", "BER BindRequest (simple) over TCP";
+    "wldap32": "ldap_simple_bind_sW" => Sockets, "rt_api_ldap_simple_bind_s_w", "BER BindRequest (simple) over TCP";
+    "wldap32": "ldap_bind_s" | "ldap_bind_sA" => Sockets, "rt_api_ldap_bind_s", "simple bind; Negotiate with no credentials binds anonymously";
+    "wldap32": "ldap_bind_sW" => Sockets, "rt_api_ldap_bind_s_w", "simple bind; Negotiate with no credentials binds anonymously";
+    "wldap32": "ldap_search_s" | "ldap_search_sA" => Sockets, "rt_api_ldap_search_s", "BER SearchRequest with an RFC 4515 filter";
+    "wldap32": "ldap_search_sW" => Sockets, "rt_api_ldap_search_s_w", "BER SearchRequest with an RFC 4515 filter";
+    "wldap32": "ldap_first_entry" => Sockets, "rt_api_ldap_first_entry", "walk the LDAPMessage chain";
+    "wldap32": "ldap_next_entry" => Sockets, "rt_api_ldap_next_entry", "walk the LDAPMessage chain";
+    "wldap32": "ldap_get_dn" | "ldap_get_dnA" => Sockets, "rt_api_ldap_get_dn", "copy of the entry's DN";
+    "wldap32": "ldap_get_dnW" => Sockets, "rt_api_ldap_get_dn_w", "copy of the entry's DN";
+    "wldap32": "ldap_first_attribute" | "ldap_first_attributeA" => Sockets, "rt_api_ldap_first_attribute", "BerElement attribute iterator";
+    "wldap32": "ldap_first_attributeW" => Sockets, "rt_api_ldap_first_attribute_w", "BerElement attribute iterator";
+    "wldap32": "ldap_next_attribute" | "ldap_next_attributeA" => Sockets, "rt_api_ldap_next_attribute", "BerElement attribute iterator";
+    "wldap32": "ldap_next_attributeW" => Sockets, "rt_api_ldap_next_attribute_w", "BerElement attribute iterator";
+    "wldap32": "ldap_get_values_len" | "ldap_get_values_lenA" => Sockets, "rt_api_ldap_get_values_len", "berval array in one block";
+    "wldap32": "ldap_get_values_lenW" => Sockets, "rt_api_ldap_get_values_len_w", "berval array in one block";
+    "wldap32": "ldap_value_free_len" => Sockets, "rt_api_ldap_value_free_len", "free";
+    "wldap32": "ldap_memfree" | "ldap_memfreeA" | "ldap_memfreeW" => Sockets, "rt_api_ldap_memfree", "free";
+    "wldap32": "ber_free" => Sockets, "rt_api_ber_free", "free the attribute iterator";
+    "wldap32": "ldap_msgfree" => Sockets, "rt_api_ldap_msgfree", "free the LDAPMessage chain";
+    "wldap32": "ldap_err2string" | "ldap_err2stringA" => Sockets, "rt_api_ldap_err2string", "wldap32 message strings";
+    "wldap32": "ldap_err2stringW" => Sockets, "rt_api_ldap_err2string_w", "wldap32 message strings";
+    "wldap32": "ldap_unbind_s" => Sockets, "rt_api_ldap_unbind_s", "UnbindRequest, close the socket";
+    "wldap32": "LdapGetLastError" => Sockets, "rt_api_ldap_get_last_error", "thread's last LDAP code";
+    "wldap32": "LdapMapErrorToWin32" => Sockets, "rt_api_ldap_map_error_to_win32", "LDAP code to Win32 error";
+
     // --- Loader, shell and the user32 string helpers ---
     "kernel32": "LoadLibraryExA" => DynamicLoader, "rt_api_load_library_ex_a", "statically linked module handle or NULL";
     "kernel32": "LoadLibraryExW" => DynamicLoader, "rt_api_load_library_ex_w", "statically linked module handle or NULL";
@@ -996,6 +1036,40 @@ sys_table! {
     "user32": "CharUpperBuffW" => Direct, "rt_api_char_upper_buff_w", "ASCII upper-casing of n characters";
     "user32": "CharLowerBuffA" => Direct, "rt_api_char_lower_buff_a", "ASCII lower-casing of n characters";
     "user32": "CharLowerBuffW" => Direct, "rt_api_char_lower_buff_w", "ASCII lower-casing of n characters";
+
+    // --- Console programs: user32 and shell32 helpers, DLL directories, netapi32 ---
+    "user32": "wsprintfA" => SystemInfo, "rt_api_wsprintf_a", "user32 format rules, 1024 characters";
+    "user32": "wsprintfW" => SystemInfo, "rt_api_wsprintf_w", "user32 format rules, 1024 characters";
+    "user32": "wvsprintfA" => SystemInfo, "rt_api_wvsprintf_a", "user32 format rules, 1024 characters";
+    "user32": "wvsprintfW" => SystemInfo, "rt_api_wvsprintf_w", "user32 format rules, 1024 characters";
+    "user32": "CharPrevExA" => Direct, "rt_api_char_prev_ex_a", "one byte back (UTF-8 has no lead bytes)";
+    "user32": "CharNextExA" => Direct, "rt_api_char_next_ex_a", "one byte on, stopping at the NUL";
+    "user32": "WaitForInputIdle" => Process, "rt_api_wait_for_input_idle", "0 at once: native children have no message queue";
+    "kernel32": "AddDllDirectory" => FileIo, "rt_api_add_dll_directory", "checked and recorded; every DLL is linked in";
+    "kernel32": "RemoveDllDirectory" => FileIo, "rt_api_remove_dll_directory", "drop a recorded directory";
+    "kernel32": "SetDefaultDllDirectories" => FileIo, "rt_api_set_default_dll_directories", "checked and recorded";
+    "kernel32": "SetDllDirectoryA" => FileIo, "rt_api_set_dll_directory_a", "checked and recorded";
+    "kernel32": "SetDllDirectoryW" => FileIo, "rt_api_set_dll_directory_w", "checked and recorded";
+    "kernel32": "GetDllDirectoryA" => FileIo, "rt_api_get_dll_directory_a", "the recorded SetDllDirectory path";
+    "kernel32": "GetDllDirectoryW" => FileIo, "rt_api_get_dll_directory_w", "the recorded SetDllDirectory path";
+    "netapi32": "NetGetDCName" => Security, "rt_api_net_get_dc_name", "NERR_DCNotFound: no domain";
+    "netapi32": "NetUserGetInfo" => Security, "rt_api_net_user_get_info", "the current user from getpwuid";
+    "netapi32": "NetApiBufferFree" => Security, "rt_api_net_api_buffer_free", "free the result block";
+    "kernel32": "DisableThreadLibraryCalls" => Direct, "rt_api_disable_thread_library_calls", "no DLL_THREAD_* for that DllMain";
+    "iphlpapi": "GetIfTable2" => Sockets, "rt_api_get_if_table2", "if_nameindex + getifaddrs as MIB_IF_ROW2";
+    "iphlpapi": "GetIfTable2Ex" => Sockets, "rt_api_get_if_table2_ex", "if_nameindex + getifaddrs as MIB_IF_ROW2";
+    "iphlpapi": "FreeMibTable" => Sockets, "rt_api_free_mib_table", "free the table block";
+    "iphlpapi": "ConvertInterfaceLuidToNameW" => Sockets, "rt_api_convert_interface_luid_to_name_w", "host interface name";
+    "iphlpapi": "ConvertInterfaceLuidToNameA" => Sockets, "rt_api_convert_interface_luid_to_name_a", "host interface name";
+    "iphlpapi": "ConvertInterfaceNameToLuidW" => Sockets, "rt_api_convert_interface_name_to_luid_w", "host interface by name";
+    "iphlpapi": "ConvertInterfaceIndexToLuid" => Sockets, "rt_api_convert_interface_index_to_luid", "host interface by index";
+    "iphlpapi": "ConvertInterfaceLuidToIndex" => Sockets, "rt_api_convert_interface_luid_to_index", "host interface index";
+    "rpcrt4": "UuidToStringW" => Security, "rt_api_uuid_to_string_w", "lower-case UUID string";
+    "rpcrt4": "UuidToStringA" => Security, "rt_api_uuid_to_string_a", "lower-case UUID string";
+    "rpcrt4": "UuidFromStringW" => Security, "rt_api_uuid_from_string_w", "parse the 36-character form";
+    "rpcrt4": "UuidFromStringA" => Security, "rt_api_uuid_from_string_a", "parse the 36-character form";
+    "rpcrt4": "UuidCreate" => Security, "rt_api_uuid_create", "random version 4 UUID";
+    "rpcrt4": "RpcStringFreeW" | "RpcStringFreeA" => Security, "rt_api_rpc_string_free", "free and clear the string";
 }
 
 #[cfg(test)]
@@ -1071,6 +1145,28 @@ mod tests {
         }
         assert!(lookup_api("oleaut32.dll", &ImportSymbol::ByOrdinal(1)).is_none());
         assert!(lookup_api("ole32.dll", &ImportSymbol::ByOrdinal(2)).is_none());
+    }
+
+    #[test]
+    fn wldap32_imports_resolve_as_cdecl_on_x86() {
+        for name in [
+            "ldap_init",
+            "ldap_search_s",
+            "ldap_err2string",
+            "ber_free",
+            "ldap_get_values_lenW",
+        ] {
+            let sym = ImportSymbol::ByName(name.into());
+            let spec = lookup_api("wldap32.dll", &sym).unwrap_or_else(|| panic!("{name}"));
+            assert!(
+                crate::lookup_api_for_arch(rosettost_pe::Architecture::X86, "wldap32.dll", &sym)
+                    .is_some(),
+                "{name} on x86"
+            );
+            // wldap32 exports are cdecl (LDAPAPI): the caller pops their arguments itself, so
+            // the call site pops nothing more.
+            assert!(crate::x86_adapter_is_cdecl(spec.lowering_symbol), "{name}");
+        }
     }
 
     #[test]
