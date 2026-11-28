@@ -1036,3 +1036,159 @@ static uint32_t rt_assoc_query(uint32_t flags, uint32_t what, const uint16_t *as
     return hr;
 }
 RT_GUI_API(rt_api_assoc_query_string_w) { GRET(rt_assoc_query(GU(0), GU(1), GP(2), GP(3), GP(4), GP(5))); }
+
+/* SHBindToParent(pidl, riid, ppv, ppidlLast): the folder holding the item, and a pointer to the
+   last item ID inside pidl (not a copy). The empty list is the desktop itself. */
+RT_GUI_API(rt_api_sh_bind_to_parent) {
+    const uint8_t *pidl = GP(0), *iid = GP(1);
+    if (!GP(2)) { GRET(RT_E_POINTER_HR); return; }
+    rt_com_out(GP(2), 0);
+    if (!pidl) { GRET(RT_E_INVALIDARG_HR); return; }
+    if (!rt_iid_ole(iid, 0x000214E6u) && !rt_iid_ole(iid, 0)) { GRET(RT_E_NOINTERFACE_HR); return; }
+    const uint8_t *last = pidl;
+    for (const uint8_t *q = pidl; rd16((uint64_t)(uintptr_t)q) != 0; q += rd16((uint64_t)(uintptr_t)q)) last = q;
+    uint16_t *path = rt_pidl_dup_path(pidl);
+    if (!path && rd16((uint64_t)(uintptr_t)pidl) != 0) { GRET(RT_E_INVALIDARG_HR); return; }
+    uint64_t folder;
+    if (!path || rd16((uint64_t)(uintptr_t)pidl) == 0) folder = rt_shfolder_new(NULL);
+    else {
+        /* the parent directory of the item's path; a drive root's parent is the desktop */
+        uint16_t *slash = NULL;
+        for (uint16_t *p = path; *p; p++) if ((*p == '\\' || *p == '/') && p[1]) slash = p;
+        if (slash && slash > path + 2) { *slash = 0; folder = rt_shfolder_new(path); }
+        else if (slash) { slash[1] = 0; folder = rt_shfolder_new(path); }
+        else folder = rt_shfolder_new(NULL);
+    }
+    free(path);
+    rt_com_out(GP(2), folder);
+    if (GP(3)) rt_com_out(GP(3), (uint64_t)(uintptr_t)last);
+    GRET(RT_S_OK_HR);
+}
+
+/* CommandLineToArgvW(cmdline, &argc): one LocalAlloc block (LocalFree frees it) with the
+   pointer array and the strings. The program name ends at the next space, or at its closing
+   quote with no escapes; the other arguments follow the C runtime's rules (2n backslashes
+   and a quote make n backslashes and toggle quoting, 2n+1 make a literal quote, "" inside
+   quotes is a quote). An empty command line gives the program's path. */
+RT_GUI_API(rt_api_command_line_to_argv_w) {
+    const uint16_t *cl = (const uint16_t *)GP(0);
+    if (!GP(1)) { g_last_error = 87; GRET(0); return; }
+    uint16_t exe[2048];
+    if (!cl || !*cl) {
+        rt_win_get_module_file_name_w(exe, 2048);
+        cl = exe;
+        /* the path is the whole first argument, spaces included */
+        size_t n = rt_wcslen16(exe);
+        uint8_t *blk = (uint8_t *)(uintptr_t)rt_win_heap_alloc(0, 16 + (n + 1) * 2);
+        if (!blk) { g_last_error = 8; GRET(0); return; }
+        uint64_t p0 = (uint64_t)(uintptr_t)(blk + 16), z = 0;
+        memcpy(blk, &p0, 8); memcpy(blk + 8, &z, 8); memcpy(blk + 16, exe, (n + 1) * 2);
+        int32_t one = 1; memcpy(GP(1), &one, 4);
+        GRET((uint64_t)(uintptr_t)blk);
+        return;
+    }
+    size_t len = rt_wcslen16(cl);
+    /* at most len/2 + 2 arguments; strings never get longer than the command line */
+    size_t maxargs = len / 2 + 2;
+    uint8_t *blk = (uint8_t *)(uintptr_t)rt_win_heap_alloc(0, (maxargs + 1) * 8 + (len + maxargs + 1) * 2);
+    if (!blk) { g_last_error = 8; GRET(0); return; }
+    uint64_t *argv = (uint64_t *)blk;
+    uint16_t *out = (uint16_t *)(blk + (maxargs + 1) * 8);
+    int argc = 0;
+    const uint16_t *p = cl;
+    /* argv[0] */
+    argv[argc++] = (uint64_t)(uintptr_t)out;
+    if (*p == '"') { p++; while (*p && *p != '"') *out++ = *p++; if (*p == '"') p++; }
+    else while (*p && *p != ' ' && *p != '\t') *out++ = *p++;
+    *out++ = 0;
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        argv[argc++] = (uint64_t)(uintptr_t)out;
+        bool quoted = false;
+        while (*p && (quoted || (*p != ' ' && *p != '\t'))) {
+            size_t bs = 0;
+            while (*p == '\\') { bs++; p++; }
+            if (*p == '"') {
+                for (size_t i = 0; i < bs / 2; i++) *out++ = '\\';
+                if (bs % 2) { *out++ = '"'; p++; }
+                else if (quoted && p[1] == '"') { *out++ = '"'; p += 2; }
+                else { quoted = !quoted; p++; }
+            } else {
+                for (size_t i = 0; i < bs; i++) *out++ = '\\';
+                if (*p && (quoted || (*p != ' ' && *p != '\t'))) *out++ = *p++;
+            }
+        }
+        *out++ = 0;
+    }
+    argv[argc] = 0;
+    memcpy(GP(1), &argc, 4);
+    GRET((uint64_t)(uintptr_t)blk);
+}
+
+/* StrRStrIW(src, last, find): the last case-insensitive match that starts before `last` (the
+   end of src when NULL) */
+static uint16_t rt_w_fold(uint16_t ch) { return (uint16_t)towlower(ch); }
+RT_GUI_API(rt_api_str_r_str_i_w) {
+    const uint16_t *s = (const uint16_t *)GP(0), *last = (const uint16_t *)GP(1), *f = (const uint16_t *)GP(2);
+    if (!s || !f || !*f) { GRET(0); return; }
+    if (!last) last = s + rt_wcslen16(s);
+    size_t fn = rt_wcslen16(f);
+    const uint16_t *found = NULL;
+    for (const uint16_t *p = s; p < last && *p; p++) {
+        size_t i = 0;
+        while (i < fn && p[i] && rt_w_fold(p[i]) == rt_w_fold(f[i])) i++;
+        if (i == fn) found = p;
+    }
+    GRET((uint64_t)(uintptr_t)found);
+}
+
+static uint64_t rt_com_vcall(uint64_t obj, int slot, int nargs, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4); /* ole_dnd.c */
+/* QISearch(that, const QITAB *table, riid, ppv): QueryInterface from a table of {IID *,
+   offset} entries ending with a NULL IID; IUnknown answers with the first entry. */
+RT_GUI_API(rt_api_qi_search) {
+    uint8_t *that = GP(0);
+    const uint8_t *tab = GP(1), *iid = GP(2);
+    if (!GP(3)) { GRET(RT_E_POINTER_HR); return; }
+    rt_com_out(GP(3), 0);
+    if (!that || !tab || !iid) { GRET(RT_E_NOINTERFACE_HR); return; }
+    for (const uint8_t *e = tab; rd64((uint64_t)(uintptr_t)e); e += 16) {
+        const uint8_t *eid = (const uint8_t *)(uintptr_t)rd64((uint64_t)(uintptr_t)e);
+        if (memcmp(eid, iid, 16) != 0 && !(rt_iid_ole(iid, 0) && e == tab)) continue;
+        uint64_t obj = (uint64_t)(uintptr_t)(that + rd32((uint64_t)(uintptr_t)e + 8));
+        rt_com_vcall(obj, 1, 0, 0, 0, 0, 0); /* AddRef */
+        rt_com_out(GP(3), obj);
+        GRET(RT_S_OK_HR);
+        return;
+    }
+    GRET(RT_E_NOINTERFACE_HR);
+}
+
+/* SHGetValueW(hkey, subkey, value, pdwType, pvData, pcbData): RegGetValue with any type,
+   REG_EXPAND_SZ expanded and returned as REG_SZ */
+RT_GUI_API(rt_api_sh_get_value_w) {
+    GRET(rt_win_reg_get_value_w(GA(0), (const uint16_t *)GP(1), (const uint16_t *)GP(2), 0xFFFFu, (uint32_t *)GP(3), (uint8_t *)GP(4), (uint32_t *)GP(5)));
+}
+/* SHSetValueW(hkey, subkey, value, type, data, cbData): the subkey is created when missing */
+RT_GUI_API(rt_api_sh_set_value_w) {
+    uint64_t hk = 0;
+    uint64_t r = rt_win_reg_create_key_w(GA(0), (const uint16_t *)GP(1), 0x0002u, &hk, NULL); /* KEY_SET_VALUE */
+    if (r) { GRET(r); return; }
+    r = rt_win_reg_set_value_w(hk, (const uint16_t *)GP(2), GU(3), (const uint8_t *)GP(4), GU(5));
+    rt_win_reg_close_key(hk);
+    GRET(r);
+}
+/* SHDeleteValueW(hkey, subkey, value) */
+RT_GUI_API(rt_api_sh_delete_value_w) {
+    uint64_t hk = 0;
+    uint64_t r = rt_win_reg_open_key_w(GA(0), (const uint16_t *)GP(1), 0x0002u, &hk);
+    if (r) { GRET(r); return; }
+    r = rt_win_reg_delete_value_w(hk, (const uint16_t *)GP(2));
+    rt_win_reg_close_key(hk);
+    GRET(r);
+}
+/* SHDeleteKeyW(hkey, subkey): the key with all its subkeys and values */
+RT_GUI_API(rt_api_sh_delete_key_w) {
+    if (!GP(1) || !*(const uint16_t *)GP(1)) { GRET(87); return; }
+    GRET(rt_win_reg_delete_tree_w(GA(0), (const uint16_t *)GP(1)));
+}

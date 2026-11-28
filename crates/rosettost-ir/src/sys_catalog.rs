@@ -75,14 +75,15 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
         features.insert(Feature::SyncPrimitives);
     }
     // The GUI glue waits on kernel objects (MsgWaitForMultipleObjects), reads resources
-    // (dialogs, menus, icons), allocates HGLOBALs (the clipboard) and maps paths (common
-    // dialogs, drag and drop).
+    // (dialogs, menus, icons), allocates HGLOBALs (the clipboard), maps paths (common
+    // dialogs, drag and drop) and reads the registry (shlwapi).
     if has(features, Feature::GuiWindowing) {
         features.insert(Feature::SyncPrimitives);
         features.insert(Feature::SystemInfo);
         features.insert(Feature::Heap);
         features.insert(Feature::FileIo);
         features.insert(Feature::ProcessEnv);
+        features.insert(Feature::Registry); // shlwapi's SHGetValue and friends
     }
     if has(features, Feature::Sockets) || has(features, Feature::Security) {
         features.insert(Feature::SyncPrimitives);
@@ -171,7 +172,7 @@ pub(crate) fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
     })
 }
 
-/// The oleaut32.dll ordinals of the BSTR and VARIANT functions the catalog lowers.
+/// The oleaut32.dll ordinals of the BSTR, VARIANT and SAFEARRAY functions the catalog lowers.
 fn oleaut32_ordinal_name(ord: u16) -> Option<&'static str> {
     Some(match ord {
         2 => "SysAllocString",
@@ -185,6 +186,9 @@ fn oleaut32_ordinal_name(ord: u16) -> Option<&'static str> {
         10 => "VariantCopy",
         149 => "SysStringByteLen",
         150 => "SysAllocStringByteLen",
+        16 => "SafeArrayDestroy",
+        26 => "SafeArrayPutElement",
+        411 => "SafeArrayCreateVector",
         _ => return None,
     })
 }
@@ -976,6 +980,9 @@ sys_table! {
     "oleaut32": "VariantInit" => SystemInfo, "rt_api_variant_init", "vt = VT_EMPTY";
     "oleaut32": "VariantClear" => SystemInfo, "rt_api_variant_clear", "free the BSTR or Release the object";
     "oleaut32": "VariantCopy" => SystemInfo, "rt_api_variant_copy", "copy the BSTR or AddRef the object";
+    "oleaut32": "SafeArrayCreateVector" => SystemInfo, "rt_api_safe_array_create_vector", "descriptor and data in one heap block";
+    "oleaut32": "SafeArrayPutElement" => SystemInfo, "rt_api_safe_array_put_element", "copy, AddRef or VariantCopy into the element";
+    "oleaut32": "SafeArrayDestroy" => SystemInfo, "rt_api_safe_array_destroy", "release the elements, free the block";
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";

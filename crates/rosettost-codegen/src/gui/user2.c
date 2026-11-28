@@ -430,3 +430,98 @@ RT_GUI_API(rt_api_start_doc) { GRETI(rt_print_fail(GA(0))); }
 RT_GUI_API(rt_api_start_page) { GRETI(rt_print_fail(GA(0))); }
 RT_GUI_API(rt_api_end_page) { GRETI(rt_print_fail(GA(0))); }
 RT_GUI_API(rt_api_end_doc) { GRETI(rt_print_fail(GA(0))); }
+
+/* GetWindowInfo(hwnd, WINDOWINFO *): the window and client rectangles in screen coordinates,
+   the styles, whether the window is active, its border sizes and its class atom */
+RT_GUI_API(rt_api_get_window_info) {
+    RtWnd *w = rt_wnd(GA(0));
+    uint8_t *wi = (uint8_t *)GP(1);
+    if (!w || !wi) { g_last_error = w ? 87 : 1400; GRET(0); return; }
+    uint32_t cb; memcpy(&cb, wi, 4);
+    if (cb != 60) { g_last_error = 87; GRET(0); return; }
+    CpuState t = *c;
+    t.rcx = GA(0); t.rdx = (uint64_t)(uintptr_t)(wi + 4);
+    rt_api_get_window_rect(&t);
+    int32_t pt[4] = { 0, 0, w->cr.r - w->cr.l, w->cr.b - w->cr.t };
+    rt_client_to_screen_pt(GA(0), pt, 1);
+    rt_client_to_screen_pt(GA(0), pt + 2, 1);
+    memcpy(wi + 20, pt, 16);
+    uint32_t status = g_active == GA(0) ? 1u : 0u; /* WS_ACTIVECAPTION */
+    int32_t wr[4]; memcpy(wr, wi + 4, 16);
+    uint32_t bx = (uint32_t)RT_MAX(0, pt[0] - wr[0]), by = (uint32_t)RT_MAX(0, wr[3] - pt[3]);
+    uint16_t atom = g_classes[w->cls].atom, ver = 0x0500;
+    memcpy(wi + 36, &w->style, 4); memcpy(wi + 40, &w->exstyle, 4); memcpy(wi + 44, &status, 4);
+    memcpy(wi + 48, &bx, 4); memcpy(wi + 52, &by, 4); memcpy(wi + 56, &atom, 2); memcpy(wi + 58, &ver, 2);
+    GRET(1);
+}
+
+/* SendInput(count, INPUT *inputs, cbSize): keyboard input goes to the focus window's queue as
+   if typed, KEYEVENTF_UNICODE characters as WM_CHAR.
+   shortcut: mouse and hardware input are not injected; SendInput stops at the first such
+   event and reports how many it inserted, with ERROR_NOT_SUPPORTED. Inject them into the
+   window under the cursor when an app needs it. */
+RT_GUI_API(rt_api_send_input) {
+    uint32_t n = GU(0), cb = GU(2);
+    const uint8_t *in = (const uint8_t *)GP(1);
+    if (!in || cb != 40) { g_last_error = 87; GRET(0); return; }
+    uint32_t done = 0;
+    for (; done < n; done++) {
+        const uint8_t *e = in + 40u * done;
+        uint32_t type; memcpy(&type, e, 4);
+        if (type != 1) { g_last_error = 50; break; } /* INPUT_KEYBOARD only */
+        uint16_t vk, scan; uint32_t flags;
+        memcpy(&vk, e + 8, 2); memcpy(&scan, e + 10, 2); memcpy(&flags, e + 12, 4);
+        uint64_t target = g_focus ? g_focus : g_active;
+        if (!target) continue; /* no window has the keyboard: the input goes nowhere */
+        bool up = (flags & 2u) != 0; /* KEYEVENTF_KEYUP */
+        if (flags & 4u) { /* KEYEVENTF_UNICODE */
+            if (!up) rt_msg_post_input(target, WM_CHAR, scan, 1);
+            continue;
+        }
+        uint64_t lp = 1u | ((uint64_t)(scan & 0xFFu) << 16) | ((flags & 1u) ? (1u << 24) : 0) | (up ? 0xC0000000u : 0);
+        bool sys = (g_keys[0x12] & 0x80) && vk != 0x12;
+        uint32_t msg = up ? (sys ? WM_SYSKEYUP : WM_KEYUP) : (sys ? WM_SYSKEYDOWN : WM_KEYDOWN);
+        rt_msg_post_input(target, msg, vk, lp);
+    }
+    GRET(done);
+}
+
+/* The OEM and ANSI code pages are both UTF-8 here (GetOEMCP and GetACP return 65001), so
+   converting between them copies. */
+RT_GUI_API(rt_api_oem_to_char_a) {
+    if (!GP(0) || !GP(1)) { g_last_error = 87; GRET(0); return; }
+    if (GP(0) != GP(1)) memmove(GP(1), GP(0), strlen((const char *)GP(0)) + 1);
+    GRET(1);
+}
+RT_GUI_API(rt_api_oem_to_char_buff_a) {
+    if (!GP(0) || !GP(1)) { g_last_error = 87; GRET(0); return; }
+    if (GP(0) != GP(1)) memmove(GP(1), GP(0), GU(2));
+    GRET(1);
+}
+/* CharToOemBuffW(src, dst, cch): cch characters to a buffer of cch bytes. UTF-8 needs more
+   than a byte for characters past ASCII, so a character that doesn't fit becomes '?', which is
+   also what an OEM code page writes for a character it lacks. */
+RT_GUI_API(rt_api_char_to_oem_buff_w) {
+    const uint16_t *s = (const uint16_t *)GP(0);
+    char *d = (char *)GP(1);
+    uint32_t n = GU(2);
+    if (!s || !d) { g_last_error = 87; GRET(0); return; }
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < n && o < n; i++) {
+        uint32_t ch = s[i];
+        char u8[4]; int k;
+        if (ch < 0x80) { u8[0] = (char)ch; k = 1; }
+        else if (ch < 0x800) { u8[0] = (char)(0xC0 | (ch >> 6)); u8[1] = (char)(0x80 | (ch & 0x3F)); k = 2; }
+        else if (ch >= 0xD800 && ch < 0xE000) { u8[0] = '?'; k = 1; }
+        else { u8[0] = (char)(0xE0 | (ch >> 12)); u8[1] = (char)(0x80 | ((ch >> 6) & 0x3F)); u8[2] = (char)(0x80 | (ch & 0x3F)); k = 3; }
+        if (o + (uint32_t)k > n) { u8[0] = '?'; k = 1; }
+        memcpy(d + o, u8, (size_t)k);
+        o += (uint32_t)k;
+    }
+    GRET(1);
+}
+RT_GUI_API(rt_api_char_to_oem_a) {
+    if (!GP(0) || !GP(1)) { g_last_error = 87; GRET(0); return; }
+    if (GP(0) != GP(1)) memmove(GP(1), GP(0), strlen((const char *)GP(0)) + 1);
+    GRET(1);
+}

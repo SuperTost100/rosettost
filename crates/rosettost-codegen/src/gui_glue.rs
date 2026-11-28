@@ -63,6 +63,12 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("user2.c", include_str!("gui/user2.c")),
     ("shell2.c", include_str!("gui/shell2.c")),
     ("ole_dnd.c", include_str!("gui/ole_dnd.c")),
+    ("gdiplus.c", include_str!("gui/gdiplus.c")),
+    ("gdiplus_draw.c", include_str!("gui/gdiplus_draw.c")),
+    ("print.c", include_str!("gui/print.c")),
+    ("dde.c", include_str!("gui/dde.c")),
+    ("inet.c", include_str!("gui/inet.c")),
+    ("ole_stream.c", include_str!("gui/ole_stream.c")),
 ];
 
 /// The 32-bit side of the GUI glue (`gui/x86.c`): message and structure thunks and the
@@ -257,6 +263,7 @@ int main(void) {{
             Feature::Heap,
             Feature::FileIo,
             Feature::ProcessEnv,
+            Feature::Registry,
             Feature::StdIoHandles,
         ]
         .into_iter()

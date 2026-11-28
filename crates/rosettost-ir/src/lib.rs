@@ -58,6 +58,7 @@ impl Feature {
                 "AppKit",
                 "Carbon",
                 "UniformTypeIdentifiers",
+                "ImageIO",
             ],
             Feature::Registry => &["CoreFoundation"],
             _ => &[],
