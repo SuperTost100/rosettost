@@ -36,11 +36,12 @@ cargo run --release -p rosettost-cli -- convert path/to/app.exe -o MyApp.app --e
 
 ## What works today (`0.4.0-alpha`)
 
-- **Architectures:** Windows x64 (AMD64) is the main target. Windows ARM64 (AArch64) and Windows x86 (32-bit, via a 64 MiB base-offset virtual arena compatible with macOS `__PAGEZERO`) are experimental: they translate integer code, and floating-point and SIMD support is being added.
+- **Architectures:** Windows x64 (AMD64) is the main target. Windows ARM64 (AArch64) and Windows x86 (32-bit, via a 2 GiB base-offset arena whose pages are only committed when the app touches them) are experimental: they translate integer code, and floating-point and SIMD support is being added.
 - **Console apps:** x64 console apps that carry their own C runtime work. Official Windows x64 `sqlite3.exe` (3.54.1, 8,566 lifted functions, 146/146 imports lowered with zero stubs) runs natively as a signed Apple Silicon `.app`, and its C runtime takes the AVX2 code paths.
 - **x64 instruction sets:** SSE through SSE4.2, AVX, AVX2, FMA, F16C, BMI1/BMI2, ADX, AES-NI, PCLMULQDQ, SHA and the x87 subset compilers emit are lifted. The lifted CPUID reports exactly that set, so code behind a CPUID check for AVX-512 (or MMX) never runs, and `inspect` lists those instructions as traps.
 - **C runtime imports:** only 18 functions from `msvcrt.dll`, `ucrtbase.dll` and the `api-ms-win-crt-*` DLLs are lowered (`malloc`, `memcpy`, `strlen`, `puts`, `exit` and similar). Typical MinGW programs and MSVC programs built with `/MD` import many more, so Rosettost refuses them for now unless you pass `--allow-stubs`.
-- **Multi-DLL apps:** Recursive companion DLL discovery, 64 KiB-aligned single-image static linking, export forwarders, `DllMain` attach/detach lifecycle, and `LoadLibrary`/`GetProcAddress`.
+- **Multi-DLL apps:** Recursive companion DLL discovery, 64 KiB-aligned single-image static linking, export forwarders, `DllMain` attach/detach lifecycle (thread notifications included), and `LoadLibrary`/`GetProcAddress`.
+- **Loader:** static TLS (`__declspec(thread)`, `thread_local`) with a block per thread and module, and TLS callbacks for process and thread attach and detach, on all three architectures. Delay-loaded imports are audited and resolved at startup like normal imports, so a delay-loaded companion DLL's `DllMain` runs at startup instead of on first call. An x86 exe without base relocations runs when its preferred base fits in the 2 GiB guest address space.
 - **Win32 GUI apps:** Classic `user32`/`gdi32` windows, buttons, labels, text inputs, menus, keyboard events, timers, and painting lowered directly to Objective-C `AppKit` and `CoreGraphics`. Window positions follow Windows screen coordinates measured from the top of the screen, and Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE` so the app shuts down through its own code.
 - **Registry:** `advapi32` keys and values lowered directly to macOS `CFPreferences` plists.
 

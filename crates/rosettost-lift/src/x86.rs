@@ -37,6 +37,9 @@ impl Lifter for X86Lifter {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
             }
         }
+        for &cb in pe.tls_callback_rvas() {
+            enqueue(cb, &mut func_queue, &mut known_funcs);
+        }
         // Discover 32-bit function pointers via HIGHLOW relocations in data/rdata sections.
         for reloc in &pe.relocations {
             if reloc.kind == RelocationKind::HighLow
@@ -47,6 +50,27 @@ impl Lifter for X86Lifter {
                     && is_exec_rva(pe, target_rva)
                 {
                     enqueue(target_rva, &mut func_queue, &mut known_funcs);
+                }
+            }
+        }
+        // An image linked without relocations has no list of its pointers, so look for them in
+        // its data instead: every 4-byte window, at any offset because packed structs hold
+        // unaligned pointers, that holds an address in an executable section. This can also
+        // pick up a jump table entry or a constant, which only adds an extra function that
+        // nothing calls.
+        if pe.relocs_stripped {
+            for s in pe.sections.iter().filter(|s| !s.executable) {
+                let start = s.raw_offset as usize;
+                let end = start.saturating_add(s.raw_size as usize).min(pe.raw.len());
+                let mut pos = start;
+                while pos + 4 <= end {
+                    let va = u32::from_le_bytes(pe.raw[pos..pos + 4].try_into().unwrap());
+                    if let Some(target_rva) = va_to_rva(pe, va)
+                        && is_exec_rva(pe, target_rva)
+                    {
+                        enqueue(target_rva, &mut func_queue, &mut known_funcs);
+                    }
+                    pos += 1;
                 }
             }
         }
@@ -175,11 +199,18 @@ fn decode_function_x86(
             {
                 table_candidates.push(disp_rva);
             }
-            for op in 0..instr.op_count() {
-                if instr.op_kind(op) == OpKind::Immediate32
-                    && let Some(target_rva) = va_to_rva(pe, instr.immediate32())
-                    && is_exec_rva(pe, target_rva)
-                    && (target_rva < fn_rva || target_rva >= bound_end)
+            // A code address in an immediate, or in `lea reg, [absolute]`.
+            let lea_target = (instr.mnemonic() == Mnemonic::Lea)
+                .then(|| abs_mem_rva(pe, &instr))
+                .flatten();
+            let imm_targets = (0..instr.op_count())
+                .filter(|&op| instr.op_kind(op) == OpKind::Immediate32)
+                .filter_map(|_| va_to_rva(pe, instr.immediate32()));
+            for target_rva in imm_targets.chain(lea_target) {
+                if is_exec_rva(pe, target_rva)
+                    // Without relocations the scan of relocated words never sees code
+                    // addresses in code, so take nearby ones too.
+                    && (target_rva < fn_rva || target_rva >= bound_end || pe.relocs_stripped)
                 {
                     callees.push(target_rva);
                 }
@@ -850,6 +881,18 @@ fn lift_instr_x86(
             if let Some(t) = va_to_rva(pe, instr.near_branch32()) {
                 emit_cond_x86(rva_offset, t, cond, fn_insns, known_funcs, out);
             }
+        }
+        // Far jumps and calls (to a segment:offset pointer) never occur in flat Win32 code; they
+        // show up when data is decoded as code.
+        Mnemonic::Jmp | Mnemonic::Call
+            if matches!(
+                instr.op0_kind(),
+                OpKind::FarBranch16 | OpKind::FarBranch32
+            ) || (instr.op0_kind() == OpKind::Memory && instr.memory_size().size() > 4) =>
+        {
+            out.push(format!(
+                "rt_trap(\"unsupported x86 instruction at RVA 0x{rva:x}: {instr}\");"
+            ));
         }
         Mnemonic::Jmp => {
             if instr.op0_kind() == OpKind::NearBranch32 {

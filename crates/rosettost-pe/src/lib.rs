@@ -102,6 +102,9 @@ pub struct ImportEntry {
     pub dll_lower: String,
     pub symbol: ImportSymbol,
     pub iat_rva: u32,
+    /// The import comes from the delay-load directory. Its IAT slot is resolved at startup like
+    /// a normal import, so the delay-load helper in the guest never runs.
+    pub delay_load: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,6 +143,26 @@ pub struct PackerWarning {
     pub detail: String,
 }
 
+/// The static TLS directory (`IMAGE_TLS_DIRECTORY`), with every address turned into an RVA.
+#[derive(Debug, Clone, Serialize)]
+pub struct TlsDirectory {
+    /// RVA of the per-thread template that each new thread's block is copied from.
+    pub raw_data_rva: u32,
+    /// Bytes copied from the template.
+    pub raw_data_size: u32,
+    /// Zero bytes that follow the copied template in each block.
+    pub zero_fill: u32,
+    /// RVA of the 32-bit slot the loader writes this module's TLS index to (0 when absent).
+    pub index_rva: u32,
+    /// RVA of the NULL-terminated callback array (0 when absent).
+    pub callbacks_rva: u32,
+    /// The callbacks listed in the file, as RVAs. The runtime reads the array from memory, as
+    /// Windows does; this list makes sure the lifter translates each one.
+    pub callback_rvas: Vec<u32>,
+    /// `Characteristics`; bits 20-23 hold the block alignment.
+    pub characteristics: u32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DataDirectory {
     rva: u32,
@@ -154,6 +177,7 @@ pub struct PeFile {
     pub relocs_stripped: bool,
     pub has_tls: bool,
     pub has_delay_imports: bool,
+    pub tls: Option<TlsDirectory>,
     pub subsystem: Subsystem,
     pub image_base: u64,
     pub entry_point_rva: u32,
@@ -295,7 +319,22 @@ impl PeFile {
         let has_tls = dir(9).is_some();
         let has_delay_imports = dir(13).is_some();
         let is_dotnet = dir(14).is_some();
-        let imports = parse_imports(&bytes, &sections, dir(1), is_pe32_plus)?;
+        let mut imports = parse_imports(&bytes, &sections, dir(1), is_pe32_plus)?;
+        imports.extend(parse_delay_imports(
+            &bytes,
+            &sections,
+            dir(13),
+            is_pe32_plus,
+            image_base,
+        )?);
+        let tls = parse_tls(
+            &bytes,
+            &sections,
+            dir(9),
+            is_pe32_plus,
+            image_base,
+            size_of_image,
+        )?;
         let exports = parse_exports(&bytes, &sections, dir(0))?;
         let relocations = parse_relocations(&bytes, &sections, dir(5))?;
         let runtime_functions = parse_pdata(&bytes, &sections, dir(3), architecture)?;
@@ -311,21 +350,7 @@ impl PeFile {
         if relocs_stripped {
             warnings.push(PackerWarning {
                 kind: "relocs_stripped".to_string(),
-                detail: "PE has IMAGE_FILE_RELOCS_STRIPPED set and cannot be safely relocated"
-                    .to_string(),
-            });
-        }
-        if has_tls {
-            warnings.push(PackerWarning {
-                kind: "tls_directory".to_string(),
-                detail: "PE contains a TLS directory (static TLS / callbacks not yet supported)"
-                    .to_string(),
-            });
-        }
-        if has_delay_imports {
-            warnings.push(PackerWarning {
-                kind: "delay_imports".to_string(),
-                detail: "PE contains a delay-load import directory (not yet audited or lowered)"
+                detail: "PE has IMAGE_FILE_RELOCS_STRIPPED set, so it only runs at its preferred base address"
                     .to_string(),
             });
         }
@@ -372,6 +397,7 @@ impl PeFile {
             relocs_stripped,
             has_tls,
             has_delay_imports,
+            tls,
             subsystem,
             image_base,
             entry_point_rva,
@@ -403,6 +429,12 @@ impl PeFile {
     pub fn read_bytes_at_rva(&self, rva: u32, len: usize) -> Option<&[u8]> {
         let off = self.rva_to_offset(rva)?;
         self.raw.get(off..off.checked_add(len)?)
+    }
+
+    /// TLS callbacks listed in the file. They run before the entry point, so the lifters treat
+    /// them as function entry points.
+    pub fn tls_callback_rvas(&self) -> &[u32] {
+        self.tls.as_ref().map_or(&[], |t| &t.callback_rvas)
     }
 
     pub fn import_by_iat_rva(&self, rva: u32) -> Option<&ImportEntry> {
@@ -547,6 +579,7 @@ fn parse_imports(
                 dll_lower: dll_lower.clone(),
                 symbol,
                 iat_rva,
+                delay_load: false,
             });
             thunk_off += entry_size;
             idx += 1;
@@ -556,6 +589,193 @@ fn parse_imports(
     }
 
     Ok(out)
+}
+
+/// Reads the delay-load import directory (`IMAGE_DELAYLOAD_DESCRIPTOR` array). Each name-table
+/// entry becomes an [`ImportEntry`] whose IAT slot is the matching delay IAT slot.
+fn parse_delay_imports(
+    bytes: &[u8],
+    sections: &[Section],
+    dir: Option<DataDirectory>,
+    is_pe32_plus: bool,
+    image_base: u64,
+) -> Result<Vec<ImportEntry>, PeError> {
+    let Some(dir) = dir else {
+        return Ok(Vec::new());
+    };
+    let Some(mut desc_off) = rva_to_offset_in(sections, dir.rva) else {
+        return Err(PeError::InvalidMapping(format!(
+            "delay import directory RVA 0x{:x} does not map into any section",
+            dir.rva
+        )));
+    };
+    let entry_size = if is_pe32_plus { 8 } else { 4 };
+    let ordinal_flag: u64 = if is_pe32_plus { 1u64 << 63 } else { 1u64 << 31 };
+    let mut out = Vec::new();
+
+    // The table ends with an all-zero descriptor; the directory size is not always exact.
+    for _ in 0..4096 {
+        let attributes = read_u32(bytes, desc_off, "DelayImportDesc.Attributes")?;
+        let name_field = read_u32(bytes, desc_off + 4, "DelayImportDesc.DllNameRVA")?;
+        let iat_field = read_u32(
+            bytes,
+            desc_off + 12,
+            "DelayImportDesc.ImportAddressTableRVA",
+        )?;
+        let int_field = read_u32(bytes, desc_off + 16, "DelayImportDesc.ImportNameTableRVA")?;
+        if name_field == 0 && iat_field == 0 && int_field == 0 {
+            break;
+        }
+        // Attributes bit 0 (dlattrRva) marks RVAs. Without it the fields are VAs (Visual C++ 6).
+        let to_rva = |v: u32| -> u32 {
+            if attributes & 1 != 0 {
+                v
+            } else {
+                v.wrapping_sub(image_base as u32)
+            }
+        };
+        let name_rva = to_rva(name_field);
+        let iat_rva = to_rva(iat_field);
+        let int_rva = to_rva(int_field);
+
+        let dll_name = read_cstr_rva(bytes, sections, name_rva).ok_or_else(|| {
+            PeError::InvalidMapping(format!(
+                "delay import DLL name RVA 0x{name_rva:x} is unmappable"
+            ))
+        })?;
+        let dll_lower = dll_name.to_ascii_lowercase();
+        let Some(mut thunk_off) = rva_to_offset_in(sections, int_rva) else {
+            return Err(PeError::InvalidMapping(format!(
+                "delay import name table RVA 0x{int_rva:x} for '{dll_name}' is unmappable"
+            )));
+        };
+
+        let mut idx: u32 = 0;
+        loop {
+            let val = if is_pe32_plus {
+                read_u64(bytes, thunk_off, "DelayImportThunk64")?
+            } else {
+                u64::from(read_u32(bytes, thunk_off, "DelayImportThunk32")?)
+            };
+            if val == 0 {
+                break;
+            }
+            let symbol = if (val & ordinal_flag) != 0 {
+                ImportSymbol::ByOrdinal((val & 0xFFFF) as u16)
+            } else {
+                let hint_name_rva = to_rva((val & 0x7FFF_FFFF) as u32);
+                let sym_name = read_cstr_rva(bytes, sections, hint_name_rva.saturating_add(2))
+                    .ok_or_else(|| {
+                        PeError::InvalidMapping(format!(
+                            "delay import hint/name RVA 0x{hint_name_rva:x} for '{dll_name}' is unmappable"
+                        ))
+                    })?;
+                ImportSymbol::ByName(sym_name)
+            };
+            out.push(ImportEntry {
+                dll_name: dll_name.clone(),
+                dll_lower: dll_lower.clone(),
+                symbol,
+                iat_rva: iat_rva.saturating_add(idx * entry_size as u32),
+                delay_load: true,
+            });
+            thunk_off += entry_size;
+            idx += 1;
+        }
+        desc_off += 32;
+    }
+    Ok(out)
+}
+
+/// Reads `IMAGE_TLS_DIRECTORY32/64`. Its fields are VAs at the preferred base.
+fn parse_tls(
+    bytes: &[u8],
+    sections: &[Section],
+    dir: Option<DataDirectory>,
+    is_pe32_plus: bool,
+    image_base: u64,
+    size_of_image: u32,
+) -> Result<Option<TlsDirectory>, PeError> {
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    let Some(off) = rva_to_offset_in(sections, dir.rva) else {
+        return Err(PeError::InvalidMapping(format!(
+            "TLS directory RVA 0x{:x} does not map into any section",
+            dir.rva
+        )));
+    };
+    let ptr = |o: usize, ctx: &'static str| -> Result<u64, PeError> {
+        if is_pe32_plus {
+            read_u64(bytes, o, ctx)
+        } else {
+            read_u32(bytes, o, ctx).map(u64::from)
+        }
+    };
+    let w = if is_pe32_plus { 8 } else { 4 };
+    let start_va = ptr(off, "TLS.StartAddressOfRawData")?;
+    let end_va = ptr(off + w, "TLS.EndAddressOfRawData")?;
+    let index_va = ptr(off + 2 * w, "TLS.AddressOfIndex")?;
+    let callbacks_va = ptr(off + 3 * w, "TLS.AddressOfCallBacks")?;
+    let zero_fill = read_u32(bytes, off + 4 * w, "TLS.SizeOfZeroFill")?;
+    let characteristics = read_u32(bytes, off + 4 * w + 4, "TLS.Characteristics")?;
+
+    // A VA with `len` bytes after it inside the image, as an RVA; 0 stays "absent".
+    let to_rva = |va: u64, len: u64, what: &str| -> Result<u32, PeError> {
+        if va == 0 {
+            return Ok(0);
+        }
+        va.checked_sub(image_base)
+            .filter(|rva| rva.saturating_add(len) <= u64::from(size_of_image))
+            .map(|rva| rva as u32)
+            .ok_or_else(|| {
+                PeError::InvalidMapping(format!(
+                    "TLS directory {what} 0x{va:x} lies outside the image"
+                ))
+            })
+    };
+    let raw_data_size = if start_va == 0 && end_va == 0 {
+        0
+    } else {
+        end_va.checked_sub(start_va).ok_or_else(|| {
+            PeError::InvalidMapping("TLS template ends before it starts".to_string())
+        })?
+    };
+    let raw_data_rva = to_rva(start_va, raw_data_size, "template")?;
+    let index_rva = to_rva(index_va, 4, "AddressOfIndex")?;
+    let callbacks_rva = to_rva(callbacks_va, w as u64, "AddressOfCallBacks")?;
+
+    let mut callback_rvas = Vec::new();
+    if callbacks_rva != 0
+        && let Some(mut cb_off) = rva_to_offset_in(sections, callbacks_rva)
+    {
+        // The array may also sit in uninitialized data and be filled in at run time; only the
+        // part present in the file is listed here.
+        for _ in 0..1024 {
+            let Ok(va) = ptr(cb_off, "TLS callback") else {
+                break;
+            };
+            if va == 0 {
+                break;
+            }
+            if let Ok(rva) = to_rva(va, 1, "callback") {
+                callback_rvas.push(rva);
+            }
+            cb_off += w;
+        }
+    }
+
+    Ok(Some(TlsDirectory {
+        raw_data_rva,
+        raw_data_size: u32::try_from(raw_data_size).map_err(|_| {
+            PeError::InvalidMapping("TLS template is larger than 4 GiB".to_string())
+        })?,
+        zero_fill,
+        index_rva,
+        callbacks_rva,
+        callback_rvas,
+        characteristics,
+    }))
 }
 
 fn parse_exports(
