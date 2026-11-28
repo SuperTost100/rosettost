@@ -1002,6 +1002,31 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         module.api_lowering_count()
     )
     .unwrap();
+    if module.architecture == Architecture::X86 {
+        // What an indirect call to each sentinel pops (rt_x86_import_pop).
+        let pops: Vec<String> = module
+            .iat_lowerings
+            .values()
+            .map(|imp| {
+                match rosettost_ir::x86_import_extra_pop(
+                    &imp.dll,
+                    &imp.symbol,
+                    &imp.lowering_symbol,
+                    imp.is_stub,
+                ) {
+                    Some(n) => format!("{n}u"),
+                    None => "0xFFFFFFFFu".to_string(),
+                }
+            })
+            .collect();
+        writeln!(
+            out,
+            "const uint32_t g_x86_sentinel_npop = {};\nconst uint32_t g_x86_sentinel_pop[{sentinel_count}] = {{{}}};",
+            pops.len(),
+            if pops.is_empty() { "0u".to_string() } else { pops.join(", ") }
+        )
+        .unwrap();
+    }
 
     // Emit loaded module table and helpers when DynamicLoader or ProcessEnv is needed.
     if module.required_features.contains(&Feature::DynamicLoader)
@@ -1181,6 +1206,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
 
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_RUNTIME_C);
+        if f.contains(&Feature::GuiWindowing) {
+            gui_glue::emit_gui_x86(&mut out);
+        }
     }
 
     // Loader notifications (DllMain, TLS callbacks) and static TLS; defines rt_detach_dlls,
@@ -1443,6 +1471,13 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     .unwrap();
 
     // Native entry points of the GUI glue (built-in window procedures handed to the guest).
+    if x86 && module.required_features.contains(&Feature::GuiWindowing) {
+        writeln!(
+            out,
+            "    if (t32 >= RT_X86_GUI_NATIVE_VA && t32 < RT_X86_GUI_NATIVE_VA + RT_GUI_MAX_NATIVE) {{ rt_x86_gui_native_call(c, t32, {tail}); return; }}"
+        )
+        .unwrap();
+    }
     if !x86 && module.required_features.contains(&Feature::GuiWindowing) {
         out.push_str("    { RtGuiNativeFn nf = rt_gui_native_entry(target);\n      if (nf) {\n");
         match (arch, tail) {
@@ -1463,6 +1498,12 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     }
     if arch == Architecture::X64 && tail {
         out.push_str("        fprintf(stderr, \"[rosettost trap] indirect tail jump target 0x%llx outside guest image (ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n    }\n");
+    } else if x86 {
+        writeln!(
+            out,
+            "        fprintf(stderr, \"[rosettost trap] x86 indirect {kind} target 0x%08x\\n\", t32); rt_trap(\"x86 indirect {kind} target outside guest image\");\n    }}"
+        )
+        .unwrap();
     } else {
         writeln!(
             out,
