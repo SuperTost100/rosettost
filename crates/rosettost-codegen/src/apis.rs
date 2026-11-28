@@ -27,7 +27,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_return_zero" => "c->rax = 0;",
         "rt_api_return_one" => "c->rax = 1;",
         "rt_api_is_processor_feature_present" => {
-            "uint32_t f = (uint32_t)c->rcx; c->rax = (f == 6 || f == 10 || f == 17) ? 1ULL : 0ULL;"
+            "\n#ifdef RT_ARCH_ARM64\n    c->rax = rt_a64_processor_feature((uint32_t)c->rcx);\n#else\n    uint32_t f = (uint32_t)c->rcx; c->rax = (f == 6 || f == 10 || f == 17) ? 1ULL : 0ULL;\n#endif"
         }
         "rt_api_encode_pointer" => "c->rax = c->rcx;",
         "rt_api_raise_exception" => "rt_trap(\"guest called RaiseException\");",

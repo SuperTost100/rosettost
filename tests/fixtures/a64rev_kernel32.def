@@ -5,3 +5,4 @@ WriteFile
 ExitProcess
 CreateThread
 WaitForSingleObject
+IsProcessorFeaturePresent

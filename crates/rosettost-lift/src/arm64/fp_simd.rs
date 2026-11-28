@@ -152,7 +152,7 @@ pub(super) fn lift_load_store(rva: u32, w: u32, out: &mut Vec<String>) {
         lift_ld_st_multiple(rva, w, out);
         return;
     }
-    // LD1 / ST1 (single structure) and LD1R, with optional post-index
+    // LD1-LD4 / ST1-ST4 (single structure) and LD1R-LD4R, with optional post-index
     if (w & 0xBF9F_0000) == 0x0D00_0000 || (w & 0xBF80_0000) == 0x0D80_0000 {
         lift_ld_st_single(rva, w, out);
         return;
@@ -342,6 +342,8 @@ fn lift_ld_st_multiple(rva: u32, w: u32, out: &mut Vec<String>) {
     out.push("}".to_string());
 }
 
+/// LD1-LD4 / ST1-ST4 (single structure, one lane of 1-4 consecutive registers) and LD1R-LD4R
+/// (load and replicate to every lane), with optional post-index.
 fn lift_ld_st_single(rva: u32, w: u32, out: &mut Vec<String>) {
     let q = (w & 0x4000_0000) != 0;
     let is_load = (w & 0x0040_0000) != 0;
@@ -351,39 +353,51 @@ fn lift_ld_st_single(rva: u32, w: u32, out: &mut Vec<String>) {
     let size_field = (w >> 10) & 3;
     let rn = (w >> 5) & 0x1F;
     let rt = w & 0x1F;
-    // Only the one-register forms (LD1/ST1/LD1R): R = 0 and opcode<0> = 0.
-    if r_bit != 0 || (opcode & 1) != 0 {
-        trap(rva, w, out);
-        return;
-    }
+    // Number of registers (structure elements): opcode<0>:R + 1.
+    let selem = (((opcode & 1) << 1) | r_bit) + 1;
     let (size, index) = match opcode >> 1 {
         0 => (0, (u32::from(q) << 3) | (s_bit << 2) | size_field),
         1 if size_field & 1 == 0 => (1, (u32::from(q) << 2) | (s_bit << 1) | (size_field >> 1)),
         2 if size_field == 0 => (2, (u32::from(q) << 1) | s_bit),
         2 if size_field == 1 && s_bit == 0 => (3, u32::from(q)),
-        3 if is_load && s_bit == 0 => (size_field, 0), // LD1R
+        3 if is_load && s_bit == 0 => (size_field, 0), // LDnR
         _ => {
             trap(rva, w, out);
             return;
         }
     };
-    let bits = 8u32 << size;
+    let ebytes = 1u32 << size;
+    let bits = ebytes * 8;
     let field = UF[size as usize];
     out.push(format!("{{ uint64_t _ea = {};", rx_sp(rn, true)));
     if opcode >> 1 == 3 {
-        // LD1R: replicate to every lane
-        out.push(format!(
-            "{{ RtA64V _r = {{0}}; {} _e = rd{bits}(_ea); for (int _i = 0; _i < {}; _i++) _r.{field}[_i] = _e; {} = _r; }}",
-            UT[size as usize],
-            lane_count(q, size),
-            v(rt)
-        ));
-    } else if is_load {
-        out.push(format!("{}.{field}[{index}] = rd{bits}(_ea);", v(rt)));
+        // Read every element before writing any register, then replicate each to all lanes.
+        for k in 0..selem {
+            out.push(format!(
+                "{} _e{k} = rd{bits}(_ea + {}ULL);",
+                UT[size as usize],
+                k * ebytes
+            ));
+        }
+        for k in 0..selem {
+            out.push(format!(
+                "{{ RtA64V _r = {{0}}; for (int _i = 0; _i < {}; _i++) _r.{field}[_i] = _e{k}; {} = _r; }}",
+                lane_count(q, size),
+                v((rt + k) % 32)
+            ));
+        }
     } else {
-        out.push(format!("wr{bits}(_ea, {}.{field}[{index}]);", v(rt)));
+        for k in 0..selem {
+            let reg = v((rt + k) % 32);
+            let addr = format!("_ea + {}ULL", k * ebytes);
+            if is_load {
+                out.push(format!("{reg}.{field}[{index}] = rd{bits}({addr});"));
+            } else {
+                out.push(format!("wr{bits}({addr}, {reg}.{field}[{index}]);"));
+            }
+        }
     }
-    emit_struct_writeback(w, rn, bits / 8, out);
+    emit_struct_writeback(w, rn, selem * ebytes, out);
     out.push("}".to_string());
 }
 
@@ -393,7 +407,9 @@ fn lift_ld_st_single(rva: u32, w: u32, out: &mut Vec<String>) {
 
 /// SIMD & FP data processing (op0 = x111).
 pub(super) fn lift_data_processing(rva: u32, w: u32, out: &mut Vec<String>) {
-    let handled = if (w & 0x5F00_0000) == 0x1E00_0000 {
+    let handled = if crypto(w, out) {
+        true
+    } else if (w & 0x5F00_0000) == 0x1E00_0000 {
         scalar_fp(w, out)
     } else if (w & 0x5F00_0000) == 0x1F00_0000 {
         fp_dp3(w, out)
@@ -407,6 +423,106 @@ pub(super) fn lift_data_processing(rva: u32, w: u32, out: &mut Vec<String>) {
     if !handled {
         trap(rva, w, out);
     }
+}
+
+// ---- Cryptographic extensions -----------------------------------------------------------------
+
+/// AES, SHA-1, SHA-256, SHA-512 and SHA-3 (EOR3, RAX1, XAR, BCAX). The hashing and AES rounds
+/// run in `rt_a64_*` helpers of the runtime, which use the host's own instructions on ARM64.
+fn crypto(w: u32, out: &mut Vec<String>) -> bool {
+    let rd = w & 0x1F;
+    let rn = (w >> 5) & 0x1F;
+    let rm = (w >> 16) & 0x1F;
+    // AESE / AESD / AESMC / AESIMC
+    if (w & 0xFFFE_0C00) == 0x4E28_0800 {
+        let opcode = (w >> 12) & 0x1F;
+        if !(4..=7).contains(&opcode) {
+            return false;
+        }
+        out.push(format!("rt_a64_aes({}u, {rd}u, {rn}u);", opcode - 4));
+        return true;
+    }
+    // SHA1C / SHA1P / SHA1M / SHA1SU0 / SHA256H / SHA256H2 / SHA256SU1 (three registers)
+    if (w & 0xFFE0_8C00) == 0x5E00_0000 {
+        match (w >> 12) & 7 {
+            op @ 0..=3 => out.push(format!("rt_a64_sha1({op}u, {rd}u, {rn}u, {rm}u);")),
+            op @ 4..=6 => out.push(format!("rt_a64_sha256({}u, {rd}u, {rn}u, {rm}u);", op - 4)),
+            _ => return false,
+        }
+        return true;
+    }
+    // SHA1H / SHA1SU1 / SHA256SU0 (two registers)
+    if (w & 0xFFFE_0C00) == 0x5E28_0800 {
+        match (w >> 12) & 0x1F {
+            0 => out.push(format!("rt_a64_sha1(4u, {rd}u, {rn}u, {rn}u);")),
+            1 => out.push(format!("rt_a64_sha1(5u, {rd}u, {rn}u, {rn}u);")),
+            2 => out.push(format!("rt_a64_sha256(3u, {rd}u, {rn}u, {rn}u);")),
+            _ => return false,
+        }
+        return true;
+    }
+    // SHA512H / SHA512H2 / SHA512SU1 / RAX1
+    if (w & 0xFFE0_F000) == 0xCE60_8000 {
+        match (w >> 10) & 3 {
+            3 => emit_lanes(
+                out,
+                rd,
+                rn,
+                rm,
+                2,
+                false,
+                "_r.u64[_i] = _n.u64[_i] ^ ((_m.u64[_i] << 1) | (_m.u64[_i] >> 63));",
+            ),
+            op => out.push(format!("rt_a64_sha512({op}u, {rd}u, {rn}u, {rm}u);")),
+        }
+        return true;
+    }
+    // SHA512SU0
+    if (w & 0xFFFF_FC00) == 0xCEC0_8000 {
+        out.push(format!("rt_a64_sha512(3u, {rd}u, {rn}u, {rn}u);"));
+        return true;
+    }
+    // EOR3 / BCAX: Vd = Vn ^ Vm ^ Va, Vd = Vn ^ (Vm & ~Va)
+    if (w & 0xFFC0_8000) == 0xCE00_0000 {
+        let ra = (w >> 10) & 0x1F;
+        let op = if (w & 0x0020_0000) == 0 {
+            "_m.u64[_i] ^ _a.u64[_i]"
+        } else {
+            "_m.u64[_i] & ~_a.u64[_i]"
+        };
+        out.push(format!("{{ RtA64V _a = {}; (void)_a;", v(ra)));
+        emit_lanes(
+            out,
+            rd,
+            rn,
+            rm,
+            2,
+            false,
+            &format!("_r.u64[_i] = _n.u64[_i] ^ ({op});"),
+        );
+        out.push("}".to_string());
+        return true;
+    }
+    // XAR: each doubleword of Vn ^ Vm rotated right by imm6
+    if (w & 0xFFE0_0000) == 0xCE80_0000 {
+        let imm6 = (w >> 10) & 0x3F;
+        let rot = if imm6 == 0 {
+            "_x".to_string()
+        } else {
+            format!("((_x >> {imm6}) | (_x << {}))", 64 - imm6)
+        };
+        emit_lanes(
+            out,
+            rd,
+            rn,
+            rm,
+            2,
+            false,
+            &format!("uint64_t _x = _n.u64[_i] ^ _m.u64[_i]; _r.u64[_i] = {rot};"),
+        );
+        return true;
+    }
+    false
 }
 
 // ---- Scalar floating point --------------------------------------------------------------------
@@ -1090,6 +1206,17 @@ fn three_different(w: u32, out: &mut Vec<String>) -> bool {
     let opcode = (w >> 12) & 0xF;
     let rn = (w >> 5) & 0x1F;
     let rd = w & 0x1F;
+    // PMULL / PMULL2: polynomial (carry-less) multiply of bytes or of one doubleword
+    if opcode == 0b1110 && !u {
+        if size != 0 && size != 3 {
+            return false;
+        }
+        out.push(format!(
+            "rt_a64_pmull({rd}u, {rn}u, {rm}u, {size}u, {});",
+            u32::from(q)
+        ));
+        return true;
+    }
     if size == 3 {
         return false;
     }
