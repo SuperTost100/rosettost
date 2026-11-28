@@ -1397,8 +1397,8 @@ RT_GUI_API(rt_api_is_char_lower_a) { uint8_t ch = (uint8_t)GU(0); GRET(ch >= 'a'
 
 /* ---- icons and cursors ---- */
 /* System cursors (IDC_*) are 0x05000000 | id; system icons (IDI_*) 0x06000000 | id; icons and
-   cursors from resources are 0x07000000 | slot (resources.c). */
-static uint64_t rt_load_icon_res(uint64_t hinst, const uint16_t *name, uint16_t id, bool cursor, int cx, int cy); /* resources.c */
+   cursors from resources are 0x07000000 | slot (res.c). */
+static uint64_t rt_load_icon_res(uint64_t hinst, const uint16_t *name, uint16_t id, bool cursor, int cx, int cy); /* res.c */
 static uint64_t rt_load_cursor_icon(uint64_t hinst, uint64_t name, bool wide, bool cursor) {
     if (!name) { g_last_error = 87; return 0; }
     if ((!hinst || hinst == g_image_base) && RT_IS_INTRES(name) && name >= 32512 && name <= 32662) {
@@ -1415,12 +1415,10 @@ RT_GUI_API(rt_api_load_cursor_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false,
 RT_GUI_API(rt_api_load_cursor_w) { GRET(rt_load_cursor_icon(GA(0), GA(1), true, true)); }
 RT_GUI_API(rt_api_load_icon_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false, false)); }
 RT_GUI_API(rt_api_load_icon_w) { GRET(rt_load_cursor_icon(GA(0), GA(1), true, false)); }
-RT_GUI_API(rt_api_destroy_icon) { GRET(1); }
-RT_GUI_API(rt_api_destroy_cursor) { GRET(1); }
-RT_GUI_API(rt_api_copy_icon) { GRET(GA(0)); }
 RT_GUI_API(rt_api_copy_image) {
-    /* bitmaps get a real copy; icons and cursors are shared */
-    if (GU(1) != 0) { GRET(GA(0)); return; }
+    /* CopyImage(h, type, cx, cy, flags): icons and cursors are copied by res.c */
+    if (GU(1) == 1 || GU(1) == 2) { GRET(rt_icon_copy_image(GA(0), GI(2), GI(3), GU(4))); return; }
+    if (GU(1) != 0) { g_last_error = 87; GRET(0); return; }
     rt_gdi_lock();
     RtBitmap *b = rt_bmp_get(GA(0));
     if (!b) { rt_gdi_unlock(); g_last_error = 6; GRET(0); return; }

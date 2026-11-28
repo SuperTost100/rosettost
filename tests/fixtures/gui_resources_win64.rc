@@ -1,0 +1,14 @@
+/* The image files are written by crates/rosettost-cli/tests/e2e_gui_resources.rs into the
+   build folder, which windres gets as an include directory. */
+101 ICON "sizes.ico"
+102 ICON "mask.ico"
+103 ICON "png.ico"
+104 CURSOR "hot.cur"
+105 BITMAP "pal8.bmp"
+
+STRINGTABLE
+BEGIN
+  1 "Hello resources"
+  2 L"W\x00F6rld"
+  17 "seventeen"
+END

@@ -141,6 +141,11 @@ static void rt_gui_selftest_after_paint(RtWnd *w);
 static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind);
 static void rt_input_key(RtWnd *top, NSEvent *ev, bool down, RtGuiView *view);
 
+/* shell.c: files dropped from Finder become WM_DROPFILES */
+static uint64_t rt_drop_target(uint64_t top, NSPoint p);
+static BOOL rt_drop_perform(uint64_t top, NSPoint p, NSPasteboard *pb);
+static void rt_platform_accept_files(RtWnd *w);
+
 static _Thread_local uint16_t g_text_buf[64];
 static _Thread_local int g_text_n = -1; /* >= 0 while a keyDown's interpretKeyEvents runs */
 
@@ -242,6 +247,14 @@ static _Thread_local int g_text_n = -1; /* >= 0 while a keyDown's interpretKeyEv
     return wr;
 }
 - (NSUInteger)characterIndexForPoint:(NSPoint)p { (void)p; return NSNotFound; }
+/* NSDraggingDestination: registered only for windows that accept files */
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)s {
+    return rt_drop_target(self.hwnd, [self convertPoint:[s draggingLocation] fromView:nil]) ? NSDragOperationCopy : NSDragOperationNone;
+}
+- (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)s { return [self draggingEntered:s]; }
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)s {
+    return rt_drop_perform(self.hwnd, [self convertPoint:[s draggingLocation] fromView:nil], [s draggingPasteboard]);
+}
 @end
 
 static void rt_ns_sync_from_frame(RtWnd *w, bool resized);
@@ -353,6 +366,7 @@ static int rt_gui_request_close_all(void);
 - (void)applicationDidChangeScreenParameters:(NSNotification *)n { (void)n; }
 @end
 static RtGuiAppDelegate *g_ns_app_delegate;
+static void rt_res_set_app_icon(void); /* res.c: the program's icon in the Dock */
 
 static NSMenu *rt_ns_new_menu_bar(void) {
     NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
@@ -375,6 +389,7 @@ static void rt_nsapp_ensure(void) {
         [app setDelegate:g_ns_app_delegate];
         [app setMainMenu:rt_ns_new_menu_bar()];
         [app finishLaunching];
+        rt_res_set_app_icon();
         NSScreen *ms = [NSScreen mainScreen];
         g_gui_scale = ms ? (int)lround([ms backingScaleFactor]) : 1;
         if (g_gui_scale < 1) g_gui_scale = 1;
@@ -417,6 +432,7 @@ static bool rt_platform_pump(uint64_t deadline_ns) {
 }
 
 static void rt_platform_create(RtWnd *w) {
+    if (w && rt_wnd_is_child(w) && (w->exstyle & WS_EX_ACCEPTFILES)) rt_platform_accept_files(w);
     if (!w || rt_wnd_is_child(w)) return;
     int scale = 1;
     if (!rt_gui_headless() && [NSThread isMainThread]) { rt_nsapp_ensure(); scale = g_gui_scale; }
@@ -445,6 +461,7 @@ static void rt_platform_create(RtWnd *w) {
             v.hwnd = hwnd;
             [nsw setContentView:v];
             [nsw makeFirstResponder:v];
+            if (ww->exstyle & WS_EX_ACCEPTFILES) [v registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
             RtGuiDelegate *d = [[RtGuiDelegate alloc] init];
             d.hwnd = hwnd;
             [nsw setDelegate:d];
@@ -557,6 +574,7 @@ static void rt_platform_make_key(RtWnd *w) {
 }
 
 /* ---- cursors ---- */
+static NSCursor *rt_res_ns_cursor(uint64_t h); /* res.c: cursors loaded from resources and files */
 static void rt_platform_set_cursor(uint64_t hcur) {
     if (rt_gui_headless() || ![NSThread isMainThread]) return;
     uint32_t id = (uint32_t)(hcur & 0xFFFFu);
@@ -573,6 +591,9 @@ static void rt_platform_set_cursor(uint64_t hcur) {
         case 32649: c = [NSCursor pointingHandCursor]; break;     /* IDC_HAND */
         default: break;
         }
+    } else if ((hcur & 0xFF000000ULL) == 0x07000000ULL) {
+        NSCursor *rc = rt_res_ns_cursor(hcur);
+        if (rc) c = rc;
     } else if (hcur == 0) {
         [NSCursor hide];
         return;

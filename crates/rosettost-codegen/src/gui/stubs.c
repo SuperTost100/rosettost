@@ -22,11 +22,3 @@ static void rt_platform_popup_menu(uint64_t hmenu, uint64_t hwnd, int x, int y, 
 static void rt_platform_menus_changed(uint64_t hwnd) { (void)hwnd; }
 #endif
 #endif
-
-#ifndef RT_GUI_HAVE_RESOURCES
-static uint64_t rt_load_icon_res(uint64_t hinst, const uint16_t *name, uint16_t id, bool cursor, int cx, int cy) {
-    (void)hinst; (void)name; (void)cx; (void)cy;
-    /* until resources.c: a generic handle */
-    return (cursor ? 0x05000000ULL | 32512u : 0x06000000ULL | 32512u) | (id ? 0 : 0);
-}
-#endif
