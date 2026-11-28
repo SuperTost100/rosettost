@@ -1,9 +1,9 @@
-//! BMI1, BMI2, ADX, CRC32, MOVBE, LAHF/SAHF, RCL/RCR, CMPXCHG8B and the FXSAVE/XSAVE state
+//! POPCNT, LZCNT, TZCNT, BMI1, BMI2, ADX, CRC32, MOVBE, LAHF/SAHF, RCL/RCR, CMPXCHG8B and the FXSAVE/XSAVE state
 //! images. Flags the manuals leave undefined are left as they were.
 
-use super::{mask_for_bits, mem_addr_expr, op_bit_width, read_op, write_op};
+use super::guest::Guest;
+use super::mask_for_bits;
 use iced_x86::{Instruction, Mnemonic};
-use rosettost_pe::PeFile;
 
 /// `c->sf` and `c->zf` for the `bits`-wide value `_r`.
 fn sf_zf(bits: u32) -> String {
@@ -14,18 +14,18 @@ fn sf_zf(bits: u32) -> String {
 }
 
 /// Lifts `instr` if it is one of the scalar bit-manipulation instructions this module handles.
-pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) -> bool {
+pub(crate) fn lift_bitops(g: &dyn Guest, instr: &Instruction, out: &mut Vec<String>) -> bool {
     let m = instr.mnemonic();
-    let bits = op_bit_width(instr, 0);
+    let bits = g.op_bit_width(instr, 0);
     let mask = mask_for_bits(bits);
     let push = |head: String, val: &str, out: &mut Vec<String>| {
         out.push(head);
-        write_op(pe, instr, 0, val, out);
+        g.write_op(instr, 0, val, out);
         out.push("}".to_string());
     };
     match m {
         Mnemonic::Andn => {
-            let (a, b) = (read_op(pe, instr, 1), read_op(pe, instr, 2));
+            let (a, b) = (g.read_op(instr, 1), g.read_op(instr, 2));
             push(
                 format!(
                     "{{ uint64_t _r = (~({a}) & ({b})) & {mask}; {} c->cf = 0; c->of = 0;",
@@ -36,7 +36,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Bextr => {
-            let (src, ctl) = (read_op(pe, instr, 1), read_op(pe, instr, 2));
+            let (src, ctl) = (g.read_op(instr, 1), g.read_op(instr, 2));
             push(
                 format!(
                     "{{ uint64_t _s = ({src}) & {mask}, _k = ({ctl}); unsigned _st = (unsigned)(_k & 0xFF), _ln = (unsigned)((_k >> 8) & 0xFF); uint64_t _r = _st < {bits} ? _s >> _st : 0; if (_ln < {bits}) _r &= (1ULL << _ln) - 1; c->zf = (_r == 0); c->cf = 0; c->of = 0;"
@@ -46,7 +46,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Blsi | Mnemonic::Blsmsk | Mnemonic::Blsr => {
-            let src = read_op(pe, instr, 1);
+            let src = g.read_op(instr, 1);
             let (expr, flags) = match m {
                 Mnemonic::Blsi => ("_s & (0 - _s)", format!("{} c->cf = (_s != 0);", sf_zf(bits))),
                 Mnemonic::Blsmsk => (
@@ -64,7 +64,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Bzhi => {
-            let (src, idx) = (read_op(pe, instr, 1), read_op(pe, instr, 2));
+            let (src, idx) = (g.read_op(instr, 1), g.read_op(instr, 2));
             push(
                 format!(
                     "{{ uint64_t _s = ({src}) & {mask}; unsigned _n = (unsigned)(({idx}) & 0xFF); uint64_t _r = _n < {bits} ? _s & ((1ULL << _n) - 1) : _s; c->cf = (_n > {}); {} c->of = 0;",
@@ -78,7 +78,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
         Mnemonic::Mulx => {
             // hi:lo = rdx * src. The low half is written first, so the high half wins when both
             // destinations are the same register.
-            let src = read_op(pe, instr, 2);
+            let src = g.read_op(instr, 2);
             if bits == 64 {
                 out.push(format!(
                     "{{ unsigned __int128 _p = (unsigned __int128)c->rdx * (uint64_t)({src}); uint64_t _lo = (uint64_t)_p, _hi = (uint64_t)(_p >> 64);"
@@ -88,12 +88,12 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
                     "{{ uint64_t _p = (uint64_t)(uint32_t)c->rdx * (uint32_t)({src}); uint64_t _lo = (uint32_t)_p, _hi = _p >> 32;"
                 ));
             }
-            write_op(pe, instr, 1, "_lo", out);
-            write_op(pe, instr, 0, "_hi", out);
+            g.write_op(instr, 1, "_lo", out);
+            g.write_op(instr, 0, "_hi", out);
             out.push("}".to_string());
         }
         Mnemonic::Pdep | Mnemonic::Pext => {
-            let (src, sel) = (read_op(pe, instr, 1), read_op(pe, instr, 2));
+            let (src, sel) = (g.read_op(instr, 1), g.read_op(instr, 2));
             let f = if m == Mnemonic::Pdep {
                 "rt_pdep"
             } else {
@@ -106,7 +106,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Rorx => {
-            let src = read_op(pe, instr, 1);
+            let src = g.read_op(instr, 1);
             let n = instr.immediate8() as u32 & (bits - 1);
             let val = if n == 0 {
                 "_s".to_string()
@@ -120,7 +120,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Sarx | Mnemonic::Shlx | Mnemonic::Shrx => {
-            let (src, cnt) = (read_op(pe, instr, 1), read_op(pe, instr, 2));
+            let (src, cnt) = (g.read_op(instr, 1), g.read_op(instr, 2));
             let cmask = if bits == 64 { 63 } else { 31 };
             let expr = match m {
                 Mnemonic::Shlx => "(_s << _n)".to_string(),
@@ -137,7 +137,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
         }
         Mnemonic::Adcx | Mnemonic::Adox => {
             let flag = if m == Mnemonic::Adcx { "cf" } else { "of" };
-            let (a, b) = (read_op(pe, instr, 0), read_op(pe, instr, 1));
+            let (a, b) = (g.read_op(instr, 0), g.read_op(instr, 1));
             push(
                 format!(
                     "{{ uint64_t _a = ({a}) & {mask}, _b = ({b}) & {mask}; uint64_t _r = (_a + _b + c->{flag}) & {mask}; c->{flag} = c->{flag} ? (_r <= _a) : (_r < _a);"
@@ -147,9 +147,9 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Crc32 => {
-            let acc = read_op(pe, instr, 0);
-            let src = read_op(pe, instr, 1);
-            let bytes = op_bit_width(instr, 1) / 8;
+            let acc = g.read_op(instr, 0);
+            let src = g.read_op(instr, 1);
+            let bytes = g.op_bit_width(instr, 1) / 8;
             push(
                 format!("{{ uint64_t _r = rt_crc32c((uint32_t)({acc}), (uint64_t)({src}), {bytes});"),
                 "_r",
@@ -157,7 +157,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Movbe => {
-            let src = read_op(pe, instr, 1);
+            let src = g.read_op(instr, 1);
             let swap = match bits {
                 16 => "__builtin_bswap16((uint16_t)_s)",
                 32 => "__builtin_bswap32((uint32_t)_s)",
@@ -169,8 +169,38 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
                 out,
             );
         }
+        Mnemonic::Popcnt => {
+            let bits = g.op_bit_width(instr, 1);
+            let src = g.read_op(instr, 1);
+            out.push(format!(
+                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (uint64_t)__builtin_popcountll(_v); c->zf = (_v == 0); c->cf = c->of = c->sf = c->pf = 0;",
+                mask_for_bits(bits)
+            ));
+            g.write_op(instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Tzcnt => {
+            let bits = g.op_bit_width(instr, 1);
+            let src = g.read_op(instr, 1);
+            out.push(format!(
+                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)__builtin_ctzll(_v); c->cf = (_v == 0); c->zf = (_r == 0);",
+                mask_for_bits(bits)
+            ));
+            g.write_op(instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
+        Mnemonic::Lzcnt => {
+            let bits = g.op_bit_width(instr, 1);
+            let src = g.read_op(instr, 1);
+            out.push(format!(
+                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)(__builtin_clzll(_v) - (64 - {bits})); c->cf = (_v == 0); c->zf = (_r == 0);",
+                mask_for_bits(bits)
+            ));
+            g.write_op(instr, 0, "_r", out);
+            out.push("}".to_string());
+        }
         Mnemonic::Rcl | Mnemonic::Rcr => {
-            let (a, cnt) = (read_op(pe, instr, 0), read_op(pe, instr, 1));
+            let (a, cnt) = (g.read_op(instr, 0), g.read_op(instr, 1));
             let left = u8::from(m == Mnemonic::Rcl);
             push(
                 format!("{{ uint64_t _r = rt_rcx(c, {a}, {cnt}, {bits}, {left});"),
@@ -179,7 +209,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             );
         }
         Mnemonic::Cmpxchg8b => {
-            let addr = mem_addr_expr(pe, instr);
+            let addr = g.mem_addr(instr);
             let expected = "((c->rdx & 0xFFFFFFFFULL) << 32) | (c->rax & 0xFFFFFFFFULL)";
             let desired = "((c->rcx & 0xFFFFFFFFULL) << 32) | (c->rbx & 0xFFFFFFFFULL)";
             let swap = if instr.has_lock_prefix() {
@@ -196,10 +226,10 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             ));
         }
         Mnemonic::Fxsave | Mnemonic::Fxsave64 => {
-            out.push(format!("rt_fxsave(c, {});", mem_addr_expr(pe, instr)))
+            out.push(format!("rt_fxsave(c, {});", g.mem_addr(instr)))
         }
         Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => {
-            out.push(format!("rt_fxrstor(c, {});", mem_addr_expr(pe, instr)))
+            out.push(format!("rt_fxrstor(c, {});", g.mem_addr(instr)))
         }
         Mnemonic::Xsave | Mnemonic::Xsave64 | Mnemonic::Xrstor | Mnemonic::Xrstor64 => {
             let f = if matches!(m, Mnemonic::Xsave | Mnemonic::Xsave64) {
@@ -209,7 +239,7 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             };
             out.push(format!(
                 "{f}(c, {}, ((c->rdx & 0xFFFFFFFFULL) << 32) | (c->rax & 0xFFFFFFFFULL));",
-                mem_addr_expr(pe, instr)
+                g.mem_addr(instr)
             ));
         }
         // shortcut: AF is not modelled, so lahf stores 0 for it and sahf drops it; upgrade if

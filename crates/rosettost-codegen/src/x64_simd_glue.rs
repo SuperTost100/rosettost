@@ -1,5 +1,5 @@
-//! Runtime helpers for the x64 vector and bit-manipulation instructions the lifter emits
-//! (`crates/rosettost-lift/src/x64/simd.rs` and `bitops.rs`).
+//! Runtime helpers for the vector and bit-manipulation instructions the lifters emit
+//! (`crates/rosettost-lift/src/x64/simd.rs` and `bitops.rs`, shared by the x64 and x86 lifters).
 //!
 //! A vector value is an `RtV`: 32 bytes, the width of a ymm register. Each helper computes one
 //! instruction on 16 (xmm) or 32 (ymm) bytes, so legacy SSE, VEX.128 and VEX.256 forms share
@@ -8,7 +8,9 @@
 //! (the first one wins), invalid operations give the negative default NaN, and min/max return
 //! the second operand on NaN or equal inputs.
 
-pub const X64_SIMD_HELPERS_H: &str = r##"
+/// Helpers for x64 and x86 modules. They reach guest memory only through the host addresses
+/// the lifter passes in.
+pub const SIMD_HELPERS_H: &str = r##"
 #pragma STDC FP_CONTRACT OFF
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
 #include <arm_neon.h>
@@ -775,6 +777,126 @@ static inline uint64_t rt_pext(uint64_t src, uint64_t mask) {
     return r;
 }
 
+/* fnstenv/fldenv, for the double and the RtF80 x87 stack alike (they touch no ST(i)):
+   control, status and tag words in the 28-byte layout (4 bytes each) or, with an
+   operand-size prefix, the 14-byte one (2 bytes each). The instruction and operand pointers
+   are stored as zero. */
+static inline void rt_x87_fnstenv(uint64_t a, int bytes) {
+    uint32_t words[3] = {rt_x87_fpcw, (uint32_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11)), 0xFFFFu};
+    if (bytes == 14) {
+        uint16_t env[7] = {(uint16_t)words[0], (uint16_t)words[1], (uint16_t)words[2], 0, 0, 0, 0};
+        memcpy((void *)(uintptr_t)a, env, 14);
+    } else {
+        /* The upper halves of the three words read back as ones, as the CPU stores them. */
+        uint32_t env[7] = {words[0] | 0xFFFF0000u, words[1] | 0xFFFF0000u, words[2] | 0xFFFF0000u, 0, 0, 0, 0};
+        memcpy((void *)(uintptr_t)a, env, 28);
+    }
+    rt_x87_fpcw |= 0x3Fu; /* fnstenv masks all exceptions afterwards */
+}
+static inline void rt_x87_fldenv(uint64_t a, int bytes) {
+    uint16_t cw, sw;
+    int step = bytes == 14 ? 2 : 4;
+    memcpy(&cw, (const void *)(uintptr_t)a, 2); memcpy(&sw, (const void *)(uintptr_t)(a + (uint64_t)step), 2);
+    rt_x87_fpcw = cw; rt_x87_sw = (uint16_t)(sw & ~0x3800u); rt_x87_top = (sw >> 11) & 7u;
+}
+
+/* rcl/rcr: rotate the (bits + 1)-bit value CF:x. OF is defined for a count of 1. */
+static inline uint64_t rt_rcx(CpuState *c, uint64_t x, uint64_t cnt, int bits, int left) {
+    uint64_t top = 1ULL << (bits - 1), mask = bits == 64 ? ~0ULL : (top << 1) - 1;
+    unsigned n = (unsigned)(cnt & (bits == 64 ? 63u : 31u));
+    if (bits < 32) n %= (unsigned)(bits + 1);
+    if (n == 0) return x & mask;
+    x &= mask;
+    if (!left && n == 1) c->of = (uint8_t)(((x & top) != 0) ^ c->cf);
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t cf = c->cf;
+        if (left) { c->cf = (x & top) != 0; x = ((x << 1) | cf) & mask; }
+        else { c->cf = (uint8_t)(x & 1u); x = (x >> 1) | (cf ? top : 0); }
+    }
+    if (left && n == 1) c->of = (uint8_t)(((x & top) != 0) ^ c->cf);
+    return x;
+}
+
+/* div/idiv. What the CPU raises #DE for, a zero divisor (1) or a quotient that does not fit (2),
+   is returned to the lifted code, which raises the guest exception; the checks run before any
+   C division that could overflow. 0 means the division happened. */
+#define RT_DIV_ZERO() return 1u
+#define RT_DIV_ERROR() return 2u
+static inline unsigned rt_div8u(CpuState *c, uint64_t s) {
+    uint32_t n = (uint16_t)c->rax, d = (uint8_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    if (n / d > 0xFFu) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (n / d) | ((uint64_t)(n % d) << 8);
+    return 0u;
+}
+static inline unsigned rt_div8s(CpuState *c, uint64_t s) {
+    int32_t n = (int16_t)c->rax, d = (int8_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    int32_t q = n / d;
+    if (q > 127 || q < -128) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)q | ((uint64_t)(uint8_t)(n % d) << 8);
+    return 0u;
+}
+static inline unsigned rt_div16u(CpuState *c, uint64_t s) {
+    uint32_t n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax, d = (uint16_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    if (n / d > 0xFFFFu) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(n / d);
+    c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
+    return 0u;
+}
+static inline unsigned rt_div16s(CpuState *c, uint64_t s) {
+    int64_t n = (int32_t)(((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax), d = (int16_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    int64_t q = n / d;
+    if (q > 32767 || q < -32768) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)q;
+    c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
+    return 0u;
+}
+static inline unsigned rt_div32u(CpuState *c, uint64_t s) {
+    uint64_t n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax;
+    uint32_t d = (uint32_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    if ((uint32_t)c->rdx >= d) RT_DIV_ERROR();
+    c->rax = (uint32_t)(n / d);
+    c->rdx = (uint32_t)(n % d);
+    return 0u;
+}
+static inline unsigned rt_div32s(CpuState *c, uint64_t s) {
+    int64_t n = (int64_t)(((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax), d = (int32_t)(uint32_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    if (d == -1 && n == INT64_MIN) RT_DIV_ERROR();
+    int64_t q = n / d;
+    if (q > 2147483647LL || q < -2147483648LL) RT_DIV_ERROR();
+    c->rax = (uint32_t)q;
+    c->rdx = (uint32_t)(n % d);
+    return 0u;
+}
+static inline unsigned rt_div64u(CpuState *c, uint64_t d) {
+    if (d == 0) RT_DIV_ZERO();
+    if (c->rdx >= d) RT_DIV_ERROR();
+    unsigned __int128 n = ((unsigned __int128)c->rdx << 64) | c->rax;
+    c->rax = (uint64_t)(n / d);
+    c->rdx = (uint64_t)(n % d);
+    return 0u;
+}
+static inline unsigned rt_div64s(CpuState *c, uint64_t s) {
+    int64_t d = (int64_t)s;
+    if (d == 0) RT_DIV_ZERO();
+    if (d == -1 && c->rdx == 0x8000000000000000ULL && c->rax == 0) RT_DIV_ERROR();
+    __int128 n = (__int128)(((unsigned __int128)c->rdx << 64) | c->rax);
+    __int128 q = n / d;
+    if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) RT_DIV_ERROR();
+    c->rax = (uint64_t)(int64_t)q;
+    c->rdx = (uint64_t)(int64_t)(n % d);
+    return 0u;
+}
+"##;
+
+/// Helpers only x64 modules get: CPUID and XGETBV for the x64 feature set, RFLAGS, the
+/// double-precision x87 stack, FXSAVE/XSAVE and the divide helpers.
+pub const X64_ONLY_HELPERS_H: &str = r##"
 /* ---- CPUID and XGETBV: exactly the features the x64 lifter implements, so CPU dispatch in
    the guest (CRT memcpy, codecs, crypto) only picks paths that are translated. The family,
    model and stepping are an Alder Lake's, a real CPU with this feature set. ---- */
@@ -931,44 +1053,6 @@ static inline double rt_x87_scale(double a, double b) {
     int n = t > 100000.0 ? 100000 : t < -100000.0 ? -100000 : (int)t;
     return __builtin_ldexp(a, n);
 }
-/* fnstenv/fldenv: control, status and tag words in the 28-byte layout (4 bytes each) or,
-   with an operand-size prefix, the 14-byte one (2 bytes each). The instruction and operand
-   pointers are stored as zero. */
-static inline void rt_x87_fnstenv(uint64_t a, int bytes) {
-    uint32_t words[3] = {rt_x87_fpcw, (uint32_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11)), 0xFFFFu};
-    if (bytes == 14) {
-        uint16_t env[7] = {(uint16_t)words[0], (uint16_t)words[1], (uint16_t)words[2], 0, 0, 0, 0};
-        memcpy((void *)(uintptr_t)a, env, 14);
-    } else {
-        /* The upper halves of the three words read back as ones, as the CPU stores them. */
-        uint32_t env[7] = {words[0] | 0xFFFF0000u, words[1] | 0xFFFF0000u, words[2] | 0xFFFF0000u, 0, 0, 0, 0};
-        memcpy((void *)(uintptr_t)a, env, 28);
-    }
-    rt_x87_fpcw |= 0x3Fu; /* fnstenv masks all exceptions afterwards */
-}
-static inline void rt_x87_fldenv(uint64_t a, int bytes) {
-    uint16_t cw, sw;
-    int step = bytes == 14 ? 2 : 4;
-    memcpy(&cw, (const void *)(uintptr_t)a, 2); memcpy(&sw, (const void *)(uintptr_t)(a + (uint64_t)step), 2);
-    rt_x87_fpcw = cw; rt_x87_sw = (uint16_t)(sw & ~0x3800u); rt_x87_top = (sw >> 11) & 7u;
-}
-
-/* rcl/rcr: rotate the (bits + 1)-bit value CF:x. OF is defined for a count of 1. */
-static inline uint64_t rt_rcx(CpuState *c, uint64_t x, uint64_t cnt, int bits, int left) {
-    uint64_t top = 1ULL << (bits - 1), mask = bits == 64 ? ~0ULL : (top << 1) - 1;
-    unsigned n = (unsigned)(cnt & (bits == 64 ? 63u : 31u));
-    if (bits < 32) n %= (unsigned)(bits + 1);
-    if (n == 0) return x & mask;
-    x &= mask;
-    if (!left && n == 1) c->of = (uint8_t)(((x & top) != 0) ^ c->cf);
-    for (unsigned i = 0; i < n; i++) {
-        uint8_t cf = c->cf;
-        if (left) { c->cf = (x & top) != 0; x = ((x << 1) | cf) & mask; }
-        else { c->cf = (uint8_t)(x & 1u); x = (x >> 1) | (cf ? top : 0); }
-    }
-    if (left && n == 1) c->of = (uint8_t)(((x & top) != 0) ^ c->cf);
-    return x;
-}
 
 /* fxsave/fxrstor and xsave/xrstor in the standard (non-compacted) layout: x87 and SSE in the
    512-byte legacy area, the XSAVE header at 512 and the upper ymm halves at 576.
@@ -1028,64 +1112,4 @@ static inline void rt_xrstor(CpuState *c, uint64_t a, uint64_t rfbm) {
     }
 }
 
-/* div/idiv. What the CPU raises #DE for, a zero divisor or a quotient that does not fit,
-   stops the program with a trap; the checks run before any C division that could overflow. */
-void rt_trap(const char *msg);
-#define RT_DIV_ERROR() do { rt_trap("guest integer divide error"); return; } while (0)
-static inline void rt_div8u(CpuState *c, uint64_t s) {
-    uint32_t n = (uint16_t)c->rax, d = (uint8_t)s;
-    if (d == 0 || n / d > 0xFFu) RT_DIV_ERROR();
-    c->rax = (c->rax & ~0xFFFFULL) | (n / d) | ((uint64_t)(n % d) << 8);
-}
-static inline void rt_div8s(CpuState *c, uint64_t s) {
-    int32_t n = (int16_t)c->rax, d = (int8_t)s;
-    if (d == 0) RT_DIV_ERROR();
-    int32_t q = n / d;
-    if (q > 127 || q < -128) RT_DIV_ERROR();
-    c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)q | ((uint64_t)(uint8_t)(n % d) << 8);
-}
-static inline void rt_div16u(CpuState *c, uint64_t s) {
-    uint32_t n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax, d = (uint16_t)s;
-    if (d == 0 || n / d > 0xFFFFu) RT_DIV_ERROR();
-    c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(n / d);
-    c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
-}
-static inline void rt_div16s(CpuState *c, uint64_t s) {
-    int64_t n = (int32_t)(((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax), d = (int16_t)s;
-    if (d == 0) RT_DIV_ERROR();
-    int64_t q = n / d;
-    if (q > 32767 || q < -32768) RT_DIV_ERROR();
-    c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)q;
-    c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
-}
-static inline void rt_div32u(CpuState *c, uint64_t s) {
-    uint64_t n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax;
-    uint32_t d = (uint32_t)s;
-    if (d == 0 || (uint32_t)c->rdx >= d) RT_DIV_ERROR();
-    c->rax = (uint32_t)(n / d);
-    c->rdx = (uint32_t)(n % d);
-}
-static inline void rt_div32s(CpuState *c, uint64_t s) {
-    int64_t n = (int64_t)(((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax), d = (int32_t)(uint32_t)s;
-    if (d == 0 || (d == -1 && n == INT64_MIN)) RT_DIV_ERROR();
-    int64_t q = n / d;
-    if (q > 2147483647LL || q < -2147483648LL) RT_DIV_ERROR();
-    c->rax = (uint32_t)q;
-    c->rdx = (uint32_t)(n % d);
-}
-static inline void rt_div64u(CpuState *c, uint64_t d) {
-    if (d == 0 || c->rdx >= d) RT_DIV_ERROR();
-    unsigned __int128 n = ((unsigned __int128)c->rdx << 64) | c->rax;
-    c->rax = (uint64_t)(n / d);
-    c->rdx = (uint64_t)(n % d);
-}
-static inline void rt_div64s(CpuState *c, uint64_t s) {
-    int64_t d = (int64_t)s;
-    if (d == 0 || (d == -1 && c->rdx == 0x8000000000000000ULL && c->rax == 0)) RT_DIV_ERROR();
-    __int128 n = (__int128)(((unsigned __int128)c->rdx << 64) | c->rax);
-    __int128 q = n / d;
-    if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) RT_DIV_ERROR();
-    c->rax = (uint64_t)(int64_t)q;
-    c->rdx = (uint64_t)(int64_t)(n % d);
-}
 "##;

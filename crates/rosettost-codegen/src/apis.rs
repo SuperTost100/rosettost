@@ -12,6 +12,10 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
     if crate::crt_glue::emit_crt_api_fn(out, sym) {
         return;
     }
+    if let Some(body) = crate::eh_glue::eh_api_body(sym) {
+        writeln!(out, "void {sym}(CpuState *c) {{\n    (void)c;{body}\n}}\n").unwrap();
+        return;
+    }
     let body = match sym {
         "rt_api_exit_process" => {
             "rt_detach_dlls(); fflush(NULL); rt_run_exit_hook(); _exit((int)(uint32_t)c->rcx);"
@@ -35,7 +39,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "\n#ifdef RT_ARCH_ARM64\n    c->rax = rt_a64_processor_feature((uint32_t)c->rcx);\n#else\n    uint32_t f = (uint32_t)c->rcx; c->rax = (f == 6 || f == 10 || f == 17) ? 1ULL : 0ULL;\n#endif"
         }
         "rt_api_encode_pointer" => "c->rax = c->rcx;",
-        "rt_api_raise_exception" => "rt_trap(\"guest called RaiseException\");",
         "rt_api_output_debug_a" => "if (c->rcx) fputs((const char*)(uintptr_t)c->rcx, stderr);",
         "rt_api_output_debug_w" => {
             "char _b[1024]; if (c->rcx && rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _b, sizeof(_b))) fputs(_b, stderr);"
@@ -228,7 +231,9 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
         "rt_api_leave_critical_section" => "rt_win_leave_cs((void*)(uintptr_t)c->rcx);",
         "rt_api_delete_critical_section" => "rt_win_delete_cs((void*)(uintptr_t)c->rcx);",
-        "rt_api_init_srw_lock" => "if (c->rcx) wr64(c->rcx, 0);",
+        "rt_api_init_srw_lock" => {
+            "if (c->rcx) { uint64_t _z = 0; memcpy((void*)(uintptr_t)c->rcx, &_z, RT_PTR_SLOT); }"
+        }
         "rt_api_acquire_srw_exclusive" => "rt_win_acquire_srw((void*)(uintptr_t)c->rcx);",
         "rt_api_try_acquire_srw_exclusive" => {
             "c->rax = rt_win_try_acquire_srw((void*)(uintptr_t)c->rcx);"
@@ -244,6 +249,8 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_tls_get_value" => "c->rax = rt_win_tls_get((uint32_t)c->rcx);",
         "rt_api_tls_set_value" => "c->rax = rt_win_tls_set((uint32_t)c->rcx, c->rdx);",
         "rt_api_exit_thread" => "rt_win_exit_thread((uint32_t)c->rcx);",
+        // FreeLibraryAndExitThread(module, code): the statically linked module stays loaded.
+        "rt_api_free_library_and_exit_thread" => "rt_win_exit_thread((uint32_t)c->rdx);",
 
         // --- Locale & Strings ---
         "rt_api_get_cp_info" => {
@@ -298,6 +305,14 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_create_window_ex_w((uint32_t)c->rcx, c->rdx, (const uint16_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (int32_t)rd64(c->rsp + 0x20), (int32_t)rd64(c->rsp + 0x28), (int32_t)rd64(c->rsp + 0x30), (int32_t)rd64(c->rsp + 0x38), rd64(c->rsp + 0x40), rd64(c->rsp + 0x48), rd64(c->rsp + 0x50), rd64(c->rsp + 0x58));"
         }
         "rt_api_show_window" => "c->rax = rt_win_show_window(c->rcx, (int32_t)c->rdx);",
+        "rt_api_is_window_visible" => "c->rax = rt_win_is_window_visible(c->rcx);",
+        "rt_api_is_iconic" => "c->rax = rt_win_is_iconic(c->rcx);",
+        "rt_api_msg_wait_for_multiple_objects" => {
+            "c->rax = rt_win_msg_wait(c, (uint32_t)c->rcx, (const uint64_t*)(uintptr_t)c->rdx, (uint32_t)c->r8 != 0, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), 0);"
+        }
+        "rt_api_msg_wait_for_multiple_objects_ex" => {
+            "c->rax = rt_win_msg_wait(c, (uint32_t)c->rcx, (const uint64_t*)(uintptr_t)c->rdx, ((uint32_t)rd64(c->rsp + 0x20) & 1u) != 0, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         "rt_api_update_window" => "c->rax = rt_win_update_window(c->rcx);",
         "rt_api_destroy_window" => "c->rax = rt_win_destroy_window(c->rcx);",
         "rt_api_get_message" => {

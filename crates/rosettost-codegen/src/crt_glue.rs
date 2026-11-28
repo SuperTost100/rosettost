@@ -39,6 +39,54 @@ pub fn emit_data_import_patches(out: &mut String, module: &TranslatedModule) {
     }
 }
 
+/// x86 version of [`emit_data_import_patches`]: each slot gets the guest address of an
+/// x86-sized object in the arena (see `RtX86CrtData` in `crt/core.c`).
+pub fn emit_data_import_patches_x86(out: &mut String, module: &TranslatedModule) {
+    for (&iat_rva, imp) in &module.iat_lowerings {
+        if let Some(name) = imp.lowering_symbol.strip_prefix(CRT_DATA_PREFIX) {
+            let expr = data_va_x86(name).unwrap_or("0u");
+            writeln!(
+                out,
+                "    wr32_x86(g_x86_img_va + 0x{iat_rva:x}u, (uint32_t)({expr}));"
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn data_va_x86(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "__argc" => "rt_x86_va_of(&g_x86_crt->argc)",
+        "__argv" => "rt_x86_va_of(&g_x86_crt->argv)",
+        "__wargv" => "rt_x86_va_of(&g_x86_crt->wargv)",
+        "_environ" => "rt_x86_va_of(&g_x86_crt->environ_)",
+        "_wenviron" => "rt_x86_va_of(&g_x86_crt->wenviron)",
+        "__initenv" => "rt_x86_va_of(&g_x86_crt->initenv)",
+        "__winitenv" => "rt_x86_va_of(&g_x86_crt->winitenv)",
+        "_acmdln" => "rt_x86_va_of(&g_x86_crt->acmdln)",
+        "_wcmdln" => "rt_x86_va_of(&g_x86_crt->wcmdln)",
+        "_pgmptr" => "rt_x86_va_of(&g_x86_crt->pgmptr)",
+        "_wpgmptr" => "rt_x86_va_of(&g_x86_crt->wpgmptr)",
+        "_fmode" => "rt_x86_va_of(&g_x86_crt->fmode)",
+        "_commode" => "rt_x86_va_of(&g_x86_crt->commode)",
+        "_iob" => "rt_x86_va_of(g_crt_iob)",
+        "_pctype" => "rt_x86_va_of(&g_x86_crt->pctype)",
+        "_pwctype" => "rt_x86_va_of(&g_x86_crt->pwctype)",
+        "_ctype" => "rt_x86_va_of(g_x86_crt->ctype)",
+        "_mbctype" => "rt_x86_va_of(g_x86_crt->mbctype)",
+        "__mb_cur_max" => "rt_x86_va_of(&g_x86_crt->mb_cur_max)",
+        "_sys_errlist" => "g_x86_crt->errlist",
+        "_sys_nerr" => "rt_x86_va_of(&g_x86_crt->nerr)",
+        "_timezone" => "rt_x86_va_of(&g_x86_crt->timezone)",
+        "_daylight" => "rt_x86_va_of(&g_x86_crt->daylight)",
+        "_dstbias" => "rt_x86_va_of(&g_x86_crt->dstbias)",
+        "_tzname" => "rt_x86_va_of(g_x86_crt->tzname)",
+        "_HUGE" => "rt_x86_va_of(&g_x86_crt->huge)",
+        "_adjust_fdiv" => "rt_x86_va_of(&g_x86_crt->adjust_fdiv)",
+        _ => return None,
+    })
+}
+
 fn data_address(name: &str) -> Option<&'static str> {
     Some(match name {
         "__argc" => "&g_crt_argc",
@@ -353,7 +401,9 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "__current_exception" => "RT_RETP(&g_crt_cur_exception);",
         "__current_exception_context" => "RT_RETP(&g_crt_cur_exception_ctx);",
-        "__uncaught_exception" | "__uncaught_exceptions" => "RT_RETI(0);",
+        "__uncaught_exception" | "__uncaught_exceptions" => {
+            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_uncaught_exceptions(c);\n#else\n    RT_RETI(0);\n#endif"
+        }
         "__processing_throw" => "static _Thread_local int n = 0; RT_RETP(&n);",
         "type_info_dtor" => {
             "uint64_t name = rd64(RT_A(0) + 8); if (name) { free((void *)(uintptr_t)name); wr64(RT_A(0) + 8, 0); }"
@@ -363,15 +413,21 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
             "void *p = malloc(RT_A(0) ? (size_t)RT_A(0) : 1); if (!p) rt_trap(\"operator new: out of memory (std::bad_alloc can't be thrown yet)\"); RT_RETP(p);"
         }
         "operator_delete" => "free(RT_P(0));",
-        "cxx_throw" => "rt_crt_cxx_throw(RT_A(0), RT_A(1));",
+        // The exception runtime (eh_glue.rs) implements these for x64 guests.
+        "cxx_throw" => {
+            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_cxx_throw(c);\n#else\n    rt_crt_cxx_throw(RT_A(0), RT_A(1));\n#endif"
+        }
         "cxx_frame_handler" => {
-            "rt_trap(\"C++ exception dispatch reached a frame handler; exceptions are not supported yet\");"
+            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_cxx_frame_handler3(c);\n#else\n    rt_trap(\"C++ exception dispatch reached a frame handler; exceptions are only supported for x64 guests\");\n#endif"
+        }
+        "cxx_frame_handler4" => {
+            "rt_trap(\"a C++ exception reached __CxxFrameHandler4 (vcruntime140_1.dll), which is not lowered yet\");"
         }
         "c_specific_handler" => {
-            "rt_trap(\"structured exception dispatch reached __C_specific_handler; exceptions are not supported yet\");"
+            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_c_specific_handler(c);\n#else\n    rt_trap(\"structured exception dispatch reached __C_specific_handler; exceptions are only supported for x64 guests\");\n#endif"
         }
         "local_unwind" => {
-            "rt_trap(\"_local_unwind (SEH __finally unwinding) is not supported yet\");"
+            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_local_unwind(c);\n#else\n    rt_trap(\"_local_unwind (SEH __finally unwinding) is only supported for x64 guests\");\n#endif"
         }
         "setjmp" => {
             "#ifdef RT_ARCH_ARM64\n    rt_trap(\"setjmp is not supported for ARM64 guests yet\");\n#else\n    rt_trap(\"setjmp reached through an indirect call; only direct calls to setjmp are translated\");\n#endif"
@@ -2138,10 +2194,11 @@ mod tests {
                     "-Werror=implicit-function-declaration",
                     "-Werror=incompatible-pointer-types",
                     "-Werror=int-conversion",
-                    "-x",
-                    "c",
-                    "-",
                 ])
+                .args(crate::syntax_check_args(&module_with_every_crt_import(
+                    arch,
+                )))
+                .arg("-")
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()

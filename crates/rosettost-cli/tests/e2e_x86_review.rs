@@ -192,7 +192,7 @@ fn x86_stdcall_stub_with_unknown_arguments_traps() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "crt_stub=0");
     assert!(
         stderr.contains(
-            "x86 stdcall import KERNEL32.dll!GetProcessAffinityMask has an unknown argument count"
+            "x86 stdcall import KERNEL32.dll!GetSystemTimes has an unknown argument count"
         ),
         "stderr={stderr}"
     );

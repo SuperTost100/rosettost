@@ -6,9 +6,13 @@ use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-mod bitops;
-mod simd;
-mod x87;
+pub(crate) mod bitops;
+mod eh;
+pub(crate) mod guest;
+pub(crate) mod simd;
+pub(crate) mod x87;
+
+use guest::{Guest, X64Guest};
 
 pub struct X64Lifter;
 
@@ -62,6 +66,12 @@ impl Lifter for X64Lifter {
         if pe.entry_point_rva != 0 {
             enqueue(pe.entry_point_rva, &mut func_queue, &mut known_funcs);
         }
+        // Code only the exception dispatcher reaches: language handlers, filters, __finally
+        // blocks, catch funclets and unwind actions.
+        let eh_tables = eh::scan(pe, &pdata_ranges);
+        for &r in &eh_tables.roots {
+            enqueue(r, &mut func_queue, &mut known_funcs);
+        }
         for exp in &pe.exports {
             if exp.forwarder.is_none() {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
@@ -94,28 +104,75 @@ impl Lifter for X64Lifter {
         let mut decoded_funcs: BTreeMap<u32, (BTreeMap<u32, Instruction>, BTreeSet<u32>)> =
             BTreeMap::new();
         let mut rejected_weak: BTreeSet<u32> = BTreeSet::new();
-        while let Some((fn_rva, weak)) = func_queue.pop_front() {
-            if weak && (known_funcs.contains(&fn_rva) || rejected_weak.contains(&fn_rva)) {
-                continue;
-            }
-            let region = code_region(pe, &pdata_ranges, fn_rva);
-            let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges);
-            if weak {
-                if d.implausible {
-                    rejected_weak.insert(fn_rva);
+        // Addresses exceptions resume at, per function: from the unwind data, and the catch
+        // continuations funclets load with `lea` (collected while decoding).
+        let mut resume: BTreeMap<u32, BTreeSet<u32>> = eh_tables.resume.clone();
+        let mut interior_refs: BTreeSet<u32> = BTreeSet::new();
+        let mut seen_data_refs: BTreeSet<u32> = BTreeSet::new();
+        let no_roots = BTreeSet::new();
+        loop {
+            while let Some((fn_rva, weak)) = func_queue.pop_front() {
+                if weak && (known_funcs.contains(&fn_rva) || rejected_weak.contains(&fn_rva)) {
                     continue;
                 }
-                known_funcs.insert(fn_rva);
-            }
-            for callee in d.callees {
-                enqueue(callee, &mut func_queue, &mut known_funcs);
-            }
-            for r in d.code_refs {
-                if !known_funcs.contains(&r) && !rejected_weak.contains(&r) {
-                    func_queue.push_back((r, true));
+                let region = code_region(pe, &pdata_ranges, fn_rva);
+                let extra = resume.get(&fn_rva).unwrap_or(&no_roots);
+                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, extra);
+                if weak {
+                    if d.implausible {
+                        rejected_weak.insert(fn_rva);
+                        continue;
+                    }
+                    known_funcs.insert(fn_rva);
                 }
+                for callee in d.callees {
+                    enqueue(callee, &mut func_queue, &mut known_funcs);
+                }
+                for r in d.code_refs {
+                    if !known_funcs.contains(&r) && !rejected_weak.contains(&r) {
+                        func_queue.push_back((r, true));
+                    }
+                }
+                interior_refs.extend(d.interior_refs);
+                // Destructors and copy constructors of thrown C++ types.
+                for r in d.data_refs {
+                    if seen_data_refs.insert(r) {
+                        for code in eh::throw_info_code(pe, r) {
+                            enqueue(code, &mut func_queue, &mut known_funcs);
+                        }
+                    }
+                }
+                decoded_funcs.insert(fn_rva, (d.insns, d.local_switch_targets));
             }
-            decoded_funcs.insert(fn_rva, (d.insns, d.local_switch_targets));
+            // A `lea` into the body of a function with a language handler is a catch
+            // continuation (or a `_local_unwind` target): decode that function again with it.
+            let mut redo: BTreeSet<u32> = BTreeSet::new();
+            for &r in &interior_refs {
+                let Some((lo, _)) = eh::pdata_root(&pdata_ranges, r) else {
+                    continue;
+                };
+                if !eh_tables.with_handler.contains(&lo)
+                    || resume.get(&lo).is_some_and(|t| t.contains(&r))
+                {
+                    continue;
+                }
+                let Some((insns, _)) = decoded_funcs.get(&lo) else {
+                    continue;
+                };
+                if !eh::starts_plausible_code(pe, r, insns) {
+                    continue;
+                }
+                resume.entry(lo).or_default().insert(r);
+                redo.insert(lo);
+            }
+            interior_refs.clear();
+            if redo.is_empty() {
+                break;
+            }
+            for lo in redo {
+                decoded_funcs.remove(&lo);
+                func_queue.push_back((lo, false));
+            }
         }
 
         // Identify direct IAT thunk functions (`jmp qword ptr [rip + iat_rva]`) so direct calls
@@ -144,6 +201,7 @@ impl Lifter for X64Lifter {
                 &known_funcs,
                 iat_lowerings,
                 &iat_thunks,
+                resume.get(fn_rva).unwrap_or(&no_roots),
             )?;
             lifted.push(func);
         }
@@ -198,6 +256,11 @@ struct DecodedFunction {
     callees: Vec<u32>,
     /// RIP-relative LEA targets inside executable sections: code or data.
     code_refs: Vec<u32>,
+    /// RIP-relative LEA targets strictly inside a .pdata function: catch continuations when
+    /// that function has a language handler.
+    interior_refs: Vec<u32>,
+    /// RIP-relative LEA targets outside executable sections (a C++ ThrowInfo among them).
+    data_refs: Vec<u32>,
     /// The bytes did not decode cleanly, or decoded to instructions compilers never emit in
     /// user-mode code (port I/O, privileged instructions): almost certainly data.
     implausible: bool,
@@ -324,6 +387,7 @@ fn decode_function(
     region: Option<CodeRegion>,
     known_funcs: &BTreeSet<u32>,
     pdata_ranges: &BTreeMap<u32, u32>,
+    extra_roots: &BTreeSet<u32>,
 ) -> DecodedFunction {
     // A switch table is read only up to the next table the function references, and the
     // tables it reads are data (MSVC puts them in .text right after the function). Tables
@@ -332,8 +396,15 @@ fn decode_function(
     let mut hints = TableHints::default();
     let mut pass = 0;
     loop {
-        let (d, found) =
-            decode_function_pass(pe, fn_rva, region, known_funcs, pdata_ranges, &hints);
+        let (d, found) = decode_function_pass(
+            pe,
+            fn_rva,
+            region,
+            known_funcs,
+            pdata_ranges,
+            &hints,
+            extra_roots,
+        );
         pass += 1;
         if pass == 3 || (found.stops.is_subset(&hints.stops) && found.data.is_subset(&hints.data)) {
             return d;
@@ -358,11 +429,14 @@ fn decode_function_pass(
     known_funcs: &BTreeSet<u32>,
     pdata_ranges: &BTreeMap<u32, u32>,
     hints: &TableHints,
+    extra_roots: &BTreeSet<u32>,
 ) -> (DecodedFunction, TableHints) {
     let mut used_tables: BTreeSet<u32> = BTreeSet::new();
     let outside = |rva: u32| region.is_some_and(|r| !r.contains(rva));
     let mut implausible = false;
     let mut code_refs: Vec<u32> = Vec::new();
+    let mut interior_refs: Vec<u32> = Vec::new();
+    let mut data_refs: Vec<u32> = Vec::new();
     let mut insns: BTreeMap<u32, Instruction> = BTreeMap::new();
     let mut block_queue: VecDeque<u32> = VecDeque::new();
     let mut visited_blocks: BTreeSet<u32> = BTreeSet::new();
@@ -372,6 +446,11 @@ fn decode_function_pass(
 
     block_queue.push_back(fn_rva);
     visited_blocks.insert(fn_rva);
+    for &r in extra_roots {
+        if visited_blocks.insert(r) {
+            block_queue.push_back(r);
+        }
+    }
 
     let max_insns = 65_536usize;
     // Switch targets must stay inside the function. A gap between .pdata functions can be
@@ -438,6 +517,14 @@ fn decode_function_pass(
                         && region.is_none_or(|r| !r.from_pdata || !r.contains(target_rva))
                     {
                         code_refs.push(target_rva);
+                    }
+                    if is_exec_rva(pe, target_rva)
+                        && is_strictly_inside_pdata(pdata_ranges, target_rva)
+                    {
+                        interior_refs.push(target_rva);
+                    }
+                    if !is_exec_rva(pe, target_rva) {
+                        data_refs.push(target_rva);
                     }
                     table_candidates.push(target_rva);
                 }
@@ -510,6 +597,18 @@ fn decode_function_pass(
                         }
                         break;
                     }
+                    // A handler can continue after int3 or `int n` (a debugger-style handler
+                    // advances Rip), so decode on, except after __fastfail (int 0x29) and
+                    // into int3 padding.
+                    FlowControl::Interrupt
+                        if !(instr.mnemonic() == Mnemonic::Int && instr.immediate8() == 0x29)
+                            && pe
+                                .rva_to_offset(next_rva)
+                                .and_then(|o| pe.raw.get(o))
+                                .is_some_and(|&b| b != 0xcc) =>
+                    {
+                        cur_rva = next_rva;
+                    }
                     FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
                         break;
                     }
@@ -535,19 +634,19 @@ fn decode_function_pass(
             // register feeding the jump gives the table. Without either, every table candidate
             // is tried, each read only up to the next candidate.
             let count = jump_table_entry_count(&insns, jmp_rva);
-            let read = |t: u32| {
+            let read = |t: u32, known_base: bool| {
                 let stop_at = candidates.range(t.saturating_add(1)..).next().copied();
-                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at)
+                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at, known_base)
             };
             let exact = jump_table_base(pe, &insns, jmp_rva)
-                .map(|t| (t, read(t)))
+                .map(|t| (t, read(t, true)))
                 .filter(|(_, t)| !t.is_empty());
             let mut tables: Vec<(u32, Vec<u32>)> = match exact {
                 Some(t) => vec![t],
                 None => table_candidates
                     .iter()
                     .rev()
-                    .map(|&c| (c, read(c)))
+                    .map(|&c| (c, read(c, false)))
                     .collect(),
             };
             if let Some(n) = count
@@ -562,6 +661,12 @@ fn decode_function_pass(
                     .map(|(r, _)| *r),
             );
             for t in tables.into_iter().flat_map(|(_, t)| t) {
+                // A case outside the function is code GCC moved to a `.cold` partition. The
+                // dispatch reaches it as a tail call, like a branch into that partition.
+                if t < table_lo || t >= table_hi || outside(t) {
+                    callees.push(t);
+                    continue;
+                }
                 local_switch_targets.insert(t);
                 if visited_blocks.insert(t) {
                     block_queue.push_back(t);
@@ -580,6 +685,8 @@ fn decode_function_pass(
             local_switch_targets,
             callees,
             code_refs,
+            interior_refs,
+            data_refs,
             implausible,
         },
         found,
@@ -811,9 +918,15 @@ fn jump_table_base(pe: &PeFile, insns: &BTreeMap<u32, Instruction>, jmp_rva: u32
     None
 }
 
+/// Turns the bytes of one switch table entry into the RVA it jumps to.
+type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
+
 /// Reads the switch table at `table_rva`. Entries are read until one does not point into the
 /// function, until `count` entries when the bounds check gave the size, and never into the
-/// next table at `stop_at`.
+/// next table at `stop_at`. When both the size and the table (`known_base`, from the code that
+/// indexes it) are known and no reading stays inside the function, a table whose entries all
+/// point at code, some inside the function, is taken too: GCC points cases, often the default,
+/// at the function's `.cold` partition.
 fn recover_jump_table(
     pe: &PeFile,
     table_rva: u32,
@@ -821,6 +934,7 @@ fn recover_jump_table(
     fn_end: u32,
     count: Option<usize>,
     stop_at: Option<u32>,
+    known_base: bool,
 ) -> Vec<u32> {
     let Some(off) = pe.rva_to_offset(table_rva) else {
         return Vec::new();
@@ -828,35 +942,46 @@ fn recover_jump_table(
     let in_fn = |rva: u32| rva >= fn_rva && rva < fn_end && is_exec_rva(pe, rva);
     let max = count.unwrap_or(1024).min(4096);
     let max_bytes = stop_at.map_or(usize::MAX, |s| s.saturating_sub(table_rva) as usize);
-    let read = |width: usize, decode: &dyn Fn(&[u8]) -> Option<u32>| {
-        let mut out = Vec::new();
-        let mut pos = off;
-        while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
-            match decode(&pe.raw[pos..pos + width]).filter(|&t| in_fn(t)) {
-                Some(t) => out.push(t),
-                None => break,
+    let read =
+        |width: usize, decode: &dyn Fn(&[u8]) -> Option<u32>, accept: &dyn Fn(u32) -> bool| {
+            let mut out = Vec::new();
+            let mut pos = off;
+            while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
+                match decode(&pe.raw[pos..pos + width]).filter(|&t| accept(t)) {
+                    Some(t) => out.push(t),
+                    None => break,
+                }
+                pos += width;
             }
-            pos += width;
-        }
-        out
-    };
-    let modes = [
+            out
+        };
+    let decoders: [(usize, &EntryDecoder<'_>); 3] = [
         // MSVC 32-bit RVA table (`image_base + entry_u32`).
-        read(4, &|b| Some(u32::from_le_bytes(b.try_into().unwrap()))),
+        (4, &|b| Some(u32::from_le_bytes(b.try_into().unwrap()))),
         // GCC/MinGW/Clang table-relative signed 32-bit offsets (`table_rva + entry_i32`).
-        read(4, &|b| {
+        (4, &|b| {
             let rel = i32::from_le_bytes(b.try_into().unwrap());
             (i64::from(table_rva) + i64::from(rel)).try_into().ok()
         }),
         // Absolute 64-bit VA table (`entry_u64 - image_base`).
-        read(8, &|b| {
+        (8, &|b| {
             va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap()))
         }),
     ];
-    if let Some(n) = count
-        && let Some(exact) = modes.iter().find(|m| m.len() == n)
-    {
-        return exact.clone();
+    let modes: Vec<Vec<u32>> = decoders.iter().map(|(w, d)| read(*w, *d, &in_fn)).collect();
+    if let Some(n) = count {
+        if let Some(exact) = modes.iter().find(|m| m.len() == n) {
+            return exact.clone();
+        }
+        let any_code = |rva: u32| is_exec_rva(pe, rva);
+        if known_base
+            && let Some(split) = decoders
+                .iter()
+                .map(|(w, d)| read(*w, *d, &any_code))
+                .find(|m| m.len() == n && m.iter().any(|&t| in_fn(t)))
+        {
+            return split;
+        }
     }
     let min = count.unwrap_or(2).min(2);
     modes
@@ -875,6 +1000,7 @@ fn lift_function(
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    resume_targets: &BTreeSet<u32>,
 ) -> Result<LiftedFunction, LiftError> {
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
@@ -882,6 +1008,28 @@ fn lift_function(
     body.push(format!(
         "const uint64_t _mod_base = g_image_base + 0x{rva_offset:x}ULL; (void)_mod_base;"
     ));
+    // Exceptions resume at these addresses while this function's C frame is live, and so does
+    // RtlRestoreContext with a context RtlCaptureContext took here.
+    let mut targets: BTreeSet<u32> = resume_targets
+        .iter()
+        .copied()
+        .filter(|r| insns.contains_key(r))
+        .collect();
+    for (&rva, instr) in insns {
+        let next = rva.saturating_add(instr.len() as u32);
+        if instr.mnemonic() == Mnemonic::Call
+            && insns.contains_key(&next)
+            && direct_import(pe, instr, iat_lowerings, iat_thunks)
+                .is_some_and(|i| i.lowering_symbol == EH_CAPTURE_CONTEXT)
+        {
+            targets.insert(next);
+        }
+    }
+    let combined_fn = rva_offset.saturating_add(fn_rva);
+    if !targets.is_empty() {
+        let t: Vec<u32> = targets.into_iter().collect();
+        body.extend(eh::resume_prologue(combined_fn, &t));
+    }
 
     // Ensure execution enters at fn_rva even if a basic block exists at a lower RVA.
     if let Some(&first_rva) = label_rvas.first()
@@ -915,6 +1063,12 @@ fn lift_function(
                 | FlowControl::IndirectCall
                 | FlowControl::ConditionalBranch
         );
+        // Code decoded from an exception resume point can overlap other instructions: then
+        // the next label in the C body is not where execution continues.
+        let next_label = insns.range(rva.saturating_add(1)..).next().map(|(r, _)| *r);
+        if falls_through && insns.contains_key(&next_rva) && next_label != Some(next_rva) {
+            body.push(format!("goto L_{next_rva:x};"));
+        }
         if falls_through && !insns.contains_key(&next_rva) {
             if known_funcs.contains(&next_rva) {
                 let combined = rva_offset.saturating_add(next_rva);
@@ -934,25 +1088,63 @@ fn lift_function(
             "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
         );
     }
+    if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
+        if body.iter().any(|s| s.contains(SETJMP_PREPARE)) {
+            // Both records live in this function's frame: an exception resuming it must keep
+            // its setjmp registrations, and a longjmp into it its resume point.
+            body.insert(push + 1, eh::PAIR_WITH_SETJMP.to_string());
+        }
+        body.insert(0, eh::RESUME_FRAME_DECL.to_string());
+    }
 
-    let combined_rva = rva_offset.saturating_add(fn_rva);
     Ok(LiftedFunction {
-        rva: combined_rva,
-        name: format!("fn_{combined_rva:x}"),
+        rva: combined_fn,
+        name: format!("fn_{combined_fn:x}"),
         body_statements: body,
         label_rvas,
     })
 }
 
 const SETJMP_PREPARE: &str = "rt_sj_prepare(";
+const EH_CAPTURE_CONTEXT: &str = "rt_api_eh_capture_context";
 
-/// The C statement for a direct call to an imported API. setjmp is emitted in place: the native
-/// setjmp has to run in this lifted function's own frame, so a later longjmp can return into it.
-fn api_call_stmt(lowering_symbol: &str) -> String {
+/// The import a `call` reaches directly: through its IAT slot or an IAT thunk.
+fn direct_import<'a>(
+    pe: &PeFile,
+    instr: &Instruction,
+    iat_lowerings: &'a BTreeMap<u32, ResolvedImport>,
+    iat_thunks: &BTreeMap<u32, &'a ResolvedImport>,
+) -> Option<&'a ResolvedImport> {
+    if instr.op0_kind() == OpKind::NearBranch64 {
+        let target = va_to_rva(pe, instr.near_branch_target())?;
+        iat_thunks.get(&target).copied()
+    } else if instr.op0_kind() == OpKind::Memory {
+        iat_lowerings.get(&rip_relative_rva(pe, instr)?)
+    } else {
+        None
+    }
+}
+
+/// The C statement for a direct call to an imported API returning to `ret_rva`. setjmp is
+/// emitted in place: the native setjmp has to run in this lifted function's own frame, so a
+/// later longjmp can return into it. The exception lowerings get the guest return address,
+/// which a call to an API does not push.
+fn api_call_stmt(lowering_symbol: &str, ret_rva: u32) -> String {
     if lowering_symbol == rosettost_ir::CRT_SETJMP_SYMBOL {
         format!("{{ jmp_buf *_jb = {SETJMP_PREPARE}c, &_sjf); if (_setjmp(*_jb)) {{}} }}")
+    } else if rosettost_ir::eh_needs_return_address(lowering_symbol) {
+        format!("rt_eh_ret = _mod_base + 0x{ret_rva:x}ULL; {lowering_symbol}(c);")
     } else {
         format!("{lowering_symbol}(c);")
+    }
+}
+
+/// The C statement for a tail jump to an imported API: the API returns straight to our caller.
+fn api_tail_stmt(lowering_symbol: &str) -> String {
+    if rosettost_ir::eh_needs_return_address(lowering_symbol) {
+        format!("rt_eh_ret = rd64(c->rsp); c->rsp += 8; {lowering_symbol}(c); return;")
+    } else {
+        format!("c->rsp += 8; {lowering_symbol}(c); return;")
     }
 }
 
@@ -987,9 +1179,10 @@ fn lift_instruction(
         ));
         return Ok(());
     }
-    if bitops::lift_bitops(pe, instr, out)
-        || simd::lift_vector(pe, instr, out)
-        || x87::lift_x87(pe, rva, instr, out)
+    let g = X64Guest(pe);
+    if bitops::lift_bitops(&g, instr, out)
+        || simd::lift_vector(&g, instr, out)
+        || x87::lift_x87(&g, rva, instr, out)
     {
         return Ok(());
     }
@@ -1004,11 +1197,23 @@ fn lift_instruction(
         | Mnemonic::Rdsspq
         | Mnemonic::Incsspd
         | Mnemonic::Incsspq => {}
-        Mnemonic::Int3 | Mnemonic::Ud2 => {
-            out.push(format!(
-                "rt_trap(\"guest trap at RVA 0x{rva:x}: {instr}\");"
-            ));
-        }
+        // Windows reports both with the context's Rip at the instruction itself.
+        Mnemonic::Int3 => out.push(eh::fault_stmt(
+            rva,
+            &local_continuations(rva, next_rva, fn_insns),
+            "0x80000003u /* EXCEPTION_BREAKPOINT */",
+            1,
+            "0",
+            "0",
+        )),
+        Mnemonic::Ud2 => out.push(eh::fault_stmt(
+            rva,
+            &local_continuations(rva, next_rva, fn_insns),
+            "0xC000001Du /* EXCEPTION_ILLEGAL_INSTRUCTION */",
+            0,
+            "0",
+            "0",
+        )),
 
         // --- Data movement ---
         Mnemonic::Mov => {
@@ -1220,8 +1425,18 @@ fn lift_instruction(
 
         Mnemonic::Imul => emit_imul(pe, instr, out),
         Mnemonic::Mul => emit_mul(pe, instr, out),
-        Mnemonic::Idiv => emit_div(pe, instr, true, out),
-        Mnemonic::Div => emit_div(pe, instr, false, out),
+        Mnemonic::Idiv | Mnemonic::Div => {
+            let signed = m == Mnemonic::Idiv;
+            let fault = eh::fault_stmt(
+                rva,
+                &local_continuations(rva, next_rva, fn_insns),
+                "(_de == 1 ? 0xC0000094u : 0xC0000095u)",
+                0,
+                "0",
+                "0",
+            );
+            emit_div(pe, instr, signed, &fault, out)
+        }
 
         // --- Shifts & Rotates ---
         Mnemonic::Shl | Mnemonic::Sal => emit_shift(pe, instr, "shl", out),
@@ -1443,7 +1658,7 @@ fn lift_instruction(
                         out.push(format!("goto L_{target_rva:x};"));
                     } else if let Some(imp) = iat_thunks.get(&target_rva) {
                         // Tail jump to an IAT thunk: pop guest return address first so Win64 stack args align.
-                        out.push(format!("c->rsp += 8; {}(c); return;", imp.lowering_symbol));
+                        out.push(api_tail_stmt(&imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
                         let combined = rva_offset.saturating_add(target_rva);
                         out.push(format!("fn_{combined:x}(c); return;"));
@@ -1457,7 +1672,7 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!("c->rsp += 8; {}(c); return;", imp.lowering_symbol));
+                    out.push(api_tail_stmt(&imp.lowering_symbol));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
@@ -1472,7 +1687,7 @@ fn lift_instruction(
                 if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
                     if let Some(imp) = iat_thunks.get(&target_rva) {
                         // Direct call to an IAT thunk -> lower directly to the macOS API call.
-                        out.push(api_call_stmt(&imp.lowering_symbol));
+                        out.push(api_call_stmt(&imp.lowering_symbol, next_rva));
                     } else if known_funcs.contains(&target_rva) {
                         let combined = rva_offset.saturating_add(target_rva);
                         out.push(format!(
@@ -1488,7 +1703,7 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(api_call_stmt(&imp.lowering_symbol));
+                    out.push(api_call_stmt(&imp.lowering_symbol, next_rva));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
@@ -1643,7 +1858,7 @@ fn lift_instruction(
         }
         Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si => {
             let rhs = read_xmm_f64(pe, instr, 1);
-            emit_cvt_to_int(pe, instr, &rhs, m == Mnemonic::Cvttsd2si, out);
+            emit_cvt_to_int(&g, instr, &rhs, m == Mnemonic::Cvttsd2si, out);
         }
         Mnemonic::Ucomisd | Mnemonic::Comisd => {
             let d = xmm_index(instr.op0_register());
@@ -1660,10 +1875,11 @@ fn lift_instruction(
             .push("{ uint64_t _f = rd64(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string()),
         Mnemonic::Cpuid => out.push("rt_cpuid(c);".to_string()),
         Mnemonic::Xgetbv => out.push("rt_xgetbv(c);".to_string()),
+        // Guest threads run on host threads, so a fence orders the host's memory accesses too.
+        Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence => {
+            out.push("__atomic_thread_fence(__ATOMIC_SEQ_CST);".to_string())
+        }
         Mnemonic::Pause
-        | Mnemonic::Mfence
-        | Mnemonic::Sfence
-        | Mnemonic::Lfence
         | Mnemonic::Prefetcht0
         | Mnemonic::Prefetcht1
         | Mnemonic::Prefetcht2
@@ -1689,36 +1905,6 @@ fn lift_instruction(
             out.push(format!(
                 "{{ uint32_t _m = (uint32_t)({val}); unsigned _rc = (_m >> 13) & 3u; rt_mxcsr = _m; fesetround(_rc == 0 ? FE_TONEAREST : _rc == 1 ? FE_DOWNWARD : _rc == 2 ? FE_UPWARD : FE_TOWARDZERO); }}"
             ));
-        }
-        Mnemonic::Popcnt => {
-            let bits = op_bit_width(instr, 1);
-            let src = read_op(pe, instr, 1);
-            out.push(format!(
-                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (uint64_t)__builtin_popcountll(_v); c->zf = (_v == 0); c->cf = c->of = c->sf = c->pf = 0;",
-                mask_for_bits(bits)
-            ));
-            write_op(pe, instr, 0, "_r", out);
-            out.push("}".to_string());
-        }
-        Mnemonic::Tzcnt => {
-            let bits = op_bit_width(instr, 1);
-            let src = read_op(pe, instr, 1);
-            out.push(format!(
-                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)__builtin_ctzll(_v); c->cf = (_v == 0); c->zf = (_r == 0);",
-                mask_for_bits(bits)
-            ));
-            write_op(pe, instr, 0, "_r", out);
-            out.push("}".to_string());
-        }
-        Mnemonic::Lzcnt => {
-            let bits = op_bit_width(instr, 1);
-            let src = read_op(pe, instr, 1);
-            out.push(format!(
-                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)(__builtin_clzll(_v) - (64 - {bits})); c->cf = (_v == 0); c->zf = (_r == 0);",
-                mask_for_bits(bits)
-            ));
-            write_op(pe, instr, 0, "_r", out);
-            out.push("}".to_string());
         }
         Mnemonic::Shld => {
             let bits = op_bit_width(instr, 0);
@@ -1796,7 +1982,7 @@ fn lift_instruction(
         }
         Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => {
             let rhs = format!("(double)({})", read_xmm_f32(pe, instr, 1));
-            emit_cvt_to_int(pe, instr, &rhs, m == Mnemonic::Cvttss2si, out);
+            emit_cvt_to_int(&g, instr, &rhs, m == Mnemonic::Cvttss2si, out);
         }
         Mnemonic::Cvtss2sd => {
             let d = xmm_index(instr.op0_register());
@@ -2221,8 +2407,38 @@ fn lift_instruction(
         }
 
         Mnemonic::Int => {
-            let n = instr.immediate8();
-            out.push(format!("rt_trap(\"guest int 0x{n:02x}\");"));
+            let conts = local_continuations(rva, next_rva, fn_insns);
+            match instr.immediate8() {
+                // __fastfail: Windows ends the process at once with STATUS_STACK_BUFFER_OVERRUN
+                // and calls no exception handler, so neither does this.
+                0x29 => out.push(format!("rt_eh_fast_fail(c, _mod_base + 0x{rva:x}ULL);")),
+                0x03 => out.push(eh::fault_stmt(
+                    rva,
+                    &conts,
+                    "0x80000003u /* EXCEPTION_BREAKPOINT */",
+                    1,
+                    "0",
+                    "0",
+                )),
+                // __int2c: Rip already points past the instruction, as on Windows.
+                0x2c => out.push(eh::fault_stmt(
+                    next_rva,
+                    &conts[1..],
+                    "0xC0000420u /* STATUS_ASSERTION_FAILURE */",
+                    0,
+                    "0",
+                    "0",
+                )),
+                // Any other vector is a general-protection fault in user mode.
+                _ => out.push(eh::fault_stmt(
+                    rva,
+                    &conts,
+                    "0xC0000005u /* EXCEPTION_ACCESS_VIOLATION */",
+                    2,
+                    "0",
+                    "~0ULL",
+                )),
+            }
         }
         Mnemonic::Rdtsc => {
             out.push("{ uint64_t _t = rt_monotonic_ns(); c->rax = _t & 0xFFFFFFFFULL; c->rdx = _t >> 32; }".to_string());
@@ -2244,13 +2460,13 @@ fn lift_instruction(
 /// cvt(t)sd2si / cvt(t)ss2si. `src` is a double expression. Out-of-range and NaN inputs give
 /// the x86 "integer indefinite" value instead of a C cast (which is undefined behaviour).
 fn emit_cvt_to_int(
-    pe: &PeFile,
+    g: &dyn Guest,
     instr: &Instruction,
     src: &str,
     truncate: bool,
     out: &mut Vec<String>,
 ) {
-    let (lo, hi, indefinite) = if op_bit_width(instr, 0) == 32 {
+    let (lo, hi, indefinite) = if g.op_bit_width(instr, 0) == 32 {
         ("-2147483648.0", "2147483648.0", "0x80000000ULL")
     } else {
         (
@@ -2263,7 +2479,7 @@ fn emit_cvt_to_int(
     out.push(format!(
         "{{ double _x = ({src}); double _t = {rounded}; uint64_t _r = (_t >= {lo} && _t < {hi}) ? (uint64_t)(int64_t)_t : {indefinite};"
     ));
-    write_op(pe, instr, 0, "_r", out);
+    g.write_op(instr, 0, "_r", out);
     out.push("}".to_string());
 }
 
@@ -2652,11 +2868,26 @@ fn emit_mul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
     }
 }
 
-fn emit_div(pe: &PeFile, instr: &Instruction, signed: bool, out: &mut Vec<String>) {
+/// The labels a handler may continue a faulting instruction at without leaving this function:
+/// the instruction itself and, when it was decoded, the next one.
+fn local_continuations(rva: u32, next_rva: u32, fn_insns: &BTreeMap<u32, Instruction>) -> Vec<u32> {
+    let mut v = vec![rva];
+    if fn_insns.contains_key(&next_rva) {
+        v.push(next_rva);
+    }
+    v
+}
+
+/// div/idiv. The helper returns 1 for a zero divisor and 2 for a quotient that does not fit;
+/// both are #DE, which Windows reports as EXCEPTION_INT_DIVIDE_BY_ZERO and
+/// EXCEPTION_INT_OVERFLOW. `fault` raises it (it reads `_de`).
+fn emit_div(pe: &PeFile, instr: &Instruction, signed: bool, fault: &str, out: &mut Vec<String>) {
     let bits = op_bit_width(instr, 0);
     let src = read_op(pe, instr, 0);
     let kind = if signed { "s" } else { "u" };
-    out.push(format!("rt_div{bits}{kind}(c, (uint64_t)({src}));"));
+    out.push(format!(
+        "{{ unsigned _de = rt_div{bits}{kind}(c, (uint64_t)({src})); if (__builtin_expect(_de != 0, 0)) {fault} }}"
+    ));
 }
 
 fn op_bit_width(instr: &Instruction, op: u32) -> u32 {

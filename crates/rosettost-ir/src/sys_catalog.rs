@@ -74,6 +74,10 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
         features.insert(Feature::ProcessEnv);
         features.insert(Feature::SyncPrimitives);
     }
+    // MsgWaitForMultipleObjects waits on kernel objects as well as the message queue.
+    if has(features, Feature::GuiWindowing) {
+        features.insert(Feature::SyncPrimitives);
+    }
     if has(features, Feature::Sockets) || has(features, Feature::Security) {
         features.insert(Feature::SyncPrimitives);
     }
@@ -100,9 +104,12 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
     }
 }
 
-/// Names of the ws2_32.dll exports that apps import by ordinal (the Winsock 1.1 numbering,
-/// which ws2_32 keeps).
+/// Names of the exports that apps import by ordinal: ws2_32.dll (the Winsock 1.1 numbering,
+/// which ws2_32 keeps) and oleaut32.dll (MSVC import libraries import it by ordinal only).
 pub(crate) fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
+    if dll == "oleaut32.dll" {
+        return oleaut32_ordinal_name(ord);
+    }
     if dll != "ws2_32.dll" && dll != "wsock32.dll" {
         return None;
     }
@@ -154,6 +161,24 @@ pub(crate) fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
         115 => "WSAStartup",
         116 => "WSACleanup",
         151 => "__WSAFDIsSet",
+        _ => return None,
+    })
+}
+
+/// The oleaut32.dll ordinals of the BSTR and VARIANT functions the catalog lowers.
+fn oleaut32_ordinal_name(ord: u16) -> Option<&'static str> {
+    Some(match ord {
+        2 => "SysAllocString",
+        3 => "SysReAllocString",
+        4 => "SysAllocStringLen",
+        5 => "SysReAllocStringLen",
+        6 => "SysFreeString",
+        7 => "SysStringLen",
+        8 => "VariantInit",
+        9 => "VariantClear",
+        10 => "VariantCopy",
+        149 => "SysStringByteLen",
+        150 => "SysAllocStringByteLen",
         _ => return None,
     })
 }
@@ -741,14 +766,10 @@ sys_table! {
     "advapi32": "CryptHashData" => Security, "rt_api_crypt_hash_data", "hash update";
     "advapi32": "CryptGetHashParam" => Security, "rt_api_crypt_get_hash_param", "digest, size, algorithm";
     "advapi32": "CryptDestroyHash" => Security, "rt_api_crypt_destroy_hash", "free";
-    // --- userenv, dbghelp, exception handlers ---
+    // --- userenv, dbghelp (exception handlers are in seh_catalog.rs) ---
     "userenv": "GetUserProfileDirectoryW" => Security, "rt_api_get_user_profile_directory_w", "$HOME as C:\\...";
     "userenv": "GetProfilesDirectoryW" => Security, "rt_api_get_profiles_directory_w", "parent of $HOME as C:\\...";
     "dbghelp": "ImageNtHeader" => Security, "rt_api_image_nt_header", "PE header lookup";
-    "kernel32": "AddVectoredExceptionHandler" => Security, "rt_api_add_veh", "registration (handlers are not called)";
-    "kernel32": "AddVectoredContinueHandler" => Security, "rt_api_add_veh", "registration (handlers are not called)";
-    "kernel32": "RemoveVectoredExceptionHandler" => Security, "rt_api_remove_veh", "unregister";
-    "kernel32": "RemoveVectoredContinueHandler" => Security, "rt_api_remove_veh", "unregister";
     // --- secur32 (SSPI) and crypt32: no providers or stores ---
     "secur32": "InitSecurityInterfaceA" => Security, "rt_api_init_security_interface_a", "table of the imported SSPI calls";
     "secur32": "InitSecurityInterfaceW" => Security, "rt_api_init_security_interface_w", "table of the imported SSPI calls";
@@ -935,6 +956,40 @@ sys_table! {
     "kernel32": "PathCchIsRoot" => FileIo, "rt_api_path_cch_is_root", "root check";
     "kernel32": "PathAllocCombine" => FileIo, "rt_api_path_alloc_combine", "LocalAlloc'd join";
     "kernel32": "PathAllocCanonicalize" => FileIo, "rt_api_path_alloc_canonicalize", "LocalAlloc'd canonical path";
+
+    // --- oleaut32 BSTRs and VARIANTs, ole32 COM basics ---
+    "oleaut32": "SysAllocString" => SystemInfo, "rt_api_sys_alloc_string", "length-prefixed UTF-16 block";
+    "oleaut32": "SysAllocStringLen" => SystemInfo, "rt_api_sys_alloc_string_len", "length-prefixed UTF-16 block";
+    "oleaut32": "SysAllocStringByteLen" => SystemInfo, "rt_api_sys_alloc_string_byte_len", "length-prefixed byte block";
+    "oleaut32": "SysReAllocString" => SystemInfo, "rt_api_sys_realloc_string", "new BSTR, old one freed";
+    "oleaut32": "SysReAllocStringLen" => SystemInfo, "rt_api_sys_realloc_string_len", "new BSTR, old one freed";
+    "oleaut32": "SysFreeString" => SystemInfo, "rt_api_sys_free_string", "free the BSTR block";
+    "oleaut32": "SysStringLen" => SystemInfo, "rt_api_sys_string_len", "length prefix / 2";
+    "oleaut32": "SysStringByteLen" => SystemInfo, "rt_api_sys_string_byte_len", "length prefix";
+    "oleaut32": "VariantInit" => SystemInfo, "rt_api_variant_init", "vt = VT_EMPTY";
+    "oleaut32": "VariantClear" => SystemInfo, "rt_api_variant_clear", "free the BSTR or Release the object";
+    "oleaut32": "VariantCopy" => SystemInfo, "rt_api_variant_copy", "copy the BSTR or AddRef the object";
+    "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
+    "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
+    "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
+    "ole32": "CoCreateInstance" => SystemInfo, "rt_api_co_create_instance", "REGDB_E_CLASSNOTREG: no COM servers";
+    "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";
+    "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
+    "ole32": "CoTaskMemFree" => SystemInfo, "rt_api_co_task_mem_free", "heap block";
+
+    // --- Loader, shell and the user32 string helpers ---
+    "kernel32": "LoadLibraryExA" => DynamicLoader, "rt_api_load_library_ex_a", "statically linked module handle or NULL";
+    "kernel32": "LoadLibraryExW" => DynamicLoader, "rt_api_load_library_ex_w", "statically linked module handle or NULL";
+    "shell32": "ShellExecuteA" => Process, "rt_api_shell_execute_a", "posix_spawn open / xdg-open";
+    "shell32": "ShellExecuteW" => Process, "rt_api_shell_execute_w", "posix_spawn open / xdg-open";
+    "user32": "CharUpperA" => Direct, "rt_api_char_upper_a", "ASCII upper-casing in place";
+    "user32": "CharUpperW" => Direct, "rt_api_char_upper_w", "ASCII upper-casing in place";
+    "user32": "CharLowerA" => Direct, "rt_api_char_lower_a", "ASCII lower-casing in place";
+    "user32": "CharLowerW" => Direct, "rt_api_char_lower_w", "ASCII lower-casing in place";
+    "user32": "CharUpperBuffA" => Direct, "rt_api_char_upper_buff_a", "ASCII upper-casing of n characters";
+    "user32": "CharUpperBuffW" => Direct, "rt_api_char_upper_buff_w", "ASCII upper-casing of n characters";
+    "user32": "CharLowerBuffA" => Direct, "rt_api_char_lower_buff_a", "ASCII lower-casing of n characters";
+    "user32": "CharLowerBuffW" => Direct, "rt_api_char_lower_buff_w", "ASCII lower-casing of n characters";
 }
 
 #[cfg(test)]
@@ -986,6 +1041,40 @@ mod tests {
                     "ws2_32#{ord} ({name}) has no lowering"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn oleaut32_ordinal_imports_resolve_to_bstr_and_variant_lowerings() {
+        for (ord, sym) in [
+            (2u16, "rt_api_sys_alloc_string"),
+            (3, "rt_api_sys_realloc_string"),
+            (4, "rt_api_sys_alloc_string_len"),
+            (5, "rt_api_sys_realloc_string_len"),
+            (6, "rt_api_sys_free_string"),
+            (7, "rt_api_sys_string_len"),
+            (8, "rt_api_variant_init"),
+            (9, "rt_api_variant_clear"),
+            (10, "rt_api_variant_copy"),
+            (149, "rt_api_sys_string_byte_len"),
+            (150, "rt_api_sys_alloc_string_byte_len"),
+        ] {
+            let spec = lookup_api("oleaut32.dll", &ImportSymbol::ByOrdinal(ord))
+                .unwrap_or_else(|| panic!("oleaut32#{ord} does not resolve"));
+            assert_eq!(spec.lowering_symbol, sym, "oleaut32#{ord}");
+        }
+        assert!(lookup_api("oleaut32.dll", &ImportSymbol::ByOrdinal(1)).is_none());
+        assert!(lookup_api("ole32.dll", &ImportSymbol::ByOrdinal(2)).is_none());
+    }
+
+    #[test]
+    fn load_library_ex_has_its_own_lowerings() {
+        for (name, sym) in [
+            ("LoadLibraryExA", "rt_api_load_library_ex_a"),
+            ("LoadLibraryExW", "rt_api_load_library_ex_w"),
+        ] {
+            let spec = lookup_api("kernel32.dll", &ImportSymbol::ByName(name.into())).unwrap();
+            assert_eq!(spec.lowering_symbol, sym);
         }
     }
 

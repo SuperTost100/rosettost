@@ -55,6 +55,20 @@ void entry(void) {
     SOCKET lst = tcp_listener(&port);
     check("tcp_listener", lst != INVALID_SOCKET && port != 0);
     SOCKET cli = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    int acc = 0, acc_len = sizeof(acc);
+    check("so_acceptconn_listener", getsockopt(lst, SOL_SOCKET, SO_ACCEPTCONN, (char *)&acc, &acc_len) == 0 && acc == 1);
+    acc = 1; acc_len = sizeof(acc);
+    check("so_acceptconn_other", getsockopt(cli, SOL_SOCKET, SO_ACCEPTCONN, (char *)&acc, &acc_len) == 0 && acc == 0);
+    /* A second handle to the listener listens too. The test runner sets this variable on hosts
+       whose kernel answers SO_ACCEPTCONN; elsewhere the glue only knows what listen recorded. */
+    if (GetEnvironmentVariableA("ROSETTOST_TEST_KERNEL_ACCEPTCONN", g_buf, sizeof(g_buf)) > 0) {
+        HANDLE dup = NULL;
+        acc = 0; acc_len = sizeof(acc);
+        check("so_acceptconn_duplicate",
+              DuplicateHandle(GetCurrentProcess(), (HANDLE)lst, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS)
+              && getsockopt((SOCKET)dup, SOL_SOCKET, SO_ACCEPTCONN, (char *)&acc, &acc_len) == 0 && acc == 1);
+        if (dup) CloseHandle(dup);
+    }
     u_long nb = 1;
     check("fionbio", ioctlsocket(cli, FIONBIO, &nb) == 0);
     int r = connect_to(cli, port);

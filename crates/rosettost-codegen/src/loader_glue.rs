@@ -285,37 +285,82 @@ static uint64_t rt_detach_stack_alloc(void **handle) {
 static void rt_detach_stack_free(void *handle) { if (handle) munmap(handle, RT_DETACH_STACK_SIZE); }
 "#;
 
-/// x86: one guest thread, blocks and the TLS array in the guest arena.
+/// x86: the TLS array and its blocks live in the guest arena, one set per guest thread, reached
+/// through that thread's TEB.
 const LOADER_X86_C: &str = r#"
-/* shortcut: x86 TLS blocks come from rt_x86_alloc (16-byte aligned) and the single x86 TEB has
-   one array, because x86 guests have no CreateThread lowering yet; give each thread its own
-   TEB and array when one is added. */
-static uint64_t *rt_tls_vector_for_thread(void) { return NULL; }
-
-static void rt_loader_init_process(void) {
-    if (RT_TLS_MOD_COUNT == 0) return;
+/* One block per TLS module, copied from the (relocated) template, in an array of 4-byte guest
+   pointers; returns the array's guest address. */
+static uint32_t rt_x86_tls_alloc_vector(void) {
     uint32_t vec = rt_x86_alloc(4u * RT_TLS_MOD_COUNT, true);
     if (!vec) rt_trap("out of memory allocating thread-local storage");
     for (uint32_t i = 0; i < RT_TLS_MOD_COUNT; i++) {
         const RtTlsMod *m = &g_tls_mods[i];
-        if (m->index_rva) wr32_x86((uint32_t)RT_MOD_VA(m->mod_offset + m->index_rva), i);
-        /* rt_x86_alloc gives 16-byte alignment; over-allocate to honor a larger one. The block
-           is never freed, so the unaligned start doesn't need to be kept. */
+        /* rt_x86_alloc gives 16-byte alignment; over-allocate to honor a larger one and keep
+           the real start just below the block for rt_x86_tls_free_vector. */
         uint32_t align = m->align > 16u ? m->align : 16u;
-        uint32_t raw = rt_x86_alloc((size_t)m->data_size + (size_t)m->zero_fill + (align - 16u), true);
+        uint32_t raw = rt_x86_alloc((size_t)m->data_size + (size_t)m->zero_fill + align + 16u, true);
         if (!raw) rt_trap("out of memory allocating thread-local storage");
-        uint32_t blk = (raw + (align - 1u)) & ~(align - 1u);
+        uint32_t blk = (raw + 16u + (align - 1u)) & ~(align - 1u);
+        wr32_x86(blk - 4u, raw);
         if (m->data_size) {
             memmove(rt_x86_ptr(blk, m->data_size), rt_x86_ptr((uint32_t)RT_MOD_VA(m->mod_offset + m->data_rva), m->data_size), m->data_size);
         }
         wr32_x86(vec + 4u * i, blk);
     }
-    wr32_x86(RT_X86_TEB_VA + 0x2Cu, vec); /* TEB.ThreadLocalStoragePointer */
+    return vec;
+}
+static void rt_x86_tls_free_vector(uint32_t vec) {
+    if (!vec) return;
+    for (uint32_t i = 0; i < RT_TLS_MOD_COUNT; i++) {
+        uint32_t blk = rd32_x86(vec + 4u * i);
+        if (blk) rt_x86_free(rd32_x86(blk - 4u));
+    }
+    rt_x86_free(vec);
+}
+static uint64_t *rt_tls_vector_for_thread(void) { return NULL; }
+
+static void rt_loader_init_process(void) {
+    if (RT_TLS_MOD_COUNT == 0) return;
+    for (uint32_t i = 0; i < RT_TLS_MOD_COUNT; i++) {
+        const RtTlsMod *m = &g_tls_mods[i];
+        if (m->index_rva) wr32_x86((uint32_t)RT_MOD_VA(m->mod_offset + m->index_rva), i);
+    }
+    wr32_x86(RT_X86_TEB_VA + 0x2Cu, rt_x86_tls_alloc_vector()); /* TEB.ThreadLocalStoragePointer */
 }
 
-static void rt_loader_thread_attach(uint64_t stack_top) { (void)stack_top; }
-static void rt_loader_thread_detach(uint64_t stack_top) { (void)stack_top; }
-static void rt_loader_exit_thread(void) {}
+/* Once the process is detaching, threads that start or end get no notifications and don't
+   wait for the loader lock, so a DllMain waiting for a thread to end can't deadlock. */
+static bool rt_loader_detaching(void) { return __atomic_load_n(&g_dll_detaching, __ATOMIC_ACQUIRE); }
+
+/* A new guest thread (its TEB is current): its TLS blocks, then DLL_THREAD_ATTACH. */
+static void rt_loader_thread_attach(uint64_t stack_top) {
+    if (RT_TLS_MOD_COUNT) wr32_x86(RT_X86_TEB_VA + 0x2Cu, rt_x86_tls_alloc_vector());
+    g_loader_stack_top = stack_top;
+    if (rt_loader_detaching()) return;
+    rt_loader_lock();
+    if (!rt_loader_detaching()) {
+        for (int i = 0; i < g_dll_init_count; i++) rt_notify_module(stack_top, i, 2u, 0ULL);
+    }
+    rt_loader_unlock();
+}
+
+static void rt_loader_thread_detach(uint64_t stack_top) {
+    if (!rt_loader_detaching()) {
+        rt_loader_lock();
+        if (!rt_loader_detaching()) rt_notify_detach(stack_top, 3u, 0ULL);
+        rt_loader_unlock();
+    }
+    if (RT_TLS_MOD_COUNT) {
+        rt_x86_tls_free_vector(rd32_x86(RT_X86_TEB_VA + 0x2Cu));
+        wr32_x86(RT_X86_TEB_VA + 0x2Cu, 0);
+    }
+    g_loader_stack_top = 0;
+}
+
+/* ExitThread: DLL_THREAD_DETACH on the top of the thread's guest stack, as on the native side. */
+static void rt_loader_exit_thread(void) {
+    if (g_loader_stack_top) rt_loader_thread_detach(g_loader_stack_top);
+}
 
 #define RT_DETACH_STACK_SIZE (64u * 1024u)
 static uint64_t rt_detach_stack_alloc(void **handle) {

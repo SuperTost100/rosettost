@@ -130,15 +130,22 @@ static uint64_t rt_win_token_info(uint64_t tok, uint32_t cls, uint8_t *buf, uint
     uint8_t tmp[1024]; memset(tmp, 0, sizeof(tmp));
     uint8_t sid[68]; size_t sl;
     size_t need = 0;
+    /* The structures hold pointers into the buffer itself: guest addresses of RT_TOK_PTR bytes. */
+#ifdef RT_ARCH_X86
+    const size_t RT_TOK_PTR = 4;
+    uint64_t base = rt_x86_va_of(buf);
+#else
+    const size_t RT_TOK_PTR = 8;
     uint64_t base = (uint64_t)(uintptr_t)buf;
+#endif
     switch (cls) {
     case 1: case 4: case 5: { /* TokenUser {SID_AND_ATTRIBUTES}, TokenOwner {PSID}, TokenPrimaryGroup {PSID} */
         if (cls == 5) { static const uint32_t users[2] = { 32, 545 }; sl = rt_sid_make(sid, 5, 2, users); }
         else sl = rt_user_sid(sid);
-        size_t hdr = (cls == 1) ? 16 : 8;
+        size_t hdr = (cls == 1) ? 2 * RT_TOK_PTR : RT_TOK_PTR;
         need = hdr + sl;
         uint64_t p = base + hdr;
-        memcpy(tmp, &p, 8);
+        memcpy(tmp, &p, RT_TOK_PTR);
         memcpy(tmp + hdr, sid, sl);
         break;
     }
@@ -149,18 +156,19 @@ static uint64_t rt_win_token_info(uint64_t tok, uint32_t cls, uint8_t *buf, uint
         lens[n] = rt_sid_make(sids[n], 5, 2, users); n++;
         lens[n] = rt_sid_make(sids[n], 5, 1, &eleven); n++;
         if (geteuid() == 0) { lens[n] = rt_sid_make(sids[n], 5, 2, admins); n++; }
-        size_t off = 8 + 16 * (size_t)n;
+        size_t off = RT_TOK_PTR + 2 * RT_TOK_PTR * (size_t)n;
         memcpy(tmp, &n, 4);
         for (uint32_t i = 0; i < n; i++) {
             uint64_t p = base + off; uint32_t attr = 7; /* MANDATORY | ENABLED_BY_DEFAULT | ENABLED */
-            memcpy(tmp + 8 + 16 * i, &p, 8); memcpy(tmp + 16 + 16 * i, &attr, 4);
+            size_t e = RT_TOK_PTR + 2 * RT_TOK_PTR * i;
+            memcpy(tmp + e, &p, RT_TOK_PTR); memcpy(tmp + e + RT_TOK_PTR, &attr, 4);
             memcpy(tmp + off, sids[i], lens[i]); off += lens[i];
         }
         need = off;
         break;
     }
     case 3: need = 4; break;                 /* TokenPrivileges: none */
-    case 6: need = 8; break;                 /* TokenDefaultDacl: NULL */
+    case 6: need = RT_TOK_PTR; break;        /* TokenDefaultDacl: NULL */
     case 8: need = 4; { uint32_t v = (uint32_t)tt; memcpy(tmp, &v, 4); } break; /* TokenType */
     case 9: if (tt != 2) { g_last_error = 87; return 0; } need = 4; { uint32_t v = 2; memcpy(tmp, &v, 4); } break; /* SecurityImpersonation */
     case 10: { /* TokenStatistics */
@@ -181,9 +189,9 @@ static uint64_t rt_win_token_info(uint64_t tok, uint32_t cls, uint8_t *buf, uint
     case 25: { /* TokenIntegrityLevel: medium, or high when root */
         uint32_t rid = geteuid() == 0 ? 0x3000u : 0x2000u;
         sl = rt_sid_make(sid, 16, 1, &rid);
-        need = 16 + sl;
-        uint64_t p = base + 16; uint32_t attr = 0x20; /* SE_GROUP_INTEGRITY */
-        memcpy(tmp, &p, 8); memcpy(tmp + 8, &attr, 4); memcpy(tmp + 16, sid, sl);
+        need = 2 * RT_TOK_PTR + sl;
+        uint64_t p = base + 2 * RT_TOK_PTR; uint32_t attr = 0x20; /* SE_GROUP_INTEGRITY */
+        memcpy(tmp, &p, RT_TOK_PTR); memcpy(tmp + RT_TOK_PTR, &attr, 4); memcpy(tmp + 2 * RT_TOK_PTR, sid, sl);
         break;
     }
     case 19: g_last_error = 1312; return 0; /* TokenLinkedToken: ERROR_NO_SUCH_LOGON_SESSION */
@@ -710,29 +718,6 @@ static uint64_t rt_win_init_security_interface(bool wide) {
 #endif
 }
 
-/* --- Vectored exception handlers: registered and removable. shortcut: the runtime raises no
-   SEH exceptions (faults end the process), so registered handlers are never called; deliver
-   exceptions once the runtime turns faults into Windows exceptions. --- */
-typedef struct RtVeh { uint64_t magic; uint64_t fn; struct RtVeh *next; } RtVeh;
-static RtVeh *g_vehs = NULL;
-static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t rt_win_add_veh(uint64_t fn) {
-    if (!fn) { g_last_error = 87; return 0; }
-    RtVeh *v = (RtVeh*)calloc(1, sizeof(RtVeh));
-    if (!v) { g_last_error = 8; return 0; }
-    v->magic = 0x52545645484E444CULL; v->fn = fn;
-    pthread_mutex_lock(&g_veh_mu); v->next = g_vehs; g_vehs = v; pthread_mutex_unlock(&g_veh_mu);
-    return (uint64_t)(uintptr_t)v;
-}
-static uint64_t rt_win_remove_veh(uint64_t cookie) {
-    pthread_mutex_lock(&g_veh_mu);
-    for (RtVeh **pp = &g_vehs; *pp; pp = &(*pp)->next) {
-        if ((uint64_t)(uintptr_t)*pp == cookie) { RtVeh *v = *pp; *pp = v->next; pthread_mutex_unlock(&g_veh_mu); free(v); return 1; }
-    }
-    pthread_mutex_unlock(&g_veh_mu);
-    return 0;
-}
-
 /* userenv: the profile folder is $HOME, in Windows form. */
 static uint64_t rt_win_profile_dir(void *buf, uint32_t *size, bool parent) {
     if (!size) { g_last_error = 87; return 0; }
@@ -1003,8 +988,6 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_image_nt_header" => {
             "uint64_t _b = c->rcx; c->rax = 0; if (_b && rd16(_b) == 0x5A4D) { uint32_t _o = rd32(_b + 0x3C); if (_o < 0x1000 && rd32(_b + _o) == 0x4550) c->rax = _b + _o; }"
         }
-        "rt_api_add_veh" => "c->rax = rt_win_add_veh(c->rdx);",
-        "rt_api_remove_veh" => "c->rax = rt_win_remove_veh(c->rcx);",
         // --- secur32 and crypt32: no providers or stores ---
         "rt_api_init_security_interface_a" => "c->rax = rt_win_init_security_interface(false);",
         "rt_api_init_security_interface_w" => "c->rax = rt_win_init_security_interface(true);",

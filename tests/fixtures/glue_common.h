@@ -5,6 +5,15 @@
 static HANDLE g_out;
 static DWORD g_fails;
 
+/* GCC may call memset and memcpy for struct initializers and copies even without a C library
+   (GCC 16 does in glue_paths_win64.c), so the fixtures define them. The volatile pointers keep
+   GCC from turning these loops back into calls to themselves. */
+void *memset(void *d, int v, size_t n) { volatile unsigned char *p = d; while (n--) *p++ = (unsigned char)v; return d; }
+void *memcpy(void *d, const void *s, size_t n) {
+    volatile unsigned char *p = d; const unsigned char *q = s;
+    while (n--) *p++ = *q++;
+    return d;
+}
 static void zero(void *p, DWORD n) { volatile char *c = (volatile char *)p; while (n--) *c++ = 0; }
 static DWORD slen(const char *s) { DWORD n = 0; while (s[n]) n++; return n; }
 static int seq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }

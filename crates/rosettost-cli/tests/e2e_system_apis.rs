@@ -145,7 +145,12 @@ fn sockets_behave_like_winsock() {
     let Some(bin) = build_fixture(&tmp, "glue_net_win64", &["-lws2_32", "-liphlpapi"]) else {
         return;
     };
-    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    let mut cmd = Command::new(&bin);
+    // Linux answers getsockopt(SO_ACCEPTCONN); macOS fails it with ENOPROTOOPT.
+    if cfg!(target_os = "linux") {
+        cmd.env("ROSETTOST_TEST_KERNEL_ACCEPTCONN", "1");
+    }
+    let out = cmd.current_dir(&tmp).output().unwrap();
     assert_all_checks_passed(&out, "glue_net=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -224,5 +229,48 @@ fn shlwapi_paths_and_strings() {
     fs::create_dir_all(&work).unwrap();
     let out = Command::new(&bin).current_dir(&work).output().unwrap();
     assert_all_checks_passed(&out, "glue_shlwapi=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ole_bstrs_variants_com_loader_shell_and_char_case() {
+    if !common::require_tool("x86_64-w64-mingw32-dlltool") {
+        return;
+    }
+    let tmp = fresh_dir("ole");
+    // MinGW's liboleaut32.a imports by name, while MSVC apps import oleaut32 by ordinal, so the
+    // fixture links an import library whose entries are ordinals only.
+    let implib = tmp.join("liboleaut32_ord.a");
+    let status = Command::new("x86_64-w64-mingw32-dlltool")
+        .arg("-d")
+        .arg(repo_root().join("tests/fixtures/glue_ole_oleaut32.def"))
+        .arg("-l")
+        .arg(&implib)
+        .status()
+        .unwrap();
+    assert!(status.success(), "dlltool failed");
+    let implib = implib.to_string_lossy().into_owned();
+    let libs = [implib.as_str(), "-lole32", "-lshell32", "-luser32"];
+    let Some(bin) = build_fixture(&tmp, "glue_ole_win64", &libs) else {
+        return;
+    };
+    let dump = Command::new("x86_64-w64-mingw32-objdump")
+        .arg("-p")
+        .arg(tmp.join("glue_ole_win64.exe"))
+        .output()
+        .unwrap();
+    let dump = String::from_utf8_lossy(&dump.stdout);
+    let oleaut = dump
+        .split("DLL Name: ")
+        .find(|s| s.starts_with("OLEAUT32.dll"))
+        .expect("the fixture imports OLEAUT32.dll");
+    assert!(
+        !oleaut.contains("SysAllocString"),
+        "oleaut32 must be imported by ordinal:\n{oleaut}"
+    );
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let out = Command::new(&bin).current_dir(&work).output().unwrap();
+    assert_all_checks_passed(&out, "glue_ole=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
