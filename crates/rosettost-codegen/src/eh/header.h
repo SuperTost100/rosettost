@@ -1,5 +1,5 @@
 
-/* --- Windows exceptions (x64 guests): declarations lifted code needs ---
+/* --- Windows exceptions: declarations lifted code needs ---
    An exception resumes guest code inside a function whose C frame is still live (a landing pad,
    an __except block, a catch continuation). Such a function keeps an RtEhFrame on its C stack:
    a native jump point plus the guest stack pointer at entry, which identifies the guest frame.
@@ -10,12 +10,15 @@
 typedef struct RtEhFrame {
     struct RtEhFrame *outer;
     CpuState *cpu;
-    uint64_t entry_rsp; /* guest rsp at entry: the address of the return address */
+    uint64_t entry_rsp; /* guest stack pointer at entry (x64 and x86: the address of the return address) */
     uint64_t mod_base;
     uint64_t resume;    /* the guest address to continue at, set before the longjmp */
     /* The lowest address of this function's frame records (it may hold a setjmp record too):
        records below it belong to deeper calls. Null means the record itself. */
     const void *low;
+    /* x86: the RVAs this function resumes at (found by address there, not by a switch alone). */
+    const uint32_t *targets;
+    uint32_t ntargets;
     jmp_buf jb;
 } RtEhFrame;
 extern _Thread_local RtEhFrame *rt_eh_top;
@@ -24,14 +27,22 @@ extern _Thread_local RtEhFrame *rt_eh_top;
 extern _Thread_local uint64_t rt_eh_ret;
 static inline void rt_eh_frame_push(RtEhFrame *f, CpuState *c, uint64_t mod_base) {
     f->cpu = c;
+#ifdef RT_ARCH_ARM64
+    f->entry_rsp = c->sp;
+#else
     f->entry_rsp = c->rsp;
+#endif
     f->mod_base = mod_base;
     f->resume = 0;
     f->low = 0;
+    f->targets = 0;
+    f->ntargets = 0;
     f->outer = rt_eh_top;
     rt_eh_top = f;
 }
 void rt_eh_frame_unlink(RtEhFrame *f);
+/* A longjmp or resume left every lifted frame deeper than `limit` on the native stack. */
+void rt_eh_drop_native_below(const void *limit);
 static inline void rt_eh_frame_end(RtEhFrame *f) {
     if (rt_eh_top == f) rt_eh_top = f->outer;
     else rt_eh_frame_unlink(f);
@@ -45,3 +56,10 @@ uint64_t rt_eh_raise_fault(CpuState *c, uint32_t code, uint64_t rip, uint32_t np
 __attribute__((noreturn)) void rt_eh_continue_at(CpuState *c, uint64_t rip);
 /* __fastfail (int 0x29): end the process without running any handler, as Windows does. */
 __attribute__((noreturn)) void rt_eh_fast_fail(CpuState *c, uint64_t rip);
+#ifdef RT_ARCH_X86
+/* An indirect jump into the body of a live function (static CRTs jump to __except blocks and
+   catch continuations), and a return through a rewritten return address (GCC's
+   __builtin_eh_return to a landing pad). Both return when no live frame resumes there. */
+void rt_eh_x86_jump_into(CpuState *c, uint32_t target);
+void rt_eh_x86_return_to(CpuState *c, uint32_t target);
+#endif

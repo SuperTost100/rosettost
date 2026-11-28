@@ -10,3 +10,4 @@ SetUnhandledExceptionFilter
 GetCommandLineA
 RtlLookupFunctionEntry
 RtlVirtualUnwind
+RtlCaptureContext

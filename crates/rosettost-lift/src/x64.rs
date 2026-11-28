@@ -7,7 +7,7 @@ use rosettost_pe::{Architecture, PeFile};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) mod bitops;
-mod eh;
+pub(crate) mod eh;
 pub(crate) mod guest;
 pub(crate) mod simd;
 pub(crate) mod x87;
