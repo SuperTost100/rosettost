@@ -169,6 +169,57 @@ fn collect_dll_deps(
     Ok(())
 }
 
+/// Adds DLLs the program loads by name at run time (`LoadLibrary` of a plugin or a Python
+/// extension module), after their own companion DLLs, to the list `discover_companion_dlls`
+/// returned. Every module is linked in at conversion time, so such a DLL has to be named up
+/// front. A DLL already in the list is skipped.
+pub fn add_runtime_dlls(
+    main_pe: &PeFile,
+    main_exe_name: Option<&str>,
+    search_dirs: &[PathBuf],
+    dlls: &mut Vec<(String, PeFile)>,
+    extra: &[PathBuf],
+) -> Result<(), LiftError> {
+    let mut visited: BTreeSet<String> = dlls.iter().map(|(n, _)| n.clone()).collect();
+    if let Some(exe_name) = main_exe_name {
+        visited.insert(exe_name.to_ascii_lowercase());
+    }
+    // Every named DLL's folder is searched for the imports of each, so one that imports
+    // another named later is linked after it, whatever the order on the command line.
+    let mut dirs = search_dirs.to_vec();
+    for path in extra {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !dirs.iter().any(|d| d == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    for path in extra {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let bytes = fs::read(path).map_err(|source| LiftError::DllIo {
+            path: path.clone(),
+            source,
+        })?;
+        let dll_pe = PeFile::parse(bytes)?;
+        if dll_pe.architecture != main_pe.architecture {
+            return Err(LiftError::DllArchitectureMismatch {
+                dll: name,
+                found: dll_pe.architecture.display_name(),
+                expected: main_pe.architecture.display_name(),
+            });
+        }
+        collect_dll_deps(&dll_pe, main_pe.architecture, &dirs, &mut visited, dlls)?;
+        dlls.push((name, dll_pe));
+    }
+    Ok(())
+}
+
 fn find_file_case_insensitive(search_dirs: &[PathBuf], target_lower: &str) -> Option<PathBuf> {
     for dir in search_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -354,6 +405,19 @@ pub fn lift_pe_with_dlls(
         });
     }
 
+    let dynamic_lowerings = if required_features.contains(&Feature::DynamicLoader) {
+        let found = discover_dynamic_lowerings(
+            &combined_image,
+            pe.architecture,
+            &combined_iat_lowerings,
+            &mut required_features,
+        );
+        rosettost_ir::complete_features(&mut required_features);
+        found
+    } else {
+        Vec::new()
+    };
+
     Ok(TranslatedModule {
         app_name: app_name.to_string(),
         architecture: pe.architecture,
@@ -366,6 +430,7 @@ pub fn lift_pe_with_dlls(
         functions: all_functions,
         iat_lowerings: combined_iat_lowerings,
         iat_patches: combined_iat_patches,
+        dynamic_lowerings,
         required_features,
         report,
     })
@@ -573,6 +638,120 @@ fn resolve_module_imports(
     }
 
     (local_iats, patches)
+}
+
+/// System DLLs whose lowered APIs `GetProcAddress` can return without an import, in the order
+/// a name is looked up.
+const DYNAMIC_DLLS: &[&str] = &[
+    "kernel32.dll",
+    "ws2_32.dll",
+    "advapi32.dll",
+    "user32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "shlwapi.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "secur32.dll",
+    "iphlpapi.dll",
+    "version.dll",
+    "userenv.dll",
+    "dbghelp.dll",
+];
+
+/// Lowered system APIs that `GetProcAddress` can return although nothing imports them.
+///
+/// Programs look up newer APIs at run time and fall back when they are missing (Rust's std
+/// resolves `WaitOnAddress` from `api-ms-win-core-synch-l1-2-0` and panics when neither it nor
+/// the NT keyed events exist), and some load a whole DLL by name (PuTTY loads ws2_32.dll and
+/// looks up every Winsock call). Every lowering is compiled in per import, so the converter has
+/// to know these names in advance. It collects the NUL-terminated identifiers in the image (the
+/// string literals the program passes to `GetProcAddress`) that name a lowering in one of the
+/// `DYNAMIC_DLLS`, and adds the glue families they need. A lowering whose family needs a macOS
+/// framework the program doesn't link already (the GUI, the registry) is left out, so a stray
+/// string can't pull AppKit into a console app.
+fn discover_dynamic_lowerings(
+    image: &[u8],
+    arch: Architecture,
+    iat_lowerings: &BTreeMap<u32, ResolvedImport>,
+    required_features: &mut BTreeSet<Feature>,
+) -> Vec<ResolvedImport> {
+    let imported: BTreeSet<&str> = iat_lowerings.values().map(|r| r.symbol.as_str()).collect();
+    // A DLL other than kernel32 counts only when the image names it, as LoadLibrary needs.
+    let dlls: Vec<&str> = DYNAMIC_DLLS
+        .iter()
+        .copied()
+        .filter(|d| *d == "kernel32.dll" || image_names(image, d.trim_end_matches(".dll")))
+        .collect();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut found = Vec::new();
+    for name in nul_terminated_identifiers(image) {
+        if imported.contains(name) || !seen.insert(name) {
+            continue;
+        }
+        let sym = ImportSymbol::ByName(name.to_string());
+        let Some((dll, spec)) = dlls
+            .iter()
+            .find_map(|d| lookup_api_for_arch(arch, d, &sym).map(|s| (*d, s)))
+        else {
+            continue;
+        };
+        if spec
+            .lowering_symbol
+            .starts_with(rosettost_ir::CRT_DATA_PREFIX)
+            || spec.feature.is_some_and(|f| {
+                !required_features.contains(&f) && !f.macos_frameworks().is_empty()
+            })
+        {
+            continue;
+        }
+        if let Some(f) = spec.feature {
+            required_features.insert(f);
+        }
+        found.push(ResolvedImport {
+            dll: dll.to_string(),
+            symbol: name.to_string(),
+            lowering_symbol: spec.lowering_symbol.to_string(),
+            is_stub: false,
+            macos_equivalent: spec.macos_equivalent.to_string(),
+        });
+    }
+    found
+}
+
+/// Whether `name` (ASCII) appears in the image, in any case, as narrow or UTF-16LE text.
+fn image_names(image: &[u8], name: &str) -> bool {
+    let narrow = name.as_bytes();
+    let wide: Vec<u8> = narrow.iter().flat_map(|&b| [b, 0]).collect();
+    [narrow, wide.as_slice()].iter().any(|pat| {
+        image
+            .windows(pat.len())
+            .any(|w| w.eq_ignore_ascii_case(pat))
+    })
+}
+
+/// Runs of 4 to 64 identifier characters (starting with a letter) followed by a NUL byte.
+fn nul_terminated_identifiers(image: &[u8]) -> impl Iterator<Item = &str> {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < image.len() {
+            let b = image[i];
+            i += 1;
+            if is_ident(b) {
+                continue;
+            }
+            let run = &image[start..i - 1];
+            start = i;
+            if b == 0 && (4..=64).contains(&run.len()) && run[0].is_ascii_alphabetic() {
+                // The run holds ASCII identifier bytes only.
+                return std::str::from_utf8(run).ok();
+            }
+        }
+        None
+    })
 }
 
 fn sanitize_ident(s: &str) -> String {

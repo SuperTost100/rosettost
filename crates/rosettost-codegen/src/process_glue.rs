@@ -2,6 +2,15 @@
 //! (socket pairs, so PeekNamedPipe can look ahead), named pipes (Unix domain sockets in a
 //! per-user folder) and Toolhelp snapshots.
 
+/// Forward declarations the C runtime glue uses to start children through this glue, emitted
+/// before it.
+pub const PROC_SPAWN_DECLS_C: &str = r#"
+#define RT_HAVE_PROC_SPAWN 1
+static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bool search, int *err);
+static int rt_proc_exec_crt(const char *path, char **argv, char **envp, bool search);
+static uint64_t rt_win_get_exit_code_process(uint64_t h, uint32_t *code);
+"#;
+
 pub const GLUE_PROCESS_C: &str = r#"
 #include <spawn.h>
 #include <sys/wait.h>
@@ -127,6 +136,7 @@ static uint32_t rt_resolve_program(const char *name, char *out, size_t cap) {
     if (has_sep) {
         char mapped[2048];
         if (!rt_map_win_path(name, mapped, sizeof(mapped))) return g_last_error ? g_last_error : 3;
+        if (rt_self_program(mapped, out, cap)) return 0;
         uint32_t err = rt_check_program(mapped);
         if (err == 2 && rt_ends_with_exe(mapped)) {
             snprintf(cand, sizeof(cand), "%.*s", (int)(strlen(mapped) - 4), mapped);
@@ -167,6 +177,7 @@ static uint32_t rt_resolve_program(const char *name, char *out, size_t cap) {
             if (variant == 0) snprintf(cand, sizeof(cand), "%s/%s", dirs[i], name);
             else if (rt_ends_with_exe(name)) snprintf(cand, sizeof(cand), "%s/%.*s", dirs[i], (int)(strlen(name) - 4), name);
             else continue;
+            if (rt_self_program(cand, out, cap)) return 0;
             uint32_t err = rt_check_program(cand);
             if (err == 0) { snprintf(out, cap, "%s", cand); return 0; }
             if (err != 2 && best == 2) best = err;
@@ -246,9 +257,200 @@ static int rt_std_fd_for(uint64_t h, int fallback_fd, int *opened) {
 /* The process record's destructor: free() itself, which is a macro for x86 guests. */
 static void rt_proc_ext_free(void *p) { free(p); }
 
+/* The environment a child starts with: `envp` (or ours) without the variables that describe this
+   process to the runtime, plus `extra` entries. A child that is this program again keeps
+   ROSETTOST_GUEST_EXE_PATH, so it still finds the files beside its .exe. */
+static char **rt_child_envp(char **envp, bool self, char **extra, int nextra) {
+    char **src = envp ? envp : environ;
+    size_t n = 0;
+    while (src && src[n]) n++;
+    char **out = (char **)calloc(n + (size_t)nextra + 3, sizeof(char *));
+    if (!out) return NULL;
+    size_t k = 0;
+    bool have_guest = false;
+    for (size_t i = 0; i < n; i++) {
+        if (strncmp(src[i], "ROSETTOST_INHERITED_MAPS=", 25) == 0 || strncmp(src[i], "ROSETTOST_KEEP_ARGV0=", 21) == 0) continue;
+        if (strncmp(src[i], "ROSETTOST_GUEST_EXE_PATH=", 25) == 0) { if (!self) continue; have_guest = true; }
+        out[k++] = src[i];
+    }
+    const char *guest = getenv("ROSETTOST_GUEST_EXE_PATH");
+    static char guest_entry[2100];
+    if (self && !have_guest && guest && *guest) {
+        snprintf(guest_entry, sizeof(guest_entry), "ROSETTOST_GUEST_EXE_PATH=%s", guest);
+        out[k++] = guest_entry;
+    }
+    if (self) out[k++] = (char *)"ROSETTOST_KEEP_ARGV0=1";
+    for (int i = 0; i < nextra; i++) out[k++] = extra[i];
+    out[k] = NULL;
+    return out;
+}
+
+/* posix_spawn of `prog` with fds[0..2] as its standard descriptors. Without `inherit` (the
+   bInheritHandles argument) the child gets nothing else. With it, the inheritable descriptor
+   handles stay open at the same numbers, so their handle values mean the same in the child
+   (an inheritable descriptor is one without close-on-exec, see rt_fd_set_inherit), and
+   inheritable file mappings travel in ROSETTOST_INHERITED_MAPS, which the child's file mapping
+   glue reads at startup. `only` (PROC_THREAD_ATTRIBUTE_HANDLE_LIST, `nonly` handles) narrows
+   both to the handles it names.
+   shortcut: kernel objects (events, mutexes, threads) are this process's own and are not
+   inherited; give them a shared backing if a program passes one to a child. */
+static int rt_proc_spawn(pid_t *pid, const char *prog, char **argv, char **envp, const int fds[3],
+                         const char *host_cwd, uint32_t flags, bool inherit, bool self,
+                         const uint64_t *only, int nonly) {
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t at;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawnattr_init(&at);
+    short sflags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+    sigset_t def, empty;
+    sigemptyset(&def); sigaddset(&def, SIGPIPE);
+    sigemptyset(&empty);
+    posix_spawnattr_setsigdefault(&at, &def);
+    posix_spawnattr_setsigmask(&at, &empty);
+    if (flags & 0x200u) { sflags |= POSIX_SPAWN_SETPGROUP; posix_spawnattr_setpgroup(&at, 0); } /* CREATE_NEW_PROCESS_GROUP */
+#ifdef __APPLE__
+    if (!inherit) sflags |= POSIX_SPAWN_CLOEXEC_DEFAULT; /* only the three standard descriptors reach the child */
+#endif
+    posix_spawnattr_setflags(&at, sflags);
+    /* Move the sources out of the way first so one dup2 cannot clobber another's source. */
+    int tmp[3];
+    for (int i = 0; i < 3; i++) {
+        tmp[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 10);
+        if (tmp[i] < 0) tmp[i] = fds[i];
+    }
+    for (int i = 0; i < 3; i++) posix_spawn_file_actions_adddup2(&fa, tmp[i], i);
+    /* Mapping descriptors are close-on-exec here: dup2 from a copy onto the same number gives
+       the child a descriptor without the flag. */
+    int keep[128], keep_tmp[128];
+    int nkeep = 0;
+    char map_env[4096] = "";
+    if (inherit) {
+        if (only) {
+            for (int fd = 3; fd < 4096; fd++) {
+                if (!rt_fd_inheritable(fd)) continue;
+                bool listed = false;
+                for (int i = 0; i < nonly && !listed; i++) listed = rt_handle_to_fd(only[i]) == fd;
+                if (!listed) posix_spawn_file_actions_addclose(&fa, fd);
+            }
+        }
+#if defined(RT_HANDLE_MAP_OFFSET)
+        nkeep = rt_map_inherit_list(map_env, sizeof(map_env), keep, 128, only, nonly);
+#endif
+        for (int i = 0; i < nkeep; i++) {
+            keep_tmp[i] = fcntl(keep[i], F_DUPFD_CLOEXEC, 10);
+            if (keep_tmp[i] >= 0) posix_spawn_file_actions_adddup2(&fa, keep_tmp[i], keep[i]);
+        }
+    }
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+    if (!inherit) posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+#endif
+    if (host_cwd) posix_spawn_file_actions_addchdir_np(&fa, host_cwd);
+    char *extra[1] = { map_env };
+    char **child_env = rt_child_envp(envp, self, extra, map_env[0] ? 1 : 0);
+    int rc = child_env ? posix_spawn(pid, prog, &fa, &at, argv, child_env) : ENOMEM;
+    free(child_env);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    for (int i = 0; i < 3; i++) if (tmp[i] != fds[i]) close(tmp[i]);
+    for (int i = 0; i < nkeep; i++) if (keep_tmp[i] >= 0) close(keep_tmp[i]);
+    return rc;
+}
+
+/* A process object (and, with ht_out, a primary thread handle naming it) for the child `pid`,
+   with a thread that reaps it. 0 when the handle table is full; the child is killed then. */
+static uint64_t rt_proc_track(pid_t pid, const char *prog, uint32_t flags, uint64_t *ht_out) {
+    RtProcExt *x = (RtProcExt*)calloc(1, sizeof(RtProcExt));
+    if (!x) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); g_last_error = 8; return 0; }
+    x->creation_ft = rt_now_ft();
+    x->new_group = (flags & 0x200u) != 0;
+    snprintf(x->image, sizeof(x->image), "%s", prog);
+    RtKObj *o = NULL;
+    uint64_t hp = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
+    if (!hp) { free(x); kill(pid, SIGKILL); waitpid(pid, NULL, 0); return 0; }
+    pthread_mutex_lock(&g_ko_mu);
+    o->pid = (int)pid;
+    o->ext = x; o->ext_free = rt_proc_ext_free;
+    if (ht_out) *ht_out = rt_ko_add_handle_locked(o); /* the primary thread handle names the same object */
+    o->refs++;                                         /* the reaper's reference */
+    pthread_mutex_unlock(&g_ko_mu);
+    pthread_t rt;
+    if (pthread_create(&rt, NULL, rt_child_reaper, o) == 0) pthread_detach(rt);
+    else { pthread_mutex_lock(&g_ko_mu); rt_ko_unref_locked(o); pthread_mutex_unlock(&g_ko_mu); }
+    return hp;
+}
+
+/* _spawn* of the C runtime: the arguments are joined with spaces, without quoting, into one
+   command line that the child splits by the Microsoft rules, as msvcrt does. Every inheritable
+   handle reaches the child. Returns the process handle (0 on failure, with errno set). */
+/* The program and arguments of a C runtime _spawn* or _exec*: `prog` is the host program (this
+   program's native executable when it starts itself, `self`), and the arguments are joined into
+   one command line and split again. Returns the argument vector, or NULL with *err. */
+static char **rt_crt_child_args(const char *path, char **argv, bool search, char *prog, size_t cap, bool *self, int *err) {
+    char rel[2100];
+    bool has_sep = strchr(path, '\\') || strchr(path, '/') || strchr(path, ':');
+    /* _spawnv without a folder looks in the current directory only; _spawnvp searches. */
+    const char *lookup = path;
+    if (!search && !has_sep) { snprintf(rel, sizeof(rel), ".\\%s", path); lookup = rel; }
+    uint32_t werr = rt_resolve_program(lookup, prog, cap);
+    if (werr) { *err = werr == 193u ? ENOEXEC : ENOENT; return NULL; }
+    size_t len = 1;
+    for (size_t i = 0; argv[i]; i++) len += strlen(argv[i]) + 1;
+    char *cmd = (char *)malloc(len);
+    if (!cmd) { *err = ENOMEM; return NULL; }
+    cmd[0] = '\0';
+    for (size_t i = 0; argv[i]; i++) { if (i) strcat(cmd, " "); strcat(cmd, argv[i]); }
+    int argc = 0;
+    char **child_argv = rt_win_cmdline_to_argv(cmd, &argc);
+    free(cmd);
+    if (!child_argv) { *err = ENOMEM; return NULL; }
+    char native[2048];
+    *self = rt_native_self_exe(native, sizeof(native)) && strcmp(native, prog) == 0;
+    return child_argv;
+}
+
+/* _exec* and _P_OVERLAY: this process becomes the program, with the inheritable handles and
+   mappings a spawned child would get. Returns only on failure, with the errno value. */
+static int rt_proc_exec_crt(const char *path, char **argv, char **envp, bool search) {
+    char prog[2048];
+    bool self = false;
+    int err = 0;
+    char **child_argv = rt_crt_child_args(path, argv, search, prog, sizeof(prog), &self, &err);
+    if (!child_argv) return err;
+    char map_env[4096] = "";
+    int maps[128], nmap = 0;
+#if defined(RT_HANDLE_MAP_OFFSET)
+    nmap = rt_map_inherit_list(map_env, sizeof(map_env), maps, 128, NULL, 0);
+#endif
+    for (int i = 0; i < nmap; i++) rt_fd_set_inherit(maps[i], true);
+    char *extra[1] = { map_env };
+    char **child_env = rt_child_envp(envp, self, extra, map_env[0] ? 1 : 0);
+    fflush(NULL);
+    if (child_env) execve(prog, child_argv, child_env);
+    err = child_env ? errno : ENOMEM;
+    for (int i = 0; i < nmap; i++) rt_fd_set_inherit(maps[i], false);
+    free(child_env);
+    rt_free_argv(child_argv);
+    return err;
+}
+
+static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bool search, int *err) {
+    char prog[2048];
+    bool self = false;
+    char **child_argv = rt_crt_child_args(path, argv, search, prog, sizeof(prog), &self, err);
+    if (!child_argv) return 0;
+    const int fds[3] = { 0, 1, 2 };
+    pid_t pid = -1;
+    int rc = rt_proc_spawn(&pid, prog, child_argv, envp, fds, NULL, 0u, true, self, NULL, 0);
+    rt_free_argv(child_argv);
+    if (rc != 0) { *err = rc; return 0; }
+    uint64_t hp = rt_proc_track(pid, prog, 0u, NULL);
+    if (!hp) *err = EAGAIN;
+    return hp;
+}
+
 /* CreateProcessA/W after string conversion. si points at STARTUPINFO(EX)W/A (the layouts match
    for the fields used here), pi at PROCESS_INFORMATION. */
-static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint32_t flags, const void *env,
+static uint64_t rt_win_create_process(const char *app, const char *cmdline, bool inherit, uint32_t flags, const void *env,
                                       const char *cwd, const uint8_t *si, uint8_t *pi) {
     if (!app && !cmdline) { g_last_error = 87; return 0; }
     if (flags & 4u) { g_last_error = 50; return 0; } /* CREATE_SUSPENDED: a native child cannot start suspended here */
@@ -266,15 +468,26 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint
     uint32_t err = rt_resolve_program(app ? app : argv[0], prog, sizeof(prog));
     if (err) { rt_free_argv(argv); g_last_error = err; return 0; }
 
+    const uint64_t *only = NULL;
+    int nonly = 0;
     if (si && (flags & 0x80000u)) { /* EXTENDED_STARTUPINFO_PRESENT */
         uint64_t list = 0; memcpy(&list, si + 104, 8);
         if (list) {
             uint32_t used = 0; memcpy(&used, (const void*)(uintptr_t)(list + 4), 4);
             for (uint32_t i = 0; i < used && i < 64; i++) {
-                uint64_t attr = 0; memcpy(&attr, (const void*)(uintptr_t)(list + 16 + 24ULL * i), 8);
-                /* Reparenting, pseudo consoles and job lists have no POSIX equivalent; the other
-                   attributes (handle lists, mitigation policies) only narrow what a child gets. */
+                uint64_t attr = 0, value = 0, size = 0;
+                memcpy(&attr, (const void*)(uintptr_t)(list + 16 + 24ULL * i), 8);
+                memcpy(&value, (const void*)(uintptr_t)(list + 24 + 24ULL * i), 8);
+                memcpy(&size, (const void*)(uintptr_t)(list + 32 + 24ULL * i), 8);
+                /* Reparenting, pseudo consoles and job lists have no POSIX equivalent; mitigation
+                   policies only narrow what a child may do. */
                 if (attr == 0x20000u || attr == 0x20016u || attr == 0x2000Du) { rt_free_argv(argv); g_last_error = 50; return 0; }
+                /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST: only these handles are inherited. */
+                if (attr == 0x20002u) {
+                    if (!value || size % 8u) { rt_free_argv(argv); g_last_error = 87; return 0; }
+                    only = (const uint64_t *)(uintptr_t)value;
+                    nonly = (int)(size / 8u);
+                }
             }
         }
     }
@@ -296,58 +509,18 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint
     int fds[3];
     for (int i = 0; i < 3; i++) fds[i] = rt_std_fd_for(hs[i], i, &opened[i]);
 
-    posix_spawn_file_actions_t fa;
-    posix_spawnattr_t at;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawnattr_init(&at);
-    short sflags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
-    sigset_t def, empty;
-    sigemptyset(&def); sigaddset(&def, SIGPIPE);
-    sigemptyset(&empty);
-    posix_spawnattr_setsigdefault(&at, &def);
-    posix_spawnattr_setsigmask(&at, &empty);
-    if (flags & 0x200u) { sflags |= POSIX_SPAWN_SETPGROUP; posix_spawnattr_setpgroup(&at, 0); } /* CREATE_NEW_PROCESS_GROUP */
-#ifdef __APPLE__
-    sflags |= POSIX_SPAWN_CLOEXEC_DEFAULT; /* only the three standard descriptors reach the child */
-#endif
-    posix_spawnattr_setflags(&at, sflags);
-    /* Move the sources out of the way first so one dup2 cannot clobber another's source. */
-    int tmp[3];
-    for (int i = 0; i < 3; i++) {
-        tmp[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 10);
-        if (tmp[i] < 0) tmp[i] = fds[i];
-    }
-    for (int i = 0; i < 3; i++) posix_spawn_file_actions_adddup2(&fa, tmp[i], i);
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
-    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
-#endif
-    if (cwd) posix_spawn_file_actions_addchdir_np(&fa, host_cwd);
-
-    RtProcExt *x = (RtProcExt*)calloc(1, sizeof(RtProcExt));
+    char native[2048];
+    bool self = rt_native_self_exe(native, sizeof(native)) && strcmp(native, prog) == 0;
     pid_t pid = -1;
-    int rc = x ? posix_spawn(&pid, prog, &fa, &at, argv, envp ? envp : environ) : ENOMEM;
-    posix_spawn_file_actions_destroy(&fa);
-    posix_spawnattr_destroy(&at);
-    for (int i = 0; i < 3; i++) { if (tmp[i] != fds[i]) close(tmp[i]); if (opened[i] >= 0) close(opened[i]); }
+    int rc = rt_proc_spawn(&pid, prog, argv, envp, fds, cwd ? host_cwd : NULL, flags, inherit, self, only, nonly);
+    for (int i = 0; i < 3; i++) if (opened[i] >= 0) close(opened[i]);
     rt_free_argv(argv);
     if (envp) rt_free_argv(envp);
-    if (rc != 0) { free(x); g_last_error = (rc == ENOENT) ? 2u : (rc == ENOEXEC) ? 193u : rt_errno_to_win32(rc); return 0; }
+    if (rc != 0) { g_last_error = (rc == ENOENT) ? 2u : (rc == ENOEXEC) ? 193u : rt_errno_to_win32(rc); return 0; }
 
-    x->creation_ft = rt_now_ft();
-    x->new_group = (flags & 0x200u) != 0;
-    snprintf(x->image, sizeof(x->image), "%s", prog);
-    RtKObj *o = NULL;
-    uint64_t hp = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
-    if (!hp) { free(x); kill(pid, SIGKILL); waitpid(pid, NULL, 0); return 0; }
-    pthread_mutex_lock(&g_ko_mu);
-    o->pid = (int)pid;
-    o->ext = x; o->ext_free = rt_proc_ext_free;
-    uint64_t ht = rt_ko_add_handle_locked(o); /* the primary thread handle names the same object */
-    o->refs++;                                /* the reaper's reference */
-    pthread_mutex_unlock(&g_ko_mu);
-    pthread_t rt;
-    if (pthread_create(&rt, NULL, rt_child_reaper, o) == 0) pthread_detach(rt);
-    else { pthread_mutex_lock(&g_ko_mu); rt_ko_unref_locked(o); pthread_mutex_unlock(&g_ko_mu); }
+    uint64_t ht = 0;
+    uint64_t hp = rt_proc_track(pid, prog, flags, &ht);
+    if (!hp) return 0;
     if (pi) {
         uint32_t upid = (uint32_t)pid;
         memcpy(pi + 0, &hp, 8);
@@ -362,7 +535,7 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint
     return 1;
 }
 
-static uint64_t rt_win_create_process_w(const uint16_t *app, const uint16_t *cmd, uint32_t flags, const void *env,
+static uint64_t rt_win_create_process_w(const uint16_t *app, const uint16_t *cmd, bool inherit, uint32_t flags, const void *env,
                                         const uint16_t *cwd, const uint8_t *si, uint8_t *pi) {
     char app8[2048], cwd8[2048];
     size_t clen = 0;
@@ -372,7 +545,7 @@ static uint64_t rt_win_create_process_w(const uint16_t *app, const uint16_t *cmd
         || (cmd && (!cmd8 || !rt_utf16_to_utf8(cmd, cmd8, clen * 3 + 1)))) {
         free(cmd8); g_last_error = 206; return 0;
     }
-    uint64_t r = rt_win_create_process(app ? app8 : NULL, cmd8, flags, env, cwd ? cwd8 : NULL, si, pi);
+    uint64_t r = rt_win_create_process(app ? app8 : NULL, cmd8, inherit, flags, env, cwd ? cwd8 : NULL, si, pi);
     free(cmd8);
     return r;
 }
@@ -622,6 +795,8 @@ static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const ui
     if (!r_out || !w_out) { g_last_error = 998; return 0; }
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    rt_fd_set_inherit(sv[0], false);
+    rt_fd_set_inherit(sv[1], false);
     shutdown(sv[0], SHUT_WR);
     shutdown(sv[1], SHUT_RD);
 #ifdef SO_NOSIGPIPE
@@ -633,7 +808,7 @@ static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const ui
     *w_out = RT_HANDLE_FD_OFFSET + (uint64_t)sv[1];
     uint32_t inherit = 0;
     if (sa) memcpy(&inherit, sa + 16, 4);
-    if (inherit) { rt_win_handle_info(*r_out, true, 1, 1, NULL); rt_win_handle_info(*w_out, true, 1, 1, NULL); }
+    if (inherit) { rt_fd_set_inherit(sv[0], true); rt_fd_set_inherit(sv[1], true); }
     return 1;
 }
 
@@ -759,7 +934,7 @@ static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, u
         srv->next = g_pipe_servers;
         g_pipe_servers = srv;
     }
-    int fd = dup(srv->listen_fd);
+    int fd = fcntl(srv->listen_fd, F_DUPFD_CLOEXEC, 0);
     if (fd < 0 || fd >= 4096) { if (fd >= 0) close(fd); pthread_mutex_unlock(&g_pipe_mu); g_last_error = 4; return RT_INVALID_HANDLE; }
     srv->instances++;
     srv->overlapped = (open_mode & 0x40000000u) != 0;
@@ -850,7 +1025,12 @@ static uint32_t rt_pipe_accept_into(int fd, bool async) {
 #endif
     pthread_mutex_lock(&g_pipe_mu);
     bool still = g_pipe_inst[fd].srv != NULL;
-    if (still) { dup2(c, fd); g_pipe_inst[fd].connected = true; }
+    if (still) {
+        bool keep = rt_fd_inheritable(fd);
+        dup2(c, fd); /* clears close-on-exec: put the handle's inherit flag back */
+        rt_fd_set_inherit(fd, keep);
+        g_pipe_inst[fd].connected = true;
+    }
     pthread_mutex_unlock(&g_pipe_mu);
     close(c);
     return still ? 0u : 6u;
@@ -943,6 +1123,7 @@ static uint64_t rt_named_pipe_open(const char *path, uint32_t access) {
     if (!rt_pipe_socket_path(path, sock, sizeof(sock))) return RT_INVALID_HANDLE;
     int fd = rt_unix_connect(sock);
     if (fd < 0) { g_last_error = (errno == ENOENT) ? 2u : (errno == ECONNREFUSED) ? 231u : rt_errno_to_win32(errno); return RT_INVALID_HANDLE; }
+    rt_fd_set_inherit(fd, false);
     rt_mark_win_pipe(fd, true);
     g_last_error = 0;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
@@ -1236,10 +1417,10 @@ static uint64_t rt_win_module32(uint64_t h, uint8_t *e, bool first, bool wide) {
 pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
         "rt_api_create_process_a" => {
-            "c->rax = rt_win_create_process((const char*)(uintptr_t)c->rcx, (const char*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x28), (const void*)(uintptr_t)rd64(c->rsp + 0x30), (const char*)(uintptr_t)rd64(c->rsp + 0x38), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x40), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x48));"
+            "c->rax = rt_win_create_process((const char*)(uintptr_t)c->rcx, (const char*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x20) != 0, (uint32_t)rd64(c->rsp + 0x28), (const void*)(uintptr_t)rd64(c->rsp + 0x30), (const char*)(uintptr_t)rd64(c->rsp + 0x38), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x40), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x48));"
         }
         "rt_api_create_process_w" => {
-            "c->rax = rt_win_create_process_w((const uint16_t*)(uintptr_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x28), (const void*)(uintptr_t)rd64(c->rsp + 0x30), (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x38), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x40), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x48));"
+            "c->rax = rt_win_create_process_w((const uint16_t*)(uintptr_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x20) != 0, (uint32_t)rd64(c->rsp + 0x28), (const void*)(uintptr_t)rd64(c->rsp + 0x30), (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x38), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x40), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x48));"
         }
         "rt_api_get_exit_code_process" => {
             "c->rax = rt_win_get_exit_code_process(c->rcx, (uint32_t*)(uintptr_t)c->rdx);"

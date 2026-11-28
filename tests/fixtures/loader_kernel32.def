@@ -11,3 +11,4 @@ GetCurrentProcessId
 SetLastError
 GetLastError
 Sleep
+DisableThreadLibraryCalls

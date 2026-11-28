@@ -1,64 +1,165 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Rosettost icon">
+<p align="center">
+  <img src="assets/icon.svg" width="80" height="80" alt="">
+</p>
 
-# rosettost
+<h1 align="center">Rosettost</h1>
 
-Ahead-of-time static translator that converts Windows PE applications (`x64`, `ARM64`, and `x86` 32-bit) into standalone native Apple Silicon macOS `.app` bundles without a virtual machine, CPU emulator, Wine, or recreated Windows DLLs.
+<p align="center">
+  A command-line tool that turns Windows apps into native Apple Silicon Mac apps, ahead of time.<br>
+  Give it an x64, ARM64 or x86 Windows program and it builds a Mac app that needs no emulator, virtual machine or Wine.
+</p>
 
-Windows API calls are lowered directly to native macOS and POSIX equivalents (`AppKit`, `CoreGraphics`, `CoreFoundation` `CFPreferences`, `pthreads`, and libc/POSIX) compiled straight into the output binary. See [docs/scope.md](docs/scope.md) for the roadmap and [docs/stack.md](docs/stack.md) for the translation pipeline.
+<p align="center">
+  <a href="https://github.com/SuperTost100/rosettost/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/SuperTost100/rosettost/ci.yml?branch=main&label=checks&color=0284c7"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0284c7"></a>
+</p>
 
-## Quick start
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
 
-Inspect a Windows `.exe` (and any companion `.dll` files beside it) to see its architecture, companion DLLs, API lowerings, the instructions the lifter can't translate yet, and compatibility status:
-
-```bash
-cargo run --release -p rosettost-cli -- inspect path/to/app.exe
+```text
+$ rosettost inspect jq.exe | tail -1
+Status: READY
+$ echo '{"trip":"Oslo","km":[12,28]}' | rosettost run jq.exe -- '.km | add'
+40
+$ rosettost run sqlite3.exe -- trips.db "SELECT city, sum(km) FROM trips GROUP BY city;"
+Lisbon|19
+Oslo|40
 ```
 
-Convert a Windows x64, ARM64, or x86 executable into a signed native Apple Silicon `.app` bundle on macOS:
+The official Windows builds of jq and SQLite, translated on their first run and cached after that. This session ran on Linux, where `run` builds a Linux binary for testing. On a Mac the same commands build Apple Silicon ones.
+
+## Why Rosettost
+
+Running a Windows tool on a Mac usually means a virtual machine, Wine or CrossOver, or an emulator that translates the app while it runs. Rosettost does the work once, before the app starts. It lifts the app's machine code into C, replaces each Windows API call with native macOS code (POSIX, Foundation, AppKit and CoreGraphics), and compiles the result with clang into an ordinary Apple Silicon binary. The finished app contains no Windows DLLs and no emulator: the app's own code runs as native ARM64, and its Windows calls go straight to macOS.
+
+Rosettost is a free command-line tool that runs on your own machine. It has no account and no server, and it uploads nothing: the `.exe`, the generated C and the finished app stay on your disk. A converted app sees the Mac's real file system, with `C:\` mapped to `/`, so it opens and saves the same files you do, with your permissions.
+
+It's alpha software (`0.4.0-alpha`). Console apps and classic Win32 GUI apps work. Games, DirectX, Vulkan, .NET, Electron apps and installers are [out of scope for now](docs/scope.md#deferred-beyond-v1).
+
+## What it runs
+
+**Command-line tools.** zstd, jq, ripgrep, fd, NASM, sqlite3, curl (`http`, `https` with verified certificates and `file://`), plink and pscp, 7-Zip, BusyBox with its shell pipelines (x64 and ARM64), and the embeddable Python 3.12 with `os`, `pathlib`, `sqlite3`, `zlib`, `subprocess` and sockets.
+
+**Classic Windows apps.** PuTTY connects, shows colours, and copies and pastes. PuTTYgen generates and saves keys. Notepad2 opens, edits and saves files, and Notepad++ shows its tabs and editor and takes your typing. Rosettost draws their windows, dialogs and controls the Windows way inside AppKit windows, and puts their menus in the Mac menu bar.
+
+**Three architectures.** x64 is the main target. ARM64 and 32-bit x86 builds run too: PuTTY and BusyBox on all three, 7-Zip on ARM64 and x86.
+
+**A check before you convert.** `rosettost inspect` lists every imported Windows API with the native code it becomes, counts the instructions the translator can't handle yet, and tells you whether the app is `READY` or `BLOCKED`.
+
+The full list, with what was checked for each app, is in [What Rosettost runs](docs/compatibility.md).
+
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/putty-dark.png">
+        <img alt="PuTTY running as a native Mac app, in a session to 127.0.0.1 showing a coloured ls listing of a demo project and a build that finishes in 0.4 s." src="docs/screenshots/putty-light.png">
+      </picture>
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notepadpp-dark.png">
+        <img alt="Notepad++ running as a native Mac app, with notes.txt and demo.py open in tabs, Python syntax highlighting, code folding and the status bar." src="docs/screenshots/notepadpp-light.png">
+      </picture>
+    </td>
+  </tr>
+  <tr>
+    <td>PuTTY x64 in a Telnet session, with the server's colours.</td>
+    <td>Notepad++ with two files open in tabs.</td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/puttygen-dark.png">
+        <img alt="PuTTYgen running as a native Mac app, right after generating a 2048-bit RSA key with the comment demo-key and its SHA256 fingerprint." src="docs/screenshots/puttygen-light.png">
+      </picture>
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notepad2-dark.png">
+        <img alt="Notepad2 running as a native Mac app, editing a hello.c file with C syntax highlighting, the toolbar and the status bar." src="docs/screenshots/notepad2-light.png">
+      </picture>
+    </td>
+  </tr>
+  <tr>
+    <td>PuTTYgen after generating an RSA key.</td>
+    <td>Notepad2 editing a C file.</td>
+  </tr>
+</table>
+
+## Install
+
+There are no prebuilt releases yet, so you build Rosettost from source. You need:
+
+- **To convert apps:** an Apple Silicon Mac with the Xcode Command Line Tools (`xcode-select --install`), which bring clang and `codesign`. Converted apps need macOS 13 or later.
+- **To build Rosettost:** a stable Rust toolchain from [rustup](https://rustup.rs).
+- **On Linux,** clang. Rosettost builds and runs there for development, and `run` builds Linux binaries for testing.
 
 ```bash
-cargo run --release -p rosettost-cli -- convert path/to/app.exe -o MyApp.app
+git clone https://github.com/SuperTost100/rosettost.git
+cd rosettost
+cargo install --path crates/rosettost-cli
 ```
 
-Translate and run a Windows console or GUI app directly (forwarding arguments and exit status):
+`cargo install` puts `rosettost` in `~/.cargo/bin`. To build without installing, run `cargo build --release -p rosettost-cli` and use `target/release/rosettost`.
+
+## Usage
+
+Check an app first. The last line of the report says whether it converts:
 
 ```bash
-cargo run --release -p rosettost-cli -- run path/to/app.exe -- --version
+rosettost inspect sqlite3.exe
 ```
 
-`run` keeps each translation in `~/Library/Caches/rosettost` on macOS and `~/.cache/rosettost` (or `$XDG_CACHE_HOME/rosettost`) on Linux, so running the same `.exe` again starts it straight away. The cache key covers the `.exe` and companion DLL bytes, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
+```text
+File: sqlite3.exe
+Architecture: x64 (AMD64) (supported)
+Subsystem: Console
+Entry point RVA: 0x55b0
+Imports: 146/146 supported
+...
+Status: READY with 4 unsupported instruction sites in 1 functions; these crash if reached
+```
 
-Translation spends most of its time in clang. Rosettost splits the lifted code into translation units of similar size and compiles them in parallel, one clang process per core, as long as the estimated memory of the running processes fits in three quarters of the free memory. Set `ROSETTOST_JOBS` to use fewer processes. `convert` ends with a line that says where the time went, and on a terminal both `convert` and `run` show the compile progress while a translation takes longer than a second.
+`READY with ... unsupported instruction sites` means a few instructions compile to a trap that stops the app if it reaches one. The four in sqlite3 are AVX-512 instructions, and a translated app reports a CPU without AVX-512, so code that checks the CPU first never runs them.
 
-On Linux, emit the `.app` bundle skeleton and generated C/Objective-C source (`--emit-only`), or build a host-native verification binary (`--host-binary`):
+Translate and run an app in one step. Arguments after `--` go to the app, and the exit status comes back:
 
 ```bash
-cargo run --release -p rosettost-cli -- convert path/to/app.exe -o MyApp.app --emit-only
+rosettost run sqlite3.exe -- trips.db "CREATE TABLE trips(city, km); INSERT INTO trips VALUES ('Lisbon', 12), ('Oslo', 40), ('Lisbon', 7);"
 ```
 
-## What works today (`0.4.0-alpha`)
+That's how `trips.db` in the session at the top was made. It's an ordinary file in the current folder.
 
-- **Architectures:** Windows x64 (AMD64) is the main target. Windows ARM64 (AArch64) and Windows x86 (32-bit, via a 2 GiB base-offset arena whose pages are only committed when the app touches them) are experimental.
-- **x86 apps:** 32-bit guests call the same C runtime and system API lowerings as 64-bit ones, through adapters generated from one signature per API (`crates/rosettost-ir/src/x86_abi.rs`). They get their own threads with a stack and TEB each, and the x86 lifter covers x87, SSE through SSE4.2, AES-NI, PCLMULQDQ, SHA, BMI and the rotate-through-carry instructions. The official `7zr.exe` (x86) creates, lists, tests and extracts `.7z` archives, and `busybox32.exe` runs `sh`, `ls`, `sort`, `wc`, `sha256sum` and `tar`.
-- **Console apps:** x64 console apps that carry their own C runtime work. Official Windows x64 `sqlite3.exe` (3.54.1, 8,566 lifted functions, 146/146 imports lowered with zero stubs) runs natively as a signed Apple Silicon `.app`, and its C runtime takes the AVX2 code paths.
-- **x64 instruction sets:** SSE through SSE4.2, AVX, AVX2, FMA, F16C, BMI1/BMI2, ADX, AES-NI, PCLMULQDQ, SHA and the x87 subset compilers emit are lifted. The lifted CPUID reports exactly that set, so code behind a CPUID check for AVX-512 (or MMX) never runs, and `inspect` lists those instructions as traps.
-- **C runtime imports:** about 1,100 exports of `msvcrt.dll` (MinGW apps), the UCRT (`ucrtbase.dll` and the `api-ms-win-crt-*` DLLs used by MSVC `/MD` apps) and `vcruntime140.dll` are lowered: process startup and exit handlers, stdio streams with the Windows `FILE` layout, low-level file descriptors, the Windows `printf`/`scanf` format rules, strings, wide strings, locale, time, math, `qsort`, threads, signals and `setjmp`/`longjmp`. Every x64, ARM64 and x86 app in the test corpus has all its CRT imports covered. See [docs/scope.md](docs/scope.md#the-c-runtime) for the details.
-- **Exceptions (x64):** structured exceptions (`__try`/`__except`/`__finally`, `RaiseException`, vectored handlers, the unhandled-exception filter) and C++ exceptions work, both when the handlers are guest code (MinGW, MSVC `/MT`) and when they are `vcruntime140.dll` imports (`/MD`). Divide errors, `int3` and `ud2` in translated code raise the matching Windows exception. See [docs/scope.md](docs/scope.md#exceptions).
-- **Multi-DLL apps:** Recursive companion DLL discovery, 64 KiB-aligned single-image static linking, export forwarders, `DllMain` attach/detach lifecycle (thread notifications included), and `LoadLibrary`/`GetProcAddress`.
-- **Loader:** static TLS (`__declspec(thread)`, `thread_local`) with a block per thread and module, and TLS callbacks for process and thread attach and detach, on all three architectures. Delay-loaded imports are audited and resolved at startup like normal imports, so a delay-loaded companion DLL's `DllMain` runs at startup instead of on first call. An x86 exe without base relocations runs when its preferred base fits in the 2 GiB guest address space.
-- **Win32 GUI apps:** Classic `user32`/`gdi32` windows, buttons, labels, text inputs, menus, keyboard events, timers, and painting lowered directly to Objective-C `AppKit` and `CoreGraphics`. Window positions follow Windows screen coordinates measured from the top of the screen, and Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE` so the app shuts down through its own code.
-- **Registry:** `advapi32` keys and values lowered directly to macOS `CFPreferences` plists.
-- **System APIs:** kernel objects and `WaitForMultipleObjects`, native child processes with pipes and named pipes, the Windows file system calls on the Mac's own disk, Winsock over BSD sockets, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files and serial ports. Calls that can't be done on a Mac fail with the documented Windows error.
+The first run translates the app, which took 5.6 s for jq and 31 s for sqlite3 on a 6-core Linux machine. `run` caches the result, so later runs start at once.
 
-`inspect` ends with one of three statuses:
+Convert an app into a Mac `.app` bundle, signed ad hoc:
 
-| Status | Meaning |
-|---|---|
-| `READY` | Every import is lowered and every lifted instruction is translated. |
-| `READY with N unsupported instruction sites in M functions` | The app converts, but N instructions compile to a runtime trap. The app crashes if it reaches one, which is often never (for example code behind a CPUID check). `convert` prints the same warning. |
-| `BLOCKED` | Unsupported imports, architecture or format. `convert` refuses the binary unless `--allow-stubs` covers the imports. |
+```bash
+rosettost convert sqlite3.exe -o SQLite3.app
+./SQLite3.app/Contents/MacOS/sqlite3 :memory: "SELECT sqlite_version();"
+```
 
-## Development checks
+A GUI app opens like any other Mac app, from Finder or with `open PuTTY.app`. CI converts sqlite3 and the test programs this way on macOS 15 and runs them. Opening a converted app from Finder or `open` is not verified, because that needs a Mac with a desktop session.
+
+Options, the cache, environment variables and the debugging aids are in [Using the rosettost command](docs/usage.md).
+
+## Your data
+
+- **Files.** A converted app reads and writes the Mac's real disk with your permissions. `C:\Users\you\notes.txt` and `/Users/you/notes.txt` are the same file. Other drive letters and network paths fail with the usual Windows errors.
+- **Registry.** Keys the app writes under `HKEY_CURRENT_USER` go to a plist in `~/Library/Preferences/`.
+- **Translations.** `run` keeps its builds in `~/Library/Caches/rosettost` on macOS and `~/.cache/rosettost` on Linux. Delete the folder to clear it.
+- **Network.** Rosettost itself never connects anywhere. A converted app connects only where the original would, such as PuTTY to the server you type in.
+
+Rosettost has no telemetry.
+
+## Development
+
+The checks CI runs on Linux:
 
 ```bash
 cargo fmt --all -- --check
@@ -66,4 +167,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The end-to-end tests compile Windows fixtures with mingw-w64 (`x86_64-w64-mingw32-gcc` and `i686-w64-mingw32-gcc`) and fail when it's missing. Set `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` to skip them on purpose.
+The end-to-end tests compile Windows test programs with mingw-w64 (`x86_64-w64-mingw32-gcc` and `i686-w64-mingw32-gcc`), translate them, run the result and compare the output. They fail when mingw-w64 is missing. Set `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` to skip them on purpose. On Debian or Ubuntu, `sudo apt-get install clang mingw-w64 lld` installs what they need.
+
+A second CI job builds Rosettost on an Apple Silicon runner, converts the test programs and the official `sqlite3.exe` into signed `.app` bundles, and runs them, including a GUI app against the real window server.
+
+## Documentation
+
+| Read this                                       | To learn                                                                  |
+| ----------------------------------------------- | ------------------------------------------------------------------------- |
+| [What Rosettost runs](docs/compatibility.md)    | The apps checked end to end, and what each part of the translator covers  |
+| [Using the rosettost command](docs/usage.md)    | Every command and option, the cache, translation times and the variables  |
+| [Scope](docs/scope.md)                          | Path and registry mapping, the C runtime, exceptions, milestones and limits |
+| [Stack and architecture](docs/stack.md)         | The translation pipeline, the crates and the memory model                 |
+
+## License
+
+Rosettost is released under the [MIT license](LICENSE).
