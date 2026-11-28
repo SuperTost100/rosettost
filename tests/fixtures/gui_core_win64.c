@@ -470,8 +470,29 @@ static void test_draw_state(void) {
             if (px == GetSysColor(COLOR_3DSHADOW)) shade++;
         }
     check_num("draw_state_disabled_embossed", lit > 2 && shade > 2, (unsigned)(lit * 1000 + shade));
+    /* Each pass of disabled text is clipped to its cx by cy image, so nothing lands right of
+       x + 1 + cx; here the underline under the last W would. */
+    FillRect(dc, &all, dark);
+    DrawStateW(dc, NULL, NULL, (LPARAM)L"WWW&W", 0, 2, 2, 10, 16, DST_PREFIXTEXT | DSS_DISABLED);
+    GdiFlush();
+    int outside = 0;
+    for (int yy = 0; yy < 20; yy++)
+        for (int xx = 13; xx < 80; xx++)
+            if (GetPixel(dc, xx, yy) != RGB(64, 64, 64)) outside++;
+    check_num("draw_state_disabled_clipped", outside == 0, (unsigned)outside);
     DeleteObject(dark);
     check("draw_state_restores_text_color", GetTextColor(dc) == RGB(0, 0, 0) && GetBkMode(dc) == TRANSPARENT);
+    /* DSS_PREFIXONLY draws the mnemonic underline and no glyphs: one row of dark pixels. */
+    FillRect(dc, &all, white);
+    check("draw_state_prefix_only", DrawStateW(dc, NULL, NULL, (LPARAM)L"&OK", 0, 2, 2, 0, 0, DST_PREFIXTEXT | DSS_PREFIXONLY));
+    GdiFlush();
+    int ul_rows = 0, ul_px = 0;
+    for (int yy = 0; yy < 20; yy++) {
+        int row = count_pixels(bits + yy * 80, 80, 0x40);
+        ul_px += row;
+        if (row) ul_rows++;
+    }
+    check_num("draw_state_prefix_only_underline", ul_rows == 1 && ul_px > 1, (unsigned)(ul_rows * 1000 + ul_px));
     FillRect(dc, &all, white);
     DWORD *rb = NULL;
     HBITMAP red = make_dib(4, -4, &rb);
@@ -479,6 +500,15 @@ static void test_draw_state(void) {
     check("draw_state_bitmap", DrawStateW(dc, NULL, NULL, (LPARAM)red, 0, 40, 5, 0, 0, DST_BITMAP));
     check_num("draw_state_bitmap_at_its_place", GetPixel(dc, 41, 6) == RGB(255, 0, 0) && GetPixel(dc, 44, 6) == RGB(255, 255, 255),
               GetPixel(dc, 41, 6));
+    /* A bitmap selected into another DC can't be selected for the blit: DrawState fails and
+       leaves the destination alone. */
+    FillRect(dc, &all, white);
+    HDC other = CreateCompatibleDC(NULL);
+    HGDIOBJ other_old = SelectObject(other, red);
+    check("draw_state_bitmap_busy_fails", !DrawStateW(dc, NULL, NULL, (LPARAM)red, 0, 40, 5, 0, 0, DST_BITMAP));
+    check_num("draw_state_bitmap_busy_untouched", GetPixel(dc, 41, 6) == RGB(255, 255, 255), GetPixel(dc, 41, 6));
+    SelectObject(other, other_old);
+    DeleteDC(other);
     DeleteObject(red);
     DeleteObject(white);
     SelectObject(dc, old);

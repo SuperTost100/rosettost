@@ -551,6 +551,9 @@ RT_GUI_API(rt_api_bit_blt) {
    and bitmaps are drawn as normal or not at all; add them when an app draws with them. */
 static bool rt_draw_state_text(uint64_t hdc, const uint16_t *s, int n, RtRect r, uint32_t dt, bool disabled) {
     if (!disabled) return rt_gdi_draw_text(hdc, s, n, &r, dt, 0) != 0;
+    /* Windows draws a disabled image into a cx by cy bitmap and blits it twice, so each pass
+       is clipped to its own image rectangle. */
+    dt &= ~RT_DT_NOCLIP;
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(hdc);
     if (!dc) { rt_gdi_unlock(); g_last_error = 6; return false; }
@@ -581,6 +584,12 @@ static bool rt_draw_state_bitmap(uint64_t hdc, uint64_t hbmp, int x, int y, int 
     uint64_t mem = rt_gdi_create_compatible_dc(hdc);
     if (!mem) return false;
     uint64_t old = rt_gdi_select(mem, hbmp);
+    if (!old) { /* the bitmap is selected into another DC */
+        rt_gdi_lock();
+        rt_dc_free(mem);
+        rt_gdi_unlock();
+        return false;
+    }
     rt_gdi_lock();
     RtDC *d = rt_dc_get(hdc), *s = rt_dc_get(mem);
     bool ok = false;
@@ -592,7 +601,7 @@ static bool rt_draw_state_bitmap(uint64_t hdc, uint64_t hbmp, int x, int y, int 
         rt_dc_dib_end(bd);
     }
     rt_gdi_unlock();
-    if (old) rt_gdi_select(mem, old);
+    rt_gdi_select(mem, old);
     rt_gdi_lock();
     rt_dc_free(mem);
     rt_gdi_unlock();
