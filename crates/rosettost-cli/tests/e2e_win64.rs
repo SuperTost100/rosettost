@@ -367,6 +367,44 @@ fn end_to_end_switch_jump_table_win64() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// GCC points switch cases at the function's `.cold` partition, outside its .pdata range. The
+/// jump table must still be read in full: the cases after such an entry are real.
+#[test]
+fn end_to_end_switch_cases_in_a_cold_partition() {
+    let tmp =
+        std::env::temp_dir().join(format!("rosettost_e2e_switch_cold_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("switch_cold_win64.exe");
+    let src = repo_root().join("tests/fixtures/switch_cold_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+    let native_bin = tmp.join("switch_cold_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(
+        run.status.success() && String::from_utf8_lossy(&run.stdout).contains("switch_cold=321"),
+        "switch_cold binary exited {:?}: stdout={} stderr={}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn end_to_end_threads_lock_atomic_and_wait_timeout() {
     let tmp = std::env::temp_dir().join(format!("rosettost_e2e_threads_{}", std::process::id()));

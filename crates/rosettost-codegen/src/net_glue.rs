@@ -206,6 +206,9 @@ static int rt_msg_flags_from_win(uint32_t f, bool *bad) {
 /* --- Per-descriptor state: connects in progress and WSAEventSelect registrations --- */
 static uint8_t g_net_connecting[RT_NET_MAX_FD];
 static uint32_t g_net_saved_err[RT_NET_MAX_FD];  /* SO_ERROR of a connect that select saw fail */
+/* Set by listen. macOS has no getsockopt(SO_ACCEPTCONN) (it fails with ENOPROTOOPT), so the
+   glue remembers which sockets listen instead of asking the kernel. */
+static uint8_t g_net_listening[RT_NET_MAX_FD];
 
 typedef struct {
     bool used, listening, idle, connecting, data_seen, eof_seen;
@@ -253,7 +256,7 @@ static void rt_es_unregister(int fd) {
 /* CloseHandle on a socket: drop its registration, then let the descriptor close as usual. */
 static bool rt_net_close_hook(uint64_t h) {
     int fd = rt_handle_to_fd(h);
-    if (fd >= 0 && fd < RT_NET_MAX_FD) { rt_es_unregister(fd); g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; }
+    if (fd >= 0 && fd < RT_NET_MAX_FD) { rt_es_unregister(fd); g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; g_net_listening[fd] = 0; }
     return false;
 }
 
@@ -353,9 +356,7 @@ static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
     if (ev && mask) {
         int fl = fcntl(fd, F_GETFL);
         if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK); /* WSAEventSelect makes the socket non-blocking */
-        int acc = 0, ty = 0; socklen_t l = sizeof(acc);
-        getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &l);
-        l = sizeof(ty);
+        int acc = g_net_listening[fd], ty = 0; socklen_t l = sizeof(ty);
         getsockopt(fd, SOL_SOCKET, SO_TYPE, &ty, &l);
         struct sockaddr_storage peer; socklen_t pl = sizeof(peer);
         bool connected = getpeername(fd, (struct sockaddr*)&peer, &pl) == 0;
@@ -440,7 +441,7 @@ static uint64_t rt_wsa_socket(int32_t af, int32_t type, int32_t proto) {
 #ifdef SO_NOSIGPIPE
     int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    if (fd < RT_NET_MAX_FD) { g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; }
+    if (fd < RT_NET_MAX_FD) { g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; g_net_listening[fd] = 0; }
     g_last_error = 0;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
 }
@@ -474,6 +475,7 @@ static uint32_t rt_wsa_listen(uint64_t s, int32_t backlog) {
     if (fd < 0) return RT_SOCKET_ERROR;
     if (backlog < 0 || backlog > SOMAXCONN) backlog = SOMAXCONN;
     if (listen(fd, backlog) != 0) return rt_wsa_fail(errno);
+    if (fd < RT_NET_MAX_FD) g_net_listening[fd] = 1;
     rt_es_state(fd, true, false);
     return 0;
 }
@@ -493,7 +495,7 @@ static uint64_t rt_wsa_accept(uint64_t s, uint8_t *addr, int32_t *addrlen) {
 #ifdef SO_NOSIGPIPE
     int one = 1; setsockopt(nfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-    if (nfd < RT_NET_MAX_FD) { g_net_connecting[nfd] = 0; g_net_saved_err[nfd] = 0; }
+    if (nfd < RT_NET_MAX_FD) { g_net_connecting[nfd] = 0; g_net_saved_err[nfd] = 0; g_net_listening[nfd] = 0; }
     uint64_t ns = RT_HANDLE_FD_OFFSET + (uint64_t)nfd;
     if (addr && !rt_sa_to_win((struct sockaddr*)&hs, addr, addrlen)) { close(nfd); return RT_INVALID_SOCKET; }
     /* The accepted socket keeps the listener's WSAEventSelect registration, as on Windows. */
@@ -653,7 +655,7 @@ static uint32_t rt_wsa_name(uint64_t s, uint8_t *addr, int32_t *len, bool peer) 
 }
 
 /* --- Socket options --- */
-enum { RT_OPT_INT, RT_OPT_LINGER, RT_OPT_TIMEO, RT_OPT_DONTLINGER, RT_OPT_ACCEPT, RT_OPT_ERROR, RT_OPT_EXCLUSIVE, RT_OPT_UCHAR, RT_OPT_RAW /* the layouts match */ };
+enum { RT_OPT_INT, RT_OPT_LINGER, RT_OPT_TIMEO, RT_OPT_DONTLINGER, RT_OPT_ACCEPT, RT_OPT_ERROR, RT_OPT_EXCLUSIVE, RT_OPT_UCHAR, RT_OPT_RAW /* the layouts match */, RT_OPT_LISTENING };
 
 static bool rt_sockopt_map(int32_t wl, int32_t wo, int *lvl, int *opt, int *kind) {
     *kind = RT_OPT_INT;
@@ -661,7 +663,7 @@ static bool rt_sockopt_map(int32_t wl, int32_t wo, int *lvl, int *opt, int *kind
         *lvl = SOL_SOCKET;
         switch ((uint32_t)wo) {
         case 0x1: *opt = SO_DEBUG; return true;
-        case 0x2: *opt = SO_ACCEPTCONN; return true;
+        case 0x2: *opt = SO_ACCEPTCONN; *kind = RT_OPT_LISTENING; return true;
         case 0x4: *opt = SO_REUSEADDR; return true;
         case 0x8: *opt = SO_KEEPALIVE; return true;
         case 0x10: *opt = SO_DONTROUTE; return true;
@@ -810,6 +812,8 @@ static uint32_t rt_wsa_getsockopt(uint64_t s, int32_t wl, int32_t wo, uint8_t *v
     } else if (kind == RT_OPT_ERROR) {
         if (fd < RT_NET_MAX_FD && g_net_saved_err[fd]) { out = (int32_t)g_net_saved_err[fd]; g_net_saved_err[fd] = 0; }
         else { int e = 0; socklen_t l = sizeof(e); if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l) != 0) return rt_wsa_fail(errno); out = (int32_t)rt_wsa_errno(e); }
+    } else if (kind == RT_OPT_LISTENING) {
+        out = fd < RT_NET_MAX_FD && g_net_listening[fd];
     } else if (kind == RT_OPT_EXCLUSIVE) {
         int x = 0; socklen_t l = sizeof(x);
         getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &x, &l);

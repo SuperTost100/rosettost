@@ -152,6 +152,20 @@ void entry(void) {
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
 
+    int vis_ok = IsWindowVisible(hwnd) && !IsIconic(hwnd) && !IsWindowVisible(NULL) && !IsIconic(NULL);
+
+    /* MsgWaitForMultipleObjects returns for a signaled object, or with WAIT_OBJECT_0 + count
+       for queued input the wake mask selects. No key input is queued, so QS_KEY times out. */
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    int wait_ok = MsgWaitForMultipleObjects(1, &ev, FALSE, 0, QS_KEY) == WAIT_TIMEOUT;
+    SetEvent(ev);
+    wait_ok = wait_ok && MsgWaitForMultipleObjects(1, &ev, FALSE, 1000, QS_KEY) == WAIT_OBJECT_0;
+    ResetEvent(ev);
+    PostMessageW(hwnd, WM_APP + 7, 0, 0);
+    wait_ok = wait_ok && MsgWaitForMultipleObjects(1, &ev, FALSE, 1000, QS_POSTMESSAGE) == WAIT_OBJECT_0 + 1;
+    wait_ok = wait_ok && MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, 0) == WAIT_OBJECT_0;
+    CloseHandle(ev);
+
     /* CreateWindow's size is the outer window size: GetWindowRect reports it back, the client
        area is smaller by the title bar, and MoveWindow with the same numbers keeps the size. */
     RECT wr, cr;
@@ -191,7 +205,9 @@ void entry(void) {
         write_rect(out, " moved=", &wr);
         write_str(out, "\n");
     }
-    if (rect_ok && g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
+    if (!vis_ok) write_str(out, "win32_gui_visible=fail\n");
+    if (!wait_ok) write_str(out, "win32_gui_msgwait=fail\n");
+    if (vis_ok && wait_ok && rect_ok && g_created && g_param_ok && g_painted && g_clicked == 1 && g_destroyed && text_ok && g_worker_ok) {
         write_str(out, "win32_gui=ok\n");
         ExitProcess(0);
     }

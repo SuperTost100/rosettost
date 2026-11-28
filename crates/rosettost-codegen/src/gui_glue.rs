@@ -82,6 +82,7 @@ typedef struct {
     /* Top-left corner the guest last asked for, checked by ROSETTOST_GUI_SELFTEST. */
     int32_t req_x, req_y;
     bool visible;
+    bool minimized; /* AppKit miniaturized it; read by IsIconic from any thread */
     bool enabled;
     bool needs_paint;
     bool is_button;
@@ -528,6 +529,16 @@ static uint32_t rt_mac_keycode_to_vk(unsigned short kc, uint16_t ch) {
     rt_gui_unlock();
     rt_gui_enqueue(self.hwnd, RT_WM_SIZE, 0, lp);
 }
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    (void)notification;
+    RtWindow *w = rt_gui_get_window(self.hwnd);
+    if (w) w->minimized = true;
+}
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+    (void)notification;
+    RtWindow *w = rt_gui_get_window(self.hwnd);
+    if (w) w->minimized = false;
+}
 - (void)windowDidMove:(NSNotification *)notification {
     (void)notification;
     RtWindow *w = rt_gui_get_window(self.hwnd);
@@ -902,6 +913,42 @@ static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
 #endif
     if (w->visible && w->needs_paint) rt_gui_enqueue(hwnd, RT_WM_PAINT, 0, 0);
     return was ? 1ULL : 0ULL;
+}
+
+/* IsWindowVisible: the window and all its parents are shown. */
+static uint64_t rt_win_is_window_visible(uint64_t hwnd) {
+    for (int depth = 0; depth < RT_MAX_WINDOWS; depth++) {
+        RtWindow *w = rt_gui_get_window(hwnd);
+        if (!w || !w->visible) return 0;
+        if (!w->parent_hwnd) return 1;
+        hwnd = w->parent_hwnd;
+    }
+    return 0;
+}
+
+static uint64_t rt_win_is_iconic(uint64_t hwnd) {
+    RtWindow *w = rt_gui_get_window(hwnd);
+    return (w && w->minimized) ? 1 : 0;
+}
+
+/* The QS_* input class of a queued message, as GetQueueStatus reports it. */
+static uint32_t rt_gui_qs_class(uint32_t msg) {
+    if (msg >= 0x0100u && msg <= 0x0109u) return 0x0001u; /* QS_KEY */
+    if (msg == 0x0200u) return 0x0002u;                    /* QS_MOUSEMOVE */
+    if (msg >= 0x0201u && msg <= 0x020Eu) return 0x0004u;  /* QS_MOUSEBUTTON */
+    if (msg == RT_WM_TIMER) return 0x0010u;                /* QS_TIMER */
+    if (msg == RT_WM_PAINT) return 0x0020u;                /* QS_PAINT */
+    return 0x0008u | 0x0100u;                              /* QS_POSTMESSAGE, QS_ALLPOSTMESSAGE */
+}
+
+static bool rt_gui_queue_has_input(uint32_t wake_mask) {
+    bool found = false;
+    pthread_mutex_lock(&g_msg_mu);
+    for (int i = 0; i < g_msg_count && !found; i++) {
+        if (rt_gui_qs_class(g_msg_queue[i].msg) & wake_mask) found = true;
+    }
+    pthread_mutex_unlock(&g_msg_mu);
+    return found;
 }
 
 static uint64_t rt_win_update_window(uint64_t hwnd) {
@@ -1637,6 +1684,50 @@ static uint64_t rt_win_set_menu(uint64_t hwnd, uint64_t hmenu) {
     });
 #endif
     return 1;
+}
+"#;
+
+/// MsgWaitForMultipleObjects, emitted after the kernel-object glue whose wait it builds on.
+pub const GLUE_GUI_MSG_WAIT_C: &str = r#"
+/* MsgWaitForMultipleObjects[Ex]: returns WAIT_OBJECT_0 + n when the queue holds input that
+   `wake_mask` selects, otherwise like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns
+   once every object is signaled and input is queued.
+   shortcut: waits in slices of at most 15 ms and checks the queue between them (and counts
+   input already queued as new, as MWMO_INPUTAVAILABLE does), upgrade by waking the wait when
+   a message is queued. */
+static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, uint32_t wake_mask, uint32_t flags) {
+    bool alertable = (flags & 2u) != 0;
+    uint64_t deadline = rt_deadline_after_ms(ms);
+    for (;;) {
+        rt_gui_poll_timers();
+#ifdef __APPLE__
+        if (!rt_gui_is_headless() && [NSThread isMainThread] && g_nsapp_ready) {
+            @autoreleasepool {
+                NSEvent *ev;
+                while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast]
+                                                   inMode:NSDefaultRunLoopMode dequeue:YES])) {
+                    [NSApp sendEvent:ev];
+                }
+                [NSApp updateWindows];
+            }
+        }
+#endif
+        bool input = rt_gui_queue_has_input(wake_mask);
+        if (input && !wait_all) return n;
+        uint64_t now = rt_monotonic_ns();
+        uint32_t slice = 0;
+        if (now < deadline) {
+            uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
+            slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
+        }
+        uint32_t r = rt_ko_wait(c, n, hs, wait_all, (input || n == 0) && wait_all ? 0 : slice, alertable);
+        if (r == RT_WAIT_FAILED || r == RT_WAIT_IO_COMPLETION) return r;
+        if (r != RT_WAIT_TIMEOUT) {
+            if (!wait_all || input) return r;
+        }
+        if (rt_monotonic_ns() >= deadline) return RT_WAIT_TIMEOUT;
+        if (wait_all && (input || n == 0) && slice) rt_win_sleep(slice);
+    }
 }
 "#;
 
