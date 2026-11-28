@@ -441,6 +441,7 @@ static void rt_cc_register_tree(void);
 static void rt_cc_register_bars(void);
 static void rt_cc_register_tips(void);
 static void rt_cc_register_list(void);
+static void rt_cc_register_tool(void);
 
 /* All comctl32 classes. Called with the other built-in classes (rt_builtin_classes_init), so
    they exist before any window is created, as they do in a process that links comctl32. */
@@ -449,6 +450,7 @@ static void rt_comctl_register_classes(void) {
     rt_cc_register_bars();
     rt_cc_register_tips();
     rt_cc_register_list();
+    rt_cc_register_tool();
 }
 
 static void rt_cc_ensure_classes(void) { pthread_once(&g_builtin_once, rt_builtin_classes_init); }
@@ -652,7 +654,7 @@ static uint16_t *rt_cc_load_string(uint64_t hinst, uint32_t id) {
         uint16_t n = rt_cc_u16(data, (int)off);
         off += 2;
         if (i == id % 16u) {
-            if (off + 2u * n > size) return NULL;
+            if (!n || off + 2u * n > size) return NULL; /* an empty string is no string, as LoadString says */
             return rt_gui_wdup((const uint16_t *)(data + off), n);
         }
         off += 2u * n;

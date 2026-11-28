@@ -21,15 +21,33 @@ fn rosettost_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_rosettost"))
 }
 
-/// Compiles a GUI fixture against comctl32. Returns false only when MinGW is missing and
+/// Compiles a GUI fixture against comctl32, with the resources of the `.rc` file next to it
+/// when there is one. Returns false only when MinGW is missing and
 /// `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` allows skipping.
 fn compile_gui_fixture(src: &Path, out_exe: &Path) -> bool {
     if !common::require_tool("x86_64-w64-mingw32-gcc") {
         return false;
     }
+    let rc = src.with_extension("rc");
+    let mut objects = Vec::new();
+    if rc.exists() {
+        if !common::require_tool("x86_64-w64-mingw32-windres") {
+            return false;
+        }
+        let res = out_exe.with_extension("res.o");
+        let status = Command::new("x86_64-w64-mingw32-windres")
+            .arg(&rc)
+            .args(["-O", "coff", "-o"])
+            .arg(&res)
+            .status()
+            .expect("running x86_64-w64-mingw32-windres");
+        assert!(status.success(), "failed to compile {}", rc.display());
+        objects.push(res);
+    }
     let status = Command::new("x86_64-w64-mingw32-gcc")
         .args(["-O2", "-nostdlib", "-e", "entry", "-mwindows"])
         .arg(src)
+        .args(&objects)
         .arg("-o")
         .arg(out_exe)
         .args(["-lcomctl32", "-luser32", "-lgdi32", "-lkernel32"])
@@ -118,4 +136,17 @@ fn comctl32_header_and_list_view() {
         return;
     };
     assert_eq!(out.trim(), "gui_comctl_list=ok", "{out}");
+}
+
+/// The toolbar and the rebar: button order and TB_COMMANDTOINDEX after inserts and deletes,
+/// button geometry, WM_COMMAND from clicks (none for a disabled button or a release outside),
+/// check buttons and groups, TBN_DROPDOWN, hot tracking, A or W notifications, TB_ADDBITMAP,
+/// CreateMappedBitmap and CreateToolbarEx; rebar band order and rows, the children's places,
+/// RBN_HEIGHTCHANGE and RBN_CHILDSIZE; and the drawn buttons and bands.
+#[test]
+fn comctl32_toolbar_and_rebar() {
+    let Some(out) = convert_and_run("gui_comctl_tool_win64.c", "gui_comctl_tool") else {
+        return;
+    };
+    assert_eq!(out.trim(), "gui_comctl_tool=ok", "{out}");
 }

@@ -653,3 +653,6 @@ comctl32 DestroyPropertySheetPage rt_api_destroy_property_sheet_page
 comctl32 PropertySheet rt_api_property_sheet
 comctl32 PropertySheetA rt_api_property_sheet
 comctl32 PropertySheetW rt_api_property_sheet
+comctl32 CreateToolbarEx rt_api_create_toolbar_ex
+comctl32 CreateMappedBitmap rt_api_create_mapped_bitmap
+comctl32 #8 rt_api_create_mapped_bitmap
