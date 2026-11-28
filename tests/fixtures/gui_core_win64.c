@@ -734,6 +734,74 @@ static void test_helpers(void) {
     check("known_folder_unknown", hr == E_INVALIDARG && kp == NULL);
 }
 
+/* user32 and gdi32 calls console programs make: bat and delta (GetWindowThreadProcessId), Perl
+   (CallMsgFilter, PostThreadMessage), ffmpeg (GetCursorInfo, the window station), ImageMagick
+   (EnumDisplayDevices, GetGlyphOutline). Run headless, so the window station isn't visible. */
+static volatile LONG g_filter_code = -1;
+static volatile UINT g_filter_msg;
+static LRESULT CALLBACK msg_filter(int code, WPARAM w, LPARAM l) {
+    g_filter_code = code;
+    g_filter_msg = ((MSG *)l)->message;
+    (void)w;
+    return 1;
+}
+static void test_console_imports(void) {
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = plain_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtConsoleImports";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, L"RtConsoleImports", L"x", 0, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    DWORD pid = 0;
+    check("window_thread_process_id", h && GetWindowThreadProcessId(h, &pid) == GetCurrentThreadId() && pid == GetCurrentProcessId());
+    DestroyWindow(h);
+
+    MSG m;
+    while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) {}
+    check("post_thread_message_a", PostThreadMessageA(GetCurrentThreadId(), WM_APP + 7, 3, 4)
+          && PeekMessageA(&m, NULL, WM_APP + 7, WM_APP + 7, PM_REMOVE) && m.wParam == 3 && m.lParam == 4);
+
+    zero(&m, sizeof m);
+    m.message = WM_APP + 8;
+    check("call_msg_filter_no_hook", !CallMsgFilterA(&m, 7));
+    HHOOK hk = SetWindowsHookExA(WH_MSGFILTER, msg_filter, NULL, GetCurrentThreadId());
+    BOOL handled = CallMsgFilterA(&m, 7);
+    check_num("call_msg_filter_hook", hk && handled && g_filter_code == 7 && g_filter_msg == WM_APP + 8, (unsigned long long)g_filter_code);
+    if (hk) UnhookWindowsHookEx(hk);
+
+    CURSORINFO ci; zero(&ci, sizeof ci);
+    SetLastError(0);
+    check("cursor_info_needs_size", !GetCursorInfo(&ci) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ci.cbSize = sizeof ci;
+    POINT pt;
+    check("cursor_info", GetCursorInfo(&ci) && GetCursorPos(&pt) && ci.ptScreenPos.x == pt.x && ci.ptScreenPos.y == pt.y);
+
+    HWINSTA ws = GetProcessWindowStation();
+    WCHAR name[32]; char type[32]; DWORD need = 0;
+    check("winsta_name", ws && GetUserObjectInformationW(ws, UOI_NAME, name, sizeof name, &need) && wseq(name, L"WinSta0") && need == 16);
+    SetLastError(0);
+    check_num("winsta_name_small_buffer", !GetUserObjectInformationW(ws, UOI_NAME, name, 4, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == 16, need);
+    check("winsta_type", GetUserObjectInformationA(ws, UOI_TYPE, type, sizeof type, &need) && seq(type, "WindowStation") && need == 14);
+    USEROBJECTFLAGS uf; zero(&uf, sizeof uf);
+    check_num("winsta_headless_not_visible", GetUserObjectInformationW(ws, UOI_FLAGS, &uf, sizeof uf, &need) && need == sizeof uf && !(uf.dwFlags & WSF_VISIBLE), uf.dwFlags);
+    SetLastError(0);
+    check("winsta_bad_handle", !GetUserObjectInformationW((HANDLE)(ULONG_PTR)0x1234, UOI_NAME, name, sizeof name, &need) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    DISPLAY_DEVICEA da; zero(&da, sizeof da); da.cb = sizeof da;
+    check("display_device_adapter", EnumDisplayDevicesA(NULL, 0, &da, 0) && seq(da.DeviceName, "\\\\.\\DISPLAY1")
+          && (da.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) && (da.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP));
+    check("display_device_one_adapter", !EnumDisplayDevicesA(NULL, 1, &da, 0));
+    DISPLAY_DEVICEW dw; zero(&dw, sizeof dw); dw.cb = sizeof dw;
+    MONITORINFOEXW mi; zero(&mi, sizeof mi); mi.cbSize = sizeof mi;
+    HMONITOR mon = MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    check("display_device_monitor", EnumDisplayDevicesW(L"\\\\.\\DISPLAY1", 0, &dw, 0) && wseq(dw.DeviceName, L"\\\\.\\DISPLAY1\\Monitor0")
+          && GetMonitorInfoW(mon, (MONITORINFO *)&mi) && wseq(mi.szDevice, L"\\\\.\\DISPLAY1"));
+    check("display_device_unknown", !EnumDisplayDevicesW(L"\\\\.\\DISPLAY9", 0, &dw, 0));
+
+    GLYPHMETRICS gm; MAT2 mat; zero(&mat, sizeof mat); mat.eM11.value = 1; mat.eM22.value = 1;
+    HDC dc = GetDC(NULL);
+    check("glyph_outline_a_fails", GetGlyphOutlineA(dc, 'A', GGO_METRICS, &gm, 0, NULL, &mat) == GDI_ERROR);
+    ReleaseDC(NULL, dc);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
@@ -747,5 +815,6 @@ void entry(void) {
     test_text();
     test_pixels();
     test_helpers();
+    test_console_imports();
     finish("gui_core");
 }
