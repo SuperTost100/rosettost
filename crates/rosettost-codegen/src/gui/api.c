@@ -583,32 +583,42 @@ RT_GUI_API(rt_api_register_window_message_w) {
     free(w);
 }
 
-/* MsgWaitForMultipleObjects[Ex]: returns WAIT_OBJECT_0 + n for queued input that `wake_mask`
-   selects, otherwise like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns once every
-   object is signaled and input is queued.
+/* MsgWaitForMultipleObjects[Ex]: the queue counts as handle n, so it returns WAIT_OBJECT_0 + n
+   when no handle is signaled and the queue holds input that `wake_mask` selects; otherwise it
+   behaves like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns once every object is
+   signaled and input is queued, and takes no signal before then.
    shortcut: waits in slices of at most 15 ms and checks the queue between them (and counts
    input already queued as new, as MWMO_INPUTAVAILABLE does). Upgrade by waking the kernel-object
    wait when a message is queued. */
 static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, uint32_t wake_mask, uint32_t flags) {
     bool alertable = (flags & 2u) != 0;
     uint64_t deadline = rt_deadline_after_ms(ms);
+    if (wait_all && !rt_ko_wait_valid(n, hs, true)) return RT_WAIT_FAILED;
     RtQueue *q = rt_myq();
     for (;;) {
         rt_queue_deliver_sent(q);
         if (q->is_main && rt_platform_active()) rt_platform_pump(0);
+        /* The queue and the handles are checked after every slice, the last one included, so
+           input or a timer that comes due just before the deadline still counts. */
         bool input = rt_gui_queue_has_input(wake_mask);
-        if (input && !wait_all) return n;
-        uint64_t now = rt_monotonic_ns();
-        uint32_t slice = 0;
-        if (now < deadline) {
-            uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
-            slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
+        uint32_t r;
+        if (!wait_all) {
+            r = rt_ko_wait(c, n, hs, false, 0, alertable); /* signaled handles come first */
+            if (r != RT_WAIT_TIMEOUT) return r;
+            if (input) return n;
+        } else if (input) {
+            if (n == 0) return 0;
+            r = rt_ko_wait(c, n, hs, true, 0, alertable); /* takes every signal, or none */
+            if (r != RT_WAIT_TIMEOUT) return r;
         }
-        uint32_t r = rt_ko_wait(c, n, hs, wait_all, (input || n == 0) && wait_all ? 0 : slice, alertable);
-        if (r == RT_WAIT_FAILED || r == RT_WAIT_IO_COMPLETION) return r;
-        if (r != RT_WAIT_TIMEOUT && (!wait_all || input)) return r;
-        if (rt_monotonic_ns() >= deadline) return RT_WAIT_TIMEOUT;
-        if (wait_all && (input || n == 0) && slice) rt_win_sleep(slice);
+        uint64_t now = rt_monotonic_ns();
+        if (now >= deadline) return RT_WAIT_TIMEOUT;
+        uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
+        uint32_t slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
+        /* Wait-all only sleeps here: waiting on its handles would take their signals before
+           any input has arrived. */
+        r = wait_all ? rt_ko_wait(c, 0, NULL, false, slice, alertable) : rt_ko_wait(c, n, hs, false, slice, alertable);
+        if (r != RT_WAIT_TIMEOUT) return r;
     }
 }
 RT_GUI_API(rt_api_msg_wait_for_multiple_objects) {
