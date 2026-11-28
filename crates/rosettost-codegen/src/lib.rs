@@ -1,5 +1,6 @@
 mod apis;
 mod arm64_glue;
+mod crt_glue;
 mod glue;
 mod gui_glue;
 mod registry_glue;
@@ -567,6 +568,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_HEADER_H);
     }
+    if crt_glue::uses_crt(module) {
+        out.push_str(crt_glue::CRT_HEADER_H);
+    }
 
     out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);\n");
     out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target);\n");
@@ -840,6 +844,11 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     if f.contains(&Feature::DynamicLoader) {
         out.push_str(glue::GLUE_DYNAMIC_LOADER_C);
     }
+    if crt_glue::uses_crt(module) {
+        for part in crt_glue::CRT_GLUE_C {
+            out.push_str(part);
+        }
+    }
 
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_RUNTIME_C);
@@ -902,6 +911,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     out.push_str("    rt_install_crash_handler();\n");
     if module.required_features.contains(&Feature::ProcessEnv) {
         out.push_str("    rt_init_cmdline(argc, argv);\n");
+        if crt_glue::uses_crt(module) {
+            out.push_str("    rt_crt_init(argc, argv);\n");
+        }
     } else {
         out.push_str("    (void)argc; (void)argv;\n");
     }
@@ -977,6 +989,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         )
         .unwrap();
     }
+    crt_glue::emit_data_import_patches(&mut out, module);
 
     out.push_str("    const size_t stack_size = 8 * 1024 * 1024;\n");
     out.push_str(

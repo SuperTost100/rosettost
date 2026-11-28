@@ -414,6 +414,14 @@ fn lift_function(
         )?;
     }
 
+    if body.iter().any(|s| s.contains(SETJMP_PREPARE)) {
+        // The frame record setjmp registers in; it unregisters when this function returns.
+        body.insert(
+            0,
+            "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
+        );
+    }
+
     let combined_rva = rva_offset.saturating_add(fn_rva);
     Ok(LiftedFunction {
         rva: combined_rva,
@@ -421,6 +429,18 @@ fn lift_function(
         body_statements: body,
         label_rvas,
     })
+}
+
+const SETJMP_PREPARE: &str = "rt_sj_prepare(";
+
+/// The C statement for a direct call to an imported API. setjmp is emitted in place: the native
+/// setjmp has to run in this lifted function's own frame, so a later longjmp can return into it.
+fn api_call_stmt(lowering_symbol: &str) -> String {
+    if lowering_symbol == rosettost_ir::CRT_SETJMP_SYMBOL {
+        format!("{{ jmp_buf *_jb = {SETJMP_PREPARE}c, &_sjf); if (_setjmp(*_jb)) {{}} }}")
+    } else {
+        format!("{lowering_symbol}(c);")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -924,7 +944,7 @@ fn lift_instruction(
                 if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
                     if let Some(imp) = iat_thunks.get(&target_rva) {
                         // Direct call to an IAT thunk -> lower directly to the macOS API call.
-                        out.push(format!("{}(c);", imp.lowering_symbol));
+                        out.push(api_call_stmt(&imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
                         let combined = rva_offset.saturating_add(target_rva);
                         out.push(format!(
@@ -940,7 +960,7 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!("{}(c);", imp.lowering_symbol));
+                    out.push(api_call_stmt(&imp.lowering_symbol));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
