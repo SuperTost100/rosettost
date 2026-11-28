@@ -387,7 +387,29 @@ pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
     "rt_api_crt__ftol2",
     "rt_api_crt__ftol2_sse",
     "rt_api_crt__except_handler3",
+    "rt_api_crt__except_handler4_common",
+    "rt_api_crt__global_unwind2",
+    "rt_api_crt__local_unwind2",
+    "rt_api_crt__local_unwind4",
+    "rt_api_crt___current_exception",
+    "rt_api_crt_longjmp",
+    "rt_api_crt___current_exception_context",
     "rt_api_crt_type_info_dtor",
+    // The exception APIs, on the x86 SEH runtime (eh/seh_x86.c in codegen).
+    "rt_api_eh_raise_exception",
+    "rt_api_eh_rtl_raise_exception",
+    "rt_api_eh_unwind",
+    "rt_api_eh_capture_context",
+    "rt_api_eh_restore_context",
+    "rt_api_eh_debug_break",
+    "rt_api_eh_pc_to_file_header",
+    "rt_api_eh_capture_stack_back_trace",
+    "rt_api_eh_set_unhandled_filter",
+    "rt_api_eh_unhandled_filter",
+    "rt_api_eh_add_veh",
+    "rt_api_eh_add_vch",
+    "rt_api_eh_remove_veh",
+    "rt_api_eh_remove_vch",
 ];
 
 /// True when an x86 guest can call the lowering `sym`.
@@ -488,13 +510,17 @@ pub fn x86_crt_override(dll_lower: &str, name: &str) -> Option<&'static str> {
 }
 
 /// x86-only C runtime exports, which have no x64 counterpart: the x87 float-to-integer
-/// helpers, the x86 SEH handlers, `_setjmp3` and the `type_info` destructor.
+/// helpers, the x86 SEH handlers and unwinders, `_setjmp3` and the `type_info` destructor.
 pub fn x86_only_crt(name: &str) -> Option<&'static str> {
     Some(match name {
         "_ftol" => "rt_api_crt__ftol",
         "_ftol2" => "rt_api_crt__ftol2",
         "_ftol2_sse" => "rt_api_crt__ftol2_sse",
         "_except_handler3" => "rt_api_crt__except_handler3",
+        "_except_handler4_common" => "rt_api_crt__except_handler4_common",
+        "_global_unwind2" => "rt_api_crt__global_unwind2",
+        "_local_unwind2" => "rt_api_crt__local_unwind2",
+        "_local_unwind4" => "rt_api_crt__local_unwind4",
         "_setjmp3" | "_setjmp" => crate::CRT_SETJMP_SYMBOL,
         "??1type_info@@UAE@XZ" => "rt_api_crt_type_info_dtor",
         "_adjust_fdiv" => "rt_data_crt__adjust_fdiv",
@@ -826,6 +852,10 @@ mod tests {
             "_ftol2",
             "_ftol2_sse",
             "_except_handler3",
+            "_except_handler4_common",
+            "_global_unwind2",
+            "_local_unwind2",
+            "_local_unwind4",
             "_setjmp3",
             "_adjust_fdiv",
         ] {

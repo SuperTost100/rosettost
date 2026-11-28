@@ -32,13 +32,6 @@ static inline __attribute__((noreturn)) void rt_x86_oob(uint32_t va, uint64_t sz
     if (getenv("ROSETTOST_TRACE_CRASH")) { void *bt[48]; backtrace_symbols_fd(bt, backtrace(bt, 48), 2); }
     _exit(125);
 }
-/* div/idiv raised #DE (1: zero divisor, 2: quotient too large). x86 guests can't dispatch
-   exceptions yet, so the app stops with the exception Windows would raise. */
-static inline __attribute__((noreturn)) void rt_x86_divide_fault(unsigned kind, uint32_t rva) {
-    fprintf(stderr, "[rosettost trap] x86 guest raised %s at RVA 0x%x; x86 exception handling is not supported yet\n",
-            kind == 1 ? "EXCEPTION_INT_DIVIDE_BY_ZERO (0xC0000094)" : "EXCEPTION_INT_OVERFLOW (0xC0000095)", rva);
-    _exit(125);
-}
 /* Every guest access goes through here: the whole range must lie inside the arena and above the NULL guard. */
 static inline void *rt_x86_ptr(uint32_t va, size_t sz) {
     if (va < RT_X86_NULL_GUARD || (uint64_t)va + (uint64_t)sz > RT_X86_ARENA_SIZE) rt_x86_oob(va, sz);

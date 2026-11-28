@@ -9,6 +9,8 @@ use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile, RelocationKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod eh;
+
 pub struct X86Lifter;
 
 impl Lifter for X86Lifter {
@@ -78,14 +80,79 @@ impl Lifter for X86Lifter {
             }
         }
 
+        // Addresses exceptions continue at, per function: GCC landing pads from .eh_frame, then
+        // what the MSVC registrations name (found in the decoded code, so this repeats until
+        // nothing new turns up).
+        let mut resume: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        let no_extra: BTreeSet<u32> = BTreeSet::new();
+        let fde_pads = eh::scan_eh_frame(pe);
+        for f in &fde_pads {
+            enqueue(f.begin, &mut func_queue, &mut known_funcs);
+            resume.entry(f.begin).or_default().extend(&f.pads);
+        }
         let mut decoded_funcs: BTreeMap<u32, (BTreeMap<u32, Instruction>, BTreeSet<u32>)> =
             BTreeMap::new();
-        while let Some(fn_rva) = func_queue.pop_front() {
-            let (insns, switch_targets, callees) = decode_function_x86(pe, fn_rva, &known_funcs);
-            for callee in callees {
-                enqueue(callee, &mut func_queue, &mut known_funcs);
+        for _ in 0..16 {
+            while let Some(fn_rva) = func_queue.pop_front() {
+                let extra = resume.get(&fn_rva).unwrap_or(&no_extra);
+                let (insns, switch_targets, callees) =
+                    decode_function_x86(pe, fn_rva, &known_funcs, extra);
+                for callee in callees {
+                    enqueue(callee, &mut func_queue, &mut known_funcs);
+                }
+                decoded_funcs.insert(fn_rva, (insns, switch_targets));
             }
-            decoded_funcs.insert(fn_rva, (insns, switch_targets));
+            let found = eh::scan_msvc(pe, &decoded_funcs);
+            for &r in &found.roots {
+                enqueue(r, &mut func_queue, &mut known_funcs);
+            }
+            // A catch continuation resumes in the function, or in the catch funclet it lies in
+            // (the continuation of a try block inside a catch block).
+            let mut wanted = found.resume;
+            // A landing pad resumes in every function that runs code of its FDE.
+            for fde in &fde_pads {
+                for (&f, (insns, _)) in &decoded_funcs {
+                    if insns.range(fde.begin..fde.end).next().is_some() {
+                        wanted.entry(f).or_default().extend(&fde.pads);
+                    }
+                }
+            }
+            for (f, funclets) in &found.catch_funclets {
+                for h in funclets {
+                    let Some((insns, _)) = decoded_funcs.get(h) else {
+                        continue;
+                    };
+                    for cont in eh::funclet_continuations(pe, insns) {
+                        let owner = funclets
+                            .iter()
+                            .find(|g| {
+                                *g != h
+                                    && decoded_funcs
+                                        .get(g)
+                                        .is_some_and(|(gi, _)| gi.contains_key(&cont))
+                            })
+                            .unwrap_or(f);
+                        wanted.entry(*owner).or_default().insert(cont);
+                    }
+                }
+            }
+            let mut redo: BTreeSet<u32> = BTreeSet::new();
+            for (f, targets) in wanted {
+                let have = resume.entry(f).or_default();
+                for t in targets {
+                    if have.insert(t)
+                        && decoded_funcs
+                            .get(&f)
+                            .is_some_and(|(insns, _)| !insns.contains_key(&t))
+                    {
+                        redo.insert(f);
+                    }
+                }
+            }
+            if func_queue.is_empty() && redo.is_empty() {
+                break;
+            }
+            func_queue.extend(redo);
         }
 
         // Identify direct IAT thunk functions (`jmp dword ptr [iat_va]`).
@@ -120,6 +187,7 @@ impl Lifter for X86Lifter {
                 &known_funcs,
                 iat_lowerings,
                 &iat_thunks,
+                resume.get(fn_rva).unwrap_or(&no_extra),
             )?);
         }
         Ok(lifted)
@@ -145,10 +213,12 @@ fn abs_mem_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
     }
 }
 
+/// Decodes the function at `fn_rva`, also from `extra` (addresses exceptions continue at).
 fn decode_function_x86(
     pe: &PeFile,
     fn_rva: u32,
     known_funcs: &BTreeSet<u32>,
+    extra: &BTreeSet<u32>,
 ) -> (BTreeMap<u32, Instruction>, BTreeSet<u32>, Vec<u32>) {
     let mut insns: BTreeMap<u32, Instruction> = BTreeMap::new();
     let mut block_queue: VecDeque<u32> = VecDeque::new();
@@ -159,6 +229,11 @@ fn decode_function_x86(
 
     block_queue.push_back(fn_rva);
     visited.insert(fn_rva);
+    for &r in extra {
+        if visited.insert(r) {
+            block_queue.push_back(r);
+        }
+    }
     let bound_end = fn_rva.saturating_add(0x4000);
 
     while let Some(mut cur_rva) = block_queue.pop_front() {
@@ -265,6 +340,17 @@ fn decode_function_x86(
                     break;
                 }
                 FlowControl::IndirectCall => cur_rva = next_rva,
+                // A handler can continue after int3 (a debugger-style breakpoint), so decode on,
+                // except into int3 padding.
+                FlowControl::Interrupt
+                    if instr.mnemonic() == Mnemonic::Int3
+                        && pe
+                            .rva_to_offset(next_rva)
+                            .and_then(|o| pe.raw.get(o))
+                            .is_some_and(|&b| b != 0xcc) =>
+                {
+                    cur_rva = next_rva
+                }
                 FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => break,
                 _ => cur_rva = next_rva,
             }
@@ -304,12 +390,25 @@ fn lift_function_x86(
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    resume: &BTreeSet<u32>,
 ) -> Result<LiftedFunction, LiftError> {
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
     body.push(format!(
         "const uint32_t _mod_va = (uint32_t)(g_x86_img_va + 0x{rva_offset:x}u); (void)_mod_va;"
     ));
+    // Exceptions continue at these addresses while this function's C frame is live.
+    let targets: Vec<u32> = resume
+        .iter()
+        .copied()
+        .filter(|r| insns.contains_key(r))
+        .collect();
+    if !targets.is_empty() {
+        body.extend(eh::resume_prologue(
+            rva_offset.saturating_add(fn_rva),
+            &targets,
+        ));
+    }
     if let Some(&first_rva) = label_rvas.first()
         && first_rva != fn_rva
     {
@@ -331,12 +430,19 @@ fn lift_function_x86(
             &mut body,
         )?;
     }
-    if body.iter().any(|s| s.contains("rt_sj_prepare(")) {
+    let has_setjmp = body.iter().any(|s| s.contains("rt_sj_prepare("));
+    if has_setjmp {
         // The frame record setjmp registers in; it unregisters when this function returns.
         body.insert(
             0,
             "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
         );
+    }
+    if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
+        if has_setjmp {
+            body.insert(push + 1, crate::x64::eh::PAIR_WITH_SETJMP.to_string());
+        }
+        body.insert(0, crate::x64::eh::RESUME_FRAME_DECL.to_string());
     }
     let combined = rva_offset.saturating_add(fn_rva);
     Ok(LiftedFunction {
@@ -382,10 +488,18 @@ fn lift_instr_x86(
 
     match m {
         Mnemonic::Nop | Mnemonic::Endbr32 | Mnemonic::Fnop => {}
+        // int3 raises EXCEPTION_BREAKPOINT and ud2 EXCEPTION_ILLEGAL_INSTRUCTION, with the
+        // instruction itself as the context's Eip.
         Mnemonic::Int3 | Mnemonic::Ud2 => {
-            out.push(format!(
-                "rt_trap(\"x86 guest trap at RVA 0x{rva:x}: {instr}\");"
-            ));
+            let labels: Vec<u32> = [rva, next_rva]
+                .into_iter()
+                .filter(|r| fn_insns.contains_key(r))
+                .collect();
+            out.push(if m == Mnemonic::Int3 {
+                eh::fault_stmt(rva, &labels, "0x80000003u", 1)
+            } else {
+                eh::fault_stmt(rva, &labels, "0xC000001Du", 0)
+            });
         }
 
         Mnemonic::Mov => {
@@ -683,14 +797,24 @@ fn lift_instr_x86(
             }
         }
         // The checks are the x64 lifter's (rt_div* in the SIMD helpers): a zero divisor or a
-        // quotient that does not fit is #DE. x86 guests can't dispatch exceptions yet, so the
-        // app stops with the exception it would have raised.
+        // quotient that does not fit is #DE, raised as EXCEPTION_INT_DIVIDE_BY_ZERO or
+        // EXCEPTION_INT_OVERFLOW with the division as the context's Eip.
         Mnemonic::Idiv | Mnemonic::Div => {
             let bits = op_bit_width(instr, 0);
             let s = read_op_x86(pe, highlow_relocs, rva, instr, 0);
             let kind = if m == Mnemonic::Idiv { "s" } else { "u" };
+            let labels: Vec<u32> = [rva, next_rva]
+                .into_iter()
+                .filter(|r| fn_insns.contains_key(r))
+                .collect();
+            let fault = eh::fault_stmt(
+                rva,
+                &labels,
+                "(_de == 1 ? 0xC0000094u : 0xC0000095u)",
+                0,
+            );
             out.push(format!(
-                "{{ unsigned _de = rt_div{bits}{kind}(c, (uint64_t)({s})); if (__builtin_expect(_de != 0, 0)) rt_x86_divide_fault(_de, 0x{rva:x}u); }}"
+                "{{ unsigned _de = rt_div{bits}{kind}(c, (uint64_t)({s})); if (__builtin_expect(_de != 0, 0)) {fault} }}"
             ));
         }
 
@@ -961,7 +1085,7 @@ fn lift_instr_x86(
                         out.push(format!("goto L_{t:x};"));
                     } else if let Some(imp) = iat_thunks.get(&t) {
                         out.push("c->rsp = (uint32_t)(c->rsp + 4u);".to_string());
-                        out.push(import_call(imp));
+                        out.push(import_call(imp, TAIL_RET));
                         out.push("return;".to_string());
                     } else if known_funcs.contains(&t) {
                         let combined = rva_offset.saturating_add(t);
@@ -975,7 +1099,7 @@ fn lift_instr_x86(
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
                     out.push("c->rsp = (uint32_t)(c->rsp + 4u);".to_string());
-                    out.push(import_call(imp));
+                    out.push(import_call(imp, TAIL_RET));
                     out.push("return;".to_string());
                     return Ok(());
                 }
@@ -990,7 +1114,7 @@ fn lift_instr_x86(
             if instr.op0_kind() == OpKind::NearBranch32 {
                 if let Some(t) = va_to_rva(pe, instr.near_branch32()) {
                     if let Some(imp) = iat_thunks.get(&t) {
-                        out.push(import_call(imp));
+                        out.push(import_call(imp, &format!("_mod_va + 0x{next_rva:x}u")));
                     } else if known_funcs.contains(&t) {
                         let combined = rva_offset.saturating_add(t);
                         out.push(format!(
@@ -1004,7 +1128,7 @@ fn lift_instr_x86(
                 if let Some(iat_rva) = abs_mem_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(import_call(imp));
+                    out.push(import_call(imp, &format!("_mod_va + 0x{next_rva:x}u")));
                     return Ok(());
                 }
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
@@ -1021,6 +1145,10 @@ fn lift_instr_x86(
                     "c->rsp = (uint32_t)(c->rsp + {}u); return;",
                     4 + usize::from(imm)
                 ));
+            } else if loads_esp_from_register(fn_insns, rva) {
+                // GCC's __builtin_eh_return: esp was just loaded from a register and the return
+                // address rewritten, so this returns to a landing pad in a live frame.
+                out.push("{ uint32_t _t = rd32_x86((uint32_t)c->rsp); c->rsp = (uint32_t)(c->rsp + 4u); rt_eh_x86_return_to(c, _t); return; }".to_string());
             } else {
                 out.push("c->rsp = (uint32_t)(c->rsp + 4u); return;".to_string());
             }
@@ -1035,6 +1163,20 @@ fn lift_instr_x86(
         }
     }
     Ok(())
+}
+
+/// Whether the instruction right before `rva` is `mov esp, reg` with a register other than
+/// ebp: the epilog of a function that returns through __builtin_eh_return. Ordinary epilogs
+/// restore esp from ebp, or pop registers last.
+fn loads_esp_from_register(insns: &BTreeMap<u32, Instruction>, rva: u32) -> bool {
+    insns.range(..rva).next_back().is_some_and(|(&prev, i)| {
+        prev.saturating_add(i.len() as u32) == rva
+            && matches!(i.code(), Code::Mov_r32_rm32 | Code::Mov_rm32_r32)
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register() == Register::ESP
+            && i.op1_kind() == OpKind::Register
+            && i.op1_register() != Register::EBP
+    })
 }
 
 /// ENTER size, level: pushes EBP, copies `level - 1` frame pointers from the enclosing frame,
@@ -1289,9 +1431,22 @@ fn import_extra_pop(imp: &ResolvedImport) -> Option<u32> {
     rosettost_ir::x86_import_extra_pop(&imp.dll, &imp.symbol, &imp.lowering_symbol, imp.is_stub)
 }
 
+/// The guest return address of a tail jump to an import, after its return slot was popped.
+const TAIL_RET: &str = "rd32_x86((uint32_t)c->rsp - 4u)";
+
 /// C statement for a direct call to an import's x86 adapter, popping stdcall arguments the
-/// adapter leaves on the stack.
-fn import_call(imp: &ResolvedImport) -> String {
+/// adapter leaves on the stack. The exception lowerings get the guest return address `ret`
+/// (a C expression), which a call to an API does not push.
+fn import_call(imp: &ResolvedImport, ret: &str) -> String {
+    let call = import_call_stmt(imp);
+    if rosettost_ir::eh_needs_return_address(&imp.lowering_symbol) {
+        format!("rt_eh_ret = {ret}; {call}")
+    } else {
+        call
+    }
+}
+
+fn import_call_stmt(imp: &ResolvedImport) -> String {
     let sym = &imp.lowering_symbol;
     // setjmp is emitted in place: the native setjmp has to run in this lifted function's own
     // frame, so a later longjmp can return into it. _setjmp3 is cdecl, so nothing is popped.
@@ -1661,6 +1816,57 @@ fn is_setcc(m: Mnemonic) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A minimal PE32 image with one executable section holding `code` at RVA 0x1000.
+    fn pe32_with_code(code: &[u8]) -> PeFile {
+        let mut img = vec![0u8; 0x400];
+        img[0] = b'M';
+        img[1] = b'Z';
+        img[0x3c] = 0x80;
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        img[coff..coff + 2].copy_from_slice(&0x14cu16.to_le_bytes());
+        img[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        img[coff + 16..coff + 18].copy_from_slice(&224u16.to_le_bytes());
+        img[coff + 18..coff + 20].copy_from_slice(&0x102u16.to_le_bytes());
+        let opt = coff + 20;
+        img[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        img[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 28..opt + 32].copy_from_slice(&0x40_0000u32.to_le_bytes());
+        img[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        img[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        img[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        img[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 224;
+        img[sec..sec + 5].copy_from_slice(b".text");
+        img[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        img[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let mut data = code.to_vec();
+        data.resize(0x200, 0);
+        img.extend_from_slice(&data);
+        PeFile::parse(img).expect("test image parses")
+    }
+
+    #[test]
+    fn decoding_stops_at_int3_padding() {
+        // int3 that a handler can step over, then code; and int3 followed by more int3 padding
+        // and the next function's code.
+        let pe = pe32_with_code(&[0xcc, 0x90, 0xc3]);
+        let (insns, _, _) = decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(
+            insns.keys().copied().collect::<Vec<_>>(),
+            [0x1000, 0x1001, 0x1002]
+        );
+        let pe = pe32_with_code(&[0xcc, 0xcc, 0xcc, 0x55, 0xc3]);
+        let (insns, _, _) = decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(insns.keys().copied().collect::<Vec<_>>(), [0x1000]);
+    }
 
     #[test]
     fn msvc_mangled_calling_convention() {

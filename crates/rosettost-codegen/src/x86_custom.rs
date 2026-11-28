@@ -115,9 +115,38 @@ pub fn custom_adapter(sym: &str) -> Option<String> {
         "rt_api_crt__ftol" | "rt_api_crt__ftol2" | "rt_api_crt__ftol2_sse" => {
             "    RtF80 v = rt_x87_pop();\n    uint64_t r = rt_x87l_to_int(v, 64, 1);\n    c->rax = (uint32_t)r; c->rdx = (uint32_t)(r >> 32);\n".into()
         }
-        // SEH handlers run only while an exception is dispatched, which x86 guests can't do yet:
-        // a direct call answers ExceptionContinueSearch.
-        "rt_api_crt__except_handler3" => "    c->rax = 1;\n".into(),
+        // Exceptions (eh/seh_x86.c and eh/msvc_x86.c). The kernel32 and ntdll ones are stdcall
+        // and pop their arguments there; the C runtime's are cdecl, except _CxxThrowException.
+        "rt_api_eh_raise_exception" => "    rt_eh_x86_api_raise_exception(c);\n".into(),
+        "rt_api_eh_rtl_raise_exception" => "    rt_eh_x86_api_rtl_raise_exception(c);\n".into(),
+        "rt_api_eh_unwind" => "    rt_eh_x86_api_unwind(c);\n".into(),
+        "rt_api_eh_capture_context" => "    rt_eh_x86_api_capture_context(c);\n".into(),
+        "rt_api_eh_restore_context" => "    rt_eh_x86_api_restore_context(c);\n".into(),
+        "rt_api_eh_debug_break" => "    rt_eh_x86_api_debug_break(c);\n".into(),
+        "rt_api_eh_pc_to_file_header" => "    rt_eh_x86_api_pc_to_file_header(c);\n".into(),
+        "rt_api_eh_capture_stack_back_trace" => {
+            "    rt_eh_x86_api_capture_stack_back_trace(c);\n".into()
+        }
+        "rt_api_eh_set_unhandled_filter" => "    rt_eh_x86_api_set_unhandled_filter(c);\n".into(),
+        "rt_api_eh_unhandled_filter" => "    rt_eh_x86_api_unhandled_filter(c);\n".into(),
+        "rt_api_eh_add_veh" => "    rt_eh_x86_api_add_vectored(c, &g_eh_veh);\n".into(),
+        "rt_api_eh_add_vch" => "    rt_eh_x86_api_add_vectored(c, &g_eh_vch);\n".into(),
+        "rt_api_eh_remove_veh" => "    rt_eh_x86_api_remove_vectored(c, &g_eh_veh);\n".into(),
+        "rt_api_eh_remove_vch" => "    rt_eh_x86_api_remove_vectored(c, &g_eh_vch);\n".into(),
+        "rt_api_crt__except_handler3" => "    rt_eh_x86_api_except_handler3(c);\n".into(),
+        "rt_api_crt__except_handler4_common" => {
+            "    rt_eh_x86_api_except_handler4_common(c);\n".into()
+        }
+        "rt_api_crt__global_unwind2" => "    rt_eh_x86_api_global_unwind2(c);\n".into(),
+        "rt_api_crt__local_unwind2" => "    rt_eh_x86_api_local_unwind2(c);\n".into(),
+        "rt_api_crt__local_unwind4" => "    rt_eh_x86_api_local_unwind4(c);\n".into(),
+        "rt_api_crt_cxx_frame_handler" => "    rt_eh_x86_api_cxx_frame_handler(c);\n".into(),
+        "rt_api_crt_cxx_throw" => "    rt_eh_x86_api_cxx_throw(c);\n".into(),
+        "rt_api_crt_longjmp" => "    rt_eh_x86_api_longjmp(c);\n".into(),
+        "rt_api_crt___current_exception" => "    c->rax = rt_x86_cur_exc_slot();\n".into(),
+        "rt_api_crt___current_exception_context" => {
+            "    c->rax = rt_x86_cur_exc_slot() + 4u;\n".into()
+        }
         // type_info::~type_info (thiscall, ECX = this) frees the cached undecorated name at +4.
         "rt_api_crt_type_info_dtor" => {
             "    uint32_t self = (uint32_t)c->rcx;\n    if (self) { uint32_t name = rd32_x86(self + 4u); if (name) { rt_x86_free(name); wr32_x86(self + 4u, 0); } }\n".into()

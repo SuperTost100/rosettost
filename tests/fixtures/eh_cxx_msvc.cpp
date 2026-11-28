@@ -5,11 +5,16 @@
 // With the argument "uncaught" it throws an exception nothing catches.
 typedef unsigned long DWORD;
 typedef void *HANDLE;
+#ifdef _M_IX86
+#define WINAPI __stdcall
+#else
+#define WINAPI
+#endif
 extern "C" {
-__declspec(dllimport) HANDLE GetStdHandle(DWORD n);
-__declspec(dllimport) int WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov);
-__declspec(dllimport) void ExitProcess(unsigned code);
-__declspec(dllimport) char *GetCommandLineA(void);
+__declspec(dllimport) HANDLE WINAPI GetStdHandle(DWORD n);
+__declspec(dllimport) int WINAPI WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov);
+__declspec(dllimport) void WINAPI ExitProcess(unsigned code);
+__declspec(dllimport) char *WINAPI GetCommandLineA(void);
 // vcruntime: the exception record of the catch block that is running (0 outside one).
 __declspec(dllimport) void **__current_exception(void);
 }

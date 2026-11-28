@@ -11,10 +11,7 @@ pub const GLUE_SYSINFO_C: &str = r##"
 #include <mach/mach.h>
 #endif
 
-/* Windows 10 22H2 (10.0.19045), a workstation. */
-#define RT_WIN_MAJOR 10u
-#define RT_WIN_MINOR 0u
-#define RT_WIN_BUILD 19045u
+/* RT_WIN_MAJOR, RT_WIN_MINOR, RT_WIN_BUILD and RT_WIN_DIR come from kuser_glue.rs. */
 
 static uint64_t rt_win_get_version_ex(uint8_t *info, bool wide) {
     if (!info) { g_last_error = 87; return 0; }
@@ -159,7 +156,7 @@ static uint64_t rt_win_computer_name(uint32_t fmt, void *buf, uint32_t *size, bo
 /* The Windows and system folders are real Mac folders: C:\usr (Windows) and C:\usr\lib (system),
    read-only system locations as on Windows. */
 static uint64_t rt_win_sys_dir(void *buf, uint32_t cap, bool system, bool wide) {
-    return rt_return_str(system ? "C:\\usr\\lib" : "C:\\usr", cap, buf, wide);
+    return rt_return_str(system ? RT_WIN_DIR "\\lib" : RT_WIN_DIR, cap, buf, wide);
 }
 
 static uint64_t rt_win_module_file_name_a(uint64_t hmod, char *buf, uint32_t cap) {

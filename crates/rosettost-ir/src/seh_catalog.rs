@@ -156,21 +156,16 @@ const NEEDS_RETURN_ADDRESS: &[&str] = &[
     "rt_api_crt_cxx_frame_handler4",
     "rt_api_crt_c_specific_handler",
     "rt_api_crt_local_unwind",
+    "rt_api_crt__global_unwind2",
 ];
 
-/// Lowerings that x86 guests keep as the no-op they were before the x64 exception support:
-/// 32-bit SEH chains through `fs:[0]`, which the x86 lifter does not model yet. The x86 bridge
+/// Lowerings x86 guests call as no-ops returning 0: table-based unwinding, which 32-bit
+/// Windows has no data for (x86 SEH is the `fs:[0]` chain, see x86_abi.rs). The x86 bridge
 /// passes no arguments and the lifter pops the stdcall arguments at the call site.
 const X86_NOOP: &[&str] = &[
-    "rt_api_eh_capture_context",
     "rt_api_eh_lookup_function_entry",
-    "rt_api_eh_pc_to_file_header",
     "rt_api_eh_virtual_unwind",
-    "rt_api_eh_unwind",
     "rt_api_eh_unwind_ex",
-    "rt_api_eh_set_unhandled_filter",
-    "rt_api_eh_unhandled_filter",
-    "rt_api_eh_debug_break",
 ];
 
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
