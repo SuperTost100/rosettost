@@ -1,5 +1,6 @@
 use rosettost_pe::{
     Architecture, ImportEntry, ImportSymbol, PackerWarning, PeFile, Relocation, Subsystem,
+    TlsDirectory,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +74,9 @@ pub struct CompatibilityReport {
     pub is_dll: bool,
     pub is_dotnet: bool,
     pub relocs_stripped: bool,
+    /// A module without relocations can't be placed at its preferred base: only an x86 main
+    /// executable whose whole combined image fits at its preferred base is supported.
+    pub relocs_stripped_unsupported: bool,
     pub has_tls: bool,
     pub has_delay_imports: bool,
     pub entry_point_executable: bool,
@@ -92,9 +96,7 @@ impl CompatibilityReport {
             && !self.is_dotnet
             && !self.is_dll
             && self.entry_point_executable
-            && !self.relocs_stripped
-            && !self.has_tls
-            && !self.has_delay_imports
+            && !self.relocs_stripped_unsupported
             && self.unsupported_imports.is_empty()
     }
 }
@@ -132,6 +134,8 @@ pub struct LoadedModule {
     /// Base relocations relative to this module (add `rva_offset` at runtime).
     pub relocations: Vec<Relocation>,
     pub exports: Vec<ModuleExport>,
+    /// Static TLS directory of this module (RVAs relative to the module).
+    pub tls: Option<TlsDirectory>,
 }
 
 /// Complete lifted translation unit emitted by `rosettost-lift` and consumed by `rosettost-codegen`.
@@ -1647,6 +1651,13 @@ pub fn audit_pe_graph(
     let any_dotnet = pe.is_dotnet || companion_dlls.iter().any(|(_, d)| d.is_dotnet);
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
+    let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
+        || (pe.relocs_stripped
+            && (pe.architecture != Architecture::X86
+                || u64::from(x86_image_va(
+                    pe.image_base,
+                    combined_image_size(pe, companion_dlls),
+                )) != pe.image_base));
     let any_tls = pe.has_tls || companion_dlls.iter().any(|(_, d)| d.has_tls);
     let any_delay = pe.has_delay_imports || companion_dlls.iter().any(|(_, d)| d.has_delay_imports);
     let total_imports = supported_details.len() + unsupported_imports.len();
@@ -1661,6 +1672,7 @@ pub fn audit_pe_graph(
         is_dll: pe.is_dll,
         is_dotnet: any_dotnet,
         relocs_stripped: any_relocs_stripped,
+        relocs_stripped_unsupported,
         has_tls: any_tls,
         has_delay_imports: any_delay,
         entry_point_executable,
@@ -1672,6 +1684,44 @@ pub fn audit_pe_graph(
         required_features,
         companion_dlls: dll_names,
         warnings,
+    }
+}
+
+/// Alignment of each companion DLL inside the combined image.
+pub const MODULE_ALIGN: u64 = 0x10000;
+
+/// Size of the combined image: the exe at offset 0, then each DLL at the next 64 KiB boundary.
+pub fn combined_image_size(pe: &PeFile, companion_dlls: &[(String, PeFile)]) -> u64 {
+    let mut len = u64::from(pe.size_of_image);
+    for (_, dll) in companion_dlls {
+        len = len.div_ceil(MODULE_ALIGN) * MODULE_ALIGN + u64::from(dll.size_of_image);
+    }
+    len
+}
+
+/// The x86 guest address space (see `X86_HEADER_H` in rosettost-codegen): 2 GiB like a Win32
+/// process, with the main thread's stack and the API sentinels at the top.
+pub const X86_ARENA_SIZE: u64 = 0x8000_0000;
+/// Lowest address the combined x86 image may start at (above the NULL guard and the TEB).
+pub const X86_IMAGE_MIN_VA: u64 = 0x0002_0000;
+/// Highest address the combined x86 image may end at, which leaves the heap at least 256 MiB.
+pub const X86_IMAGE_MAX_END: u64 = 0x6EFE_0000;
+/// Where the x86 image goes when its preferred base doesn't fit.
+pub const X86_DEFAULT_IMAGE_VA: u32 = 0x0040_0000;
+
+/// Guest address of the combined x86 image: the exe's preferred base when the whole image fits
+/// there (as on Windows, so code without relocations still finds its absolute addresses), else
+/// the default base, with relocations applied at startup.
+pub fn x86_image_va(preferred_base: u64, combined_size: u64) -> u32 {
+    let fits = preferred_base >= X86_IMAGE_MIN_VA
+        && preferred_base.is_multiple_of(MODULE_ALIGN)
+        && preferred_base
+            .checked_add(combined_size)
+            .is_some_and(|end| end <= X86_IMAGE_MAX_END);
+    if fits {
+        preferred_base as u32
+    } else {
+        X86_DEFAULT_IMAGE_VA
     }
 }
 
@@ -1832,6 +1882,7 @@ fn audit_import_with_dlls(
                     dll_lower: fwd_dll,
                     symbol: fwd_sym,
                     iat_rva: imp.iat_rva,
+                    delay_load: imp.delay_load,
                 };
                 let mut resolved = audit_import_with_dlls(arch, &fwd_imp, dll_map, depth + 1);
                 resolved.dll = imp.dll_name.clone();

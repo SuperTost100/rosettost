@@ -59,6 +59,9 @@ impl Lifter for X64Lifter {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
             }
         }
+        for &cb in pe.tls_callback_rvas() {
+            enqueue(cb, &mut func_queue, &mut known_funcs);
+        }
         for begin_rva in root_pdata_starts {
             enqueue(begin_rva, &mut func_queue, &mut known_funcs);
         }

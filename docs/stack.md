@@ -34,7 +34,8 @@ flowchart LR
 ## Memory and ABI model
 
 - **x64 and ARM64 (64-bit guests).** The PE image sections are embedded and mapped into a 16 KiB-aligned native buffer, with `.reloc` fixups applied at startup against the runtime base address. Guest pointers therefore equal native 64-bit pointers, so strings and buffers in `.rdata`, `.data` and the guest stack pass straight into macOS POSIX and Cocoa functions with no copying.
-- **x86 (32-bit guests, experimental since `0.4.0-alpha`).** Guest 32-bit addresses index into a dedicated base-offset arena, and `FS:` accesses route to a lightweight thread-environment block struct.
+- **x86 (32-bit guests, experimental since `0.4.0-alpha`).** Guest 32-bit addresses index into a dedicated 2 GiB base-offset arena, reserved at startup and backed by lazily zero-filled pages, and `FS:` accesses route to a thread-environment block at guest address `0x10000`. The image sits at its preferred base when it fits (so executables without relocations work), the heap follows it, and the main-thread stack and the API sentinel addresses sit at the top.
+- **Static TLS.** Each module with a TLS directory gets an index written to its `AddressOfIndex`, and each thread gets a block per module copied from the template, reached through `TEB.ThreadLocalStoragePointer` (`gs:[0x58]` on x64, `[x18, #0x58]` on ARM64, `fs:[0x2C]` on x86). TLS callbacks and `DllMain` get process and thread attach and detach notifications in load order, one at a time under a loader lock.
 - **IAT and indirect calls.** Direct calls to PE Import Address Table slots (and thunks that jump straight to an IAT slot) are lowered directly at the call site. Indirect calls through registers or function pointers dispatch through a generated guest-address lookup table covering both lifted guest functions and imported API entry points.
 
 ## Build and verification workflow

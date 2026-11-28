@@ -2,6 +2,7 @@ mod apis;
 mod arm64_glue;
 mod glue;
 mod gui_glue;
+mod loader_glue;
 mod registry_glue;
 mod x86_bridge;
 
@@ -565,6 +566,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
         out.push_str(arm64_glue::ARM64_HELPERS_H);
     }
     if module.architecture == Architecture::X86 {
+        let img_va =
+            rosettost_ir::x86_image_va(module.image_base, module.virtual_image.len() as u64);
+        writeln!(out, "#define RT_X86_IMG_VA 0x{img_va:08x}u").unwrap();
         out.push_str(x86_bridge::X86_HEADER_H);
     }
 
@@ -845,30 +849,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str(x86_bridge::X86_RUNTIME_C);
     }
 
-    // Emit DLL detach finalizer called on normal return, ExitProcess, and CRT exit.
-    let dll_inits: Vec<(u32, u32, &str)> = module
-        .loaded_modules
-        .iter()
-        .filter_map(|m| {
-            m.dll_main_rva
-                .map(|rva| (m.rva_offset, rva, m.name.as_str()))
-        })
-        .collect();
-    out.push_str("static int g_dll_init_count = 0;\n");
-    out.push_str("static bool g_dll_detaching = false;\n");
-    if dll_inits.is_empty() {
-        out.push_str("static void rt_detach_dlls(void) {}\n\n");
-    } else {
-        out.push_str(
-            "typedef struct { uint32_t mod_offset; void (*fn)(CpuState *); } RtDllInit;\n",
-        );
-        out.push_str("static const RtDllInit g_dll_inits[] = {\n");
-        for &(mod_off, rva, _) in &dll_inits {
-            writeln!(out, "    {{ 0x{mod_off:x}u, fn_{rva:x} }},").unwrap();
-        }
-        out.push_str("};\n");
-        emit_detach_dlls(&mut out, module.architecture);
-    }
+    // Loader notifications (DllMain, TLS callbacks) and static TLS; defines rt_detach_dlls,
+    // which normal return, ExitProcess and the CRT exit call.
+    loader_glue::emit_loader_runtime(&mut out, module);
 
     // Emit each distinct imported lowering symbol once.
     let mut emitted: BTreeSet<String> = BTreeSet::new();
@@ -907,11 +890,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     }
 
     if module.architecture == Architecture::X86 {
-        out.push_str("    g_x86_mem = (uint8_t*)mmap(NULL, RT_X86_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n");
-        out.push_str(
-            "    if (g_x86_mem == MAP_FAILED) { perror(\"mmap x86 arena\"); return 1; }\n",
-        );
-        out.push_str("    if ((uint64_t)g_x86_img_va + g_pe_image_size > RT_X86_HEAP_VA) { fprintf(stderr, \"x86 image too large for arena\\n\"); return 1; }\n");
+        out.push_str("    if (!rt_x86_arena_init()) return 1;\n");
         out.push_str("    memcpy(g_x86_mem + g_x86_img_va, g_pe_image_bytes, g_pe_image_size);\n");
         out.push_str("    g_image_base = (uint64_t)(uintptr_t)(g_x86_mem + g_x86_img_va);\n");
         out.push_str("    wr32_x86(RT_X86_TEB_VA + 0x18u, RT_X86_TEB_VA);\n");
@@ -940,9 +919,10 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
             )
             .unwrap();
         }
+        out.push_str("    rt_loader_init_process();\n");
         out.push_str("    CpuState cpu; memset(&cpu, 0, sizeof(cpu));\n");
         out.push_str("    cpu.rsp = RT_X86_STACK_TOP;\n");
-        emit_dll_attach_and_entry(&mut out, module, &dll_inits);
+        emit_dll_attach_and_entry(&mut out, module);
         return out;
     }
 
@@ -977,6 +957,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         )
         .unwrap();
     }
+    out.push_str("    rt_loader_init_process();\n");
 
     out.push_str("    const size_t stack_size = 8 * 1024 * 1024;\n");
     out.push_str(
@@ -996,72 +977,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
             "    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;\n",
         );
     }
-    emit_dll_attach_and_entry(&mut out, module, &dll_inits);
+    emit_dll_attach_and_entry(&mut out, module);
     out
 }
-
-/// Emits `rt_detach_dlls`, which calls each initialized companion `DllMain` with
-/// `DLL_PROCESS_DETACH` in reverse initialization order on a private stack.
-fn emit_detach_dlls(out: &mut String, arch: Architecture) {
-    let (stack_alloc, regs, stack_free) = match arch {
-        Architecture::X64 => (
-            DETACH_NATIVE_STACK_ALLOC,
-            "        dc.rsp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;
-        dc.rcx = g_image_base + g_dll_inits[i].mod_offset;
-        dc.rdx = 0ULL; /* DLL_PROCESS_DETACH */
-        dc.r8 = 1ULL;  /* process terminating */
-        dc.rsp -= 32; dc.rsp -= 8; wr64(dc.rsp, 0ULL);
-",
-            "    munmap(stk, stack_size);\n",
-        ),
-        Architecture::Arm64 => (
-            DETACH_NATIVE_STACK_ALLOC,
-            "        dc.sp = ((uint64_t)(uintptr_t)stk + stack_size - 0x100ULL) & ~0xFULL;
-        dc.x[18] = rt_teb_base();
-        dc.x[0] = g_image_base + g_dll_inits[i].mod_offset;
-        dc.x[1] = 0ULL; /* DLL_PROCESS_DETACH */
-        dc.x[2] = 1ULL; /* process terminating */
-        dc.x[30] = 0ULL;
-",
-            "    munmap(stk, stack_size);\n",
-        ),
-        Architecture::X86 => (
-            "    const size_t stack_size = 64 * 1024;
-    uint32_t stk_va = rt_x86_alloc(stack_size, false);
-    uint32_t stk_top = stk_va ? (stk_va + (uint32_t)stack_size - 0x100u) : (RT_X86_STACK_TOP - 0x10000u);
-",
-            "        dc.rsp = (stk_top & ~0xFu) - 16u;
-        wr32_x86((uint32_t)dc.rsp, 0u);
-        wr32_x86((uint32_t)dc.rsp + 4u, g_x86_img_va + g_dll_inits[i].mod_offset);
-        wr32_x86((uint32_t)dc.rsp + 8u, 0u); /* DLL_PROCESS_DETACH */
-        wr32_x86((uint32_t)dc.rsp + 12u, 1u); /* process terminating */
-",
-            "    if (stk_va) rt_x86_free(stk_va);\n",
-        ),
-    };
-    out.push_str(
-        "static void rt_detach_dlls(void) {
-    if (g_dll_detaching || g_dll_init_count <= 0) return;
-    g_dll_detaching = true;
-",
-    );
-    out.push_str(stack_alloc);
-    out.push_str(
-        "    CpuState dc;
-    for (int i = g_dll_init_count - 1; i >= 0; i--) {
-        memset(&dc, 0, sizeof(dc));
-",
-    );
-    out.push_str(regs);
-    out.push_str("        g_dll_inits[i].fn(&dc);\n    }\n");
-    out.push_str(stack_free);
-    out.push_str("}\n\n");
-}
-
-const DETACH_NATIVE_STACK_ALLOC: &str = "    const size_t stack_size = 256 * 1024;
-    void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (stk == MAP_FAILED) return;
-";
 
 /// Emits `rt_call_indirect` (`tail == false`) or `rt_tail_indirect` (`tail == true`): the
 /// runtime dispatch for calls and jumps through registers, covering imported API sentinels
@@ -1176,52 +1094,15 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     out.push_str("    }\n}\n\n");
 }
 
-/// Emits the tail of `main`: calls each companion `DllMain` with `DLL_PROCESS_ATTACH` in
-/// topological order (stopping if one fails), then the guest entry point, then the detach pass.
-fn emit_dll_attach_and_entry(
-    out: &mut String,
-    module: &TranslatedModule,
-    dll_inits: &[(u32, u32, &str)],
-) {
+/// Emits the tail of `main`: `DLL_PROCESS_ATTACH` for every module in load order (stopping if
+/// a `DllMain` fails), then the guest entry point, then the detach pass.
+fn emit_dll_attach_and_entry(out: &mut String, module: &TranslatedModule) {
     let arch = module.architecture;
-    let ret_reg = match arch {
-        Architecture::Arm64 => "cpu.x[0]",
-        Architecture::X64 | Architecture::X86 => "cpu.rax",
+    let (sp, ret_reg) = match arch {
+        Architecture::Arm64 => ("cpu.sp", "cpu.x[0]"),
+        Architecture::X64 | Architecture::X86 => ("cpu.rsp", "cpu.rax"),
     };
-    for (init_idx, &(mod_off, dll_main_rva, dll_name)) in dll_inits.iter().enumerate() {
-        // DllMain(hinstDLL, DLL_PROCESS_ATTACH, lpReserved = 1 for static loads)
-        match arch {
-            Architecture::X64 => {
-                writeln!(
-                    out,
-                    "    cpu.rcx = g_image_base + 0x{mod_off:x}ULL; cpu.rdx = 1ULL; cpu.r8 = 1ULL;"
-                )
-                .unwrap();
-                out.push_str("    cpu.rsp -= 32; cpu.rsp -= 8; wr64(cpu.rsp, 0ULL);\n");
-            }
-            Architecture::Arm64 => writeln!(
-                out,
-                "    cpu.x[0] = g_image_base + 0x{mod_off:x}ULL; cpu.x[1] = 1ULL; cpu.x[2] = 1ULL; cpu.x[30] = 0ULL;"
-            )
-            .unwrap(),
-            Architecture::X86 => writeln!(
-                out,
-                "    cpu.rsp = (uint32_t)(cpu.rsp - 16u); wr32_x86((uint32_t)cpu.rsp, 0u); wr32_x86((uint32_t)cpu.rsp + 4u, g_x86_img_va + 0x{mod_off:x}u); wr32_x86((uint32_t)cpu.rsp + 8u, 1u); wr32_x86((uint32_t)cpu.rsp + 12u, 1u);"
-            )
-            .unwrap(),
-        }
-        writeln!(out, "    fn_{dll_main_rva:x}(&cpu);").unwrap();
-        if arch == Architecture::X64 {
-            out.push_str("    cpu.rsp += 32;\n");
-        }
-        writeln!(
-            out,
-            "    if ((uint32_t){ret_reg} == 0u) {{ fprintf(stderr, \"[rosettost] DllMain failed for %s\\n\", \"{}\"); rt_detach_dlls(); return 1; }}",
-            escape_c_str(dll_name)
-        )
-        .unwrap();
-        writeln!(out, "    g_dll_init_count = {};", init_idx + 1).unwrap();
-    }
+    writeln!(out, "    if (!rt_loader_process_attach({sp})) return 1;").unwrap();
     // Clear argument registers and push (or link) a null return address for the entry point.
     match arch {
         Architecture::X64 => {
@@ -1458,6 +1339,15 @@ mod tests {
                     dll_main_rva: None,
                     relocations: Vec::new(),
                     exports: Vec::new(),
+                    tls: Some(rosettost_pe::TlsDirectory {
+                        raw_data_rva: 0x2000,
+                        raw_data_size: 8,
+                        zero_fill: 8,
+                        index_rva: 0x2100,
+                        callbacks_rva: 0x2200,
+                        callback_rvas: vec![0x1000],
+                        characteristics: 0,
+                    }),
                 },
                 LoadedModule {
                     name: "helper.dll".to_string(),
@@ -1467,6 +1357,7 @@ mod tests {
                     dll_main_rva: Some(0x11000),
                     relocations: Vec::new(),
                     exports: Vec::new(),
+                    tls: None,
                 },
             ],
             functions: vec![lifted(0x1000, &["return;"]), lifted(0x11000, &["return;"])],
@@ -1480,6 +1371,7 @@ mod tests {
                 is_dll: false,
                 is_dotnet: false,
                 relocs_stripped: false,
+                relocs_stripped_unsupported: false,
                 has_tls: false,
                 has_delay_imports: false,
                 entry_point_executable: true,
@@ -1495,7 +1387,8 @@ mod tests {
         }
     }
 
-    /// The per-architecture runtime templates (indirect dispatch, DllMain attach and detach)
+    /// The per-architecture runtime templates (indirect dispatch, DllMain and TLS callback
+    /// notifications, static TLS blocks)
     /// must produce C that compiles for every guest architecture.
     #[test]
     fn runtime_with_companion_dll_compiles_for_every_architecture() {
@@ -1505,8 +1398,11 @@ mod tests {
                 "void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va) {",
                 "void rt_tail_indirect(CpuState *c, uint64_t target) {",
                 "static void rt_detach_dlls(void) {",
-                "fn_11000(&cpu);",
-                "g_dll_init_count = 1;",
+                "static void rt_loader_thread_attach(uint64_t stack_top) {",
+                "static bool rt_loader_process_attach(uint64_t stack_top) {",
+                "    { 0x10000u, 0x1000u, -1, \"helper.dll\" },",
+                "    { 0x0u, 0x0u, 0, \"app.exe\" },",
+                "    { 0x0u, 0x2000u, 0x8u, 0x8u, 0x2100u, 0x2200u, 1u },",
             ] {
                 assert_eq!(src.matches(needle).count(), 1, "{arch:?}: {needle}");
             }
