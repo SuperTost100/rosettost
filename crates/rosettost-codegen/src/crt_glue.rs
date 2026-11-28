@@ -2066,6 +2066,8 @@ mod tests {
             Feature::ProcessEnv,
             Feature::Locale,
             Feature::Threading,
+            // Threading implies the kernel objects and their locks in a real conversion.
+            Feature::SyncPrimitives,
         ]
         .into_iter()
         .collect();

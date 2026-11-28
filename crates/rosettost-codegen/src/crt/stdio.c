@@ -763,6 +763,10 @@ static int rt_crt_fstat(int fd, uint8_t *out, int kind) {
 }
 
 /* ---- _findfirst / _findnext ---- */
+/* _findfirst matches names with the FindFirstFile wildcard rules, from the kernel32 file glue
+   (the CRT feature always pulls in FileIo, which is emitted after this file). */
+static void rt_dos_pattern(const char *in, char *out, size_t cap);
+static bool rt_dos_match(const char *p, const char *s, bool ci);
 typedef struct { DIR *dir; char dir_path[2048]; char pattern[512]; } RtCrtFind;
 /* kind: 0 = 64i32, 1 = 64, 2 = 32, 3 = 32i64; wide names are UTF-16 [260]. */
 static void rt_crt_fill_finddata(const char *dir, const char *name, uint8_t *out, int kind, bool wide) {
@@ -803,7 +807,7 @@ static int rt_crt_findnext(uint64_t h, uint8_t *out, int kind, bool wide) {
     if (!f || h == ~0ULL || !out) { rt_crt_fail(RT_WEINVAL); return -1; }
     struct dirent *de;
     while ((de = readdir(f->dir)) != NULL) {
-        if (rt_glob_match(f->pattern, de->d_name)) {
+        if (rt_dos_match(f->pattern, de->d_name, true)) {
             rt_crt_fill_finddata(f->dir_path, de->d_name, out, kind, wide);
             return 0;
         }
@@ -821,10 +825,10 @@ static uint64_t rt_crt_findfirst(const char *spec, uint8_t *out, int kind, bool 
     if (slash) {
         *slash = 0;
         snprintf(f->dir_path, sizeof(f->dir_path), "%s", host[0] ? host : "/");
-        snprintf(f->pattern, sizeof(f->pattern), "%s", slash + 1);
+        rt_dos_pattern(slash + 1, f->pattern, sizeof(f->pattern));
     } else {
         snprintf(f->dir_path, sizeof(f->dir_path), ".");
-        snprintf(f->pattern, sizeof(f->pattern), "%s", host);
+        rt_dos_pattern(host, f->pattern, sizeof(f->pattern));
     }
     f->dir = opendir(f->dir_path);
     if (!f->dir) { int e = errno; free(f); rt_crt_fail(e == ENOTDIR ? RT_WENOENT : rt_crt_win_errno(e)); return ~0ULL; }
