@@ -51,24 +51,29 @@ static inline void wr16_x86(uint32_t a, uint16_t v) { memcpy(rt_x86_ptr(a, 2), &
 static inline void wr32_x86(uint32_t a, uint32_t v) { memcpy(rt_x86_ptr(a, 4), &v, 4); }
 static inline void wr64_x86(uint32_t a, uint64_t v) { memcpy(rt_x86_ptr(a, 8), &v, 8); }
 
-/* ZF/PF/CF as set by FCOMI and FUCOMI: unordered = 111, less = 001, equal = 100, greater = 000. */
-static inline void rt_x86_fcmp_flags(CpuState *c, long double a, long double b) {
-    bool unordered = (a != a) || (b != b);
-    c->zf = unordered || a == b; c->pf = unordered; c->cf = unordered || a < b;
-    c->of = 0; c->sf = 0;
-}
-
 /* --- x87 register stack (x86 guests) ---
-   ST(i) are long doubles: the x87's own 64-bit significand on an x86-64 host, a double on
-   Apple Silicon, where long double is double. The status word (condition codes and exception
-   bits), the control word and the top of the stack are rt_x87_sw, rt_x87_fpcw and rt_x87_top,
-   shared with the x64 helpers. Arithmetic, FSQRT, FRNDINT, FIST and FST round with the
-   control word's rounding mode.
-   shortcut: precision control and the tag word are not modelled (results keep the host long
-   double's precision and every register reads as valid); model them if a guest depends on
-   53-bit rounding of intermediate results or on FXAM reporting empty registers. */
+   ST(i) are RtF80 values: the x87's 80-bit extended format exactly as it sits in memory (a
+   64-bit significand with an explicit integer bit, then the sign and a 15-bit exponent). The
+   arithmetic on them is done in software by the rt_x87l_* functions in the x86 runtime, so
+   every host gets the x87's precision: an Apple Silicon long double is only a double. The
+   status word (condition codes and exception bits), the control word and the top of the stack
+   are rt_x87_sw, rt_x87_fpcw and rt_x87_top, shared with the x64 helpers. Arithmetic and FSQRT
+   round with the control word's rounding mode and precision control; FRNDINT, FIST, FST and
+   FSCALE with its rounding mode, and those set C1 when they round a result up.
+   shortcut: of the exception flags only invalid operation (IE) and divide by zero (ZE) are set,
+   none of them trap, the transcendental instructions leave C1 alone, and the tag word is not
+   modelled (every register reads as valid); add the other flags if a guest checks for
+   precision, underflow or overflow, and tags if a guest relies on FXAM reporting empty
+   registers. */
 typedef struct {
-    long double st[8];
+    uint64_t m;  /* significand, the integer bit at bit 63 */
+    uint16_t se; /* sign at bit 15, biased exponent below it */
+} RtF80;
+#define RT_F80(se, m) ((RtF80){(uint64_t)(m), (uint16_t)(se)})
+/* The x87 "real indefinite", the result of an invalid operation. */
+#define RT_X87L_INDEF RT_F80(0xFFFFu, 0xC000000000000000ULL)
+typedef struct {
+    RtF80 st[8];
 } RtX87;
 extern _Thread_local RtX87 g_x87;
 extern _Thread_local unsigned rt_x87_top;
@@ -76,258 +81,62 @@ extern _Thread_local uint16_t rt_x87_sw;
 extern _Thread_local uint16_t rt_x87_fpcw;
 extern _Thread_local uint32_t rt_mxcsr;
 #define RT_ST(i) g_x87.st[(rt_x87_top + (unsigned)(i)) & 7u]
-static inline void rt_x87_push(long double v) { rt_x87_top = (rt_x87_top - 1u) & 7u; g_x87.st[rt_x87_top] = v; }
-static inline long double rt_x87_pop(void) { long double v = g_x87.st[rt_x87_top]; rt_x87_top = (rt_x87_top + 1u) & 7u; return v; }
-/* The x87 "real indefinite", the result of an invalid operation. */
-#define RT_X87L_INDEF (-__builtin_nanl(""))
-#if __LDBL_MANT_DIG__ == 64
-#define RT_X87L_QBIT 0x4000000000000000ULL /* quiet bit of the 64-bit significand */
-#define RT_X87L_FRAC 0x7FFFFFFFFFFFFFFFULL
-#elif __LDBL_MANT_DIG__ == 53
-#define RT_X87L_QBIT 0x0008000000000000ULL
-#define RT_X87L_FRAC 0x000FFFFFFFFFFFFFULL
-#else
-#error "x86 guests need a host long double with a 64-bit or 53-bit significand"
-#endif
-/* The significand bits (x86-64 host) or all bits (double host) of v, and v with its quiet bit set. */
-static inline uint64_t rt_x87l_bits(long double v) {
-    uint64_t u;
-#if __LDBL_MANT_DIG__ == 64
-    memcpy(&u, &v, 8);
-#else
-    double d = (double)v; memcpy(&u, &d, 8);
-#endif
-    return u;
-}
-static inline long double rt_x87l_quiet(long double v) {
-    uint64_t u = rt_x87l_bits(v) | RT_X87L_QBIT;
-#if __LDBL_MANT_DIG__ == 64
-    memcpy(&v, &u, 8);
+static inline void rt_x87_push(RtF80 v) { rt_x87_top = (rt_x87_top - 1u) & 7u; g_x87.st[rt_x87_top] = v; }
+static inline RtF80 rt_x87_pop(void) { RtF80 v = g_x87.st[rt_x87_top]; rt_x87_top = (rt_x87_top + 1u) & 7u; return v; }
+/* 80-bit values at host address a (FLD and FSTP m80, FSAVE, FXSAVE), bit for bit. */
+static inline RtF80 rt_x87l_from80(uint64_t a) {
+    RtF80 v;
+    memcpy(&v.m, (const void *)(uintptr_t)a, 8); memcpy(&v.se, (const void *)(uintptr_t)(a + 8), 2);
     return v;
-#else
-    double d; memcpy(&d, &u, 8);
-    return d;
-#endif
 }
-static inline int rt_x87l_fe(void) {
-    switch ((rt_x87_fpcw >> 10) & 3u) { case 0: return FE_TONEAREST; case 1: return FE_DOWNWARD; case 2: return FE_UPWARD; default: return FE_TOWARDZERO; }
+static inline void rt_x87l_to80(uint64_t a, RtF80 v) {
+    memcpy((void *)(uintptr_t)a, &v.m, 8); memcpy((void *)(uintptr_t)(a + 8), &v.se, 2);
 }
-/* A NaN operand is the result, quieted; with two NaNs the larger significand wins, and on a
-   tie the positive one. */
-static inline long double rt_x87l_nan(long double a, long double b) {
-    if (b == b) return rt_x87l_quiet(a);
-    if (a == a) return rt_x87l_quiet(b);
-    long double x = rt_x87l_quiet(a), y = rt_x87l_quiet(b);
-    uint64_t fx = rt_x87l_bits(x) & RT_X87L_FRAC, fy = rt_x87l_bits(y) & RT_X87L_FRAC;
-    if (fx != fy) return fx > fy ? x : y;
-    return __builtin_signbit(x) ? y : x;
+/* FILD: every 64-bit integer is exact. */
+static inline RtF80 rt_x87l_from_i64(int64_t v) {
+    if (v == 0) return RT_F80(0, 0);
+    uint64_t m = v < 0 ? 0 - (uint64_t)v : (uint64_t)v;
+    int z = __builtin_clzll(m);
+    return RT_F80((v < 0 ? 0x8000u : 0u) | (unsigned)(16383 + 63 - z), m << z);
 }
 /* op: 0 add, 1 sub, 2 mul, 3 div. */
-static inline long double rt_x87l_arith(long double a, long double b, int op) {
-    if (a != a || b != b) return rt_x87l_nan(a, b);
-    int m = fegetround(), want = rt_x87l_fe();
-    if (m != want) fesetround(want);
-    long double r = op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b;
-    if (m != want) fesetround(m);
-    return r != r ? RT_X87L_INDEF : r;
-}
-static inline long double rt_x87l_sqrt(long double a) {
-    if (a != a) return rt_x87l_quiet(a);
-    if (a < 0) return RT_X87L_INDEF;
-    int m = fegetround(), want = rt_x87l_fe();
-    if (m != want) fesetround(want);
-    long double r = __builtin_sqrtl(a);
-    if (m != want) fesetround(m);
-    return r;
-}
-static inline long double rt_x87l_rint(long double v) {
-    if (v != v) return rt_x87l_quiet(v);
-    switch ((rt_x87_fpcw >> 10) & 3u) {
-    case 0: return __builtin_roundevenl(v);
-    case 1: return __builtin_floorl(v);
-    case 2: return __builtin_ceill(v);
-    default: return __builtin_truncl(v);
-    }
-}
-/* FIST, FISTP and FISTTP: out-of-range values and NaN store the integer indefinite. */
-static inline uint64_t rt_x87l_to_int(long double v, int bits, int trunc) {
-    long double t = trunc ? __builtin_truncl(v) : rt_x87l_rint(v);
-    long double lim = bits == 16 ? 32768.0L : bits == 32 ? 2147483648.0L : 9223372036854775808.0L;
-    if (t >= -lim && t < lim) return (uint64_t)(int64_t)t;
-    return bits == 16 ? 0x8000u : bits == 32 ? 0x80000000u : 0x8000000000000000ULL;
-}
-static inline float rt_x87l_to_f32(long double v) {
-    int m = fegetround(), want = rt_x87l_fe();
-    if (m != want) fesetround(want);
-    float f = (float)v;
-    if (m != want) fesetround(m);
-    return f;
-}
-static inline double rt_x87l_to_f64(long double v) {
-    int m = fegetround(), want = rt_x87l_fe();
-    if (m != want) fesetround(want);
-    double d = (double)v;
-    if (m != want) fesetround(m);
-    return d;
-}
-/* 80-bit values at host address a (FLD and FSTP m80, FSAVE, FXSAVE). An x86-64 host's long
-   double is the same format, so values copy bit for bit. */
-static inline long double rt_x87l_from80(uint64_t a) {
-#if __LDBL_MANT_DIG__ == 64
-    long double v = 0;
-    memcpy(&v, (const void *)(uintptr_t)a, 10);
-    return v;
-#else
-    uint64_t m; uint16_t se;
-    memcpy(&m, (const void *)(uintptr_t)a, 8); memcpy(&se, (const void *)(uintptr_t)(a + 8), 2);
-    int e = se & 0x7FFF;
-    double r;
-    if (e == 0x7FFF) {
-        uint64_t u = (m << 1) == 0 ? 0x7FF0000000000000ULL : 0x7FF8000000000000ULL | ((m >> 11) & 0x000FFFFFFFFFFFFFULL);
-        memcpy(&r, &u, 8);
-    } else {
-        r = m == 0 ? 0.0 : __builtin_ldexp((double)m, (e ? e : 1) - 16383 - 63);
-    }
-    return (se & 0x8000u) ? -r : r;
-#endif
-}
-static inline void rt_x87l_to80(uint64_t a, long double v) {
-#if __LDBL_MANT_DIG__ == 64
-    memcpy((void *)(uintptr_t)a, &v, 10);
-#else
-    double d = (double)v;
-    uint64_t u, m; memcpy(&u, &d, 8);
-    uint16_t se = (uint16_t)((u >> 48) & 0x8000u);
-    if (d != d) { m = 0xC000000000000000ULL | ((u & 0x000FFFFFFFFFFFFFULL) << 11); se |= 0x7FFF; }
-    else if (__builtin_isinf(d)) { m = 0x8000000000000000ULL; se |= 0x7FFF; }
-    else if (d == 0) { m = 0; }
-    else {
-        int k; double f = __builtin_frexp(__builtin_fabs(d), &k);
-        m = (uint64_t)__builtin_ldexp(f, 64);
-        se |= (uint16_t)(k - 1 + 16383);
-    }
-    memcpy((void *)(uintptr_t)a, &m, 8); memcpy((void *)(uintptr_t)(a + 8), &se, 2);
-#endif
-}
+RtF80 rt_x87l_arith(RtF80 a, RtF80 b, int op);
+RtF80 rt_x87l_sqrt(RtF80 a);
+/* FRNDINT. */
+RtF80 rt_x87l_rint(RtF80 v);
+/* FIST, FISTP and FISTTP (trunc = 1): out-of-range values and NaN store the integer indefinite. */
+uint64_t rt_x87l_to_int(RtF80 v, int bits, int trunc);
+/* FLD m32 and m64 (exact) and FST m32 and m64 (rounded with the control word's mode). */
+RtF80 rt_x87l_from_f32(float f);
+RtF80 rt_x87l_from_f64(double d);
+float rt_x87l_to_f32(RtF80 v);
+double rt_x87l_to_f64(RtF80 v);
+/* -1, 0 or 1 as a < b, a == b or a > b; 2 when unordered. */
+int rt_x87l_cmp(RtF80 a, RtF80 b);
 /* FCOM, FUCOM, FICOM, FTST: C3 C2 C0 = 000 greater, 001 less, 100 equal, 111 unordered. */
-static inline void rt_x87l_compare(long double a, long double b) {
-    rt_x87_sw &= (uint16_t)~0x4700u;
-    if (a != a || b != b) rt_x87_sw |= 0x4500u;
-    else if (a < b) rt_x87_sw |= 0x0100u;
-    else if (a == b) rt_x87_sw |= 0x4000u;
-}
+void rt_x87l_compare(RtF80 a, RtF80 b);
 /* FXAM: C1 is the sign, C3 C2 C0 the class. */
-static inline void rt_x87l_fxam(long double v) {
-    rt_x87_sw &= (uint16_t)~0x4700u;
-    if (__builtin_signbit(v)) rt_x87_sw |= 0x0200u;
-    if (v != v) rt_x87_sw |= 0x0100u;                         /* NaN: C0 */
-    else if (__builtin_isinf(v)) rt_x87_sw |= 0x0500u;         /* infinity: C2 C0 */
-    else if (v == 0) rt_x87_sw |= 0x4000u;                     /* zero: C3 */
-    else if (__builtin_fpclassify(0, 0, 0, 1, 0, v)) rt_x87_sw |= 0x4400u; /* denormal: C3 C2 */
-    else rt_x87_sw |= 0x0400u;                                 /* normal: C2 */
-}
-/* FPREM (truncated quotient, ieee = 0) and FPREM1 (nearest quotient, ieee = 1) of ST0 by ST1,
-   done in one step (C2 = 0), with the low three bits of the quotient in C0, C3 and C1.
-   shortcut: when the exponents differ by 64 or more the CPU reduces in several steps of an
-   implementation-defined size, and its quotient bits are those of the last step; here they
-   are the bits of the whole quotient. Model the steps if a guest reads them after such a loop. */
-static inline void rt_x87l_prem(int ieee) {
-    long double a = RT_ST(0), b = RT_ST(1);
-    rt_x87_sw &= (uint16_t)~0x4700u;
-    if (a != a || b != b) { RT_ST(0) = rt_x87l_nan(a, b); return; }
-    if (b == 0 || __builtin_isinf(a)) { RT_ST(0) = RT_X87L_INDEF; rt_x87_sw |= 1u; return; }
-    int q;
-    long double rn = __builtin_remquol(a, b, &q);
-    unsigned u = (unsigned)(q < 0 ? -q : q);
-    if (ieee) {
-        RT_ST(0) = rn;
-    } else {
-        long double r = __builtin_fmodl(a, b);
-        if (r != rn) u -= 1u; /* the nearest quotient is one further from zero */
-        RT_ST(0) = r;
-    }
-    rt_x87_sw |= (uint16_t)(((u & 4u) ? 0x0100u : 0) | ((u & 2u) ? 0x4000u : 0) | ((u & 1u) ? 0x0200u : 0));
-}
-static inline void rt_x87l_fprem(void) { rt_x87l_prem(0); }
-static inline void rt_x87l_fprem1(void) { rt_x87l_prem(1); }
+void rt_x87l_fxam(RtF80 v);
+void rt_x87l_fprem(void);
+void rt_x87l_fprem1(void);
 /* FSCALE: a * 2^trunc(b). */
-static inline long double rt_x87l_scale(long double a, long double b) {
-    if (a != a || b != b) return rt_x87l_nan(a, b);
-    if (__builtin_isinf(b)) {
-        if (b > 0 ? a == 0 : __builtin_isinf(a)) return RT_X87L_INDEF;
-        return __builtin_copysignl(b > 0 ? __builtin_infl() : 0.0L, a);
-    }
-    long double t = __builtin_truncl(b);
-    int n = t > 100000.0L ? 100000 : t < -100000.0L ? -100000 : (int)t;
-    int m = fegetround(), want = rt_x87l_fe();
-    if (m != want) fesetround(want);
-    long double r = __builtin_ldexpl(a, n);
-    if (m != want) fesetround(m);
-    return r;
+RtF80 rt_x87l_scale(RtF80 a, RtF80 b);
+void rt_x87l_fxtract(void);
+void rt_x87l_fsin(void);
+void rt_x87l_fcos(void);
+void rt_x87l_fsincos(void);
+void rt_x87l_fptan(void);
+void rt_x87l_fpatan(void);
+void rt_x87l_fyl2x(void);
+void rt_x87l_fyl2xp1(void);
+void rt_x87l_f2xm1(void);
+/* ZF/PF/CF as set by FCOMI and FUCOMI: unordered = 111, less = 001, equal = 100, greater = 000. */
+static inline void rt_x86_fcmp_flags(CpuState *c, RtF80 a, RtF80 b) {
+    int r = rt_x87l_cmp(a, b);
+    c->zf = r == 2 || r == 0; c->pf = r == 2; c->cf = r == 2 || r < 0;
+    c->of = 0; c->sf = 0;
 }
-/* FSIN, FCOS, FSINCOS and FPTAN leave an operand of 2^63 or more in magnitude in place and
-   set C2; an infinite operand is an invalid operation. Results come from the host C library,
-   which on an x86-64 host computes them with the x87 itself. */
-static inline int rt_x87l_trig_in_range(long double v) {
-    rt_x87_sw &= (uint16_t)~0x0400u;
-    if (__builtin_fabsl(v) >= 0x1p63L && !__builtin_isinf(v)) { rt_x87_sw |= 0x0400u; return 0; }
-    if (__builtin_isinf(v)) rt_x87_sw |= 1u;
-    return 1;
-}
-/* The result for a NaN (quieted) or infinite (indefinite) operand. */
-static inline long double rt_x87l_trig_bad(long double v) { return v != v ? rt_x87l_quiet(v) : RT_X87L_INDEF; }
-static inline void rt_x87l_fsin(void) {
-    long double v = RT_ST(0);
-    if (rt_x87l_trig_in_range(v)) RT_ST(0) = __builtin_isfinite(v) ? __builtin_sinl(v) : rt_x87l_trig_bad(v);
-}
-static inline void rt_x87l_fcos(void) {
-    long double v = RT_ST(0);
-    if (rt_x87l_trig_in_range(v)) RT_ST(0) = __builtin_isfinite(v) ? __builtin_cosl(v) : rt_x87l_trig_bad(v);
-}
-static inline void rt_x87l_fsincos(void) {
-    long double v = RT_ST(0);
-    if (!rt_x87l_trig_in_range(v)) return;
-    bool ok = __builtin_isfinite(v);
-    RT_ST(0) = ok ? __builtin_sinl(v) : rt_x87l_trig_bad(v);
-    rt_x87_push(ok ? __builtin_cosl(v) : rt_x87l_trig_bad(v));
-}
-/* FPTAN pushes 1.0 after the tangent, or the NaN again when the tangent is a NaN. */
-static inline void rt_x87l_fptan(void) {
-    long double v = RT_ST(0);
-    if (!rt_x87l_trig_in_range(v)) return;
-    long double t = __builtin_isfinite(v) ? __builtin_tanl(v) : rt_x87l_trig_bad(v);
-    RT_ST(0) = t;
-    rt_x87_push(t != t ? t : 1.0L);
-}
-/* ST1 = op(ST1, ST0), then pop. An invalid operation (log of a negative number, 0 * infinity)
-   gives the indefinite. */
-static inline void rt_x87l_binary_pop(long double r) {
-    long double x = RT_ST(0), y = RT_ST(1);
-    if (x != x || y != y) r = rt_x87l_nan(x, y);
-    else if (r != r) r = RT_X87L_INDEF;
-    (void)rt_x87_pop();
-    RT_ST(0) = r;
-}
-static inline void rt_x87l_fpatan(void) { rt_x87l_binary_pop(__builtin_atan2l(RT_ST(1), RT_ST(0))); }
-static inline void rt_x87l_fyl2x(void) { rt_x87l_binary_pop(RT_ST(1) * __builtin_log2l(RT_ST(0))); }
-static inline void rt_x87l_fyl2xp1(void) {
-    rt_x87l_binary_pop(RT_ST(1) * (__builtin_log1pl(RT_ST(0)) * 1.44269504088896340735992468100189214L));
-}
-/* F2XM1: 2^ST0 - 1. */
-static inline void rt_x87l_f2xm1(void) {
-    long double v = RT_ST(0);
-    RT_ST(0) = v != v ? rt_x87l_quiet(v) : __builtin_expm1l(v * 0.693147180559945309417232121458176568L);
-}
-/* FXTRACT: ST0 becomes the unbiased exponent, then the significand (in [1, 2)) is pushed. */
-static inline void rt_x87l_fxtract(void) {
-    long double v = RT_ST(0), e, s;
-    if (v != v) { e = s = rt_x87l_quiet(v); }
-    else if (__builtin_isinf(v)) { e = __builtin_infl(); s = v; }
-    else if (v == 0) { e = -__builtin_infl(); s = v; rt_x87_sw |= 4u; /* divide by zero */ }
-    else { int k; s = __builtin_frexpl(v, &k) * 2.0L; e = (long double)(k - 1); }
-    RT_ST(0) = e;
-    rt_x87_push(s);
-}
+
 /* FXSAVE and FXRSTOR in the 32-bit layout: x87 control and status words at 0 and 2, the
    abridged tag byte at 4, MXCSR and its mask at 24 and 28, ST0-ST7 at 32 (16 bytes each) and
    XMM0-XMM7 at 160.
@@ -511,6 +320,501 @@ _Thread_local uint32_t g_x86_cb_esp = 0;
 _Thread_local uint32_t g_x86_va = 0;
 uint32_t g_x86_cmdline_a_va = 0;
 uint32_t g_x86_cmdline_w_va = 0;
+
+/* --- x87 extended precision in software (the RtF80 helpers declared in the header) ---
+   Values are unpacked to a sign, an int exponent and a 64-bit significand, worked on exactly
+   in 128-bit integers and rounded once by rt_f80_pack, the way the x87 rounds its results. */
+typedef unsigned __int128 rt_u128;
+
+enum { RT_F80_ZERO, RT_F80_FINITE, RT_F80_INF, RT_F80_NAN, RT_F80_BAD };
+
+/* The rounding mode (0 nearest, 1 down, 2 up, 3 toward zero) and the significand bits (24, 53
+   or 64) the control word selects. */
+static unsigned rt_f80_rc(void) { return (rt_x87_fpcw >> 10) & 3u; }
+static int rt_f80_pc(void) {
+    unsigned pc = (rt_x87_fpcw >> 8) & 3u;
+    return pc == 0 ? 24 : pc == 2 ? 53 : 64;
+}
+
+/* The kind of v. For a finite nonzero value, also its significand shifted so bit 63 is set
+   and the matching biased exponent, below 1 for denormals: v = *sig * 2^(*e - 16383 - 63).
+   Pseudo-denormals (exponent 0, integer bit set) are finite like denormals; unnormals,
+   pseudo-infinities and pseudo-NaNs are encodings the x87 rejects (RT_F80_BAD). */
+static int rt_f80_kind(RtF80 v, int32_t *e, uint64_t *sig) {
+    int32_t x = v.se & 0x7FFF;
+    uint64_t m = v.m;
+    *e = 0; *sig = 0;
+    if (x == 0x7FFF) {
+        if (!(m >> 63)) return RT_F80_BAD;
+        return (m << 1) ? RT_F80_NAN : RT_F80_INF;
+    }
+    if (x == 0) {
+        if (m == 0) return RT_F80_ZERO;
+        x = 1; /* denormals have exponent 1's scale */
+    } else if (!(m >> 63)) {
+        return RT_F80_BAD;
+    }
+    int z = __builtin_clzll(m);
+    *e = x - z; *sig = m << z;
+    return RT_F80_FINITE;
+}
+
+static RtF80 rt_f80_inf(int neg) { return RT_F80((neg ? 0x8000u : 0u) | 0x7FFFu, 0x8000000000000000ULL); }
+static RtF80 rt_f80_zero(int neg) { return RT_F80(neg ? 0x8000u : 0u, 0); }
+/* An invalid operation: the IE flag and the indefinite. */
+static RtF80 rt_f80_invalid(void) { rt_x87_sw |= 1u; return RT_X87L_INDEF; }
+
+/* The result when a or b is a NaN. An SNaN raises the invalid exception. The result is the
+   QNaN operand; between two NaNs of the same kind, the larger significand, or the positive one
+   on a tie. It is always quieted. */
+static RtF80 rt_f80_nan(RtF80 a, RtF80 b) {
+    int32_t e; uint64_t s;
+    int na = rt_f80_kind(a, &e, &s) == RT_F80_NAN, nb = rt_f80_kind(b, &e, &s) == RT_F80_NAN;
+    int sa = na && !(a.m & 0x4000000000000000ULL), sb = nb && !(b.m & 0x4000000000000000ULL);
+    if (sa || sb) rt_x87_sw |= 1u;
+    RtF80 r;
+    if (!nb) r = a;
+    else if (!na) r = b;
+    else if (sa != sb) r = sa ? b : a;
+    else if (a.m != b.m) r = a.m > b.m ? a : b;
+    else r = (a.se & 0x8000u) ? b : a;
+    r.m |= 0x4000000000000000ULL;
+    return r;
+}
+
+/* Sets *r and returns 1 when an unsupported encoding or a NaN decides the result of a two
+   operand instruction. */
+static int rt_f80_special2(RtF80 a, RtF80 b, int ka, int kb, RtF80 *r) {
+    if (ka == RT_F80_BAD || kb == RT_F80_BAD) { *r = rt_f80_invalid(); return 1; }
+    if (ka == RT_F80_NAN || kb == RT_F80_NAN) { *r = rt_f80_nan(a, b); return 1; }
+    return 0;
+}
+
+/* w / 2^sh rounded to an integer with mode rc, for a value of sign neg. When the magnitude
+   was rounded up, C1 is set, as the x87 reports it; callers clear C1 first. */
+static rt_u128 rt_f80_shr_round(rt_u128 w, int32_t sh, int neg, unsigned rc) {
+    if (sh <= 0) return w;
+    rt_u128 q, rem, half;
+    if (sh > 128) { q = 0; rem = w != 0; half = 2; } /* all of w is below half a unit */
+    else if (sh == 128) { q = 0; rem = w; half = (rt_u128)1 << 127; }
+    else { q = w >> sh; rem = w & (((rt_u128)1 << sh) - 1); half = (rt_u128)1 << (sh - 1); }
+    int inc;
+    switch (rc) {
+    case 0: inc = rem > half || (rem == half && (q & 1)); break;
+    case 1: inc = neg && rem != 0; break;
+    case 2: inc = !neg && rem != 0; break;
+    default: inc = 0; break;
+    }
+    if (inc) rt_x87_sw |= 0x0200u;
+    return q + (rt_u128)inc;
+}
+
+/* The x87 value for sign neg and the exact value s * 2^(e - 16383 - 127), rounded to p
+   significand bits with mode rc. Tiny results become denormals and huge ones infinity or the
+   largest finite value, as the masked underflow and overflow responses give. */
+static RtF80 rt_f80_pack(int neg, int32_t e, rt_u128 s, int p, unsigned rc) {
+    uint16_t sign = neg ? 0x8000u : 0u;
+    if (s == 0) return RT_F80(sign, 0);
+    uint64_t hi = (uint64_t)(s >> 64);
+    int z = hi ? __builtin_clzll(hi) : 64 + __builtin_clzll((uint64_t)s);
+    s <<= z; e -= z;
+    int32_t sh = 128 - p;
+    int tiny = e < 1;
+    if (tiny) { sh += 1 - e > 200 ? 200 : 1 - e; e = 1; }
+    rt_u128 r = rt_f80_shr_round(s, sh, neg, rc);
+    if (!tiny && (r >> p)) { r >>= 1; e += 1; } /* rounding carried into a new top bit */
+    if (e >= 0x7FFF) {
+        /* Rounding to infinity is rounding up; rounding to the largest value never is. */
+        int to_inf = rc == 0 || (rc == 1 && neg) || (rc == 2 && !neg);
+        rt_x87_sw = (uint16_t)((rt_x87_sw & ~0x0200u) | (to_inf ? 0x0200u : 0u));
+        return to_inf ? rt_f80_inf(neg) : RT_F80(sign | 0x7FFEu, ~0ULL << (64 - p));
+    }
+    uint64_t m = (uint64_t)r << (64 - p);
+    /* A tiny result that rounded up to the integer bit is the smallest normal. */
+    if (tiny) return RT_F80(sign | (m >> 63 ? 1u : 0u), m);
+    return RT_F80(sign | (uint16_t)e, m);
+}
+
+RtF80 rt_x87l_arith(RtF80 a, RtF80 b, int op) {
+    int32_t ea, eb; uint64_t ma, mb; RtF80 r;
+    rt_x87_sw &= (uint16_t)~0x0200u;
+    int ka = rt_f80_kind(a, &ea, &ma), kb = rt_f80_kind(b, &eb, &mb);
+    if (rt_f80_special2(a, b, ka, kb, &r)) return r;
+    int na = a.se >> 15, nb = b.se >> 15, p = rt_f80_pc();
+    unsigned rc = rt_f80_rc();
+    if (op <= 1) {
+        if (op == 1) { nb ^= 1; b.se ^= 0x8000u; }
+        if (ka == RT_F80_INF || kb == RT_F80_INF) {
+            if (ka == kb && na != nb) return rt_f80_invalid(); /* inf - inf */
+            return ka == RT_F80_INF ? a : b;
+        }
+        if (ka == RT_F80_ZERO && kb == RT_F80_ZERO) return rt_f80_zero(na == nb ? na : rc == 1);
+        /* x + 0 is x, still rounded to the precision control. */
+        if (ka == RT_F80_ZERO) return rt_f80_pack(nb, eb, (rt_u128)mb << 64, p, rc);
+        if (kb == RT_F80_ZERO) return rt_f80_pack(na, ea, (rt_u128)ma << 64, p, rc);
+        if (ea < eb || (ea == eb && ma < mb)) {
+            int32_t te = ea; ea = eb; eb = te;
+            uint64_t tm = ma; ma = mb; mb = tm;
+            int tn = na; na = nb; nb = tn;
+        }
+        /* Significands at bit 126, the smaller one shifted right with the bits it loses kept
+           as a sticky bit 0; 63 guard bits make that exact enough for every rounding. */
+        rt_u128 x = (rt_u128)ma << 63, y = (rt_u128)mb << 63;
+        int32_t d = ea - eb;
+        if (d >= 127) y = 1;
+        else if (d > 0) y = (y >> d) | ((y & (((rt_u128)1 << d) - 1)) != 0);
+        if (na == nb) return rt_f80_pack(na, ea + 1, x + y, p, rc);
+        if (x == y) return rt_f80_zero(rc == 1);
+        return rt_f80_pack(na, ea + 1, x - y, p, rc);
+    }
+    int n = na ^ nb;
+    if (op == 2) {
+        if (ka == RT_F80_INF || kb == RT_F80_INF) {
+            if (ka == RT_F80_ZERO || kb == RT_F80_ZERO) return rt_f80_invalid(); /* 0 * inf */
+            return rt_f80_inf(n);
+        }
+        if (ka == RT_F80_ZERO || kb == RT_F80_ZERO) return rt_f80_zero(n);
+        return rt_f80_pack(n, ea + eb - 16383 + 1, (rt_u128)ma * mb, p, rc);
+    }
+    if (ka == RT_F80_INF) return kb == RT_F80_INF ? rt_f80_invalid() : rt_f80_inf(n);
+    if (kb == RT_F80_INF) return rt_f80_zero(n);
+    if (kb == RT_F80_ZERO) {
+        if (ka == RT_F80_ZERO) return rt_f80_invalid(); /* 0 / 0 */
+        rt_x87_sw |= 4u;
+        return rt_f80_inf(n);
+    }
+    if (ka == RT_F80_ZERO) return rt_f80_zero(n);
+    /* 128 quotient bits, ma * 2^127 / mb, in two 64-bit steps; a nonzero final remainder is
+       the sticky bit. */
+    rt_u128 num = (rt_u128)ma << 63;
+    uint64_t q1 = (uint64_t)(num / mb);
+    rt_u128 num2 = (num % mb) << 64;
+    uint64_t q2 = (uint64_t)(num2 / mb);
+    rt_u128 q = ((rt_u128)q1 << 64) | q2 | (rt_u128)((num2 % mb) != 0);
+    return rt_f80_pack(n, ea - eb + 16383, q, p, rc);
+}
+
+RtF80 rt_x87l_sqrt(RtF80 a) {
+    int32_t e; uint64_t m;
+    rt_x87_sw &= (uint16_t)~0x0200u;
+    int k = rt_f80_kind(a, &e, &m);
+    if (k == RT_F80_BAD) return rt_f80_invalid();
+    if (k == RT_F80_NAN) return rt_f80_nan(a, a);
+    if (k == RT_F80_ZERO) return a; /* sqrt(-0) is -0 */
+    if (a.se >> 15) return rt_f80_invalid();
+    if (k == RT_F80_INF) return a;
+    /* a = n * 2^(u - sh) with an even power, n in [2^126, 2^128), so its integer square root r
+       has 64 bits. The remainder n - r^2 tells whether the rest of the root is above one half
+       (more than r) and whether it is zero. */
+    int32_t u = e - 16383, sh = (u & 1) ? 127 : 126;
+    rt_u128 n = (rt_u128)m << (sh - 63);
+    uint64_t r = 0;
+    for (int i = 63; i >= 0; i--) {
+        uint64_t t = r | (1ULL << i);
+        if ((rt_u128)t * t <= n) r = t;
+    }
+    rt_u128 rem = n - (rt_u128)r * r;
+    rt_u128 s = ((rt_u128)r << 64) | (rem > r ? (3ULL << 62) : rem != 0 ? 1u : 0u);
+    return rt_f80_pack(0, (u - sh) / 2 + 16383 + 63, s, rt_f80_pc(), rt_f80_rc());
+}
+
+/* v rounded to an integer with mode rc. */
+static RtF80 rt_f80_round_int(RtF80 v, unsigned rc) {
+    int32_t e; uint64_t m;
+    rt_x87_sw &= (uint16_t)~0x0200u;
+    int k = rt_f80_kind(v, &e, &m);
+    if (k == RT_F80_BAD) return rt_f80_invalid();
+    if (k == RT_F80_NAN) return rt_f80_nan(v, v);
+    int32_t u = e - 16383;
+    if (k != RT_F80_FINITE || u >= 63) return v;
+    int neg = v.se >> 15;
+    rt_u128 i = rt_f80_shr_round(m, 63 - u, neg, rc);
+    return rt_f80_pack(neg, 16383 + 127, i, 64, 0); /* exact: i has at most 64 bits */
+}
+RtF80 rt_x87l_rint(RtF80 v) { return rt_f80_round_int(v, rt_f80_rc()); }
+
+uint64_t rt_x87l_to_int(RtF80 v, int bits, int trunc) {
+    uint64_t indef = 1ULL << (bits - 1);
+    int32_t e; uint64_t m;
+    rt_x87_sw &= (uint16_t)~0x0200u;
+    int k = rt_f80_kind(v, &e, &m);
+    if (k == RT_F80_ZERO) return 0;
+    int32_t u = e - 16383;
+    if (k != RT_F80_FINITE || u > 63) { rt_x87_sw |= 1u; return indef; }
+    int neg = v.se >> 15;
+    rt_u128 i = rt_f80_shr_round(m, 63 - u, neg, trunc ? 3u : rt_f80_rc());
+    if (neg ? i > indef : i >= indef) { rt_x87_sw |= 1u; return indef; }
+    return neg ? 0 - (uint64_t)i : (uint64_t)i;
+}
+
+/* An IEEE binary value (fbits fraction bits, ebits exponent bits) as an x87 value, exactly. An
+   SNaN raises the invalid exception and loads quieted. */
+static RtF80 rt_f80_from_ieee(uint64_t u, int fbits, int ebits) {
+    uint16_t sign = ((u >> (fbits + ebits)) & 1u) ? 0x8000u : 0u;
+    int32_t x = (int32_t)((u >> fbits) & ((1u << ebits) - 1u)), bias = (1 << (ebits - 1)) - 1;
+    uint64_t f = u & ((1ULL << fbits) - 1);
+    if (x == (1 << ebits) - 1) {
+        if (!f) return RT_F80(sign | 0x7FFFu, 0x8000000000000000ULL);
+        uint64_t m = 0x8000000000000000ULL | (f << (63 - fbits));
+        if (!(m & 0x4000000000000000ULL)) { rt_x87_sw |= 1u; m |= 0x4000000000000000ULL; }
+        return RT_F80(sign | 0x7FFFu, m);
+    }
+    if (x == 0) {
+        if (!f) return RT_F80(sign, 0);
+        x = 1;
+    } else {
+        f |= 1ULL << fbits;
+    }
+    int z = __builtin_clzll(f); /* the value is f * 2^(x - bias - fbits) */
+    return RT_F80(sign | (uint16_t)(x - bias - fbits + 16383 + 63 - z), f << z);
+}
+RtF80 rt_x87l_from_f32(float f) { uint32_t u; memcpy(&u, &f, 4); return rt_f80_from_ieee(u, 23, 8); }
+RtF80 rt_x87l_from_f64(double d) { uint64_t u; memcpy(&u, &d, 8); return rt_f80_from_ieee(u, 52, 11); }
+
+/* v rounded to an IEEE binary format with mode rc, as its bit pattern. */
+static uint64_t rt_f80_to_ieee(RtF80 v, int fbits, int ebits, unsigned rc) {
+    int32_t e; uint64_t m;
+    rt_x87_sw &= (uint16_t)~0x0200u;
+    int k = rt_f80_kind(v, &e, &m), neg = v.se >> 15;
+    int32_t emax = (1 << ebits) - 1, bias = (1 << (ebits - 1)) - 1;
+    uint64_t sign = (uint64_t)neg << (fbits + ebits), inf = (uint64_t)emax << fbits;
+    if (k == RT_F80_BAD) { rt_x87_sw |= 1u; v = RT_X87L_INDEF; sign = 1ULL << (fbits + ebits); k = RT_F80_NAN; }
+    if (k == RT_F80_ZERO) return sign;
+    if (k == RT_F80_INF) return sign | inf;
+    if (k == RT_F80_NAN) {
+        if (!(v.m & 0x4000000000000000ULL)) rt_x87_sw |= 1u;
+        return sign | inf | (1ULL << (fbits - 1)) | ((v.m >> (63 - fbits)) & ((1ULL << fbits) - 1));
+    }
+    int32_t be = e - 16383 + bias, sh = 63 - fbits;
+    if (be < 1) { sh += 1 - be > 200 ? 200 : 1 - be; be = 1; }
+    if (be < emax) {
+        /* r has the integer bit at bit fbits for a normal result, so adding (be - 1) << fbits
+           gives the encoding; a rounding carry moves into the exponent by itself, and a
+           denormal that rounds up becomes the smallest normal. */
+        uint64_t bits = (uint64_t)rt_f80_shr_round(m, sh, neg, rc) + ((uint64_t)(be - 1) << fbits);
+        if ((bits >> fbits) < (uint64_t)emax) return sign | bits;
+    }
+    int to_inf = rc == 0 || (rc == 1 && neg) || (rc == 2 && !neg);
+    rt_x87_sw = (uint16_t)((rt_x87_sw & ~0x0200u) | (to_inf ? 0x0200u : 0u));
+    return sign | (to_inf ? inf : inf - 1);
+}
+float rt_x87l_to_f32(RtF80 v) {
+    uint32_t u = (uint32_t)rt_f80_to_ieee(v, 23, 8, rt_f80_rc());
+    float f; memcpy(&f, &u, 4);
+    return f;
+}
+double rt_x87l_to_f64(RtF80 v) {
+    uint64_t u = rt_f80_to_ieee(v, 52, 11, rt_f80_rc());
+    double d; memcpy(&d, &u, 8);
+    return d;
+}
+
+int rt_x87l_cmp(RtF80 a, RtF80 b) {
+    int32_t ea, eb; uint64_t ma, mb;
+    int ka = rt_f80_kind(a, &ea, &ma), kb = rt_f80_kind(b, &eb, &mb);
+    if (ka >= RT_F80_NAN || kb >= RT_F80_NAN) return 2;
+    if (ka == RT_F80_ZERO && kb == RT_F80_ZERO) return 0;
+    int na = a.se >> 15, nb = b.se >> 15;
+    if (na != nb) return na ? -1 : 1;
+    /* Same sign: order the magnitudes, zero < finite < infinity. */
+    int c = ka != kb ? (ka < kb ? -1 : 1)
+          : ka != RT_F80_FINITE ? 0
+          : ea != eb ? (ea < eb ? -1 : 1)
+          : ma != mb ? (ma < mb ? -1 : 1) : 0;
+    return na ? -c : c;
+}
+void rt_x87l_compare(RtF80 a, RtF80 b) {
+    int c = rt_x87l_cmp(a, b);
+    rt_x87_sw = (uint16_t)((rt_x87_sw & ~0x4700u) | (c == 2 ? 0x4500u : c < 0 ? 0x0100u : c == 0 ? 0x4000u : 0u));
+}
+void rt_x87l_fxam(RtF80 v) {
+    int32_t e; uint64_t m;
+    unsigned cls;
+    switch (rt_f80_kind(v, &e, &m)) {
+    case RT_F80_ZERO: cls = 0x4000u; break;                               /* C3 */
+    case RT_F80_FINITE: cls = (v.se & 0x7FFF) ? 0x0400u : 0x4400u; break; /* normal C2, denormal C3 C2 */
+    case RT_F80_INF: cls = 0x0500u; break;                                /* C2 C0 */
+    case RT_F80_NAN: cls = 0x0100u; break;                                /* C0 */
+    default: cls = 0; break;                                              /* unsupported */
+    }
+    rt_x87_sw = (uint16_t)((rt_x87_sw & ~0x4700u) | cls | ((v.se & 0x8000u) ? 0x0200u : 0u));
+}
+
+/* FPREM (truncated quotient, ieee = 0) and FPREM1 (nearest quotient, ieee = 1) of ST0 by ST1,
+   exactly. When the exponents differ by less than 64 the remainder is complete: C2 is clear and
+   the low three bits of the quotient are in C0, C3 and C1. Otherwise ST0 is only reduced by
+   ST1 * 2^(D - N) with D the exponent difference, and C2 is set so the guest loops.
+   shortcut: N is 32 + D % 32, inside the 32 to 63 the Intel manual allows, but CPUs pick their
+   own N, so the partial remainders between steps can differ from a real CPU's (the final one
+   is the same); match a specific CPU if a guest depends on the intermediate values. */
+static void rt_x87l_prem(int ieee) {
+    RtF80 a = RT_ST(0), b = RT_ST(1), r;
+    int32_t ea, eb; uint64_t ma, mb;
+    int ka = rt_f80_kind(a, &ea, &ma), kb = rt_f80_kind(b, &eb, &mb);
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    if (rt_f80_special2(a, b, ka, kb, &r)) { RT_ST(0) = r; return; }
+    if (kb == RT_F80_ZERO || ka == RT_F80_INF) { RT_ST(0) = rt_f80_invalid(); return; }
+    if (ka == RT_F80_ZERO || kb == RT_F80_INF) return; /* ST0 stays, quotient 0 */
+    int na = a.se >> 15;
+    int32_t d = ea - eb;
+    if (d >= 64) {
+        int n = 32 + d % 32;
+        RT_ST(0) = rt_f80_pack(na, ea - n + 64, ((rt_u128)ma << n) % mb, 64, 0);
+        rt_x87_sw |= 0x0400u;
+        return;
+    }
+    rt_u128 rem;
+    int32_t re;
+    uint64_t q = 0;
+    if (d >= 0) {
+        rt_u128 x = (rt_u128)ma << d;
+        q = (uint64_t)(x / mb); rem = x % mb; re = eb + 64;
+        /* The nearest quotient is one further from zero, which flips the remainder's sign. */
+        if (ieee && (2 * rem > mb || (2 * rem == mb && (q & 1)))) { rem = mb - rem; q++; na ^= 1; }
+    } else {
+        rem = ma; re = ea + 64;
+        if (ieee && d == -1 && ma > mb) { rem = 2 * (rt_u128)mb - ma; q = 1; na ^= 1; }
+    }
+    RT_ST(0) = rt_f80_pack(na, re, rem, 64, 0);
+    rt_x87_sw |= (uint16_t)(((q & 4u) ? 0x0100u : 0) | ((q & 2u) ? 0x4000u : 0) | ((q & 1u) ? 0x0200u : 0));
+}
+void rt_x87l_fprem(void) { rt_x87l_prem(0); }
+void rt_x87l_fprem1(void) { rt_x87l_prem(1); }
+
+RtF80 rt_x87l_scale(RtF80 a, RtF80 b) {
+    int32_t ea, eb; uint64_t ma, mb; RtF80 r;
+    rt_x87_sw &= (uint16_t)~0x0200u;
+    int ka = rt_f80_kind(a, &ea, &ma), kb = rt_f80_kind(b, &eb, &mb);
+    if (rt_f80_special2(a, b, ka, kb, &r)) return r;
+    int nb = b.se >> 15;
+    if (kb == RT_F80_INF) {
+        if (nb ? ka == RT_F80_INF : ka == RT_F80_ZERO) return rt_f80_invalid();
+        return nb ? rt_f80_zero(a.se >> 15) : rt_f80_inf(a.se >> 15);
+    }
+    if (ka != RT_F80_FINITE) return a;
+    /* trunc(b); past 2^18 every result overflows or underflows anyway. */
+    int32_t u = eb - 16383, n = 0;
+    if (kb == RT_F80_FINITE && u >= 0) n = u > 17 ? (1 << 18) : (int32_t)(mb >> (63 - u));
+    if (nb) n = -n;
+    return rt_f80_pack(a.se >> 15, ea + n, (rt_u128)ma << 64, 64, rt_f80_rc());
+}
+
+/* FXTRACT: ST0 becomes the unbiased exponent, then the significand (in [1, 2)) is pushed. */
+void rt_x87l_fxtract(void) {
+    RtF80 v = RT_ST(0), e, s;
+    int32_t x; uint64_t m;
+    switch (rt_f80_kind(v, &x, &m)) {
+    case RT_F80_BAD: e = s = rt_f80_invalid(); break;
+    case RT_F80_NAN: e = s = rt_f80_nan(v, v); break;
+    case RT_F80_INF: e = rt_f80_inf(0); s = v; break;
+    case RT_F80_ZERO: e = rt_f80_inf(1); s = v; rt_x87_sw |= 4u; break; /* divide by zero */
+    default: e = rt_x87l_from_i64(x - 16383); s = RT_F80((v.se & 0x8000u) | 16383u, m); break;
+    }
+    RT_ST(0) = e;
+    rt_x87_push(s);
+}
+
+/* The transcendental instructions are computed by the host C library on host long doubles: on
+   an x86-64 host that is the 80-bit format itself and the x87 does the work.
+   shortcut: on a host whose long double is a double (Apple Silicon) operands and results are
+   rounded to double, so results have double precision and operands beyond double's range
+   overflow; compute them on RtF80 if a guest needs more. */
+#if __LDBL_MANT_DIG__ == 64
+static long double rt_x87l_host(RtF80 v) {
+    long double h = 0;
+    memcpy(&h, &v.m, 8); memcpy((char *)&h + 8, &v.se, 2);
+    return h;
+}
+static RtF80 rt_x87l_unhost(long double h) {
+    RtF80 v;
+    memcpy(&v.m, &h, 8); memcpy(&v.se, (const char *)&h + 8, 2);
+    return v;
+}
+#elif __LDBL_MANT_DIG__ == 53
+static long double rt_x87l_host(RtF80 v) {
+    uint16_t sw = rt_x87_sw;
+    uint64_t u = rt_f80_to_ieee(v, 52, 11, 0);
+    rt_x87_sw = sw; /* the conversion is not an x87 instruction: keep C1 and the flags */
+    double d; memcpy(&d, &u, 8);
+    return d;
+}
+static RtF80 rt_x87l_unhost(long double h) { return rt_x87l_from_f64((double)h); }
+#else
+#error "x86 guests need a host long double with a 64-bit or 53-bit significand"
+#endif
+static int rt_x87l_finite(RtF80 v) {
+    int32_t e; uint64_t m;
+    int k = rt_f80_kind(v, &e, &m);
+    return k == RT_F80_ZERO || k == RT_F80_FINITE;
+}
+/* FSIN, FCOS, FSINCOS and FPTAN leave an operand of 2^63 or more in magnitude in place and
+   set C2; an infinite operand is an invalid operation. */
+static int rt_x87l_trig_in_range(RtF80 v) {
+    int32_t e; uint64_t m;
+    int k = rt_f80_kind(v, &e, &m);
+    rt_x87_sw &= (uint16_t)~0x0400u;
+    if (k == RT_F80_FINITE && e - 16383 >= 63) { rt_x87_sw |= 0x0400u; return 0; }
+    if (k == RT_F80_INF) rt_x87_sw |= 1u;
+    return 1;
+}
+/* The result for an operand that is not finite: a NaN quieted, otherwise the indefinite. */
+static RtF80 rt_x87l_trig_bad(RtF80 v) {
+    int32_t e; uint64_t m;
+    return rt_f80_kind(v, &e, &m) == RT_F80_NAN ? rt_f80_nan(v, v) : rt_f80_invalid();
+}
+void rt_x87l_fsin(void) {
+    RtF80 v = RT_ST(0);
+    if (rt_x87l_trig_in_range(v)) RT_ST(0) = rt_x87l_finite(v) ? rt_x87l_unhost(__builtin_sinl(rt_x87l_host(v))) : rt_x87l_trig_bad(v);
+}
+void rt_x87l_fcos(void) {
+    RtF80 v = RT_ST(0);
+    if (rt_x87l_trig_in_range(v)) RT_ST(0) = rt_x87l_finite(v) ? rt_x87l_unhost(__builtin_cosl(rt_x87l_host(v))) : rt_x87l_trig_bad(v);
+}
+void rt_x87l_fsincos(void) {
+    RtF80 v = RT_ST(0);
+    if (!rt_x87l_trig_in_range(v)) return;
+    if (!rt_x87l_finite(v)) {
+        RT_ST(0) = rt_x87l_trig_bad(v);
+        rt_x87_push(RT_ST(0));
+        return;
+    }
+    long double h = rt_x87l_host(v);
+    RT_ST(0) = rt_x87l_unhost(__builtin_sinl(h));
+    rt_x87_push(rt_x87l_unhost(__builtin_cosl(h)));
+}
+/* FPTAN pushes 1.0 after the tangent, or the NaN again when the tangent is a NaN. */
+void rt_x87l_fptan(void) {
+    RtF80 v = RT_ST(0);
+    if (!rt_x87l_trig_in_range(v)) return;
+    RtF80 t = rt_x87l_finite(v) ? rt_x87l_unhost(__builtin_tanl(rt_x87l_host(v))) : rt_x87l_trig_bad(v);
+    int32_t e; uint64_t m;
+    RT_ST(0) = t;
+    rt_x87_push(rt_f80_kind(t, &e, &m) == RT_F80_NAN ? t : RT_F80(0x3FFFu, 0x8000000000000000ULL));
+}
+/* ST1 = r, the host result of op(ST1, ST0), then pop. An invalid operation (log of a negative
+   number, 0 * infinity) gives the indefinite. */
+static void rt_x87l_binary_pop(long double r) {
+    RtF80 x = RT_ST(0), y = RT_ST(1), out;
+    int32_t e; uint64_t m;
+    int kx = rt_f80_kind(x, &e, &m), ky = rt_f80_kind(y, &e, &m);
+    if (!rt_f80_special2(x, y, kx, ky, &out)) out = r != r ? rt_f80_invalid() : rt_x87l_unhost(r);
+    (void)rt_x87_pop();
+    RT_ST(0) = out;
+}
+void rt_x87l_fpatan(void) { rt_x87l_binary_pop(__builtin_atan2l(rt_x87l_host(RT_ST(1)), rt_x87l_host(RT_ST(0)))); }
+void rt_x87l_fyl2x(void) { rt_x87l_binary_pop(rt_x87l_host(RT_ST(1)) * __builtin_log2l(rt_x87l_host(RT_ST(0)))); }
+void rt_x87l_fyl2xp1(void) {
+    rt_x87l_binary_pop(rt_x87l_host(RT_ST(1)) * (__builtin_log1pl(rt_x87l_host(RT_ST(0))) * 1.44269504088896340735992468100189214L));
+}
+/* F2XM1: 2^ST0 - 1. */
+void rt_x87l_f2xm1(void) {
+    RtF80 v = RT_ST(0);
+    int32_t e; uint64_t m;
+    int k = rt_f80_kind(v, &e, &m);
+    if (k == RT_F80_BAD) RT_ST(0) = rt_f80_invalid();
+    else if (k == RT_F80_NAN) RT_ST(0) = rt_f80_nan(v, v);
+    else RT_ST(0) = rt_x87l_unhost(__builtin_expm1l(rt_x87l_host(v) * 0.693147180559945309417232121458176568L));
+}
 
 /* Bytes reserved after the arena with no access, so a lowering that writes past the end of a
    guest buffer whose size it can't know (sprintf, strcpy) faults instead of reaching host
@@ -1662,10 +1966,11 @@ fn emit_from_signature(out: &mut String, sym: &str, sig: &X86Sig) {
         }
         X86Ret::U64 => "c->rax = (uint32_t)w.rax; c->rdx = (uint32_t)(w.rax >> 32);".to_string(),
         X86Ret::F64 => {
-            "{ double _d; memcpy(&_d, w.xmm[0], 8); rt_x87_push((long double)_d); }".to_string()
+            "{ double _d; memcpy(&_d, w.xmm[0], 8); rt_x87_push(rt_x87l_from_f64(_d)); }"
+                .to_string()
         }
         X86Ret::F32 => {
-            "{ float _f; memcpy(&_f, w.xmm[0], 4); rt_x87_push((long double)_f); }".to_string()
+            "{ float _f; memcpy(&_f, w.xmm[0], 4); rt_x87_push(rt_x87l_from_f32(_f)); }".to_string()
         }
         X86Ret::StaticStr(u) => format!(
             "static _Thread_local uint32_t _buf, _cap; c->rax = rt_x86_static_str(&_buf, &_cap, w.rax, {u}u);"

@@ -933,7 +933,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ),
 
         // --- Dynamic loader (`LoadLibrary` / `GetProcAddress`) ---
-        ("kernel32.dll", "LoadLibraryA") => glue!(
+        ("kernel32.dll", "LoadLibraryA" | "LoadLibraryExA") => glue!(
             "kernel32!LoadLibraryA",
             Feature::DynamicLoader,
             "builtin kernel32 handle or NULL",
@@ -1247,6 +1247,30 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::GuiWindowing,
             "cancel timer",
             "rt_api_kill_timer"
+        ),
+        ("user32.dll", "IsWindowVisible") => glue!(
+            "user32!IsWindowVisible",
+            Feature::GuiWindowing,
+            "WS_VISIBLE on the window and every parent",
+            "rt_api_is_window_visible"
+        ),
+        ("user32.dll", "IsIconic") => glue!(
+            "user32!IsIconic",
+            Feature::GuiWindowing,
+            "NSWindow miniaturized state",
+            "rt_api_is_iconic"
+        ),
+        ("user32.dll", "MsgWaitForMultipleObjects") => glue!(
+            "user32!MsgWaitForMultipleObjects",
+            Feature::GuiWindowing,
+            "kernel-object wait that also returns for queued input",
+            "rt_api_msg_wait_for_multiple_objects"
+        ),
+        ("user32.dll", "MsgWaitForMultipleObjectsEx") => glue!(
+            "user32!MsgWaitForMultipleObjectsEx",
+            Feature::GuiWindowing,
+            "kernel-object wait that also returns for queued input",
+            "rt_api_msg_wait_for_multiple_objects_ex"
         ),
 
         // --- GDI Drawing (gdi32 -> CoreGraphics) ---
