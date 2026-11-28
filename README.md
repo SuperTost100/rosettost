@@ -57,13 +57,13 @@ The full list, with what was checked for each app, is in [What Rosettost runs](d
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/putty-dark.png">
-        <img alt="PLACEHOLDER: PuTTY converted to a Mac app, from the Mac." src="docs/screenshots/putty-light.png">
+        <img alt="PuTTY running as a native Mac app, in a session to 127.0.0.1 showing a coloured ls listing of a demo project and a build that finishes in 0.4 s." src="docs/screenshots/putty-light.png">
       </picture>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notepadpp-dark.png">
-        <img alt="PLACEHOLDER: Notepad++ converted to a Mac app, from the Mac." src="docs/screenshots/notepadpp-light.png">
+        <img alt="Notepad++ running as a native Mac app, with notes.txt and demo.py open in tabs, Python syntax highlighting, code folding and the status bar." src="docs/screenshots/notepadpp-light.png">
       </picture>
     </td>
   </tr>
@@ -75,13 +75,13 @@ The full list, with what was checked for each app, is in [What Rosettost runs](d
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/puttygen-dark.png">
-        <img alt="PLACEHOLDER: PuTTYgen converted to a Mac app, from the Mac." src="docs/screenshots/puttygen-light.png">
+        <img alt="PuTTYgen running as a native Mac app, right after generating a 2048-bit RSA key with the comment demo-key and its SHA256 fingerprint." src="docs/screenshots/puttygen-light.png">
       </picture>
     </td>
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/notepad2-dark.png">
-        <img alt="PLACEHOLDER: Notepad2 converted to a Mac app, from the Mac." src="docs/screenshots/notepad2-light.png">
+        <img alt="Notepad2 running as a native Mac app, editing a hello.c file with C syntax highlighting, the toolbar and the status bar." src="docs/screenshots/notepad2-light.png">
       </picture>
     </td>
   </tr>
