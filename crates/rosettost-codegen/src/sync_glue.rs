@@ -515,10 +515,21 @@ static uint32_t rt_ko_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wai
 }
 
 /* --- Events, mutexes, semaphores, timers --- */
+/* Creators set a new object's state under the same lock that publishes its name, so another
+   thread that opens the name never sees it half made. */
+static void rt_ko_begin_create(void) {
+#if defined(RT_HANDLE_FD_OFFSET)
+    rt_register_typed_closer(rt_ko_close);
+#endif
+    pthread_mutex_lock(&g_ko_mu);
+}
+
 static uint64_t rt_win_create_event(const char *name, bool manual, bool initial) {
     RtKObj *o = NULL; bool existed = false;
-    uint64_t h = rt_ko_create(RT_KO_EVENT, name, &o, &existed);
+    rt_ko_begin_create();
+    uint64_t h = rt_ko_create_locked(RT_KO_EVENT, name, &o, &existed);
     if (h && !existed) { o->manual_reset = manual; o->signaled = initial; }
+    pthread_mutex_unlock(&g_ko_mu);
     return h;
 }
 
@@ -537,12 +548,11 @@ static uint64_t rt_win_event_op(uint64_t h, int op) {
 
 static uint64_t rt_win_create_mutex(const char *name, bool initial_owner) {
     RtKObj *o = NULL; bool existed = false;
-    uint64_t h = rt_ko_create(RT_KO_MUTEX, name, &o, &existed);
-    if (h && !existed && initial_owner) {
-        pthread_mutex_lock(&g_ko_mu);
-        o->owner_tid = (uint32_t)rt_thread_id(); o->recursion = 1;
-        pthread_mutex_unlock(&g_ko_mu);
-    }
+    uint32_t me = (uint32_t)rt_thread_id();
+    rt_ko_begin_create();
+    uint64_t h = rt_ko_create_locked(RT_KO_MUTEX, name, &o, &existed);
+    if (h && !existed && initial_owner) { o->owner_tid = me; o->recursion = 1; }
+    pthread_mutex_unlock(&g_ko_mu);
     return h;
 }
 
@@ -561,8 +571,10 @@ static uint64_t rt_win_release_mutex(uint64_t h) {
 static uint64_t rt_win_create_semaphore(const char *name, int32_t initial, int32_t max) {
     if (max <= 0 || initial < 0 || initial > max) { g_last_error = 87; return 0; }
     RtKObj *o = NULL; bool existed = false;
-    uint64_t h = rt_ko_create(RT_KO_SEMAPHORE, name, &o, &existed);
+    rt_ko_begin_create();
+    uint64_t h = rt_ko_create_locked(RT_KO_SEMAPHORE, name, &o, &existed);
     if (h && !existed) { o->count = initial; o->max_count = max; }
+    pthread_mutex_unlock(&g_ko_mu);
     return h;
 }
 
@@ -583,8 +595,10 @@ static uint64_t rt_win_release_semaphore(uint64_t h, int32_t n, int32_t *prev) {
 
 static uint64_t rt_win_create_waitable_timer(const char *name, bool manual) {
     RtKObj *o = NULL; bool existed = false;
-    uint64_t h = rt_ko_create(RT_KO_TIMER, name, &o, &existed);
+    rt_ko_begin_create();
+    uint64_t h = rt_ko_create_locked(RT_KO_TIMER, name, &o, &existed);
     if (h && !existed) o->manual_reset = manual;
+    pthread_mutex_unlock(&g_ko_mu);
     return h;
 }
 
