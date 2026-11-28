@@ -6,7 +6,8 @@ use rosettost_codegen::{
 };
 use rosettost_ir::audit_pe_graph;
 use rosettost_lift::{
-    LiftOptions, default_dll_search_dirs, discover_companion_dlls, lift_pe_with_dlls,
+    LiftOptions, add_runtime_dlls, default_dll_search_dirs, discover_companion_dlls,
+    lift_pe_with_dlls,
 };
 use rosettost_pe::PeFile;
 use std::fs;
@@ -40,6 +41,10 @@ enum Commands {
         /// Additional directories to search for companion DLLs.
         #[arg(long)]
         dll_dir: Vec<PathBuf>,
+        /// Also link this DLL, which the program loads by name at run time (a plugin or a
+        /// Python extension module). Repeat for each one.
+        #[arg(long = "load-dll", value_name = "FILE")]
+        load_dll: Vec<PathBuf>,
         /// Emit the compatibility report as JSON.
         #[arg(long)]
         json: bool,
@@ -54,6 +59,10 @@ enum Commands {
         /// Additional directories to search for companion DLLs.
         #[arg(long)]
         dll_dir: Vec<PathBuf>,
+        /// Also link this DLL, which the program loads by name at run time (a plugin or a
+        /// Python extension module). Repeat for each one.
+        #[arg(long = "load-dll", value_name = "FILE")]
+        load_dll: Vec<PathBuf>,
         /// Allow generating logging stubs for unsupported Win32 imports.
         #[arg(long)]
         allow_stubs: bool,
@@ -71,6 +80,10 @@ enum Commands {
         /// Additional directories to search for companion DLLs.
         #[arg(long)]
         dll_dir: Vec<PathBuf>,
+        /// Also link this DLL, which the program loads by name at run time (a plugin or a
+        /// Python extension module). Repeat for each one.
+        #[arg(long = "load-dll", value_name = "FILE")]
+        load_dll: Vec<PathBuf>,
         /// Allow generating logging stubs for unsupported Win32 imports.
         #[arg(long)]
         allow_stubs: bool,
@@ -99,15 +112,17 @@ fn try_main() -> Result<ExitCode> {
         Commands::Inspect {
             input,
             dll_dir,
+            load_dll,
             json,
         } => {
-            cmd_inspect(&input, &dll_dir, json)?;
+            cmd_inspect(&input, &dll_dir, &load_dll, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Convert {
             input,
             output,
             dll_dir,
+            load_dll,
             allow_stubs,
             emit_only,
             host_binary,
@@ -116,6 +131,7 @@ fn try_main() -> Result<ExitCode> {
                 &input,
                 &output,
                 &dll_dir,
+                &load_dll,
                 allow_stubs,
                 emit_only,
                 host_binary,
@@ -125,20 +141,28 @@ fn try_main() -> Result<ExitCode> {
         Commands::Run {
             input,
             dll_dir,
+            load_dll,
             allow_stubs,
             no_cache,
             args,
-        } => cmd_run(&input, &dll_dir, allow_stubs, no_cache, &args),
+        } => cmd_run(&input, &dll_dir, &load_dll, allow_stubs, no_cache, &args),
     }
 }
 
-fn cmd_inspect(input: &Path, extra_dll_dirs: &[PathBuf], json: bool) -> Result<()> {
+fn cmd_inspect(
+    input: &Path,
+    extra_dll_dirs: &[PathBuf],
+    load_dlls: &[PathBuf],
+    json: bool,
+) -> Result<()> {
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
     let main_exe_name = input.file_name().and_then(|s| s.to_str());
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
-    let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
+    let mut dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
+    add_runtime_dlls(&pe, main_exe_name, &search_dirs, &mut dlls, load_dlls)
+        .context("adding the DLLs named by --load-dll")?;
     let report = audit_pe_graph(main_exe_name, &pe, &dlls);
 
     // Lift with stubs allowed so the instruction scan also runs for binaries that are
@@ -309,6 +333,7 @@ fn cmd_convert(
     input: &Path,
     output: &Path,
     extra_dll_dirs: &[PathBuf],
+    load_dlls: &[PathBuf],
     allow_stubs: bool,
     emit_only: bool,
     host_binary: bool,
@@ -319,8 +344,10 @@ fn cmd_convert(
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
     let main_exe_name = input.file_name().and_then(|s| s.to_str());
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
-    let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
+    let mut dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
+    add_runtime_dlls(&pe, main_exe_name, &search_dirs, &mut dlls, load_dlls)
+        .context("adding the DLLs named by --load-dll")?;
     let app_name = app_name_for(input);
 
     let module = lift_pe_with_dlls(
@@ -532,6 +559,7 @@ impl Drop for Progress {
 fn cmd_run(
     input: &Path,
     extra_dll_dirs: &[PathBuf],
+    load_dlls: &[PathBuf],
     allow_stubs: bool,
     no_cache: bool,
     args: &[String],
@@ -540,8 +568,10 @@ fn cmd_run(
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
     let main_exe_name = input.file_name().and_then(|s| s.to_str());
     let search_dirs = default_dll_search_dirs(input, extra_dll_dirs);
-    let dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
+    let mut dlls = discover_companion_dlls(&pe, main_exe_name, &search_dirs)
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
+    add_runtime_dlls(&pe, main_exe_name, &search_dirs, &mut dlls, load_dlls)
+        .context("adding the DLLs named by --load-dll")?;
     let app_name = app_name_for(input);
 
     // Output name inside the build directory, and the executable's path relative to it.

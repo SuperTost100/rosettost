@@ -405,3 +405,41 @@ static void rt_crt_cxx_throw(uint64_t obj, uint64_t info) {
     rt_run_exit_hook();
     _exit(125);
 }
+
+/* The argument list of _spawnl / _execl and friends: NULL-terminated string pointers from
+   variable argument `first` on, copied (wide ones as UTF-8); with envp_out, the environment
+   array that follows the NULL, copied too. Free both with rt_crt_free_strv. */
+static char **rt_crt_va_argv(CpuState *c, int first, bool wide, char ***envp_out) {
+    RtVa v = { rt_crt_va_start(c, first), 0 };
+    size_t n = 0, cap = 8;
+    char **out = (char **)calloc(cap, sizeof(char *));
+    for (;;) {
+        uint64_t p = rt_va_ptr(&v, 0);
+        if (!p || !out) break;
+        if (n + 2 > cap) { cap *= 2; char **g = (char **)realloc(out, cap * sizeof(char *)); if (!g) break; out = g; }
+        out[n++] = wide ? rt_crt_w2u((const uint16_t *)(uintptr_t)p) : strdup((const char *)(uintptr_t)p);
+    }
+    if (out) out[n] = NULL;
+    if (envp_out) {
+        uint64_t e = rt_va_ptr(&v, 0);
+        size_t k = 0;
+#ifdef RT_ARCH_X86
+#define RT_ENV_AT(i) (uint64_t)(uintptr_t)rt_x86_host(rd32(e + 4u * (i)))
+#else
+#define RT_ENV_AT(i) rd64(e + 8u * (i))
+#endif
+        if (e) while (RT_ENV_AT(k)) k++;
+        char **env = e ? (char **)calloc(k + 1, sizeof(char *)) : NULL;
+        for (size_t i = 0; env && i < k; i++) {
+            uint64_t s = RT_ENV_AT(i);
+            env[i] = wide ? rt_crt_w2u((const uint16_t *)(uintptr_t)s) : strdup((const char *)(uintptr_t)s);
+        }
+#undef RT_ENV_AT
+        *envp_out = env;
+    }
+    return out;
+}
+static void rt_crt_free_strv(char **v) {
+    for (size_t i = 0; v && v[i]; i++) free(v[i]);
+    free(v);
+}
