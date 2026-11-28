@@ -3236,13 +3236,18 @@ static uint64_t rt_win_load_library_w(const uint16_t *wname) {
 
 static uint64_t rt_win_get_proc_address(uint64_t hmod, const char *name) {
     if (!name) return 0;
-    if (hmod == RT_KERNEL32_MOD_HANDLE) {
-        if ((uintptr_t)name < 0x10000) return 0;
+    /* kernel32 (dll -1) or another system DLL: only that DLL's lowered APIs. */
+    int dll = -2;
+    if (hmod == RT_KERNEL32_MOD_HANDLE) dll = -1;
+    for (size_t i = 0; dll == -2 && g_system_dlls[i] != NULL; i++) if (hmod == RT_SYSDLL_HANDLE(i)) dll = (int)i;
+    if (dll != -2) {
+        if ((uintptr_t)name < 0x10000) { g_last_error = 127; return 0; }
         for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
-            if (strcmp(g_api_name_table[i].name, name) == 0) {
+            if (g_api_name_table[i].dll == dll && strcmp(g_api_name_table[i].name, name) == 0) {
                 return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
             }
         }
+        g_last_error = 127; /* ERROR_PROC_NOT_FOUND */
         return 0;
     }
     if (hmod >= g_image_base && hmod < g_image_base + g_pe_image_size) {

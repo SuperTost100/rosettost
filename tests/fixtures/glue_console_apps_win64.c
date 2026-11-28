@@ -195,6 +195,10 @@ void entry(void) {
     StartupFn startup = wsmod ? (StartupFn)GetProcAddress(wsmod, "WSAStartup") : NULL;
     static char wsa[512];
     check("LoadLibrary_unimported_system_dll", wsmod != NULL && startup != NULL && startup(0x0202, wsa) == 0);
+    HMODULE kmod = GetModuleHandleA("kernel32.dll");
+    check("system_dlls_have_their_own_handles", wsmod != kmod && GetModuleHandleA("ws2_32") == wsmod);
+    check("GetProcAddress_scoped_to_its_dll", GetProcAddress(wsmod, "GetModuleHandleA") == NULL
+          && GetProcAddress(kmod, "WSAStartup") == NULL && GetProcAddress(kmod, "GetModuleHandleA") != NULL);
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     CloseHandle(ev);
 

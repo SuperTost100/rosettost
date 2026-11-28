@@ -834,6 +834,27 @@ fn x86_dynamic_extra_pop(imp: &rosettost_ir::ResolvedImport) -> Option<u32> {
     rosettost_ir::x86_stdcall_arg_bytes(&imp.symbol)
 }
 
+/// True for kernel32 and the DLLs its handle stands for: kernelbase and the core API sets.
+fn is_kernel32_family(dll_lower: &str) -> bool {
+    dll_lower == "kernel32.dll"
+        || dll_lower == "kernelbase.dll"
+        || dll_lower.starts_with("api-ms-win-core-")
+}
+
+/// The system DLLs, other than kernel32, whose lowered APIs the program reaches, sorted: their
+/// index is their module handle number.
+fn system_dll_names(module: &TranslatedModule) -> Vec<String> {
+    let mut dlls: Vec<String> = module
+        .api_lowerings()
+        .filter(|i| !i.is_stub)
+        .map(|i| i.dll.to_ascii_lowercase())
+        .filter(|d| d.ends_with(".dll") && !is_kernel32_family(d))
+        .collect();
+    dlls.sort();
+    dlls.dedup();
+    dlls
+}
+
 fn emit_image_c(module: &TranslatedModule, single_file: bool) -> String {
     let mut out = String::with_capacity(module.virtual_image.len() * 2 + 2048);
     if !single_file {
@@ -979,18 +1000,14 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         || module.required_features.contains(&Feature::ProcessEnv)
     {
         out.push_str("#define RT_KERNEL32_MOD_HANDLE 0x4B45524E454C3332ULL\n");
+        // The other system DLLs get a module handle each, so GetProcAddress on one finds only
+        // its own exports.
+        out.push_str("#define RT_SYSDLL_HANDLE(i) (0x5359534400000000ULL + ((uint64_t)(i) + 1u) * 0x10000u)\n");
         out.push_str("typedef struct { const char *name; uint32_t rva_offset; uint32_t image_size; } RtLoadedMod;\n");
         // The system DLLs whose lowered APIs the program reaches: LoadLibrary and
-        // GetModuleHandle give them the system module handle, which GetProcAddress resolves
-        // through the lowered API names.
-        let mut system_dlls: Vec<String> = module
-            .api_lowerings()
-            .filter(|i| !i.is_stub)
-            .map(|i| i.dll.to_ascii_lowercase())
-            .filter(|d| d.ends_with(".dll"))
-            .collect();
-        system_dlls.sort();
-        system_dlls.dedup();
+        // GetModuleHandle give them a system module handle, which GetProcAddress resolves
+        // through the lowered API names of that DLL.
+        let system_dlls = system_dll_names(module);
         out.push_str("static const char *const g_system_dlls[] = {\n");
         for d in &system_dlls {
             writeln!(out, "    \"{}\",", escape_c_str(d)).unwrap();
@@ -1024,7 +1041,7 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     }\n\
     for (size_t i = 0; g_system_dlls[i] != NULL; i++) {\n\
         size_t slen = strlen(g_system_dlls[i]);\n\
-        if (strcasecmp(base, g_system_dlls[i]) == 0 || (blen + 4 == slen && strncasecmp(base, g_system_dlls[i], blen) == 0)) return RT_KERNEL32_MOD_HANDLE;\n\
+        if (strcasecmp(base, g_system_dlls[i]) == 0 || (blen + 4 == slen && strncasecmp(base, g_system_dlls[i], blen) == 0)) return RT_SYSDLL_HANDLE(i);\n\
     }\n\
     if (strcasecmp(base, \"kernel32\") == 0 || strcasecmp(base, \"kernel32.dll\") == 0\n\
         || strcasecmp(base, \"kernelbase\") == 0 || strcasecmp(base, \"kernelbase.dll\") == 0\n\
@@ -1046,14 +1063,26 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
 
     // Emit name->sentinel and companion DLL export lookup tables for GetProcAddress if DynamicLoader is needed.
     if module.required_features.contains(&Feature::DynamicLoader) {
-        out.push_str("typedef struct { const char *name; size_t idx; } RtApiNameEntry;\n");
+        // `dll`: the g_system_dlls index of the API's DLL, or -1 for kernel32 and its API sets.
+        out.push_str("typedef struct { const char *name; size_t idx; int dll; } RtApiNameEntry;\n");
         out.push_str("static const RtApiNameEntry g_api_name_table[] = {\n");
+        let system_dlls = system_dll_names(module);
         for (idx, imp) in module.api_lowerings().enumerate() {
             if !imp.is_stub {
-                writeln!(out, "    {{ \"{}\", {idx} }},", escape_c_str(&imp.symbol)).unwrap();
+                let dll = imp.dll.to_ascii_lowercase();
+                let dll_id = system_dlls
+                    .iter()
+                    .position(|d| *d == dll)
+                    .map_or(-1, |p| p as i64);
+                writeln!(
+                    out,
+                    "    {{ \"{}\", {idx}, {dll_id} }},",
+                    escape_c_str(&imp.symbol)
+                )
+                .unwrap();
             }
         }
-        out.push_str("    { NULL, 0 }\n};\n");
+        out.push_str("    { NULL, 0, 0 }\n};\n");
 
         out.push_str("typedef struct { uint32_t mod_offset; const char *name; uint32_t ordinal; uint32_t target_rva; } RtDllExport;\n");
         out.push_str("static const RtDllExport g_dll_exports[] = {\n");
