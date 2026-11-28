@@ -74,9 +74,15 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
         features.insert(Feature::ProcessEnv);
         features.insert(Feature::SyncPrimitives);
     }
-    // MsgWaitForMultipleObjects waits on kernel objects as well as the message queue.
+    // The GUI glue waits on kernel objects (MsgWaitForMultipleObjects), reads resources
+    // (dialogs, menus, icons), allocates HGLOBALs (the clipboard) and maps paths (common
+    // dialogs, drag and drop).
     if has(features, Feature::GuiWindowing) {
         features.insert(Feature::SyncPrimitives);
+        features.insert(Feature::SystemInfo);
+        features.insert(Feature::Heap);
+        features.insert(Feature::FileIo);
+        features.insert(Feature::ProcessEnv);
     }
     if has(features, Feature::Sockets) || has(features, Feature::Security) {
         features.insert(Feature::SyncPrimitives);
