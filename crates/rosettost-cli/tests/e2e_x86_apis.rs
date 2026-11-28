@@ -299,7 +299,7 @@ fn x86_apis_from_get_proc_address_keep_the_stack_balanced() {
     assert_output(
         &run(&bin, &dir, &[]),
         0,
-        "lstrlenA=4 esp=0 sleep_esp=0\n",
+        "lstrlenA=4 esp=0 set_error=1234 esp=0\n",
         "x86 GetProcAddress fixture",
     );
     let _ = fs::remove_dir_all(&dir);
