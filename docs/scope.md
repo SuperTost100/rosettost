@@ -42,7 +42,7 @@ Imports from `msvcrt.dll` (and the older `msvcr*.dll`), the UCRT (`ucrtbase.dll`
 | Types | `wchar_t` is UTF-16, `long` is 32 bits, `time_t` is 64 bits, `struct tm` is nine `int`s, `_stat` and `_finddata` use the Windows layouts |
 | `errno` | Windows numbers (`EAGAIN` is 11, `ENOTEMPTY` is 41) and Windows `strerror` text |
 | Streams | msvcrt's public 48-byte `FILE`, with `stdin`/`stdout`/`stderr` at `&_iob[0..2]`; each one is backed by a host `FILE *` |
-| `printf`/`scanf` | Microsoft size prefixes (`I64`, `I32`, `I`, `h`, `l` as 32 bits, `w`), `%S`/`%C`/`%Z`, `%s` wide in wide functions, `%n` refused unless `_set_printf_count_output` enables it, and each function's own truncation and return rules; msvcrt prints three-digit exponents and `1.#INF00`, the UCRT follows its option bits |
+| `printf`/`scanf` | Microsoft size prefixes (`I64`, `I32`, `I`, `h`, `l` as 32 bits, `w`), `%S`/`%C`/`%Z`, `%s` wide in wide functions, `%n` refused unless `_set_printf_count_output` enables it, and each function's own truncation and return rules; msvcrt prints three-digit exponents, `1.#INF00` and 17 significant digits rounded half up, the UCRT follows its option bits |
 | Startup and exit | `argv[0]` is the Windows path of the program, the environment is the CRT's own copy with case-insensitive names, and `exit` runs `atexit`/`_onexit` handlers last registered first |
 | Locale | `"C"` and UTF-8 locales; in `"C"` a byte converts to the character of the same value, as on Windows, and `setlocale` refuses other locales |
 | `setjmp`/`longjmp` | The x64 lifter emits a native `setjmp` in the calling function; `longjmp` into a function that has returned stops the app with a message |

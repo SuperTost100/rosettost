@@ -385,6 +385,9 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         "_recalloc" => {
             "void *p = RT_P(0); size_t n = (size_t)RT_A(1), sz = (size_t)RT_A(2); \
              if (sz && n > SIZE_MAX / sz) { rt_crt_fail(RT_WENOMEM); RT_RET(0); return; } \
+             /* shortcut: zeroing starts at the host block's usable size, which can exceed the size the \
+                guest asked for, so bytes between the two keep what malloc left there. Exact zeroing \
+                needs the requested size of every guest allocation; track it if an app relies on it. */ \
              size_t old = p ? rt_crt_msize(p) : 0; void *q = realloc(p, n * sz); \
              if (q && n * sz > old) memset((uint8_t *)q + old, 0, n * sz - old); if (!q && n * sz) rt_crt_fail(RT_WENOMEM); RT_RETP(q);"
         }
@@ -681,7 +684,7 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         "wcstombs" => "RT_RET(rt_crt_wcstombs((char *)RT_P(0), RT_W(1), (size_t)RT_A(2)));",
         "mbstowcs_s" => {
             "size_t cap = (size_t)RT_A(2), count = (size_t)RT_A(4); uint16_t *d = (uint16_t *)RT_P(1); const char *s = RT_S(3); \
-             if (!s || (!d && cap)) { RT_RETI(RT_WEINVAL); return; } size_t need = rt_crt_mbstowcs(NULL, s, 0); \
+             if (!s || (!d && cap) || (d && cap == 0)) { RT_RETI(RT_WEINVAL); return; } size_t need = rt_crt_mbstowcs(NULL, s, 0); \
              if (need == (size_t)-1) { if (d && cap) d[0] = 0; RT_RETI(RT_WEILSEQ); return; } \
              size_t take = need; if (count != ~(size_t)0 && count < take) take = count; \
              if (d) { if (take + 1 > cap) { if (count == ~(size_t)0) take = cap - 1; else { d[0] = 0; RT_RETI(RT_WERANGE); return; } } \
@@ -690,7 +693,7 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "wcstombs_s" => {
             "size_t cap = (size_t)RT_A(2), count = (size_t)RT_A(4); char *d = (char *)RT_P(1); const uint16_t *s = RT_W(3); \
-             if (!s || (!d && cap)) { RT_RETI(RT_WEINVAL); return; } size_t need = rt_crt_wcstombs(NULL, s, 0); \
+             if (!s || (!d && cap) || (d && cap == 0)) { RT_RETI(RT_WEINVAL); return; } size_t need = rt_crt_wcstombs(NULL, s, 0); \
              if (need == (size_t)-1) { if (d && cap) d[0] = 0; RT_RETI(RT_WEILSEQ); return; } \
              if (d) { size_t lim = (count == ~(size_t)0) ? cap - 1 : (count < cap ? count : cap); \
                if (count != ~(size_t)0 && need >= cap && count >= cap) { d[0] = 0; RT_RETI(RT_WERANGE); return; } \
@@ -920,7 +923,7 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         "_beginthread" => {
             "/* The handle closes itself when the thread ends, as Windows documents for _beginthread. */ \
              uint32_t tid = 0; uint64_t h = rt_win_create_thread(RT_A(0), RT_A(2), &tid); \
-             if (!h) { rt_crt_fail(RT_WEAGAIN); RT_RET(~0ULL); return; } rt_close_thread_handle(h); RT_RET(h);"
+             if (!h) { rt_crt_fail(RT_WEAGAIN); RT_RET(~0ULL); return; } rt_crt_close_when_done(h); RT_RET(h);"
         }
         "_endthreadex" => "rt_win_exit_thread(RT_U(0));",
         "_endthread" => "rt_win_exit_thread(0);",
@@ -1159,13 +1162,15 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         // ---------------- stdio streams ----------------
         "__iob_func" | "__p__iob" => "RT_RETP(g_crt_iob);",
         "__acrt_iob_func" => "uint32_t i = RT_U(0); RT_RET(i < 3 ? rt_crt_stream_ptr((int)i) : 0);",
-        "fopen" | "_fsopen" => "RT_RET(rt_crt_fopen(RT_S(0), RT_S(1)));",
-        "_wfopen" | "_wfsopen" => "RT_RET(rt_crt_wfopen(RT_W(0), RT_W(1)));",
+        "fopen" => "RT_RET(rt_crt_fopen(RT_S(0), RT_S(1), RT_SH_DENYNO));",
+        "_fsopen" => "RT_RET(rt_crt_fopen(RT_S(0), RT_S(1), RT_I(2)));",
+        "_wfopen" => "RT_RET(rt_crt_wfopen(RT_W(0), RT_W(1), RT_SH_DENYNO));",
+        "_wfsopen" => "RT_RET(rt_crt_wfopen(RT_W(0), RT_W(1), RT_I(2)));",
         "fopen_s" => {
-            "if (!RT_A(0)) { rt_crt_invalid_param(c, RT_WEINVAL); RT_RETI(RT_WEINVAL); return; } uint64_t f = rt_crt_fopen(RT_S(1), RT_S(2)); wr64(RT_A(0), f); RT_RETI(f ? 0 : g_crt_errno);"
+            "if (!RT_A(0)) { rt_crt_invalid_param(c, RT_WEINVAL); RT_RETI(RT_WEINVAL); return; } uint64_t f = rt_crt_fopen(RT_S(1), RT_S(2), 0x80 /* _SH_SECURE */); wr64(RT_A(0), f); RT_RETI(f ? 0 : g_crt_errno);"
         }
         "_wfopen_s" => {
-            "if (!RT_A(0)) { rt_crt_invalid_param(c, RT_WEINVAL); RT_RETI(RT_WEINVAL); return; } uint64_t f = rt_crt_wfopen(RT_W(1), RT_W(2)); wr64(RT_A(0), f); RT_RETI(f ? 0 : g_crt_errno);"
+            "if (!RT_A(0)) { rt_crt_invalid_param(c, RT_WEINVAL); RT_RETI(RT_WEINVAL); return; } uint64_t f = rt_crt_wfopen(RT_W(1), RT_W(2), 0x80 /* _SH_SECURE */); wr64(RT_A(0), f); RT_RETI(f ? 0 : g_crt_errno);"
         }
         "freopen" => "RT_RET(rt_crt_freopen(RT_S(0), RT_S(1), RT_A(2)));",
         "_wfreopen" => {
@@ -1180,18 +1185,20 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "_fdopen" => {
             "RtCrtMode md = rt_crt_parse_mode(RT_S(1)); if (!md.ok || !rt_crt_fd_valid(RT_I(0))) { rt_crt_fail(md.ok ? RT_WEBADF : RT_WEINVAL); RT_RET(0); return; } \
-             RT_RET(rt_crt_fdopen_mode(RT_I(0), md, NULL));"
+             int idx = rt_crt_reserve_stream(); if (idx < 0) { RT_RET(0); return; } \
+             uint64_t f = rt_crt_fdopen_mode(RT_I(0), md, NULL, idx); if (!f) rt_crt_release_stream(idx); RT_RET(f);"
         }
         "_wfdopen" => {
             "char *m = rt_crt_w2u(RT_W(1)); RtCrtMode md = rt_crt_parse_mode(m); free(m); if (!md.ok || !rt_crt_fd_valid(RT_I(0))) { rt_crt_fail(RT_WEINVAL); RT_RET(0); return; } \
-             RT_RET(rt_crt_fdopen_mode(RT_I(0), md, NULL));"
+             int idx = rt_crt_reserve_stream(); if (idx < 0) { RT_RET(0); return; } \
+             uint64_t f = rt_crt_fdopen_mode(RT_I(0), md, NULL, idx); if (!f) rt_crt_release_stream(idx); RT_RET(f);"
         }
         "fclose" => "RT_RETI(rt_crt_fclose(RT_A(0)));",
         "_fcloseall" => {
             "int n = 0; for (int i = 3; i < RT_CRT_MAX_FILES; i++) if (g_crt_streams[i].in_use && g_crt_streams[i].fp) { rt_crt_fclose(rt_crt_stream_ptr(i)); n++; } RT_RETI(n);"
         }
         "fflush" => {
-            "if (!RT_A(0)) { rt_crt_flush_all(); RT_RETI(0); return; } FILE *fp = rt_crt_fp(RT_A(0)); if (!fp) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } \
+            "if (!RT_A(0)) { RT_RETI(rt_crt_flush_all()); return; } FILE *fp = rt_crt_fp(RT_A(0)); if (!fp) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } \
              int r = fflush(fp); if (r) rt_crt_fail_host(errno); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
         }
         "_flushall" => {
@@ -1239,11 +1246,11 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "fseek" => {
             "FILE *fp = rt_crt_fp(RT_A(0)); int o = RT_I(2); if (!fp || o < 0 || o > 2) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } \
-             int r = fseeko(fp, (off_t)RT_I(1), o); if (r) rt_crt_fail_host(errno); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
+             int r = fseeko(fp, (off_t)RT_I(1), o); if (r) rt_crt_fail_host(errno); else rt_crt_reset_wide(RT_A(0)); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
         }
         "_fseeki64" => {
             "FILE *fp = rt_crt_fp(RT_A(0)); int o = RT_I(2); if (!fp || o < 0 || o > 2) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } \
-             int r = fseeko(fp, (off_t)(int64_t)RT_A(1), o); if (r) rt_crt_fail_host(errno); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
+             int r = fseeko(fp, (off_t)(int64_t)RT_A(1), o); if (r) rt_crt_fail_host(errno); else rt_crt_reset_wide(RT_A(0)); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
         }
         "ftell" => {
             "FILE *fp = rt_crt_fp(RT_A(0)); if (!fp) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } off_t p = ftello(fp); \
@@ -1258,10 +1265,10 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "fsetpos" => {
             "FILE *fp = rt_crt_fp(RT_A(0)); if (!fp || !RT_A(1)) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } \
-             int r = fseeko(fp, (off_t)(int64_t)rd64(RT_A(1)), SEEK_SET); if (r) rt_crt_fail_host(errno); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
+             int r = fseeko(fp, (off_t)(int64_t)rd64(RT_A(1)), SEEK_SET); if (r) rt_crt_fail_host(errno); else rt_crt_reset_wide(RT_A(0)); rt_crt_sync_flags(RT_A(0)); RT_RETI(r ? -1 : 0);"
         }
         "rewind" => {
-            "FILE *fp = rt_crt_fp(RT_A(0)); if (fp) { rewind(fp); rt_crt_sync_flags(RT_A(0)); }"
+            "FILE *fp = rt_crt_fp(RT_A(0)); if (fp) { rewind(fp); rt_crt_reset_wide(RT_A(0)); rt_crt_sync_flags(RT_A(0)); }"
         }
         "feof" => {
             "FILE *fp = rt_crt_fp(RT_A(0)); if (!fp) { rt_crt_fail(RT_WEINVAL); RT_RETI(0); return; } RT_RETI(feof(fp) ? RT_IOEOF : 0);"
@@ -1323,7 +1330,16 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
             "FILE *fp = rt_crt_fp(RT_A(1)); int32_t v = RT_I(0); bool ok = fp && fwrite(&v, 4, 1, fp) == 1; if (fp) rt_crt_sync_flags(RT_A(1)); RT_RETI(ok ? v : -1);"
         }
         "_rmtmp" => "RT_RETI(0);",
+        // msvcrt.dll: L_tmpnam is 14, so the name is short and relative to the current folder.
         "tmpnam" => {
+            "char *b = RT_P(0) ? (char *)RT_P(0) : g_crt_tmpnam_buf; RT_RETP(rt_crt_short_tmpnam(b, 14) ? b : NULL);"
+        }
+        "_wtmpnam" => {
+            "static _Thread_local uint16_t wb[14]; uint16_t *out = RT_P(0) ? (uint16_t *)RT_P(0) : wb; char b[14]; \
+             if (!rt_crt_short_tmpnam(b, sizeof(b))) { RT_RET(0); return; } RT_RETP(rt_crt_widen_ascii(b, out));"
+        }
+        // The UCRT: L_tmpnam is 260 and the name is a full path in the temp folder.
+        "tmpnam_ucrt" => {
             "char *b = RT_P(0) ? (char *)RT_P(0) : g_crt_tmpnam_buf; char dir[2048]; snprintf(dir, sizeof(dir), \"%s\", rt_crt_tmp_dir()); rt_crt_strip_slash(dir); \
              RT_RETP(rt_crt_make_temp_name(dir, \"s\", b, 260) ? b : NULL);"
         }
@@ -1331,10 +1347,11 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
             "char *b = (char *)RT_P(0); if (!b || !RT_A(1)) { RT_RETI(RT_WEINVAL); return; } char dir[2048]; snprintf(dir, sizeof(dir), \"%s\", rt_crt_tmp_dir()); rt_crt_strip_slash(dir); \
              RT_RETI(rt_crt_make_temp_name(dir, \"s\", b, (size_t)RT_A(1)) ? 0 : g_crt_errno);"
         }
-        "_wtmpnam" => {
+        "_wtmpnam_ucrt" => {
             "static _Thread_local uint16_t wb[260]; uint16_t *out = RT_P(0) ? (uint16_t *)RT_P(0) : wb; char b[260]; char dir[2048]; \
              snprintf(dir, sizeof(dir), \"%s\", rt_crt_tmp_dir()); rt_crt_strip_slash(dir); \
-             if (!rt_crt_make_temp_name(dir, \"s\", b, sizeof(b))) { RT_RET(0); return; } rt_utf8_to_utf16_n(b, -1, out, 260); RT_RETP(out);"
+             if (!rt_crt_make_temp_name(dir, \"s\", b, sizeof(b))) { RT_RET(0); return; } \
+             if (rt_utf8_to_utf16_n(b, -1, NULL, 0) > 260) { rt_crt_fail(RT_WERANGE); RT_RET(0); return; } rt_utf8_to_utf16_n(b, -1, out, 260); RT_RETP(out);"
         }
         "_tempnam" => "RT_RETP(rt_crt_tempnam(RT_S(0), RT_S(1)));",
         "_wtempnam" => {
@@ -1346,8 +1363,10 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
             "char *t = (char *)RT_P(0); if (!t || strnlen(t, (size_t)RT_A(1)) >= (size_t)RT_A(1)) { RT_RETI(RT_WEINVAL); return; } RT_RETI(rt_crt_mktemp(t) ? 0 : g_crt_errno);"
         }
         "_wmktemp" => {
-            "uint16_t *w = (uint16_t *)RT_P(0); char *t = rt_crt_w2u(w); if (!t || !rt_crt_mktemp(t)) { free(t); RT_RET(0); return; } \
-             size_t n = strlen(t); for (size_t i = 0; i < n; i++) if ((unsigned char)t[i] < 0x80) w[rt_crt_wcslen(w) - n + i] = (uint8_t)t[i]; free(t); RT_RETP(w);"
+            "uint16_t *w = (uint16_t *)RT_P(0); size_t wl = rt_crt_wcslen(w); char *t = rt_crt_w2u(w); \
+             if (!t || wl < 6 || !rt_crt_mktemp(t)) { free(t); RT_RET(0); return; } \
+             /* mktemp changed only the last six (ASCII) characters; copy just those back. */ \
+             size_t tl = strlen(t); for (size_t k = 0; k < 6; k++) w[wl - 6 + k] = (uint8_t)t[tl - 6 + k]; free(t); RT_RETP(w);"
         }
         "_set_printf_count_output" => {
             "int old = g_crt_printf_count_output; g_crt_printf_count_output = RT_I(0) != 0; RT_RETI(old);"
@@ -1358,31 +1377,24 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "_get_output_format" => "RT_RET((uint32_t)g_crt_output_format);",
         // ---------------- low-level descriptors ----------------
-        "_open" => "RT_RETI(rt_crt_open(RT_S(0), RT_I(1), RT_I(2)));",
-        "_wopen" => "RT_RETI(rt_crt_wopen(RT_W(0), RT_I(1), RT_I(2)));",
-        "_sopen" => "RT_RETI(rt_crt_open(RT_S(0), RT_I(1), RT_I(3)));",
-        "_wsopen" => "RT_RETI(rt_crt_wopen(RT_W(0), RT_I(1), RT_I(3)));",
+        "_open" => "RT_RETI(rt_crt_open(RT_S(0), RT_I(1), RT_I(2), RT_SH_DENYNO));",
+        "_wopen" => "RT_RETI(rt_crt_wopen(RT_W(0), RT_I(1), RT_I(2), RT_SH_DENYNO));",
+        "_sopen" => "RT_RETI(rt_crt_open(RT_S(0), RT_I(1), RT_I(3), RT_I(2)));",
+        "_wsopen" => "RT_RETI(rt_crt_wopen(RT_W(0), RT_I(1), RT_I(3), RT_I(2)));",
         "_sopen_s" => {
-            "if (!RT_A(0)) { RT_RETI(RT_WEINVAL); return; } int fd = rt_crt_open(RT_S(1), RT_I(2), RT_I(4)); wr32(RT_A(0), (uint32_t)fd); RT_RETI(fd < 0 ? g_crt_errno : 0);"
+            "if (!RT_A(0)) { RT_RETI(RT_WEINVAL); return; } int fd = rt_crt_open(RT_S(1), RT_I(2), RT_I(4), RT_I(3)); wr32(RT_A(0), (uint32_t)fd); RT_RETI(fd < 0 ? g_crt_errno : 0);"
         }
         "_wsopen_s" => {
-            "if (!RT_A(0)) { RT_RETI(RT_WEINVAL); return; } int fd = rt_crt_wopen(RT_W(1), RT_I(2), RT_I(4)); wr32(RT_A(0), (uint32_t)fd); RT_RETI(fd < 0 ? g_crt_errno : 0);"
+            "if (!RT_A(0)) { RT_RETI(RT_WEINVAL); return; } int fd = rt_crt_wopen(RT_W(1), RT_I(2), RT_I(4), RT_I(3)); wr32(RT_A(0), (uint32_t)fd); RT_RETI(fd < 0 ? g_crt_errno : 0);"
         }
         "_creat" => {
-            "RT_RETI(rt_crt_open(RT_S(0), RT_O_WRONLY | RT_O_CREAT | RT_O_TRUNC, RT_I(1)));"
+            "RT_RETI(rt_crt_open(RT_S(0), RT_O_WRONLY | RT_O_CREAT | RT_O_TRUNC, RT_I(1), RT_SH_DENYNO));"
         }
         "_wcreat" => {
-            "RT_RETI(rt_crt_wopen(RT_W(0), RT_O_WRONLY | RT_O_CREAT | RT_O_TRUNC, RT_I(1)));"
+            "RT_RETI(rt_crt_wopen(RT_W(0), RT_O_WRONLY | RT_O_CREAT | RT_O_TRUNC, RT_I(1), RT_SH_DENYNO));"
         }
-        "_read" => {
-            "uint32_t n = RT_U(2); if (n > INT32_MAX) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } ssize_t r; \
-             do r = read(RT_I(0), RT_P(1), n); while (r < 0 && errno == EINTR); if (r < 0) { rt_crt_fail_host(errno); RT_RETI(-1); } else RT_RETI((int)r);"
-        }
-        "_write" => {
-            "int fd = RT_I(0); uint32_t n = RT_U(2); if (n > INT32_MAX) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } \
-             if (fd == 1 || fd == 2) fflush(stdout); ssize_t r; do r = write(fd, RT_P(1), n); while (r < 0 && errno == EINTR); \
-             if (r < 0) { rt_crt_fail_host(errno); RT_RETI(-1); } else RT_RETI((int)r);"
-        }
+        "_read" => "RT_RETI(rt_crt_fd_read(RT_I(0), RT_P(1), RT_U(2)));",
+        "_write" => "RT_RETI(rt_crt_fd_write(RT_I(0), RT_P(1), RT_U(2)));",
         "_close" => "RT_RETI(rt_crt_close(RT_I(0)));",
         "_lseek" => {
             "int64_t r = rt_crt_lseek(RT_I(0), RT_I(1), RT_I(2)); if (r > INT32_MAX) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); } else RT_RETI((int32_t)r);"
@@ -1714,8 +1726,8 @@ fn wide_path_int_body(name: &str) -> String {
 fn printf_body(name: &str) -> Option<String> {
     const MS: &str = "RT_PF_MSVCRT";
     const MSW: &str = "RT_PF_WIDE | RT_PF_LEGACY_WIDE | RT_PF_MSVCRT";
-    let va = |first: usize| format!("uint64_t va = rt_crt_va_start(c, {first});");
-    let valist = |idx: usize| format!("uint64_t va = RT_A({idx});");
+    let va = |first: usize| format!("RtVaSrc va = rt_crt_va_start(c, {first});");
+    let valist = |idx: usize| format!("RtVaSrc va = rt_crt_va_list(RT_A({idx}));");
     let stdout = "rt_crt_stream_ptr(1)";
     Some(match name {
         // narrow printf to streams
@@ -1793,11 +1805,11 @@ fn printf_body(name: &str) -> Option<String> {
             valist(3)
         ),
         "_sprintf_p" => format!(
-            "{} RT_RETI(rt_crt_vsprintf_s(c, RT_P(0), (size_t)RT_A(1), RT_P(2), {MS} | RT_PF_POSITIONAL, va));",
+            "{} RT_RETI(rt_crt_vsprintf_p(RT_P(0), (size_t)RT_A(1), RT_P(2), {MS}, va));",
             va(3)
         ),
         "_vsprintf_p" => format!(
-            "{} RT_RETI(rt_crt_vsprintf_s(c, RT_P(0), (size_t)RT_A(1), RT_P(2), {MS} | RT_PF_POSITIONAL, va));",
+            "{} RT_RETI(rt_crt_vsprintf_p(RT_P(0), (size_t)RT_A(1), RT_P(2), {MS}, va));",
             valist(3)
         ),
         "_snprintf_s" => format!(
@@ -1872,42 +1884,42 @@ fn printf_body(name: &str) -> Option<String> {
         ),
         // UCRT: (options, stream, format, locale, va_list)
         "__stdio_common_vfprintf" => {
-            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), false), RT_A(4)));".into()
+            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), false), rt_crt_va_list(RT_A(4))));".into()
         }
         "__stdio_common_vfprintf_p" => {
-            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), false) | RT_PF_POSITIONAL, RT_A(4)));".into()
+            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), false) | RT_PF_POSITIONAL, rt_crt_va_list(RT_A(4))));".into()
         }
         "__stdio_common_vfwprintf" => {
-            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), true), RT_A(4)));".into()
+            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), true), rt_crt_va_list(RT_A(4))));".into()
         }
         "__stdio_common_vfwprintf_p" => {
-            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), true) | RT_PF_POSITIONAL, RT_A(4)));".into()
+            "RT_RETI(rt_crt_vfprintf(c, RT_A(1), RT_P(2), rt_crt_ucrt_pflags(RT_A(0), true) | RT_PF_POSITIONAL, rt_crt_va_list(RT_A(4))));".into()
         }
         // UCRT: (options, buffer, count, format, locale, va_list)
         "__stdio_common_vsprintf" | "__stdio_common_vswprintf" => {
             let wide = name.contains("vsw");
             format!(
                 "uint64_t o = RT_A(0); int rule = (o & 2) ? RT_SP_STANDARD : (o & 1) ? RT_SP_LEGACY : RT_SP_PLAIN; \
-                 RT_RETI(rt_crt_vsnprintf(RT_P(1), (size_t)RT_A(2), RT_P(3), rt_crt_ucrt_pflags(o, {wide}), RT_A(5), rule));"
+                 RT_RETI(rt_crt_vsnprintf(RT_P(1), (size_t)RT_A(2), RT_P(3), rt_crt_ucrt_pflags(o, {wide}), rt_crt_va_list(RT_A(5)), rule));"
             )
         }
         "__stdio_common_vsprintf_s" | "__stdio_common_vswprintf_s" => {
             let wide = name.contains("vsw");
             format!(
-                "RT_RETI(rt_crt_vsprintf_s(c, RT_P(1), (size_t)RT_A(2), RT_P(3), rt_crt_ucrt_pflags(RT_A(0), {wide}), RT_A(5)));"
+                "RT_RETI(rt_crt_vsprintf_s(c, RT_P(1), (size_t)RT_A(2), RT_P(3), rt_crt_ucrt_pflags(RT_A(0), {wide}), rt_crt_va_list(RT_A(5))));"
             )
         }
         "__stdio_common_vsprintf_p" | "__stdio_common_vswprintf_p" => {
             let wide = name.contains("vsw");
             format!(
-                "RT_RETI(rt_crt_vsprintf_s(c, RT_P(1), (size_t)RT_A(2), RT_P(3), rt_crt_ucrt_pflags(RT_A(0), {wide}) | RT_PF_POSITIONAL, RT_A(5)));"
+                "RT_RETI(rt_crt_vsprintf_p(RT_P(1), (size_t)RT_A(2), RT_P(3), rt_crt_ucrt_pflags(RT_A(0), {wide}), rt_crt_va_list(RT_A(5))));"
             )
         }
         // UCRT: (options, buffer, count, max_count, format, locale, va_list)
         "__stdio_common_vsnprintf_s" | "__stdio_common_vsnwprintf_s" => {
             let wide = name.contains("vsnw");
             format!(
-                "RT_RETI(rt_crt_vsnprintf_s(c, RT_P(1), (size_t)RT_A(2), (size_t)RT_A(3), RT_P(4), rt_crt_ucrt_pflags(RT_A(0), {wide}), RT_A(6)));"
+                "RT_RETI(rt_crt_vsnprintf_s(c, RT_P(1), (size_t)RT_A(2), (size_t)RT_A(3), RT_P(4), rt_crt_ucrt_pflags(RT_A(0), {wide}), rt_crt_va_list(RT_A(6))));"
             )
         }
         // scanf
@@ -1986,16 +1998,16 @@ fn printf_body(name: &str) -> Option<String> {
         ),
         // UCRT scanf: (options, stream, format, locale, va_list) and (options, buffer, count, format, locale, va_list)
         "__stdio_common_vfscanf" => {
-            "RT_RETI(rt_crt_fscanf(RT_A(1), RT_P(2), rt_crt_ucrt_sflags(RT_A(0), false), RT_A(4)));".into()
+            "RT_RETI(rt_crt_fscanf(RT_A(1), RT_P(2), rt_crt_ucrt_sflags(RT_A(0), false), rt_crt_va_list(RT_A(4))));".into()
         }
         "__stdio_common_vfwscanf" => {
-            "RT_RETI(rt_crt_fscanf(RT_A(1), RT_P(2), rt_crt_ucrt_sflags(RT_A(0), true), RT_A(4)));".into()
+            "RT_RETI(rt_crt_fscanf(RT_A(1), RT_P(2), rt_crt_ucrt_sflags(RT_A(0), true), rt_crt_va_list(RT_A(4))));".into()
         }
         "__stdio_common_vsscanf" => {
-            "RT_RETI(rt_crt_sscanf(RT_P(1), (size_t)RT_A(2), false, RT_P(3), rt_crt_ucrt_sflags(RT_A(0), false), RT_A(5)));".into()
+            "RT_RETI(rt_crt_sscanf(RT_P(1), (size_t)RT_A(2), false, RT_P(3), rt_crt_ucrt_sflags(RT_A(0), false), rt_crt_va_list(RT_A(5))));".into()
         }
         "__stdio_common_vswscanf" => {
-            "RT_RETI(rt_crt_sscanf(RT_P(1), (size_t)RT_A(2), true, RT_P(3), rt_crt_ucrt_sflags(RT_A(0), true), RT_A(5)));".into()
+            "RT_RETI(rt_crt_sscanf(RT_P(1), (size_t)RT_A(2), true, RT_P(3), rt_crt_ucrt_sflags(RT_A(0), true), rt_crt_va_list(RT_A(5))));".into()
         }
         _ => return None,
     })

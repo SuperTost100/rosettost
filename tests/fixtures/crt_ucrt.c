@@ -32,6 +32,8 @@ IMP int __stdio_common_vsprintf(unsigned long long opt, char *buf, size_t n, con
 IMP int __stdio_common_vsprintf_s(unsigned long long opt, char *buf, size_t n, const char *fmt, void *loc, va_list ap);
 IMP int __stdio_common_vsnprintf_s(unsigned long long opt, char *buf, size_t n, size_t max, const char *fmt, void *loc, va_list ap);
 IMP int __stdio_common_vswprintf(unsigned long long opt, wchar_t *buf, size_t n, const wchar_t *fmt, void *loc, va_list ap);
+IMP int __stdio_common_vsprintf_p(unsigned long long opt, char *buf, size_t n, const char *fmt, void *loc, va_list ap);
+IMP int mbstowcs_s(size_t *ret, wchar_t *dst, size_t size, const char *src, size_t count);
 IMP int __stdio_common_vsscanf(unsigned long long opt, const char *buf, size_t n, const char *fmt, void *loc, va_list ap);
 IMP int sprintf(char *buf, const char *fmt, ...); /* msvcrt.dll: a direct variadic call */
 IMP int fflush(FILE *f);
@@ -119,6 +121,17 @@ static int vswp(unsigned long long opt, wchar_t *buf, size_t n, const wchar_t *f
     int r = __stdio_common_vswprintf(opt, buf, n, fmt, 0, ap);
     va_end(ap); return r;
 }
+/* _vscprintf_p in the UCRT headers: a positional length query with no buffer. */
+static int vscp_p(const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    int r = __stdio_common_vsprintf_p(STANDARD, 0, 0, fmt, 0, ap);
+    va_end(ap); return r;
+}
+static int vsp_p(char *buf, size_t n, const char *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    int r = __stdio_common_vsprintf_p(0, buf, n, fmt, 0, ap);
+    va_end(ap); return r;
+}
 static int vss(unsigned long long opt, const char *in, const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     int r = __stdio_common_vsscanf(opt, in, (size_t)-1, fmt, 0, ap);
@@ -190,9 +203,15 @@ int entry(void) {
     check("integers", same(b, "-9000000000|42|abcdef|7   |0000000000000010"));
     check("positional arguments need the _p functions", vsp(STANDARD, b, sizeof(b), "%2$s %1$s", "world", "hello") == -1);
 
-    /* A direct variadic call with more arguments than registers (8 of 16 on the stack). */
-    sprintf(b, "%d %d %d %d %d %d %d %d %d %d %d %d %d %.1f", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14.5);
-    check("variadic call with stack arguments", same(b, "1 2 3 4 5 6 7 8 9 10 11 12 13 14.5"));
+    /* A direct variadic call with more arguments than registers: 34 arguments, 26 of them on the
+       stack on ARM64. */
+    sprintf(b, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+            29, 30, 31, 32);
+    check("variadic call with stack arguments",
+          same(b, "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32"));
+    check("positional length query", vscp_p("%2$s-%1$s", "ab", "cde") == 6);
+    check("positional printf", vsp_p(b, sizeof(b), "%2$s-%1$s", "ab", "cde") == 6 && same(b, "cde-ab"));
 
     /* Wide: the legacy option makes %s wide, the ISO rule makes it narrow. */
     check("wide legacy %s", vswp(LEGACY_WIDE, w, 64, L"%s=%d", L"wide", 5) == 6 && wsame(w, L"wide=5"));
@@ -211,6 +230,13 @@ int entry(void) {
         char *end;
         check("strtod", strtod("2.5e1x", &end) == 25.0);
         check("strtod end", *end == 'x');
+        {
+            static char spaced[600];
+            memset(spaced, ' ', 512);
+            spaced[512] = '1';
+            spaced[513] = 0;
+            check("strtod after 512 spaces", strtod(spaced, &end) == 1.0 && end == spaced + 513);
+        }
         check("strtol", strtol("-77", 0, 10) == -77);
         check("_strtoi64", _strtoi64("-9000000000", 0, 10) == -9000000000ll);
         check("pow", pow(2.0, 10.0) == 1024.0);
@@ -255,6 +281,10 @@ int entry(void) {
     }
     check("UTF-8 locale", setlocale(0, ".UTF8") != 0 && ___mb_cur_max_func() == 4);
     check("UTF-8 mbstowcs", mbstowcs(w, "\xc3\xa9t\xc3\xa9", 64) == 3 && w[0] == 0xE9);
+    {
+        size_t got = 0;
+        check("mbstowcs_s rejects a zero-size buffer", mbstowcs_s(&got, w, 0, "abc", (size_t)-1) == 22);
+    }
     {
         long long t = _time64(0);
         int tm[9];

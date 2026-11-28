@@ -276,18 +276,13 @@ static inline uint64_t rt_arm64_bfm(unsigned opc, unsigned bits, uint64_t dst, u
         }
     }
 }
-/* Builds the Win64 view of an ARM64 call: x0-x3 in rcx..r9, a home area, then x4-x7 and the
-   caller's stack arguments as consecutive slots, which variadic CRT functions walk. 24 stack slots
-   cover printf-style calls with up to 32 arguments; every guest stack keeps at least 0x100 bytes
-   above its initial sp, so the reads stay mapped. */
-#define RT_A64_API_STACK_SLOTS 24
 static inline void rt_arm64_call_api(CpuState *c, void (*api_fn)(CpuState *)) {
-    uint64_t frame[8 + RT_A64_API_STACK_SLOTS];
+    uint64_t frame[12];
     memset(frame, 0, sizeof(frame));
     c->rcx = c->x[0]; c->rdx = c->x[1]; c->r8 = c->x[2]; c->r9 = c->x[3];
     frame[4] = c->x[4]; frame[5] = c->x[5]; frame[6] = c->x[6]; frame[7] = c->x[7];
     if (c->sp != 0) {
-        for (int i = 0; i < RT_A64_API_STACK_SLOTS; i++) frame[8 + i] = rd64(c->sp + (uint64_t)(i * 8));
+        for (int i = 0; i < 4; i++) frame[8 + i] = rd64(c->sp + (uint64_t)(i * 8));
     }
     c->rsp = (uint64_t)(uintptr_t)frame;
     api_fn(c);

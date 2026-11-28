@@ -3,6 +3,22 @@
    feeds "77 stdin-word"). */
 #include "crt_common.h"
 #include <math.h>
+#include <io.h>
+#include <fcntl.h>
+#include <process.h>
+#include <windows.h>
+
+static volatile int g_watchdog_done;
+static unsigned __stdcall watchdog(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 100 && !g_watchdog_done; i++) Sleep(100);
+    if (!g_watchdog_done) {
+        fputs("FAIL fscanf blocked past its field width\n", stdout);
+        fflush(stdout);
+        ExitProcess(1);
+    }
+    return 0;
+}
 
 int main(void) {
     int a = 0, b2 = 0, c = 0, d = 0, n = 0;
@@ -85,6 +101,21 @@ int main(void) {
             fclose(f);
             remove("crt_scanf_input.txt");
         }
+    }
+    {
+        /* A field width ends the read: with "12" in a pipe whose writer stays open, %2d must not
+           wait for a third byte. The watchdog turns a hang into a failure. */
+        _beginthreadex(NULL, 0, watchdog, NULL, 0, NULL);
+        int fds[2];
+        check_int("_pipe", _pipe(fds, 64, _O_BINARY), 0);
+        _write(fds[1], "12", 2);
+        FILE *r = _fdopen(fds[0], "rb");
+        int v = 0;
+        check_int("fscanf stops at the field width", r ? fscanf(r, "%2d", &v) : -9, 1);
+        check_int("fscanf width value", v, 12);
+        g_watchdog_done = 1;
+        _close(fds[1]);
+        if (r) fclose(r);
     }
     check_int("scanf from stdin", scanf("%d %s", &a, s), 2);
     check("scanf values", a == 77 && strcmp(s, "stdin-word") == 0);

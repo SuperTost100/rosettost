@@ -85,10 +85,10 @@ static size_t rt_out_measure_wunits(bool wide_out, const uint16_t *s, size_t n) 
     return total;
 }
 
-typedef struct { uint64_t base; size_t next; bool positional; } RtVa;
+typedef struct { RtVaSrc src; uint64_t next; } RtVa;
 static uint64_t rt_va_arg(RtVa *v, int pos) {
-    if (pos > 0) return rd64(v->base + 8u * (uint64_t)(pos - 1));
-    return rd64(v->base + 8u * (uint64_t)(v->next++));
+    if (pos > 0) return rt_va_slot(&v->src, (uint64_t)(pos - 1));
+    return rt_va_slot(&v->src, v->next++);
 }
 
 static inline uint32_t rt_fmt_unit(const void *f, size_t i, bool wide) {
@@ -130,25 +130,27 @@ static void rt_fmt_integer(RtOut *o, const RtSpec *sp, uint32_t conv, uint64_t r
     char tmp[80];
     size_t n = 0;
     while (mag) { tmp[n++] = digits[mag % base]; mag /= base; }
-    int prec = sp->prec;
-    if (conv == 'p') prec = 16;
-    char body[96];
-    size_t blen = 0;
+    int prec = (conv == 'p') ? 16 : sp->prec;
     size_t want = (prec < 0) ? (n ? n : 1) : (size_t)prec;
     if (prec == 0 && n == 0) want = 0;
-    if (conv == 'o' && sp->alt && (n >= want)) want = n + 1; /* '#' with o: a leading 0 */
-    if (want > 64) want = 64;
-    for (size_t i = n; i < want; i++) body[blen++] = '0';
-    while (n) body[blen++] = tmp[--n];
+    if (conv == 'o' && sp->alt && n >= want) want = n + 1; /* '#' with o: a leading 0 */
+    size_t zeros = want > n ? want - n : 0;
     char prefix[4] = { 0 };
     if (neg) strcpy(prefix, "-");
     else if (is_signed && sp->plus) strcpy(prefix, "+");
     else if (is_signed && sp->space) strcpy(prefix, " ");
     if (sp->alt && raw != 0 && (conv == 'x' || conv == 'X')) strcat(prefix, conv == 'x' ? "0x" : "0X");
+    size_t plen = strlen(prefix);
+    size_t total = plen + zeros + n;
+    size_t pad = (sp->width > 0 && (size_t)sp->width > total) ? (size_t)sp->width - total : 0;
     /* '0' is ignored when a precision is given, as in C. */
-    RtSpec s2 = *sp;
-    if (sp->prec >= 0 && conv != 'p') s2.zero = false;
-    rt_fmt_emit_padded(o, &s2, prefix, body, blen, true);
+    bool zero_pad = sp->zero && !sp->left && (sp->prec < 0 || conv == 'p');
+    if (!sp->left && !zero_pad) rt_out_repeat(o, ' ', pad);
+    rt_out_bytes(o, prefix, plen);
+    if (zero_pad) rt_out_repeat(o, '0', pad);
+    rt_out_repeat(o, '0', zeros);
+    while (n) rt_out_unit(o, (uint8_t)tmp[--n]);
+    if (sp->left) rt_out_repeat(o, ' ', pad);
 }
 
 /* Windows special values: UCRT prints inf/nan (-nan(ind) for the default NaN); msvcrt.dll prints
@@ -185,49 +187,161 @@ static bool rt_fmt_special(RtOut *o, const RtSpec *sp, uint32_t conv, double d, 
     return true;
 }
 
-static void rt_fmt_float(RtOut *o, const RtSpec *sp, uint32_t conv, double d, unsigned flags) {
-    if (rt_fmt_special(o, sp, conv, d, flags)) return;
-    char f[16];
-    size_t k = 0;
-    f[k++] = '%';
-    if (sp->plus) f[k++] = '+';
-    else if (sp->space) f[k++] = ' ';
-    if (sp->alt) f[k++] = '#';
-    f[k++] = '.';
-    f[k++] = '*';
-    f[k++] = (char)conv;
-    f[k] = 0;
-    int prec = sp->prec;
-    /* Windows prints %a with all 13 hex digits of a double unless told otherwise. */
-    if (prec < 0) prec = (conv == 'a' || conv == 'A') ? 13 : 6;
-    if (prec > 340) prec = 340;
-    char body[512];
-    int n = snprintf(body, sizeof(body), f, prec, d);
-    if (n < 0) return;
-    if ((size_t)n >= sizeof(body)) n = (int)sizeof(body) - 1;
-    /* Exponent digits: msvcrt always shows three, the UCRT two unless asked for three. */
-    bool three = (flags & (RT_PF_MSVCRT | RT_PF_EXP3)) && !(g_crt_output_format & 1);
-    if (three && conv != 'a' && conv != 'A') {
-        char *e = strpbrk(body, "eE");
-        if (e && (e[1] == '+' || e[1] == '-')) {
-            size_t digits = strlen(e + 2);
-            if (digits == 2 && (size_t)n + 1 < sizeof(body)) {
-                memmove(e + 3, e + 2, digits + 1);
-                e[2] = '0';
-                n++;
+/* msvcrt.dll converts a double to 17 significant decimal digits and then rounds that digit
+   string half up to the requested precision, so digits past the 17th print as '0' and 2.5 prints
+   as "3" with %.0f. The UCRT and the host print the exact binary value, rounded half to even. */
+typedef struct { char d[24]; int nd; int exp; } RtDec17; /* value = d[0].d[1..] x 10^exp */
+static void rt_dec17(double a, RtDec17 *r) {
+    char t[48];
+    snprintf(t, sizeof(t), "%.16e", a);
+    r->nd = 0;
+    const char *p = t;
+    for (; *p && *p != 'e'; p++) if (*p >= '0' && *p <= '9') r->d[r->nd++] = *p;
+    r->exp = (a == 0.0) ? 0 : atoi(p + 1);
+}
+/* Round to `keep` significant digits, half up. Returns a malloc'd digit string of *len digits and
+   its exponent; a value that rounds to zero gives "0". */
+static char *rt_dec_round(const RtDec17 *in, long keep, int *exp, size_t *len) {
+    size_t n = keep < 1 ? 1 : (size_t)keep;
+    char *d = (char *)malloc(n + 2);
+    if (!d) return NULL;
+    *exp = in->exp;
+    *len = n;
+    if (keep <= 0) {
+        bool up = keep == 0 && in->d[0] >= '5';
+        d[0] = up ? '1' : '0';
+        d[1] = 0;
+        if (up) *exp = in->exp + 1;
+        return d;
+    }
+    for (size_t i = 0; i < n; i++) d[i] = (long)i < in->nd ? in->d[i] : '0';
+    if (keep < in->nd && in->d[keep] >= '5') {
+        long i = (long)n - 1;
+        while (i >= 0 && d[i] == '9') d[i--] = '0';
+        if (i >= 0) d[i]++;
+        else { memmove(d + 1, d, n); d[0] = '1'; *exp += 1; }
+    }
+    d[n] = 0;
+    return d;
+}
+/* Appends the fixed-point form of digits `d` (exponent `e`) with `prec` decimals. */
+static void rt_dec_fixed(RtOut *o, const char *d, size_t len, int e, long prec, bool alt) {
+    if (e < 0) rt_out_unit(o, '0');
+    else for (long q = 0; q <= e; q++) rt_out_unit(o, (size_t)q < len ? (uint8_t)d[q] : '0');
+    if (prec > 0 || alt) rt_out_unit(o, '.');
+    for (long k = 1; k <= prec; k++) {
+        long idx = (long)e + k;
+        rt_out_unit(o, (idx >= 0 && (size_t)idx < len) ? (uint8_t)d[idx] : '0');
+    }
+}
+static void rt_dec_exp(RtOut *o, const char *d, size_t len, int e, long prec, bool alt, char ech, bool three) {
+    rt_out_unit(o, (uint8_t)d[0]);
+    if (prec > 0 || alt) rt_out_unit(o, '.');
+    for (long k = 1; k <= prec; k++) rt_out_unit(o, (size_t)k < len ? (uint8_t)d[k] : '0');
+    char x[16];
+    int ae = e < 0 ? -e : e;
+    snprintf(x, sizeof(x), "%c%c%0*d", ech, e < 0 ? '-' : '+', three ? 3 : 2, ae);
+    rt_out_bytes(o, x, strlen(x));
+}
+/* The body (no sign) of an msvcrt %e/%f/%g conversion of |a|, into `body`. */
+static bool rt_fmt_msvcrt_body(RtOut *body, uint32_t conv, double a, long prec, bool alt, bool three) {
+    RtDec17 dec;
+    rt_dec17(a, &dec);
+    int e;
+    size_t len;
+    char *d;
+    char lc = (char)(conv | 0x20);
+    char ech = (conv == 'E' || conv == 'G') ? 'E' : 'e';
+    if (lc == 'f') {
+        d = rt_dec_round(&dec, (long)dec.exp + 1 + prec, &e, &len);
+        if (!d) return false;
+        rt_dec_fixed(body, d, len, e, prec, alt);
+    } else if (lc == 'e') {
+        d = rt_dec_round(&dec, prec + 1, &e, &len);
+        if (!d) return false;
+        rt_dec_exp(body, d, len, e, prec, alt, ech, three);
+    } else {
+        long P = prec == 0 ? 1 : prec;
+        d = rt_dec_round(&dec, P, &e, &len);
+        if (!d) return false;
+        if (a == 0.0) e = 0;
+        size_t start = body->len;
+        if (e < -4 || e >= P) rt_dec_exp(body, d, len, e, P - 1, alt, ech, three);
+        else rt_dec_fixed(body, d, len, e, P - 1 - e, alt);
+        if (!alt) {
+            /* %g drops trailing zeros of the fraction, and the point when nothing follows it. */
+            uint8_t *b = body->buf + start;
+            size_t blen = body->len - start;
+            size_t epos = blen;
+            for (size_t i = 0; i < blen; i++) if (b[i] == 'e' || b[i] == 'E') { epos = i; break; }
+            bool has_dot = memchr(b, '.', epos) != NULL;
+            if (has_dot) {
+                size_t cut = epos;
+                while (cut > 0 && b[cut - 1] == '0') cut--;
+                if (cut > 0 && b[cut - 1] == '.') cut--;
+                memmove(b + cut, b + epos, blen - epos);
+                body->len = start + cut + (blen - epos);
             }
         }
     }
-    /* Split the sign off so zero padding goes after it. */
+    free(d);
+    return !body->oom;
+}
+
+static void rt_fmt_float(RtOut *o, const RtSpec *sp, uint32_t conv, double d, unsigned flags) {
+    if (rt_fmt_special(o, sp, conv, d, flags)) return;
+    /* Exponent digits: msvcrt always shows three, the UCRT two unless asked for three. */
+    bool three = (flags & (RT_PF_MSVCRT | RT_PF_EXP3)) && !(g_crt_output_format & 1);
+    long prec = sp->prec;
+    /* Windows prints %a with all 13 hex digits of a double unless told otherwise. */
+    if (prec < 0) prec = (conv == 'a' || conv == 'A') ? 13 : 6;
     char prefix[4] = { 0 };
-    const char *b = body;
-    if (*b == '-' || *b == '+' || *b == ' ') { prefix[0] = *b; b++; }
-    if ((conv == 'a' || conv == 'A') && b[0] == '0' && (b[1] == 'x' || b[1] == 'X')) {
+    if (signbit(d)) prefix[0] = '-';
+    else if (sp->plus) prefix[0] = '+';
+    else if (sp->space) prefix[0] = ' ';
+    RtOut body = { 0 };
+    body.wide = false;
+    if ((flags & RT_PF_MSVCRT) && conv != 'a' && conv != 'A') {
+        if (!rt_fmt_msvcrt_body(&body, conv, fabs(d), prec, sp->alt, three)) { o->oom = true; free(body.buf); return; }
+    } else {
+        char f[16];
+        size_t k = 0;
+        f[k++] = '%';
+        if (sp->alt) f[k++] = '#';
+        f[k++] = '.';
+        f[k++] = '*';
+        f[k++] = (char)conv;
+        f[k] = 0;
+        int ip = prec > INT32_MAX ? INT32_MAX : (int)prec;
+        int n = snprintf(NULL, 0, f, ip, fabs(d));
+        if (n < 0) { o->oom = true; return; }
+        rt_out_reserve(&body, (size_t)n + 1);
+        if (body.oom) { o->oom = true; free(body.buf); return; }
+        snprintf((char *)body.buf, (size_t)n + 1, f, ip, fabs(d));
+        body.len = (size_t)n;
+        if (three && conv != 'a' && conv != 'A') {
+            uint8_t *e = memchr(body.buf, 'e', body.len);
+            if (!e) e = memchr(body.buf, 'E', body.len);
+            if (e && (e[1] == '+' || e[1] == '-') && (size_t)(body.buf + body.len - (e + 2)) == 2) {
+                rt_out_reserve(&body, 1);
+                e = memchr(body.buf, 'e', body.len);
+                if (!e) e = memchr(body.buf, 'E', body.len);
+                memmove(e + 3, e + 2, 3);
+                e[2] = '0';
+                body.len++;
+            }
+        }
+    }
+    const char *b = (const char *)body.buf;
+    size_t blen = body.len;
+    if ((conv == 'a' || conv == 'A') && blen >= 2 && b[0] == '0' && (b[1] == 'x' || b[1] == 'X')) {
         size_t pl = strlen(prefix);
         prefix[pl] = b[0]; prefix[pl + 1] = b[1]; prefix[pl + 2] = 0;
         b += 2;
+        blen -= 2;
     }
-    rt_fmt_emit_padded(o, sp, prefix, b, strlen(b), true);
+    rt_fmt_emit_padded(o, sp, prefix, b, blen, true);
+    free(body.buf);
 }
 
 /* One counted string (ANSI_STRING or UNICODE_STRING) for %Z. */
@@ -248,10 +362,10 @@ static void rt_fmt_counted(RtOut *o, const RtSpec *sp, uint64_t p, bool wide_str
 }
 
 /* Returns the number of units produced, or -1 (errno set) for an invalid format. */
-static int rt_crt_format(RtOut *o, const void *fmt, unsigned flags, uint64_t va_base) {
+static int rt_crt_format(RtOut *o, const void *fmt, unsigned flags, RtVaSrc va_base) {
     bool wide = (flags & RT_PF_WIDE) != 0;
     o->wide = wide;
-    RtVa va = { va_base, 0, false };
+    RtVa va = { va_base, 0 };
     if (!fmt) { rt_crt_fail(RT_WEINVAL); return -1; }
     for (size_t i = 0;;) {
         uint32_t ch = rt_fmt_unit(fmt, i, wide);
@@ -423,7 +537,7 @@ static int rt_crt_format(RtOut *o, const void *fmt, unsigned flags, uint64_t va_
 }
 
 /* printf to a guest stream. Returns characters written or -1. */
-static int rt_crt_vfprintf(CpuState *c, uint64_t stream, const void *fmt, unsigned flags, uint64_t va) {
+static int rt_crt_vfprintf(CpuState *c, uint64_t stream, const void *fmt, unsigned flags, RtVaSrc va) {
     (void)c;
     int idx = rt_crt_stream_index(stream);
     if (idx < 0 || !fmt) { rt_crt_fail(RT_WEINVAL); return -1; }
@@ -449,7 +563,7 @@ static int rt_crt_vfprintf(CpuState *c, uint64_t stream, const void *fmt, unsign
 #define RT_SP_STANDARD 1
 #define RT_SP_LEGACY 2
 #define RT_SP_PLAIN 3
-static int rt_crt_vsnprintf(void *buf, size_t count, const void *fmt, unsigned flags, uint64_t va, int rule) {
+static int rt_crt_vsnprintf(void *buf, size_t count, const void *fmt, unsigned flags, RtVaSrc va, int rule) {
     size_t unit = (flags & RT_PF_WIDE) ? 2 : 1;
     if (!fmt || (!buf && count)) { rt_crt_fail(RT_WEINVAL); return -1; }
     RtOut o = { 0 };
@@ -476,7 +590,7 @@ static int rt_crt_vsnprintf(void *buf, size_t count, const void *fmt, unsigned f
 }
 /* sprintf_s / __stdio_common_vsprintf_s: the result must fit with its NUL, otherwise the buffer
    gets an empty string and the call fails with ERANGE. */
-static int rt_crt_vsprintf_s(CpuState *c, void *buf, size_t count, const void *fmt, unsigned flags, uint64_t va) {
+static int rt_crt_vsprintf_s(CpuState *c, void *buf, size_t count, const void *fmt, unsigned flags, RtVaSrc va) {
     size_t unit = (flags & RT_PF_WIDE) ? 2 : 1;
     if (!fmt || !buf || count == 0) { rt_crt_invalid_param(c, RT_WEINVAL); return -1; }
     RtOut o = { 0 };
@@ -496,7 +610,7 @@ static int rt_crt_vsprintf_s(CpuState *c, void *buf, size_t count, const void *f
 /* _snprintf_s / __stdio_common_vsnprintf_s(buf, size, max, ...): max == _TRUNCATE copies what
    fits and returns -1 when it had to truncate; otherwise up to `max` units are copied, and
    output that does not fit in `size` fails with ERANGE and an empty buffer. */
-static int rt_crt_vsnprintf_s(CpuState *c, void *buf, size_t size, size_t max, const void *fmt, unsigned flags, uint64_t va) {
+static int rt_crt_vsnprintf_s(CpuState *c, void *buf, size_t size, size_t max, const void *fmt, unsigned flags, RtVaSrc va) {
     size_t unit = (flags & RT_PF_WIDE) ? 2 : 1;
     if (!fmt || ((!buf || size == 0) && !(size == 0 && max == 0 && !buf))) { rt_crt_invalid_param(c, RT_WEINVAL); return -1; }
     if (!buf) return 0;
@@ -525,6 +639,24 @@ static int rt_crt_vsnprintf_s(CpuState *c, void *buf, size_t size, size_t max, c
     free(o.buf);
     return ret;
 }
+/* _sprintf_p / __stdio_common_vsprintf_p (positional): NULL with count 0 returns the length
+   (how _scprintf_p is built); otherwise output that doesn't fit is cut with a terminator and the
+   call returns -1. */
+static int rt_crt_vsprintf_p(void *buf, size_t count, const void *fmt, unsigned flags, RtVaSrc va) {
+    size_t unit = (flags & RT_PF_WIDE) ? 2 : 1;
+    if (!fmt || (!buf && count)) { rt_crt_fail(RT_WEINVAL); return -1; }
+    RtOut o = { 0 };
+    int n = rt_crt_format(&o, fmt, flags | RT_PF_POSITIONAL, va);
+    if (n < 0 || !buf) { if (buf && count) memset(buf, 0, unit); free(o.buf); return n; }
+    int ret = n;
+    size_t take = (size_t)n;
+    if (take >= count) { take = count - 1; ret = -1; }
+    memcpy(buf, o.buf, take * unit);
+    memset((uint8_t *)buf + take * unit, 0, unit);
+    free(o.buf);
+    return ret;
+}
+
 /* Translate __stdio_common_* option bits into engine flags. */
 static unsigned rt_crt_ucrt_pflags(uint64_t options, bool wide) {
     unsigned f = wide ? RT_PF_WIDE : 0;
@@ -619,9 +751,9 @@ static size_t rt_scan_text_need(const uint32_t *units, size_t n, bool dst_wide, 
     return k;
 }
 
-static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, uint64_t va_base) {
+static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, RtVaSrc va_base) {
     bool wf = (flags & RT_SF_WIDE) != 0;
-    RtVa va = { va_base, 0, false };
+    RtVa va = { va_base, 0 };
     int assigned = 0;
     bool any_conversion = false;
     if (!fmt) { rt_crt_fail(RT_WEINVAL); return -1; }
@@ -755,19 +887,23 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, uint64_t va_ba
             size_t limit = width ? width : SIZE_MAX;
             int base = (conv == 'd' || conv == 'u') ? 10 : (conv == 'o') ? 8 : (conv == 'i') ? 0 : 16;
             if (conv == 'p') bits = 64;
-            int u = rt_in_get(in);
-            bool neg = false;
+            /* u is the next character, already read; n counts accepted ones. Nothing is read once
+               the field width is used up (-2), so a pipe that has sent the whole field never
+               blocks the call. */
             size_t n = 0;
-            if ((u == '-' || u == '+') && n < limit) { neg = (u == '-'); n++; u = rt_in_get(in); }
+            #define RT_NEXT() ((n < limit) ? rt_in_get(in) : -2)
+            int u = RT_NEXT();
+            bool neg = false;
+            if (u == '-' || u == '+') { neg = (u == '-'); n++; u = RT_NEXT(); }
             bool any = false;
-            if (u == '0' && n < limit) {
+            if (u == '0') {
                 any = true; n++;
-                int u2 = (n < limit) ? rt_in_get(in) : -1;
-                if ((u2 == 'x' || u2 == 'X') && (base == 0 || base == 16)) { base = 16; n++; any = false; u = rt_in_get(in); }
-                else { if (base == 0) base = 8; u = u2; }
+                u = RT_NEXT();
+                if ((u == 'x' || u == 'X') && (base == 0 || base == 16)) { base = 16; n++; any = false; u = RT_NEXT(); }
+                else if (base == 0) base = 8;
             } else if (base == 0) base = 10;
             uint64_t v = 0;
-            while (u >= 0 && n < limit) {
+            while (u >= 0) {
                 int d;
                 if (u >= '0' && u <= '9') d = u - '0';
                 else if ((u | 0x20) >= 'a' && (u | 0x20) <= 'z') d = (u | 0x20) - 'a' + 10;
@@ -776,9 +912,10 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, uint64_t va_ba
                 v = v * (uint64_t)base + (uint64_t)d;
                 any = true;
                 n++;
-                u = rt_in_get(in);
+                u = RT_NEXT();
             }
-            rt_in_unget(in, u);
+            #undef RT_NEXT
+            if (u >= 0) rt_in_unget(in, u);
             if (!any) { if (in->eof && !any_conversion) { free(buf); return -1; } break; }
             any_conversion = true;
             if (neg) v = (uint64_t)0 - v;
@@ -837,12 +974,12 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, uint64_t va_ba
     free(buf);
     return assigned;
 }
-static int rt_crt_sscanf(const void *s, size_t len, bool wide, const void *fmt, unsigned flags, uint64_t va) {
+static int rt_crt_sscanf(const void *s, size_t len, bool wide, const void *fmt, unsigned flags, RtVaSrc va) {
     if (!s || !fmt) { rt_crt_fail(RT_WEINVAL); return -1; }
     RtIn in = { (const uint8_t *)s, len, 0, -1, wide, 0, false };
     return rt_crt_scan(&in, fmt, flags, va);
 }
-static int rt_crt_fscanf(uint64_t stream, const void *fmt, unsigned flags, uint64_t va) {
+static int rt_crt_fscanf(uint64_t stream, const void *fmt, unsigned flags, RtVaSrc va) {
     int idx = rt_crt_stream_index(stream);
     if (idx < 0 || !fmt) { rt_crt_fail(RT_WEINVAL); return -1; }
     RtIn in = { NULL, 0, 0, idx, (flags & RT_SF_WIDE) != 0, 0, false };

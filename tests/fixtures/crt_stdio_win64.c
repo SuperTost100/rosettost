@@ -7,6 +7,9 @@
 #include <direct.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <share.h>
+#include <sys/locking.h>
+#include <windows.h>
 
 static long file_size(const char *path) {
     struct _stat64 st;
@@ -216,6 +219,96 @@ int main(void) {
         size_t n = fread(buf, 1, sizeof(buf), f);
         fclose(f);
         check("ccs=UTF-16LE bytes", n == 4 && memcmp(buf, "\xFF\xFE" "A\0", 4) == 0);
+    }
+
+    /* Sharing: a _SH_DENYRW open keeps fopen from truncating the file. */
+    {
+        int sh = _sopen("sh.txt", _O_CREAT | _O_RDWR | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE);
+        check("_sopen _SH_DENYRW", sh >= 0);
+        _write(sh, "data", 4);
+        errno = 0;
+        check("fopen against _SH_DENYRW fails", fopen("sh.txt", "w") == NULL && errno == EACCES);
+        check_int("the denied open did not truncate", file_size("sh.txt"), 4);
+        _close(sh);
+        f = fopen("sh.txt", "w");
+        check("fopen after _close", f != NULL);
+        if (f) fclose(f);
+    }
+    /* A CreateFile handle given to _open_osfhandle releases its sharing record on _close. */
+    {
+        HANDLE hf = CreateFileA("ex.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        check("CreateFile exclusive", hf != INVALID_HANDLE_VALUE);
+        int xfd = _open_osfhandle((intptr_t)hf, 0);
+        check("_open_osfhandle", xfd >= 0);
+        check_int("_close of the handle's descriptor", _close(xfd), 0);
+        HANDLE again = CreateFileA("ex.txt", GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        check("CreateFile after _close", again != INVALID_HANDLE_VALUE);
+        if (again != INVALID_HANDLE_VALUE) CloseHandle(again);
+    }
+    /* freopen gives the stream the new access mode. */
+    {
+        f = fopen("fr.txt", "w");
+        fputs("xyz", f);
+        FILE *g = freopen("fr.txt", "r", f);
+        check("freopen", g == f);
+        char rb[8] = { 0 };
+        check_int("fread after freopen for reading", g ? (long long)fread(rb, 1, 3, g) : -1, 3);
+        check_str("freopen read data", rb, "xyz");
+        if (g) fclose(g);
+    }
+    /* Seeking drops wide pushback. */
+    {
+        f = fopen("wp.txt", "w+");
+        fputs("abc", f);
+        rewind(f);
+        check("fgetwc", fgetwc(f) == L'a');
+        ungetwc(L'Q', f);
+        fseek(f, 2, SEEK_SET);
+        check("fseek drops ungetwc pushback", fgetwc(f) == L'c');
+        fclose(f);
+    }
+    /* _O_U8TEXT descriptors take UTF-16 from _write and give UTF-16 to _read, UTF-8 on disk. */
+    {
+        int u = _open("u8.txt", _O_CREAT | _O_WRONLY | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+        _setmode(u, _O_U8TEXT);
+        check_int("_write in _O_U8TEXT", _write(u, L"hé", 4), 4);
+        _close(u);
+        f = fopen("u8.txt", "rb");
+        size_t n = fread(buf, 1, sizeof(buf), f);
+        fclose(f);
+        check("_O_U8TEXT bytes on disk", n == 3 && memcmp(buf, "h\xC3\xA9", 3) == 0);
+        u = _open("u8.txt", _O_RDONLY | _O_BINARY);
+        _setmode(u, _O_U8TEXT);
+        wchar_t wr[8] = { 0 };
+        check_int("_read in _O_U8TEXT", _read(u, wr, sizeof(wr) - 2), 4);
+        check("_O_U8TEXT read data", wr[0] == L'h' && wr[1] == 0xE9);
+        _close(u);
+    }
+    /* _locking: two descriptors of one process don't share a locked range. */
+    {
+        int l1 = _open("lk.txt", _O_CREAT | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        int l2 = _open("lk.txt", _O_RDWR | _O_BINARY);
+        _write(l1, "0123456789", 10);
+        _lseek(l1, 0, SEEK_SET);
+        _lseek(l2, 0, SEEK_SET);
+        check_int("_locking first descriptor", _locking(l1, _LK_NBLCK, 10), 0);
+        errno = 0;
+        check("_locking second descriptor is refused", _locking(l2, _LK_NBLCK, 10) == -1 && errno == EACCES);
+        check_int("_locking unlock", _locking(l1, _LK_UNLCK, 10), 0);
+        check_int("_locking after unlock", _locking(l2, _LK_NBLCK, 10), 0);
+        _locking(l2, _LK_UNLCK, 10);
+        _close(l1);
+        _close(l2);
+    }
+    /* tmpnam fits msvcrt's L_tmpnam buffer; _wmktemp keeps the characters before XXXXXX. */
+    {
+        struct { char name[L_tmpnam]; char guard[16]; } t;
+        memset(t.guard, 'G', sizeof(t.guard));
+        check("tmpnam", tmpnam(t.name) == t.name && strlen(t.name) < L_tmpnam);
+        check("tmpnam stays inside L_tmpnam", t.guard[0] == 'G' && t.guard[15] == 'G');
+        wchar_t tmpl[] = L"caféXXXXXX";
+        wchar_t *r = _wmktemp(tmpl);
+        check("_wmktemp", r == tmpl && wcslen(tmpl) == 10 && wcsncmp(tmpl, L"café", 4) == 0 && tmpl[4] != L'X');
     }
 
     check_int("setvbuf", setvbuf(stdout, NULL, _IONBF, 0), 0);

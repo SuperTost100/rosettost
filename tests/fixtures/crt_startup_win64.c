@@ -22,10 +22,22 @@ static unsigned __stdcall thread_ex(void *arg) {
     g_thread_value = (LONG)(intptr_t)arg;
     return 7;
 }
-static volatile LONG g_plain_thread_done;
+static volatile LONG g_plain_thread_done, g_plain_thread_go;
 static void thread_plain(void *arg) {
     (void)arg;
+    while (!g_plain_thread_go) Sleep(1);
     InterlockedExchange(&g_plain_thread_done, 1);
+}
+
+static void on_sigabrt(int s) {
+    (void)s;
+    fputs("sigabrt handler ran\n", stdout);
+    fflush(stdout);
+}
+static volatile DWORD g_sigint_thread;
+static void on_ctrl_c(int s) {
+    (void)s;
+    g_sigint_thread = GetCurrentThreadId();
 }
 
 static jmp_buf g_jb;
@@ -50,6 +62,31 @@ static jmp_buf g_dead;
 __attribute__((noinline)) static int set_and_return(void) { return setjmp(g_dead); }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "abort") == 0) {
+        /* abort() calls the guest's SIGABRT handler, then exits with code 3. */
+        signal(SIGABRT, on_sigabrt);
+        abort();
+    }
+    if (argc == 2 && strcmp(argv[1], "execvpe") == 0) {
+        /* _execvpe searches PATH and still uses the environment it was given. */
+        const char *args[] = { "sh", "-c", "echo env=$CRT_ENV", NULL };
+        const char *env[] = { "CRT_ENV=from-envp", NULL };
+        fflush(stdout);
+        _execvpe("sh", args, env);
+        fputs("FAIL _execvpe returned\n", stdout);
+        return 1;
+    }
+    if (argc == 2 && strcmp(argv[1], "ctrl-c") == 0) {
+        /* A host SIGINT runs the handler on its own thread, as Windows runs Ctrl+C handlers. */
+        DWORD main_thread = GetCurrentThreadId();
+        signal(SIGINT, on_ctrl_c);
+        fputs("ready\n", stdout);
+        fflush(stdout);
+        for (int i = 0; i < 1000 && !g_sigint_thread; i++) Sleep(10);
+        fputs(g_sigint_thread && g_sigint_thread != main_thread ? "handler ran on another thread\n" : "FAIL handler\n", stdout);
+        fflush(stdout);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "dead-longjmp") == 0) {
         set_and_return();
         fputs("calling longjmp into a returned frame\n", stdout);
@@ -111,7 +148,11 @@ int main(int argc, char **argv) {
         (void)code;
     }
     check_int("the thread ran", g_thread_value, 1234);
-    check("_beginthread", _beginthread(thread_plain, 0, NULL) != (uintptr_t)-1);
+    uintptr_t ph = _beginthread(thread_plain, 0, NULL);
+    check("_beginthread", ph != (uintptr_t)-1);
+    /* The handle stays valid while the thread runs. */
+    check_int("_beginthread handle is valid while the thread runs", WaitForSingleObject((HANDLE)ph, 0), WAIT_TIMEOUT);
+    g_plain_thread_go = 1;
     for (int i = 0; i < 1000 && !g_plain_thread_done; i++) Sleep(5);
     check_int("the plain thread ran", g_plain_thread_done, 1);
 

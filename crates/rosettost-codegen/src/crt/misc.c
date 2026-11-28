@@ -190,12 +190,12 @@ static uint64_t rt_crt_popen(const char *cmd, const char *mode) {
     char m[3] = { 0 };
     for (const char *p = mode; *p; p++) if (*p == 'r' || *p == 'w') { m[0] = *p; break; }
     if (!m[0]) { rt_crt_fail(RT_WEINVAL); return 0; }
+    int idx = rt_crt_reserve_stream();
+    if (idx < 0) return 0;
     fflush(NULL);
     FILE *fp = popen(cmd, m);
-    if (!fp) { rt_crt_fail_host(errno); return 0; }
-    int idx = rt_crt_alloc_stream(fp, m[0] == 'r' ? RT_IOREAD : RT_IOWRT);
-    if (idx < 0) { pclose(fp); rt_crt_fail(RT_WEMFILE); return 0; }
-    g_crt_streams[idx].tmp_path = NULL;
+    if (!fp) { rt_crt_fail_host(errno); rt_crt_release_stream(idx); return 0; }
+    rt_crt_install_stream(idx, fp, m[0] == 'r' ? RT_IOREAD : RT_IOWRT);
     return rt_crt_stream_ptr(idx);
 }
 static int rt_crt_pclose(uint64_t g) {

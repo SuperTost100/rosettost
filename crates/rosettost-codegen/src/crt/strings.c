@@ -321,22 +321,26 @@ static uint64_t rt_crt_strtoi(const void *s, uint64_t endp, int base, bool is_si
     if (endp) wr64(endp, (uint64_t)(uintptr_t)s + used * (wide ? 2u : 1u));
     return v;
 }
-/* strtod on narrow or wide input; Windows accepts inf, nan and hexadecimal floats too. */
+/* strtod on narrow or wide input; Windows accepts inf, nan and hexadecimal floats too. Narrow
+   text is parsed in place; wide text is narrowed up to its first non-ASCII unit, which strtod
+   would stop at anyway. */
 static double rt_crt_strtod(const void *s, uint64_t endp, bool wide) {
     if (!s) { rt_crt_fail(RT_WEINVAL); return 0.0; }
-    char buf[512];
-    size_t n = 0;
-    while (n < sizeof(buf) - 1) {
-        uint32_t u = rt_crt_unit(s, n, wide);
-        if (u == 0 || u > 0x7F) break;
-        buf[n++] = (char)u;
+    char *buf = (char *)s;
+    if (wide) {
+        size_t n = 0;
+        while (rt_crt_unit(s, n, true) && rt_crt_unit(s, n, true) <= 0x7F) n++;
+        buf = (char *)malloc(n + 1);
+        if (!buf) { rt_crt_fail(RT_WENOMEM); if (endp) wr64(endp, (uint64_t)(uintptr_t)s); return 0.0; }
+        for (size_t i = 0; i < n; i++) buf[i] = (char)rt_crt_unit(s, i, true);
+        buf[n] = 0;
     }
-    buf[n] = 0;
     char *end;
     errno = 0;
     double v = strtod(buf, &end);
     if (errno == ERANGE) rt_crt_fail(RT_WERANGE);
     if (endp) wr64(endp, (uint64_t)(uintptr_t)s + (size_t)(end - buf) * (wide ? 2u : 1u));
+    if (wide) free(buf);
     return v;
 }
 

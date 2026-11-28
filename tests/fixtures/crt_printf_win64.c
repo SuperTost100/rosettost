@@ -72,6 +72,21 @@ int main(void) {
         FMT("counted string", "abc", "%Z", &s);
     }
 
+    /* msvcrt converts to 17 significant digits, rounds that half up and pads with zeros. */
+    FMT("msvcrt rounds half up", "3|0.3|-3|4e+000", "%.0f|%.1f|%.0f|%.0e", 2.5, 0.25, -2.5, 3.5);
+    FMT("msvcrt prints 17 significant digits", "0.10000000000000001000|99999999999999992000000",
+        "%.20f|%.0f", 0.1, 1e23);
+    FMT("msvcrt %g", "1.234e-005|1e+023|0.10000000000000001|100", "%g|%g|%.17g|%g", 0.00001234, 1e23, 0.1, 100.0);
+    {
+        /* Precision is not capped. */
+        int r = sprintf(b, "%.100d", 7);
+        check_int("%.100d length", r, 100);
+        check("%.100d digits", b[0] == '0' && b[98] == '0' && b[99] == '7' && b[100] == 0);
+        r = sprintf(b, "%.400f", 1.0);
+        check_int("%.400f length", r, 402);
+        check("%.400f digits", b[0] == '1' && b[1] == '.' && b[401] == '0');
+    }
+
     /* %n is refused by default, as in the Microsoft CRTs since Visual Studio 2005. */
     {
         int n = 77;

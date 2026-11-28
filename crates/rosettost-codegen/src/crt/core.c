@@ -34,7 +34,12 @@ static inline uint64_t rt_crt_arg(CpuState *c, int i) {
     case 1: return c->rdx;
     case 2: return c->r8;
     case 3: return c->r9;
-    default: return rd64(c->rsp + 8u * (uint64_t)i);
+    default:
+#ifdef RT_ARCH_ARM64
+        /* x4-x7 sit in the bridge frame; later arguments are read from the guest stack. */
+        if (i >= 8) return rd64(c->sp + 8u * (uint64_t)(i - 8));
+#endif
+        return rd64(c->rsp + 8u * (uint64_t)i);
     }
 }
 #define RT_A(i) rt_crt_arg(c, (i))
@@ -47,15 +52,29 @@ static inline uint64_t rt_crt_arg(CpuState *c, int i) {
 #define RT_RETI(v) (c->rax = (uint64_t)(int64_t)(int32_t)(v))
 #define RT_RETP(p) (c->rax = (uint64_t)(uintptr_t)(p))
 
-/* Variadic arguments: spill the four register arguments into their home slots, after which every
-   argument is one 8-byte slot from c->rsp (floats included, as the Win64 and Windows ARM64
-   variadic conventions pass them in integer slots). Returns the address of argument `first`. */
-static inline uint64_t rt_crt_va_start(CpuState *c, int first) {
+/* Variadic arguments as 8-byte slots (floats included, as the Win64 and Windows ARM64 variadic
+   conventions pass them in integer slots). Slot k is at a + 8k for k < na and at b + 8(k - na)
+   after that. On x64 the four register arguments are spilled into their home slots, after which
+   every argument is contiguous from c->rsp. On ARM64, x0-x7 are contiguous in the bridge frame
+   and the rest are read from the guest stack, however many there are. A va_list is the address
+   of its next slot in guest memory. */
+typedef struct { uint64_t a, na, b; } RtVaSrc;
+static inline RtVaSrc rt_crt_va_list(uint64_t ap) { RtVaSrc v = { ap, UINT64_MAX, 0 }; return v; }
+static inline uint64_t rt_va_slot(const RtVaSrc *v, uint64_t k) {
+    return k < v->na ? rd64(v->a + 8u * k) : rd64(v->b + 8u * (k - v->na));
+}
+static inline RtVaSrc rt_crt_va_start(CpuState *c, int first) {
     wr64(c->rsp + 0x00, c->rcx);
     wr64(c->rsp + 0x08, c->rdx);
     wr64(c->rsp + 0x10, c->r8);
     wr64(c->rsp + 0x18, c->r9);
-    return c->rsp + 8u * (uint64_t)first;
+#ifdef RT_ARCH_ARM64
+    if (first >= 8) return rt_crt_va_list(c->sp + 8u * (uint64_t)(first - 8));
+    RtVaSrc v = { c->rsp + 8u * (uint64_t)first, (uint64_t)(8 - first), c->sp };
+    return v;
+#else
+    return rt_crt_va_list(c->rsp + 8u * (uint64_t)first);
+#endif
 }
 
 /* Floating-point arguments and results. Win64 assigns argument registers by position (a double
@@ -647,7 +666,7 @@ static uint64_t rt_crt_dllonexit(uint64_t fn, uint64_t pbegin, uint64_t pend) {
     return fn;
 }
 
-static void rt_crt_flush_all(void);
+static int rt_crt_flush_all(void);
 static bool g_crt_exiting = false;
 /* exit(): atexit/_onexit handlers (last registered first), the exe's thread_local destructor
    callback, stream flushes, DLL detach, then the host exit. */
@@ -999,16 +1018,49 @@ static int rt_crt_sig_win(int host) {
     if (host == SIGSEGV) return 11;
     return 0;
 }
-/* A host signal for a guest handler. Windows resets the handler to SIG_DFL before calling it.
-   The guest handler runs on a private stack, much like Windows runs Ctrl+C handlers on their own
-   thread. */
+/* A host signal for a guest handler. Windows runs console control handlers (Ctrl+C) on a thread
+   of their own, so the host handler only writes the signal number to a pipe, which is
+   async-signal-safe, and a dispatcher thread calls the guest handler with its own registers and
+   stack. As on Windows, the handler is reset to SIG_DFL before it is called. */
+static int g_crt_sig_pipe[2] = { -1, -1 };
+static pthread_once_t g_crt_sig_once = PTHREAD_ONCE_INIT;
+static void *rt_crt_sig_thread(void *arg) {
+    (void)arg;
+#ifdef RT_ARCH_ARM64
+    rt_a64_thread_start();
+#endif
+    for (;;) {
+        unsigned char b;
+        ssize_t r = read(g_crt_sig_pipe[0], &b, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r != 1) return NULL;
+        int ws = b;
+        int host = rt_crt_sig_host(ws);
+        uint64_t h = __atomic_exchange_n(&g_crt_sig_handlers[ws], 0, __ATOMIC_SEQ_CST);
+        signal(host, SIG_DFL);
+        if (h > 1) rt_crt_call1(NULL, h, (uint64_t)ws);
+        else if (h == 0) raise(host); /* the default action: end the process */
+    }
+}
+static void rt_crt_sig_start(void) {
+    if (pipe(g_crt_sig_pipe) != 0) return;
+    fcntl(g_crt_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(g_crt_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&t, &a, rt_crt_sig_thread, NULL) != 0) {
+        close(g_crt_sig_pipe[0]); close(g_crt_sig_pipe[1]);
+        g_crt_sig_pipe[0] = g_crt_sig_pipe[1] = -1;
+    }
+    pthread_attr_destroy(&a);
+}
 static void rt_crt_host_sig(int host) {
-    int ws = rt_crt_sig_win(host);
-    if (!ws) return;
-    uint64_t h = __atomic_exchange_n(&g_crt_sig_handlers[ws], 0, __ATOMIC_SEQ_CST);
-    signal(host, SIG_DFL);
-    if (h > 1) rt_crt_call1(NULL, h, (uint64_t)ws);
-    else if (h == 0) raise(host);
+    int saved = errno;
+    unsigned char ws = (unsigned char)rt_crt_sig_win(host);
+    if (ws && g_crt_sig_pipe[1] >= 0 && write(g_crt_sig_pipe[1], &ws, 1) != 1) { /* the pipe is full: drop it */ }
+    errno = saved;
 }
 static uint64_t rt_crt_signal(int ws, uint64_t handler) {
     if (ws == 6) ws = 22;
@@ -1020,7 +1072,11 @@ static uint64_t rt_crt_signal(int ws, uint64_t handler) {
     if (host == SIGINT || host == SIGTERM || host == SIGQUIT) {
         if (handler == 0) signal(host, SIG_DFL);
         else if (handler == 1) signal(host, SIG_IGN);
-        else signal(host, rt_crt_host_sig);
+        else {
+            pthread_once(&g_crt_sig_once, rt_crt_sig_start);
+            if (g_crt_sig_pipe[1] < 0) { __atomic_store_n(&g_crt_sig_handlers[ws], old, __ATOMIC_SEQ_CST); rt_crt_fail(RT_WEAGAIN); return ~0ULL; }
+            signal(host, rt_crt_host_sig);
+        }
     }
     return old;
 }
@@ -1045,7 +1101,22 @@ static void rt_crt_abort(CpuState *c) {
     _exit(3);
 }
 
-/* ---- _beginthread / _beginthreadex on the shared CreateThread glue ---- */
-#if defined(RT_MAX_THREADS)
-#define RT_CRT_HAVE_THREADS 1
-#endif
+/* ---- _beginthread: its handle closes itself when the thread ends, as Windows documents ----
+   A small host thread waits for the guest thread and then closes the handle, so the handle stays
+   valid (WaitForSingleObject works on it) while the thread runs. */
+static void *rt_crt_beginthread_reaper(void *p) {
+    uint64_t h = (uint64_t)(uintptr_t)p;
+    rt_win_wait_single(h, 0xFFFFFFFFu);
+    rt_close_thread_handle(h);
+    return NULL;
+}
+static void rt_crt_close_when_done(uint64_t h) {
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 64 * 1024);
+    /* shortcut: if no reaper thread can start, the handle stays open until process exit. */
+    pthread_create(&t, &a, rt_crt_beginthread_reaper, (void *)(uintptr_t)h);
+    pthread_attr_destroy(&a);
+}

@@ -99,24 +99,54 @@ static void rt_crt_sync_flags(uint64_t g) {
     f->flag = (f->flag & ~(RT_IOEOF | RT_IOERR)) | (feof(fp) ? RT_IOEOF : 0) | (ferror(fp) ? RT_IOERR : 0);
 }
 
-static int rt_crt_alloc_stream(FILE *fp, int flag) {
+/* A stream slot is reserved before its file is opened, so a full table fails with EMFILE
+   without touching the file. A reserved slot has no FILE yet, which keeps it invisible to
+   rt_crt_stream_index until rt_crt_install_stream fills it. */
+static int rt_crt_reserve_stream(void) {
     pthread_mutex_lock(&g_crt_streams_mu);
     for (int i = 3; i < RT_CRT_MAX_FILES; i++) {
         if (!g_crt_streams[i].in_use) {
-            rt_crt_file_setup(i, fp, flag);
+            memset(&g_crt_streams[i], 0, sizeof(g_crt_streams[i]));
+            g_crt_streams[i].in_use = true;
             pthread_mutex_unlock(&g_crt_streams_mu);
             return i;
         }
     }
     pthread_mutex_unlock(&g_crt_streams_mu);
+    rt_crt_fail(RT_WEMFILE);
     return -1;
 }
+static void rt_crt_release_stream(int idx) {
+    pthread_mutex_lock(&g_crt_streams_mu);
+    g_crt_streams[idx].in_use = false;
+    g_crt_streams[idx].fp = NULL;
+    pthread_mutex_unlock(&g_crt_streams_mu);
+}
+static void rt_crt_install_stream(int idx, FILE *fp, int flag) {
+    pthread_mutex_lock(&g_crt_streams_mu);
+    rt_crt_file_setup(idx, fp, flag);
+    pthread_mutex_unlock(&g_crt_streams_mu);
+}
 
-static void rt_crt_flush_all(void) {
+/* fflush(NULL): every output stream; EOF and errno if any of them failed. */
+static int rt_crt_flush_all(void) {
+    int rc = 0;
     for (int i = 0; i < RT_CRT_MAX_FILES; i++) {
-        if (g_crt_streams[i].in_use && g_crt_streams[i].fp) fflush(g_crt_streams[i].fp);
+        if (g_crt_streams[i].in_use && g_crt_streams[i].fp && fflush(g_crt_streams[i].fp) != 0) {
+            rt_crt_fail_host(errno);
+            rc = -1;
+        }
     }
-    fflush(NULL);
+    if (fflush(NULL) != 0) { rt_crt_fail_host(errno); rc = -1; }
+    return rc;
+}
+
+/* Seeking drops what ungetwc pushed back and a half-written surrogate pair. */
+static void rt_crt_reset_wide(uint64_t g) {
+    int i = rt_crt_stream_index(g);
+    if (i < 0) return;
+    g_crt_streams[i].pend_in_n = 0;
+    g_crt_streams[i].pend_out = 0;
 }
 
 /* Map a guest path for the CRT. Fails with errno set. Device names (NUL, CON) map anywhere. */
@@ -155,7 +185,69 @@ static bool rt_crt_map_wpath(const uint16_t *wpath, char *out, size_t cap) {
 #define RT_O_U8TEXT 0x40000
 #define RT_S_IWRITE 0x0080
 
-static int rt_crt_open_host(const char *host, int wflags, int pmode) {
+/* Windows sharing for CRT opens, through the table CreateFile checks (g_open_files), so a
+   _SH_DENYRW open keeps both CRT and Win32 opens out. _SH_DENYRW 0x10, _SH_DENYWR 0x20,
+   _SH_DENYRD 0x30, _SH_DENYNO 0x40; opens without a share flag (_open, fopen) deny nothing. */
+#define RT_SH_DENYNO 0x40
+static uint32_t rt_crt_share_mode(int shflag) {
+    switch (shflag) {
+    case 0x10: return 0;
+    case 0x20: return 1; /* FILE_SHARE_READ */
+    case 0x30: return 2; /* FILE_SHARE_WRITE */
+    default: return 3;
+    }
+}
+static uint32_t rt_crt_share_access(int wflags) {
+    int a = wflags & 3;
+    return (a != RT_O_WRONLY ? 0x80000000u : 0u) | (a != 0 ? 0x40000000u : 0u);
+}
+/* Both take g_open_files_mu held. */
+static bool rt_crt_share_conflict_locked(const char *host, uint32_t access, uint32_t share) {
+    struct stat st;
+    if (stat(host, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
+        if (g_open_files[i].in_use && g_open_files[i].dev == st.st_dev && g_open_files[i].ino == st.st_ino &&
+            rt_share_conflicts(&g_open_files[i], access, share)) return true;
+    }
+    return false;
+}
+static void rt_crt_share_record_locked(int fd, uint32_t access, uint32_t share) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
+    for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
+        if (!g_open_files[i].in_use) {
+            g_open_files[i].in_use = true; g_open_files[i].fd = fd;
+            g_open_files[i].dev = st.st_dev; g_open_files[i].ino = st.st_ino;
+            g_open_files[i].access = access; g_open_files[i].share = share;
+            return;
+        }
+    }
+}
+static void rt_crt_share_forget(int fd) {
+    pthread_mutex_lock(&g_open_files_mu);
+    for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
+        if (g_open_files[i].in_use && g_open_files[i].fd == fd) { g_open_files[i].in_use = false; break; }
+    }
+    pthread_mutex_unlock(&g_open_files_mu);
+}
+
+static int rt_crt_open_host_locked(const char *host, int wflags, int pmode, uint32_t access, uint32_t share);
+static int rt_crt_open_host(const char *host, int wflags, int pmode, int shflag) {
+    uint32_t access = rt_crt_share_access(wflags), share = rt_crt_share_mode(shflag);
+    /* _SH_SECURE (fopen_s): others may read a file opened for reading, nothing else. */
+    if (shflag == 0x80) share = (access & 0x40000000u) ? 0u : 1u;
+    pthread_mutex_lock(&g_open_files_mu);
+    /* Checked before O_TRUNC can touch a file another handle denies. */
+    if (rt_crt_share_conflict_locked(host, access, share)) {
+        pthread_mutex_unlock(&g_open_files_mu);
+        rt_crt_fail(RT_WEACCES);
+        return -1;
+    }
+    int fd = rt_crt_open_host_locked(host, wflags, pmode, access, share);
+    pthread_mutex_unlock(&g_open_files_mu);
+    return fd;
+}
+static int rt_crt_open_host_locked(const char *host, int wflags, int pmode, uint32_t access, uint32_t share) {
     int flags;
     switch (wflags & 3) {
     case 0: flags = O_RDONLY; break;
@@ -185,6 +277,7 @@ static int rt_crt_open_host(const char *host, int wflags, int pmode) {
     /* shortcut: _O_TEMPORARY unlinks the file at once (POSIX has no delete-on-last-close); the
        name disappears before the handle closes, where Windows keeps it until then. */
     if (wflags & RT_O_TEMPORARY) unlink(host);
+    rt_crt_share_record_locked(fd, access, share);
     if (fd < RT_CRT_MAX_FD) {
         uint32_t m = 0;
         if (wflags & RT_O_BINARY) m = RT_O_BINARY;
@@ -195,22 +288,30 @@ static int rt_crt_open_host(const char *host, int wflags, int pmode) {
     }
     return fd;
 }
-static int rt_crt_open(const char *path, int wflags, int pmode) {
+static int rt_crt_open(const char *path, int wflags, int pmode, int shflag) {
     char host[2048];
     if (!rt_crt_map_path(path, host, sizeof(host))) return -1;
-    return rt_crt_open_host(host, wflags, pmode);
+    return rt_crt_open_host(host, wflags, pmode, shflag);
 }
-static int rt_crt_wopen(const uint16_t *wpath, int wflags, int pmode) {
+static int rt_crt_wopen(const uint16_t *wpath, int wflags, int pmode, int shflag) {
     char host[2048];
     if (!rt_crt_map_wpath(wpath, host, sizeof(host))) return -1;
-    return rt_crt_open_host(host, wflags, pmode);
+    return rt_crt_open_host(host, wflags, pmode, shflag);
 }
 
 static bool rt_crt_fd_valid(int fd) { return fd >= 0 && fcntl(fd, F_GETFD) != -1; }
 
+/* _close goes through CloseHandle's teardown (sharing records and the rest of the Win32 handle
+   state), so a descriptor from _open_osfhandle releases what CreateFile set up. CloseHandle keeps
+   the standard descriptors open, but _close(0..2) closes them. */
 static int rt_crt_close(int fd) {
     if (!rt_crt_fd_valid(fd)) { rt_crt_fail(RT_WEBADF); return -1; }
     if (fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
+    if (fd > 2) {
+        if (!rt_win_close_handle(RT_HANDLE_FD_OFFSET + (uint64_t)fd)) { rt_crt_fail(rt_crt_errno_from_win32(g_last_error)); return -1; }
+        return 0;
+    }
+    rt_crt_share_forget(fd);
     if (rt_close_fd(fd) != 0) { rt_crt_fail_host(errno); return -1; }
     return 0;
 }
@@ -257,14 +358,17 @@ static RtCrtMode rt_crt_parse_mode(const char *m) {
     return r;
 }
 
-static uint64_t rt_crt_fdopen_mode(int fd, RtCrtMode md, const char *host_path) {
-    const char *hm = md.read && md.write ? ((md.wflags & RT_O_APPEND) ? "a+" : "r+")
-                   : md.write ? ((md.wflags & RT_O_APPEND) ? "a" : "w") : "r";
-    FILE *fp = fdopen(fd, hm);
+static const char *rt_crt_host_mode(RtCrtMode md) {
+    return md.read && md.write ? ((md.wflags & RT_O_APPEND) ? "a+" : "r+")
+         : md.write ? ((md.wflags & RT_O_APPEND) ? "a" : "w") : "r";
+}
+static int rt_crt_mode_flag(RtCrtMode md) { return (md.read && md.write) ? RT_IORW : md.write ? RT_IOWRT : RT_IOREAD; }
+/* Wraps `fd` in a stream in the reserved slot `idx`. On failure nothing is closed or released:
+   the caller owns both. */
+static uint64_t rt_crt_fdopen_mode(int fd, RtCrtMode md, const char *host_path, int idx) {
+    FILE *fp = fdopen(fd, rt_crt_host_mode(md));
     if (!fp) { rt_crt_fail_host(errno); return 0; }
-    int flag = (md.read && md.write) ? RT_IORW : md.write ? RT_IOWRT : RT_IOREAD;
-    int idx = rt_crt_alloc_stream(fp, flag);
-    if (idx < 0) { fclose(fp); rt_crt_fail(RT_WEMFILE); return 0; }
+    rt_crt_install_stream(idx, fp, rt_crt_mode_flag(md));
     RtCrtStream *s = &g_crt_streams[idx];
     s->enc = md.enc;
     if (md.del && host_path) s->tmp_path = strdup(host_path);
@@ -286,27 +390,34 @@ static uint64_t rt_crt_fdopen_mode(int fd, RtCrtMode md, const char *host_path) 
     return rt_crt_stream_ptr(idx);
 }
 
-static uint64_t rt_crt_fopen_host(const char *host, const char *mode) {
+static uint64_t rt_crt_fopen_host(const char *host, const char *mode, int shflag) {
     RtCrtMode md = rt_crt_parse_mode(mode);
     if (!md.ok) { rt_crt_fail(RT_WEINVAL); return 0; }
-    int fd = rt_crt_open_host(host, md.wflags, 0x0180 /* _S_IREAD | _S_IWRITE */);
-    if (fd < 0) return 0;
-    uint64_t f = rt_crt_fdopen_mode(fd, md, host);
-    if (!f) close(fd);
+    int idx = rt_crt_reserve_stream();
+    if (idx < 0) return 0;
+    int fd = rt_crt_open_host(host, md.wflags, 0x0180 /* _S_IREAD | _S_IWRITE */, shflag);
+    if (fd < 0) { rt_crt_release_stream(idx); return 0; }
+    uint64_t f = rt_crt_fdopen_mode(fd, md, host, idx);
+    if (!f) {
+        int e = g_crt_errno;
+        rt_crt_close(fd);
+        rt_crt_release_stream(idx);
+        g_crt_errno = e;
+    }
     return f;
 }
-static uint64_t rt_crt_fopen(const char *path, const char *mode) {
+static uint64_t rt_crt_fopen(const char *path, const char *mode, int shflag) {
     char host[2048];
     if (!mode) { rt_crt_fail(RT_WEINVAL); return 0; }
     if (!rt_crt_map_path(path, host, sizeof(host))) return 0;
-    return rt_crt_fopen_host(host, mode);
+    return rt_crt_fopen_host(host, mode, shflag);
 }
-static uint64_t rt_crt_wfopen(const uint16_t *wpath, const uint16_t *wmode) {
+static uint64_t rt_crt_wfopen(const uint16_t *wpath, const uint16_t *wmode, int shflag) {
     char host[2048];
     char *mode = rt_crt_w2u(wmode);
     if (!mode) { rt_crt_fail(RT_WEINVAL); return 0; }
     uint64_t f = 0;
-    if (rt_crt_map_wpath(wpath, host, sizeof(host))) f = rt_crt_fopen_host(host, mode);
+    if (rt_crt_map_wpath(wpath, host, sizeof(host))) f = rt_crt_fopen_host(host, mode, shflag);
     free(mode);
     return f;
 }
@@ -323,42 +434,56 @@ static int rt_crt_fclose(uint64_t g) {
     pthread_mutex_unlock(&g_crt_streams_mu);
     int fd = fileno(fp);
     if (fd >= 0 && fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
+    if (fd >= 0) rt_crt_share_forget(fd);
     int rc = fclose(fp);
     if (tmp) { unlink(tmp); free(tmp); }
     if (rc != 0) { rt_crt_fail_host(errno); return -1; }
     return 0;
 }
-/* freopen(path, mode, stream): reopen into the same guest FILE slot (so stdout stays &_iob[1]). */
+/* freopen(path, mode, stream): the host freopen reopens the same FILE object with the new access
+   mode and keeps its descriptor number, so stdout stays &_iob[1] and fd 1. Sharing is checked
+   first, as for fopen. On failure the stream is closed, as on Windows. */
 static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
     int i = rt_crt_stream_index(g);
     if (i < 0 || !mode) { rt_crt_fail(RT_WEINVAL); return 0; }
     RtCrtMode md = rt_crt_parse_mode(mode);
     if (!md.ok) { rt_crt_fail(RT_WEINVAL); return 0; }
     FILE *fp = g_crt_streams[i].fp;
-    fflush(fp);
-    int target = fileno(fp);
     if (!path) {
         /* Only the mode changes: text/binary is not translated here, so nothing to do. */
         return g;
     }
     char host[2048];
     if (!rt_crt_map_path(path, host, sizeof(host))) return 0;
-    int fd = rt_crt_open_host(host, md.wflags, 0x0180);
-    if (fd < 0) return 0;
-    /* Keep the host descriptor number, so stdin/stdout/stderr redirect at the fd level too. */
-    if (target >= 0 && dup2(fd, target) >= 0) {
-        close(fd);
-        clearerr(fp);
-        if (target < RT_CRT_MAX_FD) g_crt_fd_mode[target] = 0;
-        rewind(fp);
-        if (md.wflags & RT_O_APPEND) fseek(fp, 0, SEEK_END);
-        g_crt_iob[i].flag = (md.read && md.write) ? RT_IORW : md.write ? RT_IOWRT : RT_IOREAD;
-        g_crt_streams[i].enc = md.enc;
-        return g;
+    char hm[4];
+    snprintf(hm, sizeof(hm), "%s", rt_crt_host_mode(md));
+    if (md.wflags & RT_O_EXCL) strcat(hm, "x");
+    uint32_t access = rt_crt_share_access(md.wflags), share = rt_crt_share_mode(RT_SH_DENYNO);
+    int old_fd = fileno(fp);
+    fflush(fp);
+    if (old_fd >= 0) rt_crt_share_forget(old_fd);
+    pthread_mutex_lock(&g_open_files_mu);
+    if (rt_crt_share_conflict_locked(host, access, share)) {
+        pthread_mutex_unlock(&g_open_files_mu);
+        rt_crt_fail(RT_WEACCES);
+        return 0;
     }
-    rt_crt_fail_host(errno);
-    close(fd);
-    return 0;
+    FILE *nfp = freopen(host, hm, fp);
+    if (nfp) rt_crt_share_record_locked(fileno(nfp), access, share);
+    pthread_mutex_unlock(&g_open_files_mu);
+    if (!nfp) {
+        rt_crt_fail_host(errno);
+        rt_crt_release_stream(i);
+        return 0;
+    }
+    int fd = fileno(nfp);
+    if (fd >= 0 && fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
+    g_crt_iob[i].flag = rt_crt_mode_flag(md);
+    g_crt_iob[i].file = fd;
+    g_crt_streams[i].enc = md.enc;
+    g_crt_streams[i].pend_in_n = 0;
+    g_crt_streams[i].pend_out = 0;
+    return g;
 }
 
 /* ---- wide character stream I/O ---- */
@@ -486,16 +611,32 @@ static int rt_crt_setvbuf(uint64_t g, char *buf, int wmode, size_t size) {
 }
 
 static uint64_t rt_crt_tmpfile(void) {
+    int idx = rt_crt_reserve_stream();
+    if (idx < 0) return 0;
     FILE *fp = tmpfile();
-    if (!fp) { rt_crt_fail_host(errno); return 0; }
-    int idx = rt_crt_alloc_stream(fp, RT_IORW);
-    if (idx < 0) { fclose(fp); rt_crt_fail(RT_WEMFILE); return 0; }
+    if (!fp) { rt_crt_fail_host(errno); rt_crt_release_stream(idx); return 0; }
+    rt_crt_install_stream(idx, fp, RT_IORW);
     return rt_crt_stream_ptr(idx);
 }
 
 /* Unique Windows-form names in the temp folder (tmpnam, _tempnam). */
 static _Thread_local char g_crt_tmpnam_buf[260];
 static unsigned g_crt_tmp_counter = 0;
+/* msvcrt's tmpnam fills an L_tmpnam (14-byte) buffer with a short name. msvcrt places it at the
+   root of the current drive; on a Mac that folder isn't writable, so the name is relative to the
+   current folder instead ("s<pid>.<n>", at most 13 characters). */
+static bool rt_crt_short_tmpnam(char *out, size_t cap) {
+    for (int attempt = 0; attempt < 1000; attempt++) {
+        unsigned n = __atomic_add_fetch(&g_crt_tmp_counter, 1u, __ATOMIC_RELAXED);
+        char name[32];
+        int len = snprintf(name, sizeof(name), "s%x.%x", (unsigned)getpid() & 0xFFFFFu, n & 0xFFFFFFu);
+        if (len < 0 || (size_t)len + 1 > cap) { rt_crt_fail(RT_WERANGE); return false; }
+        struct stat st;
+        if (lstat(name, &st) != 0) { memcpy(out, name, (size_t)len + 1); return true; }
+    }
+    rt_crt_fail(RT_WEEXIST);
+    return false;
+}
 static bool rt_crt_make_temp_name(const char *dir_host, const char *prefix, char *out, size_t cap) {
     for (int attempt = 0; attempt < 1000; attempt++) {
         unsigned n = __atomic_add_fetch(&g_crt_tmp_counter, 1u, __ATOMIC_RELAXED);
@@ -929,25 +1070,99 @@ static int rt_crt_setmode(int fd, int mode) {
     return old ? (int)old : RT_O_TEXT;
 }
 /* _locking(fd, mode, nbytes) from the current position: _LK_UNLCK 0, _LK_LOCK 1, _LK_NBLCK 2,
-   _LK_RLCK 3, _LK_NBRLCK 4. The blocking forms retry once a second for 10 seconds. */
+   _LK_RLCK 3, _LK_NBRLCK 4. It goes through LockFileEx's bookkeeping, which keeps descriptors of
+   the same process from sharing a range (POSIX record locks belong to the whole process). Every
+   mode locks exclusively, as on Windows; the blocking forms retry once a second for 10 seconds. */
 static int rt_crt_locking(int fd, int mode, long nbytes) {
     if (mode < 0 || mode > 4 || nbytes < 0) { rt_crt_fail(RT_WEINVAL); return -1; }
     off_t cur = lseek(fd, 0, SEEK_CUR);
     if (cur < 0) { rt_crt_fail_host(errno); return -1; }
-    struct flock fl;
-    memset(&fl, 0, sizeof(fl));
-    fl.l_whence = SEEK_SET;
-    fl.l_start = cur;
-    fl.l_len = nbytes;
-    fl.l_type = (mode == 0) ? F_UNLCK : F_WRLCK;
+    if (nbytes == 0) return 0;
+    uint8_t ov[32];
+    memset(ov, 0, sizeof(ov));
+    uint64_t off = (uint64_t)cur;
+    uint32_t lo = (uint32_t)off, hi = (uint32_t)(off >> 32);
+    memcpy(ov + 16, &lo, 4); /* OVERLAPPED.Offset */
+    memcpy(ov + 20, &hi, 4); /* OVERLAPPED.OffsetHigh */
+    uint64_t h = RT_HANDLE_FD_OFFSET + (uint64_t)fd;
+    if (mode == 0) {
+        if (!rt_win_unlock_file_ex(h, (uint32_t)nbytes, 0, ov)) { rt_crt_fail(RT_WEACCES); return -1; }
+        return 0;
+    }
     int tries = (mode == 1 || mode == 3) ? 10 : 1;
     for (int i = 0; i < tries; i++) {
-        if (fcntl(fd, F_SETLK, &fl) == 0) return 0;
-        if (errno != EACCES && errno != EAGAIN) break;
+        if (rt_win_lock_file_ex(h, 3u /* exclusive, fail immediately */, (uint32_t)nbytes, 0, ov)) return 0;
+        if (g_last_error != 33) { rt_crt_fail(rt_crt_errno_from_win32(g_last_error)); return -1; }
         if (i + 1 < tries) sleep(1);
     }
     rt_crt_fail((mode == 1 || mode == 3) ? RT_WEDEADLOCK : RT_WEACCES);
     return -1;
+}
+
+/* _read/_write honour the descriptor's Unicode mode: in _O_U8TEXT (and _O_U16TEXT or _O_WTEXT on
+   a terminal) the guest buffer is UTF-16 and the descriptor carries UTF-8. Counts are guest bytes
+   and must be even in those modes. */
+static bool rt_crt_fd_converts(int fd) {
+    int enc = rt_crt_fd_enc(fd);
+    return enc == RT_ENC_UTF8 || (enc == RT_ENC_UTF16 && isatty(fd));
+}
+static int rt_crt_fd_write(int fd, const void *buf, uint32_t n) {
+    if (n > INT32_MAX) { rt_crt_fail(RT_WEINVAL); return -1; }
+    if (fd == 1 || fd == 2) fflush(stdout);
+    if (!rt_crt_fd_converts(fd)) {
+        ssize_t r;
+        do r = write(fd, buf, n); while (r < 0 && errno == EINTR);
+        if (r < 0) { rt_crt_fail_host(errno); return -1; }
+        return (int)r;
+    }
+    if (n & 1u) { rt_crt_fail(RT_WEINVAL); return -1; }
+    size_t units = n / 2, cap = units * 3 + 4, len = 0;
+    char *tmp = (char *)malloc(cap);
+    if (!tmp) { rt_crt_fail(RT_WENOMEM); return -1; }
+    bool ok = rt_utf16_to_utf8_n((const uint16_t *)buf, (int)units, tmp, cap, &len) && rt_write_all(fd, tmp, len);
+    int e = errno;
+    free(tmp);
+    if (!ok) { rt_crt_fail_host(e ? e : EIO); return -1; }
+    return (int)n;
+}
+static int rt_crt_fd_read(int fd, void *buf, uint32_t n) {
+    if (n > INT32_MAX) { rt_crt_fail(RT_WEINVAL); return -1; }
+    if (!rt_crt_fd_converts(fd)) {
+        ssize_t r;
+        do r = read(fd, buf, n); while (r < 0 && errno == EINTR);
+        if (r < 0) { rt_crt_fail_host(errno); return -1; }
+        return (int)r;
+    }
+    if (n & 1u) { rt_crt_fail(RT_WEINVAL); return -1; }
+    size_t units = n / 2;
+    if (units == 0) return 0;
+    /* Each byte gives at most one unit, except a 4-byte sequence (two units), so one unit is
+       kept free for that case. */
+    size_t want = units > 1 ? units - 1 : 1;
+    unsigned char *raw = (unsigned char *)malloc(want + 4);
+    if (!raw) { rt_crt_fail(RT_WENOMEM); return -1; }
+    ssize_t r;
+    do r = read(fd, raw, want); while (r < 0 && errno == EINTR);
+    if (r < 0) { int e = errno; free(raw); rt_crt_fail_host(e); return -1; }
+    size_t len = (size_t)r;
+    /* Complete a character split by the read. */
+    if (len > 0) {
+        size_t start = len;
+        while (start > 0 && (raw[start - 1] & 0xC0) == 0x80 && len - start < 3) start--;
+        if (start > 0) {
+            unsigned char lead = raw[start - 1];
+            size_t need = (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : (lead & 0xF8) == 0xF0 ? 4 : 1;
+            while (len - (start - 1) < need) {
+                ssize_t k = read(fd, raw + len, 1);
+                if (k <= 0) break;
+                len++;
+            }
+        }
+    }
+    size_t got = rt_utf8_to_utf16_n((const char *)raw, (int)len, (uint16_t *)buf, units);
+    free(raw);
+    if (got > units) got = units;
+    return (int)(got * 2);
 }
 
 /* ---- console I/O (_getch, _kbhit): the terminal in non-canonical mode for one read ---- */
@@ -1069,7 +1284,32 @@ static int64_t rt_crt_spawn(int mode, const char *path, char **argv, char **envp
     char **env = envp ? envp : g_crt_environ;
     fflush(NULL);
     if (mode == 2) {
-        if (search && !has_sep) execvp(host, argv); else execve(host, argv, env);
+        if (search && !has_sep) {
+            /* Search PATH ourselves, because execvp would drop `env`. */
+            const char *pv = rt_crt_getenv("PATH");
+            if (!pv || !*pv) pv = "/usr/bin:/bin";
+            int last = ENOENT;
+            char sep = strchr(pv, ';') ? ';' : ':';
+            for (const char *q = pv; *q;) {
+                const char *e = strchr(q, sep);
+                size_t n = e ? (size_t)(e - q) : strlen(q);
+                char dir[2048], full[4096];
+                if (n > 0 && n < sizeof(dir)) {
+                    memcpy(dir, q, n);
+                    dir[n] = 0;
+                    char hdir[2048];
+                    const char *d = dir;
+                    if (sep == ';' && rt_crt_map_path(dir, hdir, sizeof(hdir))) d = hdir;
+                    snprintf(full, sizeof(full), "%s/%s", d, host);
+                    if (access(full, X_OK) == 0) { execve(full, argv, env); last = errno; }
+                }
+                if (!e) break;
+                q = e + 1;
+            }
+            rt_crt_fail_host(last);
+            return -1;
+        }
+        execve(host, argv, env);
         rt_crt_fail_host(errno);
         return -1;
     }

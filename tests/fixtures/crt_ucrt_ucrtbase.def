@@ -37,6 +37,7 @@ _jn
 qsort
 setlocale
 mbstowcs
+mbstowcs_s
 ___mb_cur_max_func
 _time64
 _gmtime64_s

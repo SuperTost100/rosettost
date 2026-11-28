@@ -975,9 +975,7 @@ static GROUPS: &[Group] = &[
             f!(ungetwc),
             alias!("_ungetwc_nolock", ungetwc),
             f!(fwide),
-            f!(tmpnam),
             f!(tmpnam_s),
-            f!(_wtmpnam),
             f!(_tempnam),
             f!(_wtempnam),
             f!(_mktemp),
@@ -1243,20 +1241,43 @@ static GROUPS: &[Group] = &[
     ),
 ];
 
-/// Exports whose meaning differs between msvcrt.dll and the UCRT.
-fn msvcrt_only(name: &str) -> Option<(&'static str, &'static str)> {
-    match name {
-        // msvcrt.dll's wcstok is the legacy two-argument form; the UCRT's takes a context.
-        "wcstok" => Some(("wcstok", "rt_api_crt_wcstok_legacy")),
-        _ => None,
-    }
-}
+/// Exports whose meaning differs between msvcrt.dll and the UCRT:
+/// (name, msvcrt.dll symbol, UCRT symbol, description).
+static SPLIT: &[(&str, Option<&str>, &str, &str)] = &[
+    // msvcrt.dll's wcstok is the legacy two-argument form; the UCRT's takes a context.
+    (
+        "wcstok",
+        Some("rt_api_crt_wcstok_legacy"),
+        "rt_api_crt_wcstok_s",
+        "UTF-16 wide strings (wcs*, wmem*)",
+    ),
+    (
+        "_wcstok",
+        None,
+        "rt_api_crt_wcstok_legacy",
+        "UTF-16 wide strings (wcs*, wmem*)",
+    ),
+    // L_tmpnam is 14 for msvcrt.dll and 260 for the UCRT, so the names differ in length.
+    (
+        "tmpnam",
+        Some("rt_api_crt_tmpnam"),
+        "rt_api_crt_tmpnam_ucrt",
+        "stdio streams on host FILE objects",
+    ),
+    (
+        "_wtmpnam",
+        Some("rt_api_crt__wtmpnam"),
+        "rt_api_crt__wtmpnam_ucrt",
+        "stdio streams on host FILE objects",
+    ),
+];
 
-fn ucrt_only(name: &str) -> Option<(&'static str, &'static str)> {
-    match name {
-        "wcstok" => Some(("wcstok", "rt_api_crt_wcstok_s")),
-        "_wcstok" => Some(("_wcstok", "rt_api_crt_wcstok_legacy")),
-        _ => None,
+fn split_entry(dll_lower: &str, name: &str) -> Option<(&'static str, &'static str)> {
+    let (_, ms, uc, desc) = SPLIT.iter().find(|(n, ..)| *n == name)?;
+    if is_ucrt_dll(dll_lower) {
+        Some((uc, desc))
+    } else {
+        ms.map(|s| (s, *desc))
     }
 }
 
@@ -1269,23 +1290,19 @@ pub fn crt_entries() -> impl Iterator<Item = (&'static str, &'static str, &'stat
     GROUPS
         .iter()
         .flat_map(|(desc, entries)| entries.iter().map(move |(n, s)| (*n, *s, *desc)))
-        .chain(
-            [msvcrt_only("wcstok"), ucrt_only("wcstok")]
-                .into_iter()
-                .flatten()
-                .map(|(n, s)| (n, s, "UTF-16 wide strings (wcs*, wmem*)")),
-        )
+        .chain(SPLIT.iter().flat_map(|(n, ms, uc, desc)| {
+            ms.iter()
+                .map(move |s| (*n, *s, *desc))
+                .chain(std::iter::once((*n, *uc, *desc)))
+        }))
 }
 
 /// Looks up a CRT export (`dll_lower` is the importing DLL name, lowercase).
 pub(crate) fn lookup_crt(dll_lower: &str, name: &str) -> Option<ApiSpec> {
-    let special = if is_ucrt_dll(dll_lower) {
-        ucrt_only(name)
-    } else {
-        msvcrt_only(name)
-    };
-    let (sym, desc) = if let Some((_, sym)) = special {
-        (sym, "UTF-16 wide strings (wcs*, wmem*)")
+    let (sym, desc) = if let Some(hit) = split_entry(dll_lower, name) {
+        hit
+    } else if SPLIT.iter().any(|(n, ..)| *n == name) {
+        return None;
     } else {
         GROUPS.iter().find_map(|(desc, entries)| {
             entries

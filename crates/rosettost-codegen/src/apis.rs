@@ -517,7 +517,10 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_crt_puts" => "c->rax = (uint64_t)(int64_t)puts((const char*)(uintptr_t)c->rcx);",
         "rt_api_crt_putchar" => "c->rax = (uint64_t)(int64_t)putchar((int)c->rcx);",
         "rt_api_crt_atoi" => "c->rax = (uint64_t)(int64_t)atoi((const char*)(uintptr_t)c->rcx);",
-        "rt_api_crt_abort" => "abort();",
+        // With the CRT glue, abort() calls the guest's SIGABRT handler and exits with code 3.
+        "rt_api_crt_abort" => {
+            "\n#ifdef RT_CRT_GLUE\n    rt_crt_abort(c);\n#else\n    abort();\n#endif"
+        }
         _ => "rt_trap(\"missing lowering implementation\");",
     };
     writeln!(

@@ -223,6 +223,37 @@ fn startup_environment_exit_handlers_signals_threads_and_setjmp() {
         stderr.contains("longjmp to jmp_buf") && stderr.contains("not active"),
         "stderr: {stderr}"
     );
+
+    // abort() runs the guest's SIGABRT handler and exits with code 3, as on Windows.
+    let ab = run(&bin, &tmp, &["abort"], &[], "");
+    assert_eq!(ab.status.code(), Some(3));
+    assert_eq!(String::from_utf8_lossy(&ab.stdout), "sigabrt handler ran\n");
+
+    // _execvpe searches PATH and passes the environment it was given.
+    let ex = run(&bin, &tmp, &["execvpe"], &[], "");
+    assert_eq!(String::from_utf8_lossy(&ex.stdout), "env=from-envp\n");
+
+    // A host SIGINT runs the guest handler on a thread of its own.
+    let mut child = Command::new(&bin)
+        .arg("ctrl-c")
+        .current_dir(&tmp)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(kill.success());
+    line.clear();
+    std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+    assert_eq!(line, "handler ran on another thread\n");
+    assert!(child.wait().unwrap().success());
     let _ = fs::remove_dir_all(&tmp);
 }
 
