@@ -207,6 +207,15 @@ pub struct ResolvedImport {
     pub macos_equivalent: String,
 }
 
+/// The C runtime functions that start a program: `_spawn*` and `_exec*`, narrow and wide.
+fn crt_starts_processes(name: &str) -> bool {
+    let n = name
+        .strip_prefix("_w")
+        .or_else(|| name.strip_prefix('_'))
+        .unwrap_or("");
+    n.starts_with("spawn") || n.starts_with("exec")
+}
+
 /// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime.
 pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
     dll_lower.starts_with("api-ms-win-crt-")
@@ -1538,6 +1547,11 @@ pub fn audit_pe_graph(
             if audited.supported {
                 if let Some(feat) = audited.required_feature {
                     required_features.insert(feat);
+                }
+                // The C runtime starts children through the process glue, which also knows
+                // when the program starts itself.
+                if is_crt_dll(&imp.dll_lower) && crt_starts_processes(&audited.symbol) {
+                    required_features.insert(Feature::Process);
                 }
                 supported_details.push(audited);
             } else {

@@ -1309,7 +1309,11 @@ static char **rt_crt_copy_wargv(uint64_t v) {
 static int64_t rt_crt_spawn(int mode, const char *path, char **argv, char **envp, bool search) {
     if (!path || !argv) { rt_crt_fail(RT_WEINVAL); return -1; }
 #ifdef RT_HAVE_PROC_SPAWN
-    if (mode != 2) {
+    if (mode == 2) {
+        rt_crt_fail_host(rt_proc_exec_crt(path, argv, envp ? envp : g_crt_environ, search));
+        return -1;
+    }
+    {
         fflush(NULL);
         int err = 0;
         uint64_t h = rt_proc_spawn_crt(path, argv, envp ? envp : g_crt_environ, search, &err);

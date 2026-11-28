@@ -7,6 +7,7 @@
 pub const PROC_SPAWN_DECLS_C: &str = r#"
 #define RT_HAVE_PROC_SPAWN 1
 static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bool search, int *err);
+static int rt_proc_exec_crt(const char *path, char **argv, char **envp, bool search);
 static uint64_t rt_win_get_exit_code_process(uint64_t h, uint32_t *code);
 "#;
 
@@ -381,26 +382,62 @@ static uint64_t rt_proc_track(pid_t pid, const char *prog, uint32_t flags, uint6
 /* _spawn* of the C runtime: the arguments are joined with spaces, without quoting, into one
    command line that the child splits by the Microsoft rules, as msvcrt does. Every inheritable
    handle reaches the child. Returns the process handle (0 on failure, with errno set). */
-static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bool search, int *err) {
-    char prog[2048], rel[2100];
+/* The program and arguments of a C runtime _spawn* or _exec*: `prog` is the host program (this
+   program's native executable when it starts itself, `self`), and the arguments are joined into
+   one command line and split again. Returns the argument vector, or NULL with *err. */
+static char **rt_crt_child_args(const char *path, char **argv, bool search, char *prog, size_t cap, bool *self, int *err) {
+    char rel[2100];
     bool has_sep = strchr(path, '\\') || strchr(path, '/') || strchr(path, ':');
     /* _spawnv without a folder looks in the current directory only; _spawnvp searches. */
     const char *lookup = path;
     if (!search && !has_sep) { snprintf(rel, sizeof(rel), ".\\%s", path); lookup = rel; }
-    uint32_t werr = rt_resolve_program(lookup, prog, sizeof(prog));
-    if (werr) { *err = werr == 193u ? ENOEXEC : ENOENT; return 0; }
+    uint32_t werr = rt_resolve_program(lookup, prog, cap);
+    if (werr) { *err = werr == 193u ? ENOEXEC : ENOENT; return NULL; }
     size_t len = 1;
     for (size_t i = 0; argv[i]; i++) len += strlen(argv[i]) + 1;
     char *cmd = (char *)malloc(len);
-    if (!cmd) { *err = ENOMEM; return 0; }
+    if (!cmd) { *err = ENOMEM; return NULL; }
     cmd[0] = '\0';
     for (size_t i = 0; argv[i]; i++) { if (i) strcat(cmd, " "); strcat(cmd, argv[i]); }
     int argc = 0;
     char **child_argv = rt_win_cmdline_to_argv(cmd, &argc);
     free(cmd);
-    if (!child_argv) { *err = ENOMEM; return 0; }
+    if (!child_argv) { *err = ENOMEM; return NULL; }
     char native[2048];
-    bool self = rt_native_self_exe(native, sizeof(native)) && strcmp(native, prog) == 0;
+    *self = rt_native_self_exe(native, sizeof(native)) && strcmp(native, prog) == 0;
+    return child_argv;
+}
+
+/* _exec* and _P_OVERLAY: this process becomes the program, with the inheritable handles and
+   mappings a spawned child would get. Returns only on failure, with the errno value. */
+static int rt_proc_exec_crt(const char *path, char **argv, char **envp, bool search) {
+    char prog[2048];
+    bool self = false;
+    int err = 0;
+    char **child_argv = rt_crt_child_args(path, argv, search, prog, sizeof(prog), &self, &err);
+    if (!child_argv) return err;
+    char map_env[4096] = "";
+    int maps[128], nmap = 0;
+#if defined(RT_HANDLE_MAP_OFFSET)
+    nmap = rt_map_inherit_list(map_env, sizeof(map_env), maps, 128, NULL, 0);
+#endif
+    for (int i = 0; i < nmap; i++) rt_fd_set_inherit(maps[i], true);
+    char *extra[1] = { map_env };
+    char **child_env = rt_child_envp(envp, self, extra, map_env[0] ? 1 : 0);
+    fflush(NULL);
+    if (child_env) execve(prog, child_argv, child_env);
+    err = child_env ? errno : ENOMEM;
+    for (int i = 0; i < nmap; i++) rt_fd_set_inherit(maps[i], false);
+    free(child_env);
+    rt_free_argv(child_argv);
+    return err;
+}
+
+static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bool search, int *err) {
+    char prog[2048];
+    bool self = false;
+    char **child_argv = rt_crt_child_args(path, argv, search, prog, sizeof(prog), &self, err);
+    if (!child_argv) return 0;
     const int fds[3] = { 0, 1, 2 };
     pid_t pid = -1;
     int rc = rt_proc_spawn(&pid, prog, child_argv, envp, fds, NULL, 0u, true, self, NULL, 0);
