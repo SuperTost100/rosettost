@@ -710,29 +710,6 @@ static uint64_t rt_win_init_security_interface(bool wide) {
 #endif
 }
 
-/* --- Vectored exception handlers: registered and removable. shortcut: the runtime raises no
-   SEH exceptions (faults end the process), so registered handlers are never called; deliver
-   exceptions once the runtime turns faults into Windows exceptions. --- */
-typedef struct RtVeh { uint64_t magic; uint64_t fn; struct RtVeh *next; } RtVeh;
-static RtVeh *g_vehs = NULL;
-static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t rt_win_add_veh(uint64_t fn) {
-    if (!fn) { g_last_error = 87; return 0; }
-    RtVeh *v = (RtVeh*)calloc(1, sizeof(RtVeh));
-    if (!v) { g_last_error = 8; return 0; }
-    v->magic = 0x52545645484E444CULL; v->fn = fn;
-    pthread_mutex_lock(&g_veh_mu); v->next = g_vehs; g_vehs = v; pthread_mutex_unlock(&g_veh_mu);
-    return (uint64_t)(uintptr_t)v;
-}
-static uint64_t rt_win_remove_veh(uint64_t cookie) {
-    pthread_mutex_lock(&g_veh_mu);
-    for (RtVeh **pp = &g_vehs; *pp; pp = &(*pp)->next) {
-        if ((uint64_t)(uintptr_t)*pp == cookie) { RtVeh *v = *pp; *pp = v->next; pthread_mutex_unlock(&g_veh_mu); free(v); return 1; }
-    }
-    pthread_mutex_unlock(&g_veh_mu);
-    return 0;
-}
-
 /* userenv: the profile folder is $HOME, in Windows form. */
 static uint64_t rt_win_profile_dir(void *buf, uint32_t *size, bool parent) {
     if (!size) { g_last_error = 87; return 0; }
@@ -1003,8 +980,6 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_image_nt_header" => {
             "uint64_t _b = c->rcx; c->rax = 0; if (_b && rd16(_b) == 0x5A4D) { uint32_t _o = rd32(_b + 0x3C); if (_o < 0x1000 && rd32(_b + _o) == 0x4550) c->rax = _b + _o; }"
         }
-        "rt_api_add_veh" => "c->rax = rt_win_add_veh(c->rdx);",
-        "rt_api_remove_veh" => "c->rax = rt_win_remove_veh(c->rcx);",
         // --- secur32 and crypt32: no providers or stores ---
         "rt_api_init_security_interface_a" => "c->rax = rt_win_init_security_interface(false);",
         "rt_api_init_security_interface_w" => "c->rax = rt_win_init_security_interface(true);",

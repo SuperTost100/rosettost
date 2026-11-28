@@ -10,6 +10,9 @@ typedef struct RtSjFrame {
     struct RtSjFrame *outer;
     struct RtSjEntry *entries;
     int active;
+    /* x64: the lowest address of the function's frame records when it also has an exception
+       resume record (see eh/header.h); null means this record. */
+    const void *low;
 } RtSjFrame;
 jmp_buf *rt_sj_prepare(CpuState *c, RtSjFrame *frame);
 void rt_sj_frame_end(RtSjFrame *frame);

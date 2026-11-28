@@ -1028,64 +1028,79 @@ static inline void rt_xrstor(CpuState *c, uint64_t a, uint64_t rfbm) {
     }
 }
 
-/* div/idiv. What the CPU raises #DE for, a zero divisor or a quotient that does not fit,
-   stops the program with a trap; the checks run before any C division that could overflow. */
-void rt_trap(const char *msg);
-#define RT_DIV_ERROR() do { rt_trap("guest integer divide error"); return; } while (0)
-static inline void rt_div8u(CpuState *c, uint64_t s) {
+/* div/idiv. What the CPU raises #DE for, a zero divisor (1) or a quotient that does not fit (2),
+   is returned to the lifted code, which raises the guest exception; the checks run before any
+   C division that could overflow. 0 means the division happened. */
+#define RT_DIV_ZERO() return 1u
+#define RT_DIV_ERROR() return 2u
+static inline unsigned rt_div8u(CpuState *c, uint64_t s) {
     uint32_t n = (uint16_t)c->rax, d = (uint8_t)s;
-    if (d == 0 || n / d > 0xFFu) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
+    if (n / d > 0xFFu) RT_DIV_ERROR();
     c->rax = (c->rax & ~0xFFFFULL) | (n / d) | ((uint64_t)(n % d) << 8);
+    return 0u;
 }
-static inline void rt_div8s(CpuState *c, uint64_t s) {
+static inline unsigned rt_div8s(CpuState *c, uint64_t s) {
     int32_t n = (int16_t)c->rax, d = (int8_t)s;
-    if (d == 0) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
     int32_t q = n / d;
     if (q > 127 || q < -128) RT_DIV_ERROR();
     c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)q | ((uint64_t)(uint8_t)(n % d) << 8);
+    return 0u;
 }
-static inline void rt_div16u(CpuState *c, uint64_t s) {
+static inline unsigned rt_div16u(CpuState *c, uint64_t s) {
     uint32_t n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax, d = (uint16_t)s;
-    if (d == 0 || n / d > 0xFFFFu) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
+    if (n / d > 0xFFFFu) RT_DIV_ERROR();
     c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(n / d);
     c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
+    return 0u;
 }
-static inline void rt_div16s(CpuState *c, uint64_t s) {
+static inline unsigned rt_div16s(CpuState *c, uint64_t s) {
     int64_t n = (int32_t)(((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax), d = (int16_t)s;
-    if (d == 0) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
     int64_t q = n / d;
     if (q > 32767 || q < -32768) RT_DIV_ERROR();
     c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)q;
     c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
+    return 0u;
 }
-static inline void rt_div32u(CpuState *c, uint64_t s) {
+static inline unsigned rt_div32u(CpuState *c, uint64_t s) {
     uint64_t n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax;
     uint32_t d = (uint32_t)s;
-    if (d == 0 || (uint32_t)c->rdx >= d) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
+    if ((uint32_t)c->rdx >= d) RT_DIV_ERROR();
     c->rax = (uint32_t)(n / d);
     c->rdx = (uint32_t)(n % d);
+    return 0u;
 }
-static inline void rt_div32s(CpuState *c, uint64_t s) {
+static inline unsigned rt_div32s(CpuState *c, uint64_t s) {
     int64_t n = (int64_t)(((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax), d = (int32_t)(uint32_t)s;
-    if (d == 0 || (d == -1 && n == INT64_MIN)) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
+    if (d == -1 && n == INT64_MIN) RT_DIV_ERROR();
     int64_t q = n / d;
     if (q > 2147483647LL || q < -2147483648LL) RT_DIV_ERROR();
     c->rax = (uint32_t)q;
     c->rdx = (uint32_t)(n % d);
+    return 0u;
 }
-static inline void rt_div64u(CpuState *c, uint64_t d) {
-    if (d == 0 || c->rdx >= d) RT_DIV_ERROR();
+static inline unsigned rt_div64u(CpuState *c, uint64_t d) {
+    if (d == 0) RT_DIV_ZERO();
+    if (c->rdx >= d) RT_DIV_ERROR();
     unsigned __int128 n = ((unsigned __int128)c->rdx << 64) | c->rax;
     c->rax = (uint64_t)(n / d);
     c->rdx = (uint64_t)(n % d);
+    return 0u;
 }
-static inline void rt_div64s(CpuState *c, uint64_t s) {
+static inline unsigned rt_div64s(CpuState *c, uint64_t s) {
     int64_t d = (int64_t)s;
-    if (d == 0 || (d == -1 && c->rdx == 0x8000000000000000ULL && c->rax == 0)) RT_DIV_ERROR();
+    if (d == 0) RT_DIV_ZERO();
+    if (d == -1 && c->rdx == 0x8000000000000000ULL && c->rax == 0) RT_DIV_ERROR();
     __int128 n = (__int128)(((unsigned __int128)c->rdx << 64) | c->rax);
     __int128 q = n / d;
     if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) RT_DIV_ERROR();
     c->rax = (uint64_t)(int64_t)q;
     c->rdx = (uint64_t)(int64_t)(n % d);
+    return 0u;
 }
 "##;

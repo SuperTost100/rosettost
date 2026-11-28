@@ -57,10 +57,31 @@ Text mode does not translate `"\n"` to `"\r\n"` when writing, nor back when read
 
 These parts are not done yet:
 
-- C++ exceptions and structured exceptions. The frame handlers (`__CxxFrameHandler3/4`, `__C_specific_handler`) link, because registering them costs nothing, but a `throw` (`_CxxThrowException`) stops the app with a message that names the thrown type.
+- `__CxxFrameHandler4` (`vcruntime140_1.dll`, the default of `/MD` C++ apps built with Visual Studio 2019 and later) is not lowered yet: an exception that reaches a frame using it stops the app with a message. `__CxxFrameHandler3` and the `/MT` copy of `__CxxFrameHandler4` work (see [Exceptions](#exceptions)).
 - `setjmp` in ARM64 guests and `setjmp` reached through a function pointer stop the app with a message.
 - 32-bit x86 guests use only the 18 C runtime functions that existed before the full CRT lowering.
 - Without an invalid-parameter handler, Windows ends the process on an invalid CRT argument. Here the call returns the documented error instead.
+
+## Exceptions
+
+x64 guests get Windows exception handling with the Windows algorithms, working on the guest's own state. Lifted code keeps the real return addresses and saved registers on the guest stack, so the modules' `.pdata` and `UNWIND_INFO` unwind guest frames exactly as on Windows. The runtime is in `crates/rosettost-codegen/src/eh/`:
+
+| Part | What it does |
+|---|---|
+| ntdll primitives | `RtlCaptureContext`, `RtlLookupFunctionEntry`, `RtlPcToFileHeader`, `RtlVirtualUnwind` (every unwind code, chained info, epilog detection), `RtlUnwind`/`RtlUnwindEx` (termination handlers, target unwind, collided unwinds), `RtlRestoreContext` (`setjmp` buffers and consolidation callbacks), `RtlAddFunctionTable` and `RtlCaptureStackBackTrace` |
+| Dispatch | `RaiseException` and `RtlRaiseException` call vectored handlers, then frame handlers (with nested exceptions), then vectored continue handlers. With no handler, the top-level filter from `SetUnhandledExceptionFilter` runs. If it does not continue, the app prints the exception code and address and exits with the code, as Windows Error Reporting ends it |
+| vcruntime | `__C_specific_handler`, `__CxxFrameHandler3` (and `__CxxFrameHandler`, `__GSHandlerCheck_EH`), `_CxxThrowException` and `_local_unwind` |
+| Raised by translated code | `div`/`idiv` raise `EXCEPTION_INT_DIVIDE_BY_ZERO` or `EXCEPTION_INT_OVERFLOW`, `int3` raises `EXCEPTION_BREAKPOINT`, `ud2` raises `EXCEPTION_ILLEGAL_INSTRUCTION`; `__fastfail` ends the process with `STATUS_STACK_BUFFER_OVERRUN` without running handlers, as Windows does |
+
+Exceptions continue in functions whose C frame is still live (a GCC landing pad, an `__except` block, a catch continuation). The lifter finds those addresses in the unwind data (GCC's LSDA, scope tables, `FuncInfo` and `FuncInfo4`, and the `lea` a catch funclet returns its continuation with), decodes them, and gives the functions that contain them a native jump point at entry. Other functions pay nothing.
+
+Limits:
+
+- A host `SIGSEGV` or `SIGBUS` has no precise guest instruction, so it ends the app as an unhandled `EXCEPTION_ACCESS_VIOLATION` instead of reaching `__except` blocks or vectored handlers.
+- An exception thrown in a guest callback that native glue calls (a `qsort` comparator, a window procedure) counts as unhandled there instead of unwinding into the code that called the API.
+- `longjmp` from a statically linked MSVC CRT continues at its `setjmp` only if the lifter gave that call a resume point, which it does not do yet.
+- `RtlRestoreContext` can continue at a context `RtlCaptureContext` took only when the capture was a direct call: a call through a function pointer gets no resume point, because giving one to every indirect call would put a jump point in most functions.
+- ARM64 and x86 guests keep the old behaviour: the unwinding APIs are no-ops and `RaiseException` stops the app with a message.
 
 ## Unsupported APIs and binaries
 
