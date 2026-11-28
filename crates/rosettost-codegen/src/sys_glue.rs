@@ -1,10 +1,10 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`, `comm_glue`,
-//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, `ole_shell_glue`, and the late
-//! registry pieces of `registry_glue`) and finds their lowering bodies.
+//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, `ole_shell_glue`, `idn_glue`, and
+//! the late registry pieces of `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, files_glue, net_glue, ole_shell_glue, process_glue, registry_glue, security_glue,
-    shlwapi_glue, sync_glue, sysinfo_glue,
+    comm_glue, files_glue, idn_glue, net_glue, ole_shell_glue, process_glue, registry_glue,
+    security_glue, shlwapi_glue, sync_glue, sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -55,6 +55,9 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         }
         out.push_str(ole_shell_glue::GLUE_OLE_C);
     }
+    if f.contains(&Feature::Locale) {
+        out.push_str(idn_glue::GLUE_IDN_C);
+    }
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
         out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_C);
@@ -88,6 +91,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| registry_glue::api_body(sym))
         .or_else(|| shlwapi_glue::api_body(sym))
         .or_else(|| ole_shell_glue::api_body(sym))
+        .or_else(|| idn_glue::api_body(sym))
 }
 
 #[cfg(test)]
