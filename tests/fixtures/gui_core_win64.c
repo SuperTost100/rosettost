@@ -401,6 +401,37 @@ static HBITMAP make_dib(int w, int h, DWORD **bits) {
     return CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)bits, NULL, 0);
 }
 
+/* How the LCL paints a windowless control (TWinControl.PaintControls): save the DC, move the
+   window origin to the control's position, clip to its size, draw at (0,0), restore. */
+static void test_paint_controls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    DWORD *bits = NULL;
+    HBITMAP dib = make_dib(40, -40, &bits);
+    HGDIOBJ old = SelectObject(dc, dib);
+    RECT all = {0, 0, 40, 40}, r8 = {0, 0, 8, 8};
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255)), red = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(dc, &all, white);
+    int saved = SaveDC(dc);
+    POINT p = {0, 0};
+    GetWindowOrgEx(dc, &p);
+    SetWindowOrgEx(dc, p.x - 10, p.y - 20, NULL);
+    IntersectClipRect(dc, 0, 0, 5, 5);
+    FillRect(dc, &r8, red);
+    RestoreDC(dc, saved);
+    check_num("paint_control_at_its_place", GetPixel(dc, 12, 22) == RGB(255, 0, 0) && GetPixel(dc, 2, 2) == RGB(255, 255, 255), GetPixel(dc, 12, 22));
+    check_num("paint_control_clipped", GetPixel(dc, 16, 22) == RGB(255, 255, 255) && GetPixel(dc, 12, 26) == RGB(255, 255, 255), GetPixel(dc, 16, 22));
+    POINT q = {1, 1};
+    GetWindowOrgEx(dc, &q);
+    check("paint_control_origin_restored", q.x == 0 && q.y == 0);
+    FillRect(dc, &r8, red);
+    check_num("paint_control_clip_restored", GetPixel(dc, 6, 6) == RGB(255, 0, 0), GetPixel(dc, 6, 6));
+    DeleteObject(red);
+    DeleteObject(white);
+    SelectObject(dc, old);
+    DeleteObject(dib);
+    DeleteDC(dc);
+}
+
 static void test_pixels(void) {
     HDC dc = CreateCompatibleDC(NULL);
     DWORD *bits = NULL;
@@ -562,6 +593,22 @@ static void test_default_paint(void) {
     HDC dc = GetDC(h);
     check_num("class_brush_drawn", GetPixel(dc, 5, 5) == RGB(255, 0, 0), GetPixel(dc, 5, 5));
     ReleaseDC(h, dc);
+
+    /* GetRandomRgn(SYSRGN) gives a window DC's visible region in screen coordinates, as on
+       Windows NT: the LCL moves it back by the window's screen position to clip its double
+       buffer, so a region left in client coordinates clipped everything away */
+    HRGN sys = CreateRectRgn(0, 0, 1, 1);
+    HDC sdc = GetDC(h);
+    POINT so = {0, 0};
+    ClientToScreen(h, &so);
+    RECT scr, sbox;
+    GetClientRect(h, &scr);
+    int sgot = GetRandomRgn(sdc, sys, SYSRGN);
+    GetRgnBox(sys, &sbox);
+    check_num("random_rgn_in_screen_coordinates", sgot == 1 && sbox.left == so.x && sbox.top == so.y &&
+              sbox.right == so.x + scr.right && sbox.bottom == so.y + scr.bottom, (unsigned)sbox.left);
+    ReleaseDC(h, sdc);
+    DeleteObject(sys);
 
     /* WM_PRINT draws the window and its children into another DC, as double-buffering apps
        (Notepad++'s tab bar) ask DefWindowProc to */
@@ -863,6 +910,7 @@ void entry(void) {
     test_dialog();
     test_text();
     test_pixels();
+    test_paint_controls();
     test_helpers();
     test_console_imports();
     finish("gui_core");

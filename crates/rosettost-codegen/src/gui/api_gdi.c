@@ -990,7 +990,8 @@ RT_GUI_API(rt_api_get_clip_rgn) {
     GRETI(r);
 }
 RT_GUI_API(rt_api_get_random_rgn) {
-    /* SYSRGN (4): the DC's visible region, in screen coordinates for window DCs */
+    /* SYSRGN (4): the DC's visible region, in screen coordinates for window DCs as on Windows
+       NT; CLIPRGN (1) and the others stay in device units */
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(GA(0));
     RtGdiObj *o = rt_gdi_get(GA(1), RT_GO_REGION);
@@ -998,6 +999,17 @@ RT_GUI_API(rt_api_get_random_rgn) {
     if (dc && o) {
         rt_rgn_copy(&o->rgn, &dc->vis);
         if (GI(2) == 1 && dc->st.has_clip) rt_rgn_and(&o->rgn, &dc->st.clip);
+        RtWnd *w = dc->hwnd ? rt_wnd(dc->hwnd) : NULL;
+        if (GI(2) == 4 && w) {
+            /* the device origin on screen: the client area's, or the window's for GetWindowDC */
+            int x = 0, y = 0;
+            if (dc->whole_window) {
+                RtWnd *p = w->parent ? rt_wnd(w->parent) : NULL;
+                if (p) rt_wnd_client_to_screen(p, &x, &y);
+                x += w->wr.l; y += w->wr.t;
+            } else rt_wnd_client_to_screen(w, &x, &y);
+            rt_rgn_offset(&o->rgn, x, y);
+        }
         r = 1;
     }
     rt_gdi_unlock();
