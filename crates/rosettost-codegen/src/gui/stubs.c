@@ -3,7 +3,8 @@
    Each is replaced by its own file. */
 
 #ifndef RT_GUI_HAVE_CONTROLS
-static void rt_builtin_classes_init(void) {}
+static void rt_comctl_register_classes(void); /* comctl.c */
+static void rt_builtin_classes_init(void) { rt_comctl_register_classes(); }
 static bool rt_ctl_string_msg(RtWnd *w, uint32_t msg) { (void)w; (void)msg; return false; }
 static void rt_def_scroll_paint(RtWnd *w) { (void)w; }
 static uint64_t rt_def_ctlcolor(uint32_t msg, uint64_t hdc) {

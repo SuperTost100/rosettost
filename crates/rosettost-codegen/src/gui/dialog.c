@@ -602,6 +602,7 @@ RT_GUI_API(rt_api_get_dialog_base_units) {
 }
 
 /* ---- built-in classes ---- */
+static void rt_comctl_register_classes(void); /* comctl.c */
 static void rt_builtin_classes_init(void) {
     struct { const char *name; RtWndProcC fn; RtGuiNativeFn entry; uint32_t style; int extra; uint16_t cursor; uint16_t atom; } k[] = {
         { "Button", rt_button_proc, rt_button_proc_entry, CS_DBLCLKS | CS_PARENTDC | CS_HREDRAW | CS_VREDRAW, 8, 32512, 0 },
@@ -625,7 +626,5 @@ static void rt_builtin_classes_init(void) {
             for (int c = 0; c < RT_MAX_CLASSES; c++) if (g_classes[c].used && g_classes[c].atom == k[i].atom) { memcpy(g_classes[c].name, name, sizeof(uint16_t) * (size_t)(n + 1)); }
         }
     }
-#ifdef RT_GUI_HAVE_COMCTL
-    rt_comctl_register_classes();
-#endif
+    rt_comctl_register_classes(); /* comctl32's classes exist as soon as the app runs */
 }

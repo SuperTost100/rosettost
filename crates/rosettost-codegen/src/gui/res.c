@@ -279,6 +279,41 @@ static RtIcon *rt_icon_scaled(const RtIcon *s, int w, int h) {
     return ic;
 }
 
+/* For comctl32's image lists: the icon at cx x cy as 0xAARRGGBB pixels (the caller frees them),
+   and an icon made from such pixels. Pixels the AND mask keeps are transparent.
+   shortcut: a monochrome icon's inverted pixels (AND 1, XOR 1) come out transparent; draw them
+   with DrawIconEx instead if an app puts inverting icons in an image list. */
+#define RT_GUI_HAVE_ICON_PIXELS 1
+static bool rt_icon_pixels(uint64_t hicon, int cx, int cy, uint32_t **out) {
+    *out = NULL;
+    rt_icon_lock();
+    RtIcon *ic = rt_icon_lookup(hicon);
+    if (!ic) { rt_icon_unlock(); return false; }
+    if (cx <= 0) cx = ic->w;
+    if (cy <= 0) cy = ic->h;
+    RtIcon *src = (ic->w == cx && ic->h == cy) ? ic : rt_icon_scaled(ic, cx, cy);
+    if (!src) { rt_icon_unlock(); return false; }
+    uint32_t *px = (uint32_t *)rt_gui_xalloc((size_t)cx * (size_t)cy * 4);
+    for (size_t k = 0; k < (size_t)cx * (size_t)cy; k++) {
+        if (src->alpha) px[k] = src->px[k];
+        else px[k] = src->mask[k] ? 0 : (src->px[k] | 0xFF000000u);
+    }
+    if (src != ic) rt_icon_free(src);
+    rt_icon_unlock();
+    *out = px;
+    return true;
+}
+static uint64_t rt_icon_from_pixels(const uint32_t *px, int cx, int cy) {
+    RtIcon *ic = rt_icon_alloc(cx, cy);
+    if (!ic) return 0;
+    ic->alpha = true;
+    for (size_t k = 0; k < (size_t)cx * (size_t)cy; k++) {
+        ic->px[k] = px[k];
+        ic->mask[k] = (px[k] >> 24) == 0;
+    }
+    return rt_icon_register(ic);
+}
+
 /* ---- icon directories ---- */
 typedef struct { int w, h, bpp; uint32_t bytes; uint32_t id; int hx, hy; } RtIconEntry;
 

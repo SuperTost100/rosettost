@@ -255,10 +255,8 @@ RT_GUI_API(rt_api_get_ancestor) {
     else if (flags == 2) { RtWnd *t = rt_wnd_top(w); GRET(t ? t->hwnd : 0); } /* GA_ROOT */
     else { RtWnd *t = rt_wnd_top(w); int g = 0; while (t && t->owner && rt_wnd(t->owner) && g++ < 32) t = rt_wnd(t->owner); GRET(t ? t->hwnd : 0); } /* GA_ROOTOWNER */
 }
-RT_GUI_API(rt_api_set_parent) {
-    RtWnd *w = rt_wnd(GA(0));
-    uint64_t np = GA(1);
-    if (!w || (np && !rt_wnd(np))) { g_last_error = 1400; GRET(0); return; }
+/* SetParent's work: `np` (0 or the desktop for none) becomes the parent. Returns the old one. */
+static uint64_t rt_wnd_set_parent(RtWnd *w, uint64_t np) {
     uint64_t old = rt_wnd_is_child(w) ? w->parent : g_desktop_hwnd;
     rt_wnd_lock();
     rt_wnd_unlink(w);
@@ -267,7 +265,13 @@ RT_GUI_API(rt_api_set_parent) {
     rt_wnd_link(w, -1);
     rt_wnd_unlock();
     rt_wnd_invalidate(w, NULL, true, true);
-    GRET(old);
+    return old;
+}
+RT_GUI_API(rt_api_set_parent) {
+    RtWnd *w = rt_wnd(GA(0));
+    uint64_t np = GA(1);
+    if (!w || (np && !rt_wnd(np))) { g_last_error = 1400; GRET(0); return; }
+    GRET(rt_wnd_set_parent(w, np));
 }
 RT_GUI_API(rt_api_get_window) { GRET(rt_wnd_get_rel(GA(0), GI(1))); }
 RT_GUI_API(rt_api_get_top_window) {
