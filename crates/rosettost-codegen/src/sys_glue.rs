@@ -65,6 +65,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
         out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_C);
+        out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_EX_C);
     }
     if f.contains(&Feature::Sockets) {
         out.push_str(net_glue::GLUE_NET_C);
@@ -84,10 +85,6 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str("#define RT_REG_NOTIFY_EVENTS 1\n");
         }
         out.push_str(registry_glue::GLUE_REGISTRY_NOTIFY_C);
-    }
-    // The window questions read the GUI glue's window table.
-    if f.contains(&Feature::GuiWindowing) {
-        out.push_str(console_ui_glue::GLUE_CONSOLE_GUI_C);
     }
 }
 

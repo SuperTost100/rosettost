@@ -658,6 +658,17 @@ const DYNAMIC_DLLS: &[&str] = &[
     "version.dll",
     "userenv.dll",
     "dbghelp.dll",
+    "ntdll.dll",
+    "psapi.dll",
+    "wsock32.dll",
+    // the GUI DLLs: PuTTY loads comctl32 by name, and apps probe uxtheme and dwmapi
+    "gdi32.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "imm32.dll",
+    "uxtheme.dll",
+    "dwmapi.dll",
+    "msimg32.dll",
 ];
 
 /// Lowered system APIs that `GetProcAddress` can return although nothing imports them.
@@ -677,45 +688,49 @@ fn discover_dynamic_lowerings(
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     required_features: &mut BTreeSet<Feature>,
 ) -> Vec<ResolvedImport> {
-    let imported: BTreeSet<&str> = iat_lowerings.values().map(|r| r.symbol.as_str()).collect();
+    // A name several DLLs export (VerSetConditionMask is in kernel32 and ntdll) is found
+    // through each, so the entries are per DLL and name.
+    let imported: BTreeSet<(String, &str)> = iat_lowerings
+        .values()
+        .map(|r| (r.dll.to_ascii_lowercase(), r.symbol.as_str()))
+        .collect();
     // A DLL other than kernel32 counts only when the image names it, as LoadLibrary needs.
     let dlls: Vec<&str> = DYNAMIC_DLLS
         .iter()
         .copied()
         .filter(|d| *d == "kernel32.dll" || image_names(image, d.trim_end_matches(".dll")))
         .collect();
-    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
     let mut found = Vec::new();
     for name in nul_terminated_identifiers(image) {
-        if imported.contains(name) || !seen.insert(name) {
-            continue;
-        }
         let sym = ImportSymbol::ByName(name.to_string());
-        let Some((dll, spec)) = dlls
-            .iter()
-            .find_map(|d| lookup_api_for_arch(arch, d, &sym).map(|s| (*d, s)))
-        else {
-            continue;
-        };
-        if spec
-            .lowering_symbol
-            .starts_with(rosettost_ir::CRT_DATA_PREFIX)
-            || spec.feature.is_some_and(|f| {
-                !required_features.contains(&f) && !f.macos_frameworks().is_empty()
-            })
-        {
-            continue;
+        for &dll in &dlls {
+            if imported.contains(&(dll.to_string(), name)) || !seen.insert((dll, name)) {
+                continue;
+            }
+            let Some(spec) = lookup_api_for_arch(arch, dll, &sym) else {
+                continue;
+            };
+            if spec
+                .lowering_symbol
+                .starts_with(rosettost_ir::CRT_DATA_PREFIX)
+                || spec.feature.is_some_and(|f| {
+                    !required_features.contains(&f) && !f.macos_frameworks().is_empty()
+                })
+            {
+                continue;
+            }
+            if let Some(f) = spec.feature {
+                required_features.insert(f);
+            }
+            found.push(ResolvedImport {
+                dll: dll.to_string(),
+                symbol: name.to_string(),
+                lowering_symbol: spec.lowering_symbol.to_string(),
+                is_stub: false,
+                macos_equivalent: spec.macos_equivalent.to_string(),
+            });
         }
-        if let Some(f) = spec.feature {
-            required_features.insert(f);
-        }
-        found.push(ResolvedImport {
-            dll: dll.to_string(),
-            symbol: name.to_string(),
-            lowering_symbol: spec.lowering_symbol.to_string(),
-            is_stub: false,
-            macos_equivalent: spec.macos_equivalent.to_string(),
-        });
     }
     found
 }

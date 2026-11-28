@@ -12,6 +12,11 @@
 //! `[prefix:]arg,arg,...>ret`. The prefix `c:` marks a cdecl function (the caller pops), and
 //! `*:` a lowering shared by stdcall imports with different argument counts, which leaves its
 //! arguments for the call site to pop. Lowerings named `rt_api_crt_*` are cdecl without a prefix.
+//! `!:` marks a stdcall adapter written by hand in the GUI glue (`gui/x86.c` in
+//! rosettost-codegen, as `RT_X86_GUI_ADAPTER`): its signature documents the stack arguments it
+//! pops, and the code generator emits nothing for it.
+//!
+//! The GUI signatures live in `x86_gui_sigs.in`, the others in `x86_sigs.in`.
 //!
 //! Argument kinds, each one 4-byte stack slot unless noted:
 //!
@@ -39,6 +44,7 @@
 //! | `ov` | `OVERLAPPED*` |
 //! | `m` | `HMODULE` |
 //! | `t:<name>` | structure with a converter pair `rt_x86_cv_<name>_in` / `_out` |
+//! | `mw` / `ml` | a window message's wParam and lParam: `ml` follows `mw`, which follows the message number, which follows the window; pointers in them are translated and structures converted by the GUI glue's message thunks |
 //! | `...` | variable arguments, read from the guest stack by the lowering |
 //!
 //! Return kinds: `v` (void), `u`, `i`, `h`, `hp`, `q` (`EDX:EAX`), `d` and `f` (pushed on the
@@ -78,6 +84,8 @@ pub enum X86Arg {
     Overlapped,
     Module,
     Struct(String),
+    MsgWParam,
+    MsgLParam,
     Varargs,
 }
 
@@ -123,6 +131,8 @@ pub enum X86Conv {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct X86Sig {
     pub conv: X86Conv,
+    /// The adapter is written by hand in the GUI glue (`!:`).
+    pub glue: bool,
     pub args: Vec<X86Arg>,
     pub ret: X86Ret,
 }
@@ -182,6 +192,8 @@ fn parse_arg(tok: &str) -> Result<X86Arg, String> {
         "sa" => X86Arg::SecAttrs,
         "ov" => X86Arg::Overlapped,
         "m" => X86Arg::Module,
+        "mw" => X86Arg::MsgWParam,
+        "ml" => X86Arg::MsgLParam,
         "..." => X86Arg::Varargs,
         _ => {
             if let Some(name) = tok.strip_prefix("t:") {
@@ -232,8 +244,11 @@ fn parse_ret(tok: &str) -> Result<X86Ret, String> {
 
 /// Parses a signature string (see the module docs). `sym` decides the default convention.
 pub fn parse_x86_sig(sym: &str, text: &str) -> Result<X86Sig, String> {
+    let glue = text.starts_with("!:");
     let (conv, body) = if let Some(b) = text.strip_prefix("c:") {
         (X86Conv::Cdecl, b)
+    } else if let Some(b) = text.strip_prefix("!:") {
+        (X86Conv::Stdcall, b)
     } else if let Some(b) = text.strip_prefix("*:") {
         (X86Conv::CallerPops, b)
     } else if sym.starts_with("rt_api_crt_") {
@@ -268,7 +283,7 @@ pub fn parse_x86_sig(sym: &str, text: &str) -> Result<X86Sig, String> {
     {
         return Err(format!("`...` must come last in `{text}`"));
     }
-    for a in &parsed {
+    for (own, a) in parsed.iter().enumerate() {
         let k = match a {
             X86Arg::SizedBy(k, _)
             | X86Arg::SizedByRef(k, _)
@@ -279,11 +294,30 @@ pub fn parse_x86_sig(sym: &str, text: &str) -> Result<X86Sig, String> {
         if k.is_some_and(|k| k >= parsed.len()) {
             return Err(format!("argument index out of range in `{text}`"));
         }
+        // The count of a buffer or string is another argument, never the pointer itself.
+        if k == Some(own) {
+            return Err(format!("argument {own} is its own size in `{text}`"));
+        }
     }
+    // `ml` needs `mw`, the message and the window right before it.
+    for (k, a) in parsed.iter().enumerate() {
+        let ok = match a {
+            X86Arg::MsgLParam => k >= 3 && parsed[k - 1] == X86Arg::MsgWParam,
+            X86Arg::MsgWParam => parsed.get(k + 1) == Some(&X86Arg::MsgLParam),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!(
+                "`mw` must come right before `ml`, after the window and the message, in `{text}`"
+            ));
+        }
+    }
+    let ret = parse_ret(ret)?;
     Ok(X86Sig {
+        glue,
         conv,
         args: parsed,
-        ret: parse_ret(ret)?,
+        ret,
     })
 }
 
@@ -528,6 +562,25 @@ pub fn lookup_x86_api(
     Some(spec)
 }
 
+/// Extra argument bytes the call site pops after calling the adapter of import `dll!symbol`
+/// (lowered to `lowering`, or a `--allow-stubs` stub): adapters of C-runtime lowerings (cdecl),
+/// of lowerings shared by stdcall imports with different argument counts and stubs leave their
+/// arguments on the stack, and when such an import is a stdcall API its caller pops them.
+/// `None` means a stdcall import whose argument count is unknown.
+pub fn x86_import_extra_pop(dll: &str, symbol: &str, lowering: &str, is_stub: bool) -> Option<u32> {
+    let dll = dll.to_ascii_lowercase();
+    let cdecl_dll = dll.starts_with("api-ms-win-crt-")
+        || dll.starts_with("msvcr")
+        || dll.starts_with("ucrtbase")
+        || dll.starts_with("vcruntime");
+    let caller_pops = is_stub || !x86_adapter_pops(lowering);
+    if !caller_pops || cdecl_dll || x86_adapter_is_cdecl(lowering) || is_cdecl_mangled_name(symbol)
+    {
+        return Some(0);
+    }
+    x86_stdcall_arg_bytes(symbol)
+}
+
 /// True for an MSVC C++ name whose calling-convention code is `A` (__cdecl), such as
 /// `?_Xlength_error@std@@YAXPBD@Z`. The caller pops cdecl arguments, so the stub needs no pop.
 /// Globals and static members (`Y`, `Z`, `C`, `D`, `K`, `L`, `S`, `T`) put the convention
@@ -575,6 +628,8 @@ pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
         | "FreeLibrary"
         | "lstrlenA"
         | "lstrlenW"
+        | "DeleteSecurityContext"
+        | "FreeCredentialsHandle"
         | "SetErrorMode"
         | "FlsAlloc"
         | "InitializeCriticalSection"
@@ -602,7 +657,10 @@ pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
         | "FreeLibraryWhenCallbackReturns"
         | "RegisterApplicationRestart"
         | "RegUnLoadKeyA"
-        | "RegUnLoadKeyW" => 8,
+        | "RegUnLoadKeyW"
+        | "QuerySecurityPackageInfoA"
+        | "QuerySecurityPackageInfoW"
+        | "ApplyControlToken" => 8,
         "HeapValidate"
         | "HeapCreate"
         | "InitializeCriticalSectionEx"
@@ -613,7 +671,10 @@ pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
         | "RegRestoreKeyW"
         | "RegSaveKeyA"
         | "RegSaveKeyW" => 12,
+        "QueryContextAttributesA" | "QueryContextAttributesW" => 12,
         "RtlUnwind"
+        | "EncryptMessage"
+        | "DecryptMessage"
         | "GetOverlappedResult"
         | "VirtualProtect"
         | "RegReplaceKeyA"
@@ -621,6 +682,8 @@ pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
         | "RegSaveKeyExA"
         | "RegSaveKeyExW" => 16,
         "SaferCreateLevel" | "SaferComputeTokenFromLevel" => 20,
+        "AcquireCredentialsHandleA" | "AcquireCredentialsHandleW" | "AcceptSecurityContext" => 36,
+        "InitializeSecurityContextA" | "InitializeSecurityContextW" => 48,
         "RtlUnwindEx" => 24,
         "RtlVirtualUnwind" => 32,
         _ => return None,
@@ -628,14 +691,32 @@ pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
 }
 
 fn x86_sig_text(sym: &str) -> Option<&'static str> {
-    X86_SIGS
-        .binary_search_by(|(s, _)| s.cmp(&sym))
-        .ok()
-        .map(|i| X86_SIGS[i].1)
+    [X86_SIGS, X86_GUI_SIGS].into_iter().find_map(|table| {
+        table
+            .binary_search_by(|(s, _)| s.cmp(&sym))
+            .ok()
+            .map(|i| table[i].1)
+    })
 }
 
 /// Signatures, sorted by lowering symbol (a test checks the order).
 static X86_SIGS: &[(&str, &str)] = &include!("x86_sigs.in");
+/// The GUI glue's signatures, sorted likewise.
+static X86_GUI_SIGS: &[(&str, &str)] = &include!("x86_gui_sigs.in");
+
+/// GUI lowerings whose x86 adapter the GUI glue writes by hand (`!:` signatures).
+pub fn x86_gui_glue_adapters() -> Vec<&'static str> {
+    X86_GUI_SIGS
+        .iter()
+        .filter(|(_, t)| t.starts_with("!:"))
+        .map(|(s, _)| *s)
+        .collect()
+}
+
+/// Every lowering with an x86 GUI signature.
+pub fn x86_gui_signature_symbols() -> Vec<&'static str> {
+    X86_GUI_SIGS.iter().map(|(s, _)| *s).collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -643,10 +724,18 @@ mod tests {
 
     #[test]
     fn signatures_are_sorted_unique_and_parse() {
-        for w in X86_SIGS.windows(2) {
-            assert!(w[0].0 < w[1].0, "{} must sort before {}", w[0].0, w[1].0);
+        for table in [X86_SIGS, X86_GUI_SIGS] {
+            for w in table.windows(2) {
+                assert!(w[0].0 < w[1].0, "{} must sort before {}", w[0].0, w[1].0);
+            }
         }
-        for (sym, text) in X86_SIGS {
+        for (sym, _) in X86_GUI_SIGS {
+            assert!(
+                X86_SIGS.binary_search_by(|(s, _)| s.cmp(sym)).is_err(),
+                "{sym} is in both signature tables"
+            );
+        }
+        for (sym, text) in X86_SIGS.iter().chain(X86_GUI_SIGS) {
             parse_x86_sig(sym, text).unwrap_or_else(|e| panic!("{sym}: {e}"));
             assert!(
                 !X86_CUSTOM_ADAPTERS.contains(sym),
@@ -674,6 +763,30 @@ mod tests {
             missing.is_empty(),
             "x86 signatures without a lowering: {missing:?}"
         );
+        let gui: std::collections::BTreeSet<&str> =
+            crate::gui_lowering_symbols().into_iter().collect();
+        let missing: Vec<&str> = X86_GUI_SIGS
+            .iter()
+            .map(|(s, _)| *s)
+            .filter(|s| !gui.contains(s))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "x86 GUI signatures without a GUI lowering: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn message_arguments_follow_the_window_and_the_message() {
+        let s = parse_x86_sig("rt_api_x", "h,u,mw,ml>i").unwrap();
+        assert_eq!(s.args[3], X86Arg::MsgLParam);
+        assert!(!s.glue);
+        assert!(parse_x86_sig("rt_api_x", "u,mw,ml>i").is_err());
+        assert!(parse_x86_sig("rt_api_x", "h,u,ml,mw>i").is_err());
+        assert!(parse_x86_sig("rt_api_x", "h,u,mw,u>i").is_err());
+        let g = parse_x86_sig("rt_api_x", "!:h,u>i").unwrap();
+        assert!(g.glue);
+        assert_eq!(g.pop_bytes(), 8);
     }
 
     #[test]
@@ -695,6 +808,8 @@ mod tests {
         assert_eq!(c.pop_bytes(), 0);
         assert!(parse_x86_sig("rt_api_x", "...,u>i").is_err());
         assert!(parse_x86_sig("rt_api_x", "b5>i").is_err());
+        assert!(parse_x86_sig("rt_api_x", "u,u,b2,i>i").is_err());
+        assert!(parse_x86_sig("rt_api_x", "u,r1>i").is_err());
     }
 
     #[test]

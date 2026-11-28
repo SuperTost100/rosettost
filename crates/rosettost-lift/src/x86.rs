@@ -175,7 +175,6 @@ impl Lifter for X86Lifter {
             .map(|r| r.rva)
             .collect();
 
-        let pop_table = import_pop_table(iat_lowerings);
         let mut lifted = Vec::with_capacity(decoded_funcs.len());
         for (fn_rva, (insns, switch_targets)) in &decoded_funcs {
             lifted.push(lift_function_x86(
@@ -188,7 +187,6 @@ impl Lifter for X86Lifter {
                 &known_funcs,
                 iat_lowerings,
                 &iat_thunks,
-                &pop_table,
                 resume.get(fn_rva).unwrap_or(&no_extra),
             )?);
         }
@@ -392,7 +390,6 @@ fn lift_function_x86(
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
-    pop_table: &str,
     resume: &BTreeSet<u32>,
 ) -> Result<LiftedFunction, LiftError> {
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
@@ -430,7 +427,6 @@ fn lift_function_x86(
             known_funcs,
             iat_lowerings,
             iat_thunks,
-            pop_table,
             &mut body,
         )?;
     }
@@ -469,7 +465,6 @@ fn lift_instr_x86(
     known_funcs: &BTreeSet<u32>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
-    pop_table: &str,
     out: &mut Vec<String>,
 ) -> Result<(), LiftError> {
     let next_rva = rva.saturating_add(instr.len() as u32);
@@ -1109,10 +1104,10 @@ fn lift_instr_x86(
                     return Ok(());
                 }
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, pop_table, out);
+                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, out);
             } else {
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, pop_table, out);
+                emit_indirect_jmp_x86(&target, switch_targets, fn_insns, out);
             }
         }
         Mnemonic::Call => {
@@ -1137,10 +1132,10 @@ fn lift_instr_x86(
                     return Ok(());
                 }
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                emit_indirect_call_x86(&target, next_rva, pop_table, out);
+                emit_indirect_call_x86(&target, next_rva, out);
             } else {
                 let target = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-                emit_indirect_call_x86(&target, next_rva, pop_table, out);
+                emit_indirect_call_x86(&target, next_rva, out);
             }
         }
         Mnemonic::Ret => {
@@ -1393,23 +1388,19 @@ fn emit_cond_x86(
     }
 }
 
-fn emit_indirect_call_x86(target: &str, next_rva: u32, pop_table: &str, out: &mut Vec<String>) {
+/// An indirect call may land on an API sentinel whose adapter leaves stdcall arguments on the
+/// stack (`rt_x86_import_pop` knows each sentinel's count), so the call site pops them.
+fn emit_indirect_call_x86(target: &str, next_rva: u32, out: &mut Vec<String>) {
     let ret = format!("(uint32_t)(_mod_va + 0x{next_rva:x}u)");
-    if pop_table.is_empty() {
-        out.push(format!("rt_call_indirect(c, (uint32_t)({target}), {ret});"));
-    } else {
-        out.push(format!(
-            "{{ uint32_t _t = (uint32_t)({target}); {} rt_call_indirect(c, _t, {ret}); c->rsp = (uint32_t)(c->rsp + _pop); }}",
-            import_pop_lookup(pop_table, "_t")
-        ));
-    }
+    out.push(format!(
+        "{{ uint32_t _t = (uint32_t)({target}); uint32_t _pop = rt_x86_import_pop(_t); rt_call_indirect(c, _t, {ret}); c->rsp = (uint32_t)(c->rsp + _pop); }}"
+    ));
 }
 
 fn emit_indirect_jmp_x86(
     target: &str,
     switch_targets: &BTreeSet<u32>,
     fn_insns: &BTreeMap<u32, Instruction>,
-    pop_table: &str,
     out: &mut Vec<String>,
 ) {
     let locals: Vec<u32> = switch_targets
@@ -1428,48 +1419,16 @@ fn emit_indirect_jmp_x86(
         }
         out.push("default: break; } }".to_string());
     }
-    if pop_table.is_empty() {
-        out.push("rt_tail_indirect(c, _jt); return; }".to_string());
-    } else {
-        out.push(format!(
-            "{} rt_tail_indirect(c, _jt); c->rsp = (uint32_t)(c->rsp + _pop); return; }}",
-            import_pop_lookup(pop_table, "_jt")
-        ));
-    }
-}
-
-fn import_pop_lookup(pop_table: &str, target: &str) -> String {
-    format!(
-        "static const uint32_t _pops[] = {{{pop_table}}}; uint32_t _pop = rt_x86_import_pop({target}, _mod_va, _pops, sizeof(_pops) / sizeof(_pops[0]));"
-    )
-}
-
-/// Adapters for C-runtime lowerings (cdecl), lowerings shared by stdcall imports with different
-/// argument counts (`rt_api_return_*`, see `rosettost_ir::x86_adapter_pops`) and `--allow-stubs`
-/// stubs leave their arguments on the stack. When such an import is a stdcall API, its call site
-/// pops the arguments.
-fn caller_pops_import(imp: &ResolvedImport) -> bool {
-    imp.is_stub || !rosettost_ir::x86_adapter_pops(&imp.lowering_symbol)
+    out.push(
+        "uint32_t _pop = rt_x86_import_pop(_jt); rt_tail_indirect(c, _jt); c->rsp = (uint32_t)(c->rsp + _pop); return; }"
+            .to_string(),
+    );
 }
 
 /// Extra argument bytes the call site pops after calling `imp`'s adapter.
 /// `None` means a stdcall import whose argument count is unknown.
 fn import_extra_pop(imp: &ResolvedImport) -> Option<u32> {
-    let dll = imp.dll.to_ascii_lowercase();
-    let cdecl_dll = dll.starts_with("api-ms-win-crt-")
-        || dll.starts_with("msvcr")
-        || dll.starts_with("ucrtbase")
-        || dll.starts_with("vcruntime");
-    if !caller_pops_import(imp)
-        || cdecl_dll
-        || rosettost_ir::x86_adapter_is_cdecl(&imp.lowering_symbol)
-    {
-        return Some(0);
-    }
-    if rosettost_ir::is_cdecl_mangled_name(&imp.symbol) {
-        return Some(0);
-    }
-    rosettost_ir::x86_stdcall_arg_bytes(&imp.symbol)
+    rosettost_ir::x86_import_extra_pop(&imp.dll, &imp.symbol, &imp.lowering_symbol, imp.is_stub)
 }
 
 /// The guest return address of a tail jump to an import, after its return slot was popped.
@@ -1505,20 +1464,6 @@ fn import_call_stmt(imp: &ResolvedImport) -> String {
             format!("rt_trap(\"x86 stdcall import {name} has an unknown argument count\");")
         }
     }
-}
-
-/// `{IAT RVA, bytes}` pairs (C initializer) for the module's imports that need a call-site pop,
-/// used for indirect calls that may land on an API sentinel. Empty when there are none.
-fn import_pop_table(iat_lowerings: &BTreeMap<u32, ResolvedImport>) -> String {
-    iat_lowerings
-        .iter()
-        .filter_map(|(&iat_rva, imp)| match import_extra_pop(imp) {
-            Some(0) => None,
-            Some(n) => Some(format!("0x{iat_rva:x}u, {n}u")),
-            None => Some(format!("0x{iat_rva:x}u, 0xFFFFFFFFu")),
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn emit_binop_x86(

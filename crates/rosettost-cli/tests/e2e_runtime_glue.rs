@@ -359,3 +359,17 @@ fn console_reads_lines_and_writes_newlines_like_conhost() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn apis_found_only_at_run_time_are_lowered() {
+    let tmp = fresh_dir("runtime_imports");
+    let Some(bin) = build_fixture(&tmp, "runtime_imports_win64", &[]) else {
+        return;
+    };
+    let out = Command::new(&bin)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "runtime_imports=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

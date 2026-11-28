@@ -11,7 +11,8 @@ mod x86_abi;
 pub use x86_abi::{
     X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
     is_x86_supported_lowering, parse_x86_sig, x86_adapter_is_cdecl, x86_adapter_pops,
-    x86_signature, x86_stdcall_arg_bytes,
+    x86_gui_glue_adapters, x86_gui_signature_symbols, x86_import_extra_pop, x86_signature,
+    x86_stdcall_arg_bytes,
 };
 mod seh_catalog;
 pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
@@ -50,7 +51,15 @@ impl Feature {
     pub fn macos_frameworks(self) -> &'static [&'static str] {
         match self {
             Feature::GuiAlerts => &["CoreFoundation"],
-            Feature::GuiWindowing => &["CoreFoundation", "CoreGraphics", "AppKit"],
+            Feature::GuiWindowing => &[
+                "CoreFoundation",
+                "CoreGraphics",
+                "CoreText",
+                "AppKit",
+                "Carbon",
+                "UniformTypeIdentifiers",
+                "ImageIO",
+            ],
             Feature::Registry => &["CoreFoundation"],
             _ => &[],
         }
@@ -260,7 +269,9 @@ macro_rules! glue {
     };
 }
 
+mod gui_catalog;
 mod sys_catalog;
+pub use gui_catalog::gui_lowering_symbols;
 pub use sys_catalog::sys_lowering_symbols;
 
 /// Adds the glue features that the given ones build on.
@@ -292,13 +303,18 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
     let name = match symbol {
         ImportSymbol::ByName(name) => name.as_str(),
-        ImportSymbol::ByOrdinal(ord) => sys_catalog::ordinal_name(dll, *ord)?,
+        ImportSymbol::ByOrdinal(ord) => {
+            sys_catalog::ordinal_name(dll, *ord).or_else(|| gui_catalog::ordinal_name(dll, *ord))?
+        }
     };
     // Exceptions first: sys_catalog keeps registration-only vectored-handler entries.
     if let Some(spec) = seh_catalog::lookup(dll, name) {
         return Some(spec);
     }
     if let Some(spec) = sys_catalog::lookup(dll, name) {
+        return Some(spec);
+    }
+    if let Some(spec) = gui_catalog::lookup(dll, name) {
         return Some(spec);
     }
 
@@ -1036,375 +1052,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "rt_api_message_box_w"
         ),
 
-        // --- Win32 GUI Windowing & Controls (user32 -> AppKit NSWindow/NSView/NSControl/NSMenu) ---
-        ("user32.dll", "RegisterClassExA") => glue!(
-            "user32!RegisterClassExA",
-            Feature::GuiWindowing,
-            "register AppKit window class",
-            "rt_api_register_class_ex_a"
-        ),
-        ("user32.dll", "RegisterClassExW") => glue!(
-            "user32!RegisterClassExW",
-            Feature::GuiWindowing,
-            "register AppKit window class (UTF-16)",
-            "rt_api_register_class_ex_w"
-        ),
-        ("user32.dll", "RegisterClassA") => glue!(
-            "user32!RegisterClassA",
-            Feature::GuiWindowing,
-            "register AppKit window class",
-            "rt_api_register_class_a"
-        ),
-        ("user32.dll", "RegisterClassW") => glue!(
-            "user32!RegisterClassW",
-            Feature::GuiWindowing,
-            "register AppKit window class (UTF-16)",
-            "rt_api_register_class_w"
-        ),
-        ("user32.dll", "CreateWindowExA") => glue!(
-            "user32!CreateWindowExA",
-            Feature::GuiWindowing,
-            "NSWindow / NSButton / NSTextField",
-            "rt_api_create_window_ex_a"
-        ),
-        ("user32.dll", "CreateWindowExW") => glue!(
-            "user32!CreateWindowExW",
-            Feature::GuiWindowing,
-            "NSWindow / NSButton / NSTextField (UTF-16)",
-            "rt_api_create_window_ex_w"
-        ),
-        ("user32.dll", "ShowWindow") => glue!(
-            "user32!ShowWindow",
-            Feature::GuiWindowing,
-            "[NSWindow makeKeyAndOrderFront:]",
-            "rt_api_show_window"
-        ),
-        ("user32.dll", "UpdateWindow") => glue!(
-            "user32!UpdateWindow",
-            Feature::GuiWindowing,
-            "[NSView displayIfNeeded]",
-            "rt_api_update_window"
-        ),
-        ("user32.dll", "DestroyWindow") => glue!(
-            "user32!DestroyWindow",
-            Feature::GuiWindowing,
-            "[NSWindow close] + WM_DESTROY",
-            "rt_api_destroy_window"
-        ),
-        ("user32.dll", "GetMessageA" | "GetMessageW") => glue!(
-            "user32!GetMessage",
-            Feature::GuiWindowing,
-            "[NSApp nextEventMatchingMask:]",
-            "rt_api_get_message"
-        ),
-        ("user32.dll", "PeekMessageA" | "PeekMessageW") => glue!(
-            "user32!PeekMessage",
-            Feature::GuiWindowing,
-            "non-blocking NSApp event pump",
-            "rt_api_peek_message"
-        ),
-        ("user32.dll", "TranslateMessage") => glue!(
-            "user32!TranslateMessage",
-            Feature::GuiWindowing,
-            "keyboard event translation",
-            "rt_api_translate_message"
-        ),
-        ("user32.dll", "DispatchMessageA" | "DispatchMessageW") => glue!(
-            "user32!DispatchMessage",
-            Feature::GuiWindowing,
-            "dispatch to WndProc",
-            "rt_api_dispatch_message"
-        ),
-        ("user32.dll", "DefWindowProcA" | "DefWindowProcW") => glue!(
-            "user32!DefWindowProc",
-            Feature::GuiWindowing,
-            "default window message handler",
-            "rt_api_def_window_proc"
-        ),
-        ("user32.dll", "SendMessageA") => glue!(
-            "user32!SendMessageA",
-            Feature::GuiWindowing,
-            "synchronous WndProc / control message",
-            "rt_api_send_message_a"
-        ),
-        ("user32.dll", "SendMessageW") => glue!(
-            "user32!SendMessageW",
-            Feature::GuiWindowing,
-            "synchronous WndProc / control message (UTF-16)",
-            "rt_api_send_message_w"
-        ),
-        ("user32.dll", "PostMessageA" | "PostMessageW") => glue!(
-            "user32!PostMessage",
-            Feature::GuiWindowing,
-            "enqueue window message",
-            "rt_api_post_message"
-        ),
-        ("user32.dll", "PostQuitMessage") => glue!(
-            "user32!PostQuitMessage",
-            Feature::GuiWindowing,
-            "enqueue WM_QUIT",
-            "rt_api_post_quit_message"
-        ),
-        ("user32.dll", "SetWindowTextA") => glue!(
-            "user32!SetWindowTextA",
-            Feature::GuiWindowing,
-            "[NSWindow setTitle:] / [NSControl setStringValue:]",
-            "rt_api_set_window_text_a"
-        ),
-        ("user32.dll", "SetWindowTextW") => glue!(
-            "user32!SetWindowTextW",
-            Feature::GuiWindowing,
-            "UTF-16 [NSWindow setTitle:] / [NSControl setStringValue:]",
-            "rt_api_set_window_text_w"
-        ),
-        ("user32.dll", "GetWindowTextA") => glue!(
-            "user32!GetWindowTextA",
-            Feature::GuiWindowing,
-            "[NSWindow title] / [NSControl stringValue]",
-            "rt_api_get_window_text_a"
-        ),
-        ("user32.dll", "GetWindowTextW") => glue!(
-            "user32!GetWindowTextW",
-            Feature::GuiWindowing,
-            "UTF-16 [NSWindow title] / [NSControl stringValue]",
-            "rt_api_get_window_text_w"
-        ),
-        ("user32.dll", "GetWindowTextLengthA") => glue!(
-            "user32!GetWindowTextLengthA",
-            Feature::GuiWindowing,
-            "window text length",
-            "rt_api_get_window_text_len_a"
-        ),
-        ("user32.dll", "GetWindowTextLengthW") => glue!(
-            "user32!GetWindowTextLengthW",
-            Feature::GuiWindowing,
-            "UTF-16 window text length",
-            "rt_api_get_window_text_len_w"
-        ),
-        ("user32.dll", "GetClientRect") => glue!(
-            "user32!GetClientRect",
-            Feature::GuiWindowing,
-            "[NSView bounds]",
-            "rt_api_get_client_rect"
-        ),
-        ("user32.dll", "GetWindowRect") => glue!(
-            "user32!GetWindowRect",
-            Feature::GuiWindowing,
-            "[NSWindow frame]",
-            "rt_api_get_window_rect"
-        ),
-        ("user32.dll", "MoveWindow") => glue!(
-            "user32!MoveWindow",
-            Feature::GuiWindowing,
-            "[NSView setFrame:]",
-            "rt_api_move_window"
-        ),
-        ("user32.dll", "InvalidateRect") => glue!(
-            "user32!InvalidateRect",
-            Feature::GuiWindowing,
-            "[NSView setNeedsDisplay:YES]",
-            "rt_api_invalidate_rect"
-        ),
-        ("user32.dll", "GetDlgItem") => glue!(
-            "user32!GetDlgItem",
-            Feature::GuiWindowing,
-            "lookup child control by id",
-            "rt_api_get_dlg_item"
-        ),
-        ("user32.dll", "EnableWindow") => glue!(
-            "user32!EnableWindow",
-            Feature::GuiWindowing,
-            "[NSControl setEnabled:]",
-            "rt_api_enable_window"
-        ),
-        ("user32.dll", "SetFocus") => glue!(
-            "user32!SetFocus",
-            Feature::GuiWindowing,
-            "[NSWindow makeFirstResponder:]",
-            "rt_api_set_focus"
-        ),
-        ("user32.dll", "BeginPaint") => glue!(
-            "user32!BeginPaint",
-            Feature::GuiWindowing,
-            "bind CoreGraphics CGContext",
-            "rt_api_begin_paint"
-        ),
-        ("user32.dll", "EndPaint") => glue!(
-            "user32!EndPaint",
-            Feature::GuiWindowing,
-            "release CoreGraphics CGContext",
-            "rt_api_end_paint"
-        ),
-        ("user32.dll", "FillRect") => glue!(
-            "user32!FillRect",
-            Feature::GuiWindowing,
-            "CGContextFillRect",
-            "rt_api_fill_rect"
-        ),
-        ("user32.dll", "DrawTextA") => glue!(
-            "user32!DrawTextA",
-            Feature::GuiWindowing,
-            "NSString drawInRect:withAttributes:",
-            "rt_api_draw_text_a"
-        ),
-        ("user32.dll", "DrawTextW") => glue!(
-            "user32!DrawTextW",
-            Feature::GuiWindowing,
-            "UTF-16 NSString drawInRect:withAttributes:",
-            "rt_api_draw_text_w"
-        ),
-        ("user32.dll", "CreateMenu") => glue!(
-            "user32!CreateMenu",
-            Feature::GuiWindowing,
-            "NSMenu",
-            "rt_api_create_menu"
-        ),
-        ("user32.dll", "CreatePopupMenu") => glue!(
-            "user32!CreatePopupMenu",
-            Feature::GuiWindowing,
-            "NSMenu submenu",
-            "rt_api_create_popup_menu"
-        ),
-        ("user32.dll", "AppendMenuA") => glue!(
-            "user32!AppendMenuA",
-            Feature::GuiWindowing,
-            "[NSMenu addItem:]",
-            "rt_api_append_menu_a"
-        ),
-        ("user32.dll", "AppendMenuW") => glue!(
-            "user32!AppendMenuW",
-            Feature::GuiWindowing,
-            "UTF-16 [NSMenu addItem:]",
-            "rt_api_append_menu_w"
-        ),
-        ("user32.dll", "SetMenu") => glue!(
-            "user32!SetMenu",
-            Feature::GuiWindowing,
-            "[NSApp setMainMenu:]",
-            "rt_api_set_menu"
-        ),
-        ("user32.dll", "LoadCursorA" | "LoadCursorW" | "LoadIconA" | "LoadIconW") => glue!(
-            "user32!LoadCursorIcon",
-            Feature::GuiWindowing,
-            "NSCursor / NSImage default handle",
-            "rt_api_return_one"
-        ),
-        ("user32.dll", "SetTimer") => glue!(
-            "user32!SetTimer",
-            Feature::GuiWindowing,
-            "NSTimer / monotonic timer",
-            "rt_api_set_timer"
-        ),
-        ("user32.dll", "KillTimer") => glue!(
-            "user32!KillTimer",
-            Feature::GuiWindowing,
-            "cancel timer",
-            "rt_api_kill_timer"
-        ),
-        ("user32.dll", "IsWindowVisible") => glue!(
-            "user32!IsWindowVisible",
-            Feature::GuiWindowing,
-            "WS_VISIBLE on the window and every parent",
-            "rt_api_is_window_visible"
-        ),
-        ("user32.dll", "IsIconic") => glue!(
-            "user32!IsIconic",
-            Feature::GuiWindowing,
-            "NSWindow miniaturized state",
-            "rt_api_is_iconic"
-        ),
-        ("user32.dll", "MsgWaitForMultipleObjects") => glue!(
-            "user32!MsgWaitForMultipleObjects",
-            Feature::GuiWindowing,
-            "kernel-object wait that also returns for queued input",
-            "rt_api_msg_wait_for_multiple_objects"
-        ),
-        ("user32.dll", "MsgWaitForMultipleObjectsEx") => glue!(
-            "user32!MsgWaitForMultipleObjectsEx",
-            Feature::GuiWindowing,
-            "kernel-object wait that also returns for queued input",
-            "rt_api_msg_wait_for_multiple_objects_ex"
-        ),
-
-        // --- GDI Drawing (gdi32 -> CoreGraphics) ---
-        ("gdi32.dll", "GetStockObject") => glue!(
-            "gdi32!GetStockObject",
-            Feature::GuiWindowing,
-            "stock CoreGraphics brush/pen",
-            "rt_api_get_stock_object"
-        ),
-        ("gdi32.dll", "CreateSolidBrush") => glue!(
-            "gdi32!CreateSolidBrush",
-            Feature::GuiWindowing,
-            "CGColor solid brush",
-            "rt_api_create_solid_brush"
-        ),
-        ("gdi32.dll", "CreatePen") => glue!(
-            "gdi32!CreatePen",
-            Feature::GuiWindowing,
-            "CGContext stroke pen",
-            "rt_api_create_pen"
-        ),
-        ("gdi32.dll", "SelectObject") => glue!(
-            "gdi32!SelectObject",
-            Feature::GuiWindowing,
-            "select brush/pen on DC",
-            "rt_api_select_object"
-        ),
-        ("gdi32.dll", "DeleteObject") => glue!(
-            "gdi32!DeleteObject",
-            Feature::GuiWindowing,
-            "free GDI handle",
-            "rt_api_delete_object"
-        ),
-        ("gdi32.dll", "SetTextColor") => glue!(
-            "gdi32!SetTextColor",
-            Feature::GuiWindowing,
-            "set DC text RGB color",
-            "rt_api_set_text_color"
-        ),
-        ("gdi32.dll", "SetBkColor") => glue!(
-            "gdi32!SetBkColor",
-            Feature::GuiWindowing,
-            "set DC background RGB color",
-            "rt_api_set_bk_color"
-        ),
-        ("gdi32.dll", "SetBkMode") => glue!(
-            "gdi32!SetBkMode",
-            Feature::GuiWindowing,
-            "set DC background mode",
-            "rt_api_set_bk_mode"
-        ),
-        ("gdi32.dll", "TextOutA") => glue!(
-            "gdi32!TextOutA",
-            Feature::GuiWindowing,
-            "NSString drawAtPoint:withAttributes:",
-            "rt_api_text_out_a"
-        ),
-        ("gdi32.dll", "TextOutW") => glue!(
-            "gdi32!TextOutW",
-            Feature::GuiWindowing,
-            "UTF-16 NSString drawAtPoint:withAttributes:",
-            "rt_api_text_out_w"
-        ),
-        ("gdi32.dll", "Rectangle") => glue!(
-            "gdi32!Rectangle",
-            Feature::GuiWindowing,
-            "CGContextFillRect + CGContextStrokeRect",
-            "rt_api_rectangle"
-        ),
-        ("gdi32.dll", "MoveToEx") => glue!(
-            "gdi32!MoveToEx",
-            Feature::GuiWindowing,
-            "update DC cursor point",
-            "rt_api_move_to_ex"
-        ),
-        ("gdi32.dll", "LineTo") => glue!(
-            "gdi32!LineTo",
-            Feature::GuiWindowing,
-            "CGContextMoveToPoint + CGContextAddLineToPoint",
-            "rt_api_line_to"
-        ),
+        // The windowing and GDI APIs are in gui_catalog.rs.
 
         // --- Windows Registry (advapi32 -> macOS CFPreferences plist) ---
         ("advapi32.dll", "RegCreateKeyExA") => glue!(
@@ -1506,6 +1154,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("crt", "_exit") => direct!("crt!_exit", "_exit(code)", "rt_api_exit_process"),
         ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
         ("crt", other) => crt_catalog::lookup_crt(dll_lower, other),
+        ("msvcp60.dll", other) => crt_catalog::lookup_msvcp60(other),
 
         _ => None,
     }
