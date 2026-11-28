@@ -1,0 +1,73 @@
+# What Rosettost runs
+
+This page lists the real apps Rosettost has been checked with and what each part of the translator covers in `0.4.0-alpha`. The plan and the limits are in [scope.md](scope.md), and how the translator works is in [stack.md](stack.md).
+
+## Apps checked end to end
+
+These are the official Windows builds, translated and run with `rosettost run` (console apps) or converted to a `.app` (GUI apps). Each was checked by its output, not only by starting.
+
+### Console apps
+
+| App                         | Architectures | What was checked                                                                                              |
+| --------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------- |
+| zstd 1.5.6                  | x64           | Compresses a file and decompresses it back                                                                    |
+| jq                          | x64           | Filters JSON from standard input                                                                              |
+| ripgrep 14.1.1              | x64           | Searches files and prints line numbers                                                                        |
+| fd 10.2.0                   | x64           | Finds files by extension in a folder tree                                                                     |
+| NASM 2.16.03                | x64           | Prints its version                                                                                            |
+| SQLite 3.54.1               | x64           | `sqlite3` runs queries on memory and file databases, and `sqlite3_analyzer` prints its report                 |
+| Python 3.12 (embeddable)    | x64           | A script that uses `os`, `pathlib`, `zlib`, `threading`, `subprocess`, `sqlite3` and sockets                  |
+| curl 8.23.0                 | x64           | `http://`, `https://` with verified certificates, and `file://`                                               |
+| BusyBox (busybox-w32)       | x64, ARM64    | `sh` with pipelines and `$(...)`, `ls` and `sha256sum`                                                        |
+| BusyBox (busybox-w32)       | x86           | `sh`, `ls`, `sort`, `wc`, `sha256sum` and `tar` as single commands. Pipelines don't work on x86 yet           |
+| plink and pscp (PuTTY 0.85) | x64           | Print their versions, and plink completes an SSH key exchange with a local server                             |
+| 7-Zip (`7za`, `7zr`)        | ARM64, x86    | Create, list, test and extract `.7z` archives, and report a missing file or a wrong password with exit code 2 |
+
+Python loads its extension modules by name, so pass the ones a script needs with `--load-dll`:
+
+```bash
+rosettost run --load-dll python/_socket.pyd --load-dll python/_sqlite3.pyd --load-dll python/select.pyd --load-dll python/unicodedata.pyd python/python.exe -- script.py
+```
+
+### GUI apps
+
+| App               | Architectures   | What was checked                                                                                               |
+| ----------------- | --------------- | -------------------------------------------------------------------------------------------------------------- |
+| PuTTY 0.85        | x64, ARM64, x86 | Connects to a local Telnet or raw server, shows the server's ANSI colours, sends typing, copies and pastes     |
+| PuTTYgen          | x64             | Generates a 2048-bit RSA key from mouse movement and saves both key files, which `ssh-keygen` on the Mac reads |
+| Notepad2          | x64             | Toolbar, editor and status bar, typing, File > Open and File > Save As                                         |
+| Notepad++ 8.9.9.1 | x64             | Toolbar, tab bar, Scintilla editor and status bar, typing                                                      |
+
+Notepad++ reads its XML configuration from the folder of its `.exe`, and `convert` doesn't copy those files into the bundle yet. Copy them next to the binary in `Contents/MacOS/` by hand.
+
+## Architectures
+
+Windows x64 (AMD64) is the main target. Windows ARM64 (AArch64) and Windows x86 (32-bit) work for the apps above and are less complete.
+
+32-bit x86 guests run in a 2 GiB address arena whose pages are only committed when the app touches them. They call the same C runtime, system API and GUI lowerings as 64-bit guests, through adapters generated from one signature per API (`crates/rosettost-ir/src/x86_abi.rs`), and get their own threads with a stack and TEB each. An x86 exe without base relocations runs when its preferred base fits in the arena. Some GUI lowerings have no x86 signature yet, so a 32-bit GUI app that imports one fails to convert, and `inspect` names the import.
+
+## Instruction sets
+
+| Architecture | Lifted                                                                                                                 |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| x64          | SSE through SSE4.2, AVX, AVX2, FMA, F16C, BMI1 and BMI2, ADX, AES-NI, PCLMULQDQ, SHA and the x87 subset compilers emit |
+| x86          | x87, SSE through SSE4.2, AES-NI, PCLMULQDQ, SHA, BMI and the rotate-through-carry instructions                         |
+| ARM64        | The base ISA, floating point, SIMD, atomics, jump tables and the crypto extensions                                     |
+
+The lifted CPUID reports exactly the x64 set above, so code behind a CPUID check for AVX-512 (or MMX) never runs, and `inspect` lists those instructions as traps.
+
+## Windows APIs
+
+- **C runtime.** About 1,100 exports of `msvcrt.dll` (MinGW apps), the UCRT (`ucrtbase.dll` and the `api-ms-win-crt-*` DLLs of MSVC `/MD` apps) and `vcruntime140.dll`: startup and exit handlers, stdio with the Windows `FILE` layout, file descriptors, the Windows `printf` and `scanf` rules, strings, wide strings, locale, time, math, threads, signals and `setjmp`/`longjmp`. Details in [scope.md](scope.md#the-c-runtime).
+- **Exceptions.** Structured exceptions (`__try`/`__except`/`__finally`, `RaiseException`, vectored handlers, the unhandled-exception filter) and C++ exceptions work on x64, ARM64 and x86, both when the handlers are guest code (MinGW, MSVC `/MT`) and when they are C runtime imports (`/MD`, `__CxxFrameHandler3` and `__CxxFrameHandler4`). Divide errors, `int3`, `ud2` and ARM64 `brk` raise the matching Windows exception. Details in [scope.md](scope.md#exceptions).
+- **System APIs.** Kernel objects and `WaitForMultipleObjects`, native child processes with pipes, named pipes and inherited handles, the Windows file calls on the Mac's own disk, Winsock over BSD sockets, the system root certificates through crypt32, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files, serial ports and the `KUSER_SHARED_DATA` page. Calls that can't work on a Mac fail with the documented Windows error.
+- **Registry.** `advapi32` keys and values go to `CFPreferences` plists in `~/Library/Preferences/`.
+- **Classic Win32 GUI.** A window manager and GDI rasterizer of Rosettost's own, written against Windows behaviour and drawn into AppKit windows: messages and timers, dialogs from resources, the standard controls, the comctl32 controls (tree view, list view, toolbar, status bar, tabs and others), the common file dialogs as Mac open and save panels, the clipboard on `NSPasteboard`, and menus in the Mac menu bar. Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE`, so the app shuts down through its own code. Apps draw the classic Windows look, because there are no visual styles, and printing fails as it does with no printer installed.
+
+## Programs and DLLs
+
+- **Companion DLLs** next to the `.exe` are found recursively and linked into one image, with export forwarders, `DllMain` attach and detach (thread notifications included), and `LoadLibrary` and `GetProcAddress`. A DLL the program only loads by name goes in with `--load-dll`.
+- **Static TLS** (`__declspec(thread)`, `thread_local`) gets a block per thread and module, and TLS callbacks run for process and thread attach and detach.
+- **Delay-loaded imports** are resolved at startup like normal imports.
+- **Programs that start themselves**, such as busybox for each pipeline stage, start their own translated binary.
+- **Other Windows programs** can't be started from a converted app: `CreateProcess` runs native Mac programs found on `PATH`, and a native `tool` also answers for `tool.exe`.
