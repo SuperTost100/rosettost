@@ -305,6 +305,7 @@ static _Thread_local uint64_t *g_tls_vector = NULL;
 static uint64_t *rt_tls_vector_for_thread(void);
 static void rt_loader_thread_attach(uint64_t stack_top);
 static void rt_loader_thread_detach(uint64_t stack_top);
+static void rt_loader_exit_thread(void);
 static void rt_detach_dlls(void);
 /* Undoes process-wide host changes (the terminal mode set by SetConsoleMode) before the process
    ends through a path that skips atexit: ExitProcess, TerminateProcess and fatal signals. */
@@ -2454,11 +2455,10 @@ static uint64_t rt_guest_stack_top(void *stack) {
     return ((uint64_t)(uintptr_t)stack + RT_GUEST_STACK_SIZE - 0x100ULL) & ~0xFULL;
 }
 
-/* ExitThread: DLL_THREAD_DETACH, release the guest stack and signal waiters like a normal
-   return, then stop. The guest frames below are dead, so the detach notifications reuse the
-   top of the guest stack. */
+/* ExitThread: DLL_THREAD_DETACH (also on the main thread), release the guest stack and signal
+   waiters like a normal return, then stop. */
 static void rt_win_exit_thread(uint32_t code) {
-    if (g_cur_thread_slot && g_cur_guest_stack) rt_loader_thread_detach(rt_guest_stack_top(g_cur_guest_stack));
+    rt_loader_exit_thread();
     if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
     RtThreadSlot *slot = g_cur_thread_slot;
     g_cur_thread_slot = NULL;

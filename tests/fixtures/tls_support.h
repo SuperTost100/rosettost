@@ -21,6 +21,7 @@ __declspec(dllimport) HANDLE WINAPI CreateThread(void *attrs, size_t stack, THRE
 __declspec(dllimport) DWORD WINAPI WaitForSingleObject(HANDLE h, DWORD ms);
 __declspec(dllimport) BOOL WINAPI CloseHandle(HANDLE h);
 __declspec(dllimport) void WINAPI ExitThread(DWORD code);
+__declspec(dllimport) void WINAPI Sleep(DWORD ms);
 #endif
 
 #define DLL_PROCESS_DETACH 0

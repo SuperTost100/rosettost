@@ -19,11 +19,17 @@ __declspec(dllimport) DWORD dll_thread_detaches(void);
 __declspec(thread) DWORD t_counter = 42;
 __declspec(thread) char t_name[8] = "tmpl";
 __declspec(thread) DWORD t_seen_by_callback;
+/* lld-link writes the 64-byte alignment into the TLS directory, and each block must honor it. */
+__declspec(thread) __declspec(align(64)) char t_aligned[64];
 static DWORD g_target;
 __declspec(thread) DWORD *t_global_ptr = &g_target; /* relocated pointer in the template */
 
 static DWORD g_process_attach, g_process_attach_before_entry, g_process_attach_tls;
 static DWORD g_thread_attach, g_thread_detach, g_detach_sum, g_detach_saw_attach;
+static DWORD g_attach_reserved = 0xFFu;
+#ifdef WITH_DLL
+static DWORD g_dll_detached_first;
+#endif
 static volatile DWORD g_entry_started;
 
 static void WINAPI on_tls(void *module, DWORD reason, void *reserved) {
@@ -31,6 +37,7 @@ static void WINAPI on_tls(void *module, DWORD reason, void *reserved) {
     (void)reserved;
     switch (reason) {
     case DLL_PROCESS_ATTACH:
+        g_attach_reserved = reserved != 0; /* TLS callbacks always get NULL */
         g_process_attach++;
         g_process_attach_before_entry = !g_entry_started;
         g_process_attach_tls = t_counter; /* the main thread's block exists already */
@@ -45,9 +52,14 @@ static void WINAPI on_tls(void *module, DWORD reason, void *reserved) {
         g_thread_detach++;
         g_detach_sum += t_counter; /* still the exiting thread's own block */
         g_detach_saw_attach += t_seen_by_callback == 2;
+#ifdef WITH_DLL
+        /* The exe's callbacks come after every DLL's DllMain(DLL_THREAD_DETACH). */
+        g_dll_detached_first += dll_thread_detaches() == g_thread_detach;
+#endif
         break;
     case DLL_PROCESS_DETACH:
-        put(g_fails == 0 && g_process_attach == 1 ? "process_detach=ok\n" : "process_detach=fail\n");
+        put(g_fails == 0 && g_process_attach == 1 && reserved == 0 ? "process_detach=ok\n"
+                                                                   : "process_detach=fail\n");
         break;
     }
 }
@@ -66,7 +78,8 @@ static volatile DWORD g_thread_ok[THREADS + 1];
 
 static DWORD WINAPI worker(void *param) {
     DWORD id = (DWORD)(uintptr_t)param;
-    DWORD ok = t_counter == 42 && t_name[0] == 't' && t_name[3] == 'l' && t_seen_by_callback == 2 &&
+    DWORD ok = ((uintptr_t)t_aligned & 63u) == 0 &&
+               t_counter == 42 && t_name[0] == 't' && t_name[3] == 'l' && t_seen_by_callback == 2 &&
                t_global_ptr == &g_target && zero_fill_is_zero();
     /* Writes stay in this thread's block. */
     for (DWORD i = 0; i < 1000; i++) t_counter++;
@@ -96,6 +109,8 @@ void entry(void) {
     check("template_copied", t_counter == 42 && t_name[0] == 't' && t_name[4] == 0, t_counter);
     check("template_pointer_relocated", t_global_ptr == &g_target, 0);
     check("zero_fill_zeroed", zero_fill_is_zero(), 0);
+    check("aligned_thread_variable", ((uintptr_t)t_aligned & 63u) == 0, (uintptr_t)t_aligned & 63u);
+    check("callback_reserved_null", g_attach_reserved == 0, g_attach_reserved);
     t_counter = 1000;
     t_name[0] = 'M';
 
@@ -117,6 +132,9 @@ void entry(void) {
     check("thread_attach_each", g_thread_attach == THREADS, g_thread_attach);
     check("thread_detach_each", g_thread_detach == THREADS, g_thread_detach);
     check("thread_detach_saw_own_block", g_detach_saw_attach == THREADS, g_detach_saw_attach);
+#ifdef WITH_DLL
+    check("thread_detach_dlls_before_exe", g_dll_detached_first == THREADS, g_dll_detached_first);
+#endif
     check("thread_detach_sum", g_detach_sum == THREADS * 1042 + THREADS * (THREADS + 1) / 2,
           g_detach_sum);
 #ifdef WITH_DLL

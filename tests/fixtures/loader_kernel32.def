@@ -10,3 +10,4 @@ ExitThread
 GetCurrentProcessId
 SetLastError
 GetLastError
+Sleep

@@ -65,10 +65,16 @@ pub fn emit_loader_runtime(out: &mut String, module: &TranslatedModule) {
             init_rows.push((m.rva_offset, entry, tls_slot_of[i], m.name.as_str()));
         }
     }
-    if let (Some(exe), Some(Some(slot))) = (module.loaded_modules.first(), tls_slot_of.first()) {
+    let exe_row = if let (Some(exe), Some(Some(slot))) =
+        (module.loaded_modules.first(), tls_slot_of.first())
+    {
         init_rows.push((exe.rva_offset, 0, Some(*slot), exe.name.as_str()));
-    }
+        true
+    } else {
+        false
+    };
     writeln!(out, "#define RT_MOD_INIT_COUNT {}", init_rows.len()).unwrap();
+    writeln!(out, "#define RT_EXE_INIT_ROW {}", u8::from(exe_row)).unwrap();
     out.push_str(
         "typedef struct { uint32_t mod_offset; uint32_t entry_rva; int32_t tls; const char *name; } RtModInit;\n",
     );
@@ -95,6 +101,8 @@ pub fn emit_loader_runtime(out: &mut String, module: &TranslatedModule) {
 /// Shared by every architecture: the loader lock and the guest call helper.
 const LOADER_RUNTIME_C: &str = r#"
 static int g_dll_init_count = 0; /* rows of g_mod_inits that got DLL_PROCESS_ATTACH */
+/* Top of this guest thread's stack, for notifications sent when it calls ExitThread. */
+static _Thread_local uint64_t g_loader_stack_top = 0;
 static bool g_dll_detaching = false;
 
 /* The loader lock: notifications run one at a time, as under the Windows loader lock. */
@@ -144,8 +152,9 @@ static uint64_t rt_guest_call3(uint64_t stack_top, uint64_t va, uint64_t a0, uin
 }
 
 /* Runs the TLS callbacks of TLS module `tls`, reading the NULL-terminated array from guest
-   memory as the Windows loader does. */
-static void rt_tls_run_callbacks(uint64_t stack_top, int32_t tls, uint32_t reason, uint64_t reserved) {
+   memory as the Windows loader does. Their Reserved argument is always NULL (PE format, "TLS
+   Callback Functions"); only DllMain gets the static-load and process-exit markers. */
+static void rt_tls_run_callbacks(uint64_t stack_top, int32_t tls, uint32_t reason) {
     const RtTlsMod *m = &g_tls_mods[tls];
     if (m->callbacks_rva == 0) return;
     uint64_t arr = RT_MOD_VA(m->mod_offset + m->callbacks_rva);
@@ -156,18 +165,28 @@ static void rt_tls_run_callbacks(uint64_t stack_top, int32_t tls, uint32_t reaso
         uint64_t cb = rd64(arr + 8ULL * i);
 #endif
         if (cb == 0) break;
-        rt_guest_call3(stack_top, cb, RT_MOD_VA(m->mod_offset), reason, reserved);
+        rt_guest_call3(stack_top, cb, RT_MOD_VA(m->mod_offset), reason, 0ULL);
     }
 }
 
 /* TLS callbacks, then DllMain, of g_mod_inits[i]. Returns DllMain's BOOL (TRUE without one). */
 static bool rt_notify_module(uint64_t stack_top, int i, uint32_t reason, uint64_t reserved) {
     const RtModInit *m = &g_mod_inits[i];
-    if (m->tls >= 0) rt_tls_run_callbacks(stack_top, m->tls, reason, reserved);
+    if (m->tls >= 0) rt_tls_run_callbacks(stack_top, m->tls, reason);
     if (m->entry_rva == 0) return true;
     uint64_t r = rt_guest_call3(stack_top, RT_MOD_VA(m->mod_offset + m->entry_rva),
                                 RT_MOD_VA(m->mod_offset), reason, reserved);
     return (uint32_t)r != 0u;
+}
+
+/* Detach order, as in the Windows loader (LdrShutdownThread, LdrShutdownProcess): the DLLs in
+   reverse initialization order, then the exe's TLS callbacks. The exe row, when there is one,
+   is the last row and only counts once every DLL attached. */
+static void rt_notify_detach(uint64_t stack_top, uint32_t reason, uint64_t reserved) {
+    int n = g_dll_init_count;
+    int dlls = (RT_EXE_INIT_ROW && n == RT_MOD_INIT_COUNT) ? n - 1 : n;
+    for (int i = dlls - 1; i >= 0; i--) rt_notify_module(stack_top, i, reason, reserved);
+    if (dlls < n) rt_notify_module(stack_top, n - 1, reason, reserved);
 }
 "#;
 
@@ -225,6 +244,7 @@ static bool rt_loader_detaching(void) { return __atomic_load_n(&g_dll_detaching,
 
 static void rt_loader_thread_attach(uint64_t stack_top) {
     if (RT_TLS_MOD_COUNT && !g_tls_vector) g_tls_vector = rt_tls_alloc_vector();
+    g_loader_stack_top = stack_top;
     if (rt_loader_detaching()) return;
     rt_loader_lock();
     if (!rt_loader_detaching()) {
@@ -237,13 +257,22 @@ static void rt_loader_thread_detach(uint64_t stack_top) {
     if (!rt_loader_detaching()) {
         rt_loader_lock();
         if (!rt_loader_detaching()) {
-            for (int i = g_dll_init_count - 1; i >= 0; i--) rt_notify_module(stack_top, i, 3u, 0ULL);
+            rt_notify_detach(stack_top, 3u, 0ULL);
         }
         rt_loader_unlock();
     }
-    /* Only threads started by the runtime get here, with the blocks rt_loader_thread_attach gave them. */
+    /* Only guest threads get here (the main thread or a runtime-started one), with blocks
+       rt_loader_init_process or rt_loader_thread_attach gave them. */
     rt_tls_free_vector(g_tls_vector);
     g_tls_vector = NULL;
+    g_loader_stack_top = 0;
+}
+
+/* ExitThread: DLL_THREAD_DETACH for the main thread as well as for CreateThread threads (the
+   main thread never got DLL_THREAD_ATTACH, but Windows still sends the detach). The guest
+   frames are dead, so the notifications reuse the top of the thread's guest stack. */
+static void rt_loader_exit_thread(void) {
+    if (g_loader_stack_top) rt_loader_thread_detach(g_loader_stack_top);
 }
 
 #define RT_DETACH_STACK_SIZE (256u * 1024u)
@@ -270,8 +299,12 @@ static void rt_loader_init_process(void) {
     for (uint32_t i = 0; i < RT_TLS_MOD_COUNT; i++) {
         const RtTlsMod *m = &g_tls_mods[i];
         if (m->index_rva) wr32_x86((uint32_t)RT_MOD_VA(m->mod_offset + m->index_rva), i);
-        uint32_t blk = rt_x86_alloc((size_t)m->data_size + (size_t)m->zero_fill, true);
-        if (!blk) rt_trap("out of memory allocating thread-local storage");
+        /* rt_x86_alloc gives 16-byte alignment; over-allocate to honor a larger one. The block
+           is never freed, so the unaligned start doesn't need to be kept. */
+        uint32_t align = m->align > 16u ? m->align : 16u;
+        uint32_t raw = rt_x86_alloc((size_t)m->data_size + (size_t)m->zero_fill + (align - 16u), true);
+        if (!raw) rt_trap("out of memory allocating thread-local storage");
+        uint32_t blk = (raw + (align - 1u)) & ~(align - 1u);
         if (m->data_size) {
             memmove(rt_x86_ptr(blk, m->data_size), rt_x86_ptr((uint32_t)RT_MOD_VA(m->mod_offset + m->data_rva), m->data_size), m->data_size);
         }
@@ -282,6 +315,7 @@ static void rt_loader_init_process(void) {
 
 static void rt_loader_thread_attach(uint64_t stack_top) { (void)stack_top; }
 static void rt_loader_thread_detach(uint64_t stack_top) { (void)stack_top; }
+static void rt_loader_exit_thread(void) {}
 
 #define RT_DETACH_STACK_SIZE (64u * 1024u)
 static uint64_t rt_detach_stack_alloc(void **handle) {
@@ -299,6 +333,7 @@ const LOADER_NOTIFY_C: &str = r#"
    entry point. A DllMain returning FALSE stops the start, as on Windows, after the modules
    already attached get DLL_PROCESS_DETACH. */
 static bool rt_loader_process_attach(uint64_t stack_top) {
+    g_loader_stack_top = stack_top;
     rt_loader_lock();
     for (int i = 0; i < RT_MOD_INIT_COUNT; i++) {
         if (!rt_notify_module(stack_top, i, 1u, 1ULL)) {
@@ -322,7 +357,7 @@ static void rt_detach_dlls(void) {
     void *stk = NULL;
     uint64_t top = rt_detach_stack_alloc(&stk);
     if (top) {
-        for (int i = g_dll_init_count - 1; i >= 0; i--) rt_notify_module(top, i, 0u, 1ULL);
+        rt_notify_detach(top, 0u, 1ULL);
     }
     rt_detach_stack_free(stk);
     rt_loader_unlock();
