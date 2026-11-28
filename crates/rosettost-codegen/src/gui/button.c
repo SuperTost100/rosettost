@@ -332,7 +332,7 @@ static uint64_t rt_button_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
     uint32_t type = w->style & BS_TYPEMASK;
     switch (msg) {
     case WM_NCCREATE:
-        if (!w->ctl) { w->ctl = rt_gui_xalloc(sizeof(RtButton)); w->ctl_free = free; }
+        if (!w->ctl) { w->ctl = rt_gui_xalloc(sizeof(RtButton)); w->ctl_free = rt_gui_free; }
         return rt_def_window_proc(hwnd, msg, wp, lp, true);
     case WM_PAINT: {
         uint8_t ps[72];
@@ -572,7 +572,7 @@ static uint64_t rt_static_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
     uint32_t type = w->style & SS_TYPEMASK;
     switch (msg) {
     case WM_NCCREATE: {
-        if (!w->ctl) { w->ctl = rt_gui_xalloc(sizeof(RtStatic)); w->ctl_free = free; }
+        if (!w->ctl) { w->ctl = rt_gui_xalloc(sizeof(RtStatic)); w->ctl_free = rt_gui_free; }
         uint64_t r = rt_def_window_proc(hwnd, msg, wp, lp, true);
         s = (RtStatic *)w->ctl;
         /* SS_ICON / SS_BITMAP: the window text names the resource ("#id" or a name) */

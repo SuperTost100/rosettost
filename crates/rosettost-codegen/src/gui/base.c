@@ -17,7 +17,13 @@
 
    Lowerings are defined with the RT_GUI_API macro below; the code generator only emits
    bodies for symbols the GUI glue does not define. Logical units are pixels at 96 DPI, which
-   are points on macOS; surfaces that back windows carry the screen's backing scale. */
+   are points on macOS; surfaces that back windows carry the screen's backing scale.
+
+   32-bit x86 guests use the same lowerings through adapters: x86.c (emitted after the x86
+   runtime) converts their stack arguments, their structures and the window messages that
+   cross between guest procedures and the glue. Below, RT_ARCH_X86 marks the few places where
+   the glue itself has to know: calls into guest code, native entry addresses and the
+   pointer-sized slots of a dialog's extra bytes. */
 
 #define RT_GUI_GLUE 1
 
@@ -80,10 +86,19 @@ static void rt_gui_api_trace(const char *name, CpuState *c) {
    Built-in window procedures and other functions the guest may receive as pointers (and call
    directly, or hand back through CallWindowProc or SetWindowLongPtr) get guest-callable
    addresses: bytes of g_gui_native_slots. rt_call_indirect calls rt_gui_native_entry for an
-   address it doesn't know, and that runs the native function with the guest's CpuState. */
+   address it doesn't know, and that runs the native function with the guest's CpuState.
+   An x86 guest can only hold 32-bit addresses, so for it the entries are the guest addresses
+   RT_X86_GUI_NATIVE_VA + i, a range nothing is mapped at, and x86.c's rt_x86_gui_native_call
+   runs them. */
 typedef void (*RtGuiNativeFn)(CpuState *c);
 #define RT_GUI_MAX_NATIVE 256
+#ifdef RT_ARCH_X86
+#define RT_X86_GUI_NATIVE_VA 0x7FFF1000u
+#define RT_GUI_NATIVE_BASE ((uint64_t)RT_X86_GUI_NATIVE_VA)
+#else
 static uint8_t g_gui_native_slots[RT_GUI_MAX_NATIVE];
+#define RT_GUI_NATIVE_BASE ((uint64_t)(uintptr_t)g_gui_native_slots)
+#endif
 static RtGuiNativeFn g_gui_native_fns[RT_GUI_MAX_NATIVE];
 static int g_gui_native_count = 0;
 static pthread_mutex_t g_gui_native_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -92,11 +107,11 @@ static uint64_t rt_gui_native_addr(RtGuiNativeFn fn) {
     uint64_t r = 0;
     pthread_mutex_lock(&g_gui_native_mu);
     for (int i = 0; i < g_gui_native_count && !r; i++)
-        if (g_gui_native_fns[i] == fn) r = (uint64_t)(uintptr_t)&g_gui_native_slots[i];
+        if (g_gui_native_fns[i] == fn) r = RT_GUI_NATIVE_BASE + (uint64_t)i;
     if (!r && g_gui_native_count < RT_GUI_MAX_NATIVE) {
         g_gui_native_fns[g_gui_native_count] = fn;
-        r = (uint64_t)(uintptr_t)&g_gui_native_slots[g_gui_native_count];
-        g_gui_native_count++;
+        r = RT_GUI_NATIVE_BASE + (uint64_t)g_gui_native_count;
+        __atomic_store_n(&g_gui_native_count, g_gui_native_count + 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_gui_native_mu);
     if (!r) rt_trap("too many native GUI entry points");
@@ -106,7 +121,7 @@ static uint64_t rt_gui_native_addr(RtGuiNativeFn fn) {
 /* The native function at guest address `va`, or NULL. Called by rt_call_indirect. Native
    entries are RT_GUI_API functions, so they read Win64 arguments and set g_gui_cpu. */
 static RtGuiNativeFn rt_gui_native_entry(uint64_t va) {
-    uint64_t base = (uint64_t)(uintptr_t)g_gui_native_slots;
+    uint64_t base = RT_GUI_NATIVE_BASE;
     if (va < base || va >= base + RT_GUI_MAX_NATIVE) return NULL;
     int i = (int)(va - base);
     return i < __atomic_load_n(&g_gui_native_count, __ATOMIC_ACQUIRE) ? g_gui_native_fns[i] : NULL;
@@ -114,9 +129,22 @@ static RtGuiNativeFn rt_gui_native_entry(uint64_t va) {
 
 void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);
 
+#ifdef RT_ARCH_X86
+/* x86.c: guest message procedures (window, dialog and subclass procedures) called with a
+   message whose pointers and structures are converted to the 32-bit layout, and guest
+   callbacks whose pointer arguments are copied into guest memory. */
+static uint64_t rt_x86_call_msgproc(uint64_t proc, int nargs, const uint64_t *args, bool unicode);
+static uint64_t rt_x86_gui_call(uint64_t fn, int nargs, const uint64_t *args);
+static uint64_t rt_x86_gui_call_mem(uint64_t fn, int nargs, uint64_t *args, uint32_t ptrs, const uint32_t *sizes);
+static uint64_t rt_x86_call_hook(uint64_t proc, int type, int code, uint64_t wp, uint64_t lp);
+#endif
+
 /* Call guest (or native-entry) function `fn` with up to 14 integer arguments. */
 static uint64_t rt_gui_call(uint64_t fn, int nargs, const uint64_t *args) {
     if (fn == 0) return 0;
+#ifdef RT_ARCH_X86
+    return rt_x86_gui_call(fn, nargs, args);
+#endif
     CpuState *c = g_gui_cpu;
     CpuState cb;
     void *stk = NULL;
@@ -179,6 +207,36 @@ static uint64_t rt_gui_call2(uint64_t fn, uint64_t a, uint64_t b) {
     uint64_t args[2] = { a, b };
     return rt_gui_call(fn, 2, args);
 }
+/* Call a callback whose arguments marked in `ptrs` (a bit per argument) point to sizes[i] bytes
+   of the glue's own memory, such as a structure on its stack: an x86 guest gets copies of them
+   in its address space, and the glue gets back what it changed. */
+static uint64_t rt_gui_call_mem(uint64_t fn, int nargs, uint64_t *args, uint32_t ptrs, const uint32_t *sizes) {
+#ifdef RT_ARCH_X86
+    return rt_x86_gui_call_mem(fn, nargs, args, ptrs, sizes);
+#else
+    (void)ptrs; (void)sizes;
+    return rt_gui_call(fn, nargs, args);
+#endif
+}
+/* Call a message procedure: args are hwnd, msg, wParam, lParam and, for a subclass procedure,
+   its id and reference data. `unicode` is the character set of the text in the message. */
+static uint64_t rt_gui_call_msgproc(uint64_t fn, int nargs, const uint64_t *args, bool unicode) {
+#ifdef RT_ARCH_X86
+    if (!rt_gui_native_entry(fn)) return rt_x86_call_msgproc(fn, nargs, args, unicode);
+#endif
+    (void)unicode;
+    return rt_gui_call(fn, nargs, args);
+}
+
+/* ---- pointer-sized values in a dialog's extra bytes ----
+   DWLP_MSGRESULT, DWLP_DLGPROC and DWLP_USER are slots 0, 1 and 2 of the guest's pointer
+   size: 8 bytes for 64-bit guests, 4 for x86 ones, whose SetWindowLong(DWL_DLGPROC = 4)
+   writes exactly there. */
+#ifdef RT_ARCH_X86
+#define RT_GUEST_PTR_SIZE 4
+#else
+#define RT_GUEST_PTR_SIZE 8
+#endif
 
 /* ---- small helpers ---- */
 #define RT_MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -190,6 +248,10 @@ static uint64_t rt_gui_call2(uint64_t fn, uint64_t a, uint64_t b) {
 #define RT_GET_Y_LPARAM(lp) ((int32_t)(int16_t)RT_HIWORD(lp))
 /* MAKEINTRESOURCE / MAKEINTATOM values are below 0x10000. */
 #define RT_IS_INTRES(p) (((uint64_t)(p) >> 16) == 0)
+
+/* free as a function pointer (a control's ctl_free): naming `free` directly would bypass the
+   x86 guests' allocator, which the glue's free is a macro for. */
+static void rt_gui_free(void *p) { free(p); }
 
 static void *rt_gui_xalloc(size_t n) {
     void *p = calloc(1, n ? n : 1);

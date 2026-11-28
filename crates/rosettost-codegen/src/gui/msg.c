@@ -536,7 +536,11 @@ static uint64_t rt_hook_call(int type, int code, uint64_t wp, uint64_t lp, RtHoo
     if (called) *called = h != NULL;
     if (!h || g_hook_depth > 8) return 0;
     g_hook_depth++;
+#ifdef RT_ARCH_X86
+    uint64_t r = rt_x86_call_hook(h->proc, type, code, wp, lp);
+#else
     uint64_t r = rt_gui_call4(h->proc, (uint64_t)(int64_t)code, wp, lp, 0);
+#endif
     g_hook_depth--;
     return r;
 }

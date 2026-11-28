@@ -1258,9 +1258,22 @@ static uint64_t rt_wsa_getserv(const char *name, int32_t port, const char *proto
     snprintf(g_servent.proto, sizeof(g_servent.proto), "%s", se->s_proto ? se->s_proto : "");
     int16_t p = (int16_t)se->s_port;
     pthread_mutex_unlock(&g_netdb_mu);
+#ifdef RT_ARCH_X86
+    /* x86 servent, in a per-thread guest buffer: s_name@0 s_aliases@4 s_port@8 s_proto@12,
+       then the strings and the empty alias list */
+    static _Thread_local uint32_t buf, cap;
+    uint32_t va = rt_x86_tls_buf(&buf, &cap, 16u + 64u + 16u + 4u);
+    uint8_t *g = g_x86_mem + va;
+    memset(g, 0, 100);
+    memcpy(g + 16, g_servent.name, 64); memcpy(g + 80, g_servent.proto, 16);
+    uint32_t f[4] = { va + 16u, va + 96u, 0, va + 80u };
+    memcpy(g, f, 16); memcpy(g + 8, &p, 2);
+    return (uint64_t)(uintptr_t)g;
+#else
     uint64_t np = (uint64_t)(uintptr_t)g_servent.name, ap = (uint64_t)(uintptr_t)g_servent.aliases, pp = (uint64_t)(uintptr_t)g_servent.proto;
     memcpy(g_servent.ent, &np, 8); memcpy(g_servent.ent + 8, &ap, 8); memcpy(g_servent.ent + 16, &pp, 8); memcpy(g_servent.ent + 24, &p, 2);
     return (uint64_t)(uintptr_t)g_servent.ent;
+#endif
 }
 
 static uint64_t rt_wsa_getproto(const char *name, int32_t num) {
@@ -1271,9 +1284,22 @@ static uint64_t rt_wsa_getproto(const char *name, int32_t num) {
     snprintf(g_protoent.name, sizeof(g_protoent.name), "%s", pe->p_name);
     int16_t p = (int16_t)pe->p_proto;
     pthread_mutex_unlock(&g_netdb_mu);
+#ifdef RT_ARCH_X86
+    /* x86 protoent, in a per-thread guest buffer: p_name@0 p_aliases@4 p_proto@8, then the
+       name and the empty alias list */
+    static _Thread_local uint32_t buf, cap;
+    uint32_t va = rt_x86_tls_buf(&buf, &cap, 12u + 64u + 4u);
+    uint8_t *g = g_x86_mem + va;
+    memset(g, 0, 80);
+    memcpy(g + 12, g_protoent.name, 64);
+    uint32_t f[2] = { va + 12u, va + 76u };
+    memcpy(g, f, 8); memcpy(g + 8, &p, 2);
+    return (uint64_t)(uintptr_t)g;
+#else
     uint64_t np = (uint64_t)(uintptr_t)g_protoent.name, ap = (uint64_t)(uintptr_t)g_protoent.aliases;
     memcpy(g_protoent.ent, &np, 8); memcpy(g_protoent.ent + 8, &ap, 8); memcpy(g_protoent.ent + 16, &p, 2);
     return (uint64_t)(uintptr_t)g_protoent.ent;
+#endif
 }
 
 static uint32_t rt_wsa_gethostname(char *buf, int32_t len) {

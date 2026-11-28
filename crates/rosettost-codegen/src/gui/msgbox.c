@@ -182,7 +182,7 @@ static int rt_msgbox(uint64_t owner, const uint16_t *text, const uint16_t *capti
     dw->is_dialog = true;
     RtDialog *dl = rt_dlg(dw);
     uint64_t proc = rt_gui_native_addr(rt_msgbox_dlgproc);
-    if (dw->nextra >= 16) memcpy(dw->extra + 8, &proc, 8);
+    rt_dlg_set_slot(dw, 1, proc);
     dl->proc_unicode = true;
     dl->modal = true;
     dl->font = font; dl->own_font = true;

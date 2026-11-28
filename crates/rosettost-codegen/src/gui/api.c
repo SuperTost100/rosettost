@@ -1329,7 +1329,8 @@ RT_GUI_API(rt_api_enum_display_monitors) {
     RtRect scr; rt_screen_rect(&scr);
     uint8_t r[16]; rt_rect_write(r, scr);
     uint64_t args[4] = { RT_HMONITOR, 0, (uint64_t)(uintptr_t)r, GA(3) };
-    rt_gui_call(GA(2), 4, args);
+    const uint32_t sizes[4] = { 0, 0, 16, 0 };
+    rt_gui_call_mem(GA(2), 4, args, 1u << 2, sizes);
     GRET(1);
 }
 

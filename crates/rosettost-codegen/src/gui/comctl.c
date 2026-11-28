@@ -553,7 +553,7 @@ static uint64_t rt_sub_run(RtSubInfo *si, RtSubEntry *e, uint64_t hwnd, uint32_t
         si->cur = e;
         si->at_orig = false;
         uint64_t args[6] = { hwnd, msg, wp, lp, e->id, e->ref };
-        r = rt_gui_call(e->proc, 6, args);
+        r = rt_gui_call_msgproc(e->proc, 6, args, true);
     } else {
         si->at_orig = true;
         r = rt_call_proc_conv(si->orig_proc, si->orig_unicode, hwnd, msg, wp, lp, true);

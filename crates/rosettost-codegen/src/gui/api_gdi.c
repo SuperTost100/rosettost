@@ -1370,7 +1370,8 @@ static uint64_t rt_enum_fonts(CpuState *c, bool wide, bool ex) {
             arg_elf = abuf;
         }
         uint64_t args[4] = { (uint64_t)(uintptr_t)arg_elf, (uint64_t)(uintptr_t)ntm, type, lp };
-        r = rt_gui_call(proc, 4, args);
+        const uint32_t sizes[4] = { (uint32_t)sizeof(elf), (uint32_t)sizeof(ntm), 0, 0 };
+        r = rt_gui_call_mem(proc, 4, args, 3u, sizes);
     }
     free(names);
     return r;

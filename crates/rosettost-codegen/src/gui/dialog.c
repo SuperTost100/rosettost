@@ -46,7 +46,7 @@ typedef struct {
 static RtDialog *rt_dlg(RtWnd *w) {
     if (!w) return NULL;
     if (!w->is_dialog) return NULL;
-    if (!w->ctl) { RtDialog *d = (RtDialog *)rt_gui_xalloc(sizeof(RtDialog)); d->defid = IDOK; w->ctl = d; w->ctl_free = free; }
+    if (!w->ctl) { RtDialog *d = (RtDialog *)rt_gui_xalloc(sizeof(RtDialog)); d->defid = IDOK; w->ctl = d; w->ctl_free = rt_gui_free; }
     return (RtDialog *)w->ctl;
 }
 
@@ -152,8 +152,17 @@ static void rt_dlg_set_focus(uint64_t hdlg, uint64_t hctl) {
 }
 
 /* ---- DefDlgProc ---- */
-static uint64_t rt_dlg_msgresult(RtWnd *w) { uint64_t v = 0; if (w && w->nextra >= 8) memcpy(&v, w->extra, 8); return v; }
-static uint64_t rt_dlg_proc_of(RtWnd *w) { uint64_t v = 0; if (w && w->nextra >= 16) memcpy(&v, w->extra + 8, 8); return v; }
+/* Slot `i` of the dialog's DWLP_ values (see RT_GUEST_PTR_SIZE), sign-extended like LONG_PTR. */
+static uint64_t rt_dlg_slot(RtWnd *w, int i) {
+    if (!w || w->nextra < (i + 1) * RT_GUEST_PTR_SIZE) return 0;
+    if (RT_GUEST_PTR_SIZE == 4) { int32_t v; memcpy(&v, w->extra + 4 * i, 4); return (uint64_t)(int64_t)v; }
+    uint64_t v; memcpy(&v, w->extra + 8 * i, 8); return v;
+}
+static void rt_dlg_set_slot(RtWnd *w, int i, uint64_t v) {
+    if (w && w->nextra >= (i + 1) * RT_GUEST_PTR_SIZE) memcpy(w->extra + RT_GUEST_PTR_SIZE * i, &v, RT_GUEST_PTR_SIZE);
+}
+static uint64_t rt_dlg_msgresult(RtWnd *w) { return rt_dlg_slot(w, 0); }
+static uint64_t rt_dlg_proc_of(RtWnd *w) { return rt_dlg_slot(w, 1); }
 
 static uint64_t rt_defdlg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode) {
     RtWnd *w = rt_wnd(hwnd);
@@ -162,7 +171,7 @@ static uint64_t rt_defdlg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp,
     RtDialog *dl = rt_dlg(w);
     uint64_t proc = rt_dlg_proc_of(w);
     if (proc) {
-        if (w->nextra >= 8) memset(w->extra, 0, 8);
+        rt_dlg_set_slot(w, 0, 0);
         uint64_t r = rt_call_proc_conv(proc, dl ? dl->proc_unicode : unicode, hwnd, msg, wp, lp, unicode);
         w = rt_wnd(hwnd);
         if (!w) return r;
@@ -338,7 +347,7 @@ static uint64_t rt_dlg_create(uint64_t hinst, const uint8_t *tmpl, uint64_t owne
     if (!dw) { if (own_font) rt_gdi_delete(font); return 0; }
     dw->is_dialog = true;
     RtDialog *dl = rt_dlg(dw);
-    if (dw->nextra >= 16) memcpy(dw->extra + 8, &dlgproc, 8);
+    rt_dlg_set_slot(dw, 1, dlgproc);
     dl->proc_unicode = unicode;
     dl->modal = modal;
     dl->font = font; dl->own_font = own_font;

@@ -10,7 +10,8 @@ pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
 mod x86_abi;
 pub use x86_abi::{
     X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
-    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_signature,
+    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_gui_glue_adapters,
+    x86_gui_signature_symbols, x86_import_extra_pop, x86_signature,
     x86_stdcall_arg_bytes,
 };
 mod seh_catalog;

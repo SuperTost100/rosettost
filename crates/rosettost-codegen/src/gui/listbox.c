@@ -646,7 +646,7 @@ static uint64_t rt_combobox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint6
     switch (msg) {
     case WM_NCCREATE: {
         cb = (RtCombo *)rt_gui_xalloc(sizeof(RtCombo));
-        w->ctl = cb; w->ctl_free = free;
+        w->ctl = cb; w->ctl_free = rt_gui_free;
         cb->min_visible = 30;
         cb->drop_h = RT_MAX(0, w->wr.b - w->wr.t);
         return rt_def_window_proc(hwnd, msg, wp, lp, true);

@@ -373,6 +373,8 @@ uint64_t rt_teb_base(void) {
 
 void rt_trap(const char *msg) {
     fprintf(stderr, "[rosettost trap] %s\n", msg);
+    /* ROSETTOST_TRACE_CRASH=1 adds the native stack, whose fn_<rva> frames name the guest code */
+    if (getenv("ROSETTOST_TRACE_CRASH")) { void *bt[48]; backtrace_symbols_fd(bt, backtrace(bt, 48), 2); }
     _exit(125);
 }
 

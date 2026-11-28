@@ -28,6 +28,8 @@ extern _Thread_local uint32_t g_x86_teb;
 
 static inline __attribute__((noreturn)) void rt_x86_oob(uint32_t va, uint64_t sz) {
     fprintf(stderr, "[rosettost trap] x86 out-of-bounds memory access at 0x%08x (size %llu)\n", va, (unsigned long long)sz);
+    /* ROSETTOST_TRACE_CRASH=1 adds the native stack, whose fn_<rva> frames name the guest code */
+    if (getenv("ROSETTOST_TRACE_CRASH")) { void *bt[48]; backtrace_symbols_fd(bt, backtrace(bt, 48), 2); }
     _exit(125);
 }
 /* div/idiv raised #DE (1: zero divisor, 2: quotient too large). x86 guests can't dispatch
@@ -212,19 +214,21 @@ static inline uint64_t rt_x86_rdtsc(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
-/* Bytes the call site pops after an indirect call to API sentinel `t`. `tbl` holds {IAT RVA, bytes}
-   pairs for this module's stdcall imports whose adapter leaves the arguments on the stack;
-   0xFFFFFFFF marks an import whose argument count is unknown. */
-static inline uint32_t rt_x86_import_pop(uint32_t t, uint32_t mod_va, const uint32_t *tbl, size_t n) {
-    for (size_t i = 0; i + 1 < n; i += 2) {
-        if (rd32_x86(mod_va + tbl[i]) != t) continue;
-        if (tbl[i + 1] == 0xFFFFFFFFu) {
-            fprintf(stderr, "[rosettost trap] x86 call to a stdcall import with unknown argument count (IAT RVA 0x%x)\n", tbl[i]);
-            _exit(125);
-        }
-        return tbl[i + 1];
+/* Bytes the call site pops after an indirect call to `t`: for an API sentinel, the stdcall
+   arguments its adapter leaves on the stack (g_x86_sentinel_pop has one entry per import,
+   including the ones GetProcAddress hands out, and 0xFFFFFFFF for an unknown count); nothing
+   for guest code. */
+extern const uint32_t g_x86_sentinel_pop[];
+extern const uint32_t g_x86_sentinel_npop;
+static inline uint32_t rt_x86_import_pop(uint32_t t) {
+    uint32_t i = t - RT_X86_SENTINEL_VA;
+    if (t < RT_X86_SENTINEL_VA || i >= g_x86_sentinel_npop) return 0;
+    uint32_t p = g_x86_sentinel_pop[i];
+    if (p == 0xFFFFFFFFu) {
+        fprintf(stderr, "[rosettost trap] x86 call to a stdcall import with unknown argument count (import %u)\n", i);
+        _exit(125);
     }
-    return 0;
+    return p;
 }
 
 /* ---- guest and host addresses ----
@@ -308,6 +312,10 @@ void rt_x86_thread_leave(RtX86Thread *t);
 
 /* The kernel32 pseudo-module handle (RT_KERNEL32_MOD_HANDLE natively) as an x86 guest sees it. */
 #define RT_X86_K32_HMOD 0x7FFF0000u
+/* The handles LoadLibrary gives the system DLLs with lowered APIs (RT_SYSMOD_HANDLE_BASE + i
+   natively) as an x86 guest sees them: RT_X86_SYSMOD_VA + i, addresses nothing is mapped at. */
+#define RT_X86_SYSMOD_VA 0x7FFF0100u
+#define RT_X86_SYSMOD_NATIVE 0x5359534D00000000ULL
 "#;
 
 pub const X86_RUNTIME_C: &str = r#"
@@ -1335,13 +1343,16 @@ static bool rt_x86_arena_init(void) {
 #ifdef MAP_NORESERVE
     flags |= MAP_NORESERVE;
 #endif
-    /* The base is aligned to the arena size, so a host pointer aligned to any power of two up
-       to 2 GiB is a guest address with the same alignment (_aligned_malloc, posix_memalign). */
+    /* The base is 4 GiB aligned: a host pointer aligned to any power of two up to 2 GiB is a
+       guest address with the same alignment (_aligned_malloc, posix_memalign), and the low
+       32 bits of a host pointer into the arena are its guest address, so a 64-bit value the
+       glue hands an x86 guest (an LPARAM, a heap block in a structure) only needs truncating. */
+    const uint64_t align = 0x100000000ULL;
     size_t total = (size_t)RT_X86_ARENA_SIZE + RT_X86_GUARD_SIZE;
-    size_t span = total + (size_t)RT_X86_ARENA_SIZE;
+    size_t span = total + (size_t)align;
     uint8_t *raw = (uint8_t *)mmap(NULL, span, PROT_NONE, flags, -1, 0);
     if (raw == MAP_FAILED) { perror("mmap x86 arena"); return false; }
-    uint8_t *mem = (uint8_t *)(((uintptr_t)raw + RT_X86_ARENA_SIZE - 1u) & ~(uintptr_t)(RT_X86_ARENA_SIZE - 1u));
+    uint8_t *mem = (uint8_t *)(((uintptr_t)raw + align - 1u) & ~(uintptr_t)(align - 1u));
     if (mem > raw) munmap(raw, (size_t)(mem - raw));
     if (raw + span > mem + total) munmap(mem + total, (size_t)(raw + span - (mem + total)));
     long hp = sysconf(_SC_PAGESIZE);
@@ -1388,6 +1399,14 @@ static void rt_x86_peb_fill(void) {
     wr32_x86(RT_X86_PEB_VA + 0xA8u, 0u);
     wr16_x86(RT_X86_PEB_VA + 0xACu, 19045u);
     wr32_x86(RT_X86_PEB_VA + 0xB0u, 2u);     /* VER_PLATFORM_WIN32_NT */
+    /* ProcessParameters, which the static UCRT reads when the process ends: an empty
+       RTL_USER_PROCESS_PARAMETERS (0x2A0 bytes on x86) in the rest of the PEB's page, with its
+       lengths and PROCESS_PARAMETERS_NORMALIZED.
+       shortcut: the strings and standard handles in it are empty; fill them in if a guest reads
+       its command line or image path from here instead of calling the APIs. */
+    uint32_t pp = RT_X86_PEB_VA + 0x800u;
+    wr32_x86(pp, 0x2A0u); wr32_x86(pp + 4u, 0x2A0u); wr32_x86(pp + 8u, 1u);
+    wr32_x86(RT_X86_PEB_VA + 0x10u, pp);
 }
 
 /* Host pointer for a guest buffer argument of `sz` bytes. Guest NULL stays NULL; any other
@@ -1451,6 +1470,7 @@ static inline uint64_t rt_x86_hp_in(uint32_t v) {
 }
 uint64_t rt_x86_hmod_in(uint32_t va) {
     if (va == RT_X86_K32_HMOD) return 0x4B45524E454C3332ULL; /* RT_KERNEL32_MOD_HANDLE */
+    if (va >= RT_X86_SYSMOD_VA && va < RT_X86_SYSMOD_VA + 0x100u) return RT_X86_SYSMOD_NATIVE + (va - RT_X86_SYSMOD_VA);
     return va ? rt_x86_addr(va) : 0;
 }
 uint32_t rt_x86_ptr_out(uint64_t v) {
@@ -1458,6 +1478,7 @@ uint32_t rt_x86_ptr_out(uint64_t v) {
     uint64_t sent = (uint64_t)(uintptr_t)g_api_sentinels;
     if (g_api_sentinel_count && v >= sent && v < sent + g_api_sentinel_count) return RT_X86_SENTINEL_VA + (uint32_t)(v - sent);
     if (v == 0x4B45524E454C3332ULL) return RT_X86_K32_HMOD;
+    if (v >= RT_X86_SYSMOD_NATIVE && v < RT_X86_SYSMOD_NATIVE + 0x100u) return RT_X86_SYSMOD_VA + (uint32_t)(v - RT_X86_SYSMOD_NATIVE);
     if ((v >> 32) == 0 || (v >> 32) == 0xFFFFFFFFu) return (uint32_t)v;
     fprintf(stderr, "[rosettost trap] a lowering returned host pointer 0x%llx to an x86 guest\n", (unsigned long long)v);
     _exit(125);
@@ -1790,6 +1811,8 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         return;
     }
     match rosettost_ir::x86_signature(sym) {
+        // Written by hand in the GUI glue (gui/x86.c).
+        Some(sig) if sig.glue => {}
         Some(sig) => emit_from_signature(out, sym, &sig),
         None => writeln!(
             out,
@@ -1924,6 +1947,21 @@ fn emit_from_signature(out: &mut String, sym: &str, sig: &X86Sig) {
                 ));
                 format!("n{k}")
             }
+            // The message thunk converts both parameters when it meets lParam.
+            X86Arg::MsgWParam => continue,
+            X86Arg::MsgLParam => {
+                writeln!(
+                    out,
+                    "    RtX86Msg m{k}; rt_x86_msg_in(&m{k}, a[{}], a[{}], a[{}], a[{k}]);",
+                    k - 3,
+                    k - 2,
+                    k - 1
+                )
+                .unwrap();
+                writeln!(out, "    v[{}] = m{k}.n[0];", k - 1).unwrap();
+                post.push(format!("    rt_x86_msg_in_done(&m{k});"));
+                format!("m{k}.n[1]")
+            }
             X86Arg::Varargs => {
                 // Lowerings with optional arguments (_open's mode) read them by position, so
                 // the slots after the fixed arguments fill the next native positions too.
@@ -2002,6 +2040,10 @@ fn custom_adapter(sym: &str) -> Option<String> {
         // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4. A pending
         // operation (an overlapped ConnectNamedPipe) completes into it, so a wait polls it.
         "rt_api_get_overlapped_result" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    (void)h;\n    if (!ov_va) { g_last_error = 87; c->rax = 0; return; }\n    uint32_t *st_p = (uint32_t *)rt_x86_ptr(ov_va, 8);\n    for (;;) {\n        uint32_t st = __atomic_load_n(st_p, __ATOMIC_ACQUIRE);\n        if (st != 0x103u) {\n            if (n_va) wr32_x86(n_va, rd32_x86(ov_va + 4u));\n            if (st == 0) { c->rax = 1; return; }\n            g_last_error = rt_ntstatus_to_win32(st); c->rax = 0; return;\n        }\n        if (!wait) { g_last_error = 996; c->rax = 0; return; }\n        rt_win_sleep(1);\n    }\n".into(),
+        // shortcut: x86 guests can't dispatch exceptions yet (their fs:[0] handler chains are
+        // not modelled), so RaiseException ends the process the way an unhandled exception
+        // does, naming the code; dispatch to the guest's handlers once x86 SEH is supported.
+        "rt_api_eh_raise_exception" => "    uint32_t esp = (uint32_t)c->rsp;\n    fprintf(stderr, \"[rosettost trap] x86 guest raised exception 0x%08x (flags 0x%x); x86 exception dispatch is not supported yet\\n\", rd32_x86(esp), rd32_x86(esp + 4u));\n    _exit(125);\n".into(),
         "rt_api_get_command_line_a" => "    c->rax = g_x86_cmdline_a_va;\n".into(),
         "rt_api_get_command_line_w" => "    c->rax = g_x86_cmdline_w_va;\n".into(),
         // Win32 x86 SYSTEM_INFO is 36 bytes (not 48 bytes as on Win64).
