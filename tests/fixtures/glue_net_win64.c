@@ -176,6 +176,26 @@ void entry(void) {
         int ty = 0; olen = sizeof(ty);
         check("so_type", getsockopt(u1, SOL_SOCKET, SO_TYPE, (char *)&ty, &olen) == 0 && ty == SOCK_DGRAM);
         check("unknown_option", setsockopt(u1, SOL_SOCKET, 0x3000, (const char *)&on, sizeof(on)) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
+        /* A datagram larger than the buffer: the start arrives and the call fails with WSAEMSGSIZE. */
+        sendto(u1, "toolong", 7, 0, (struct sockaddr *)&a, sizeof(a));
+        zero(g_buf, sizeof(g_buf));
+        r = recv(u2, g_buf, 3, 0);
+        check_num("recv_truncated_wsaemsgsize", r == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE && g_buf[0] == 't' && g_buf[2] == 'o' && g_buf[3] == 0, (unsigned)WSAGetLastError());
+        sendto(u1, "toolong", 7, 0, (struct sockaddr *)&a, sizeof(a));
+        WSABUF wb; wb.buf = g_buf; wb.len = 4;
+        DWORD wgot = 0, wfl = 0;
+        r = WSARecv(u2, &wb, 1, &wgot, &wfl, NULL, NULL);
+        check_num("wsarecv_truncated_wsaemsgsize", r == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE, (unsigned)WSAGetLastError());
+        /* An empty datagram is readable data, not a close. */
+        WSAEVENT uev = WSACreateEvent();
+        WSAEventSelect(u2, uev, FD_READ | FD_CLOSE);
+        sendto(u1, "", 0, 0, (struct sockaddr *)&a, sizeof(a));
+        DWORD uw = WSAWaitForMultipleEvents(1, &uev, FALSE, 2000, FALSE);
+        WSANETWORKEVENTS une; zero(&une, sizeof(une));
+        WSAEnumNetworkEvents(u2, uev, &une);
+        check_num("empty_datagram_fd_read", uw == WSA_WAIT_EVENT_0 && (une.lNetworkEvents & FD_READ) && !(une.lNetworkEvents & FD_CLOSE), (unsigned)une.lNetworkEvents);
+        WSAEventSelect(u2, uev, 0);
+        WSACloseEvent(uev);
         closesocket(u1); closesocket(u2);
     }
 

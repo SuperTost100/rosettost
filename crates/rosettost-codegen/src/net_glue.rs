@@ -310,6 +310,9 @@ static void *rt_es_watcher(void *arg) {
             if (rv & (POLLIN | POLLHUP | POLLERR)) {
                 char b;
                 ssize_t k = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                int st = 0; socklen_t stl = sizeof(st);
+                /* An empty datagram is a message, not the end of the stream. */
+                if (k == 0 && getsockopt(fd, SOL_SOCKET, SO_TYPE, &st, &stl) == 0 && st == SOCK_DGRAM) k = 1;
                 if (k > 0) {
                     if (e->armed & e->mask & 1u) rt_es_post_locked(e, 1u, 0);
                     else e->data_seen = true;
@@ -549,13 +552,19 @@ static uint32_t rt_wsa_recv(uint64_t s, void *buf, int32_t len, uint32_t flags, 
     bool bad = false;
     int hf = rt_msg_flags_from_win(flags, &bad);
     if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
-    struct sockaddr_storage hs; socklen_t hl = sizeof(hs);
+    struct sockaddr_storage hs;
+    struct iovec one = { buf, (size_t)len };
+    struct msghdr m; memset(&m, 0, sizeof(m));
+    m.msg_iov = &one; m.msg_iovlen = 1;
+    if (from) { m.msg_name = &hs; m.msg_namelen = sizeof(hs); }
     ssize_t n;
-    do n = from ? recvfrom(fd, buf, (size_t)len, hf, (struct sockaddr*)&hs, &hl) : recv(fd, buf, (size_t)len, hf); while (n < 0 && errno == EINTR);
+    do n = recvmsg(fd, &m, hf); while (n < 0 && errno == EINTR);
     int e = errno;
     rt_es_rearm(fd, (flags & 1u) ? 4u : 1u); /* recv re-enables FD_READ (FD_OOB for MSG_OOB) */
     if (n < 0) return rt_wsa_fail_io(fd, e);
-    if (from && hl > 0 && !rt_sa_to_win((struct sockaddr*)&hs, from, fromlen)) return RT_SOCKET_ERROR;
+    if (from && m.msg_namelen > 0 && !rt_sa_to_win((struct sockaddr*)&hs, from, fromlen)) return RT_SOCKET_ERROR;
+    /* A datagram larger than the buffer: the start is copied, and Winsock reports WSAEMSGSIZE. */
+    if (m.msg_flags & MSG_TRUNC) { g_last_error = 10040; return RT_SOCKET_ERROR; }
     return (uint32_t)n;
 }
 
@@ -612,7 +621,8 @@ static uint32_t rt_wsa_recvmsg(uint64_t s, const uint8_t *bufs, uint32_t count, 
     if (n < 0) return rt_wsa_fail_io(fd, e);
     if (from && m.msg_namelen > 0 && !rt_sa_to_win((struct sockaddr*)&hs, from, fromlen)) return RT_SOCKET_ERROR;
     if (got) *got = (uint32_t)n;
-    if (flags) *flags = (m.msg_flags & MSG_TRUNC) ? 0x0100u : 0u; /* MSG_PARTIAL */
+    if (flags) *flags = 0;
+    if (m.msg_flags & MSG_TRUNC) { g_last_error = 10040; return RT_SOCKET_ERROR; } /* WSAEMSGSIZE */
     return 0;
 }
 
