@@ -490,6 +490,25 @@ static void test_default_paint(void) {
     HDC dc = GetDC(h);
     check_num("class_brush_drawn", GetPixel(dc, 5, 5) == RGB(255, 0, 0), GetPixel(dc, 5, 5));
     ReleaseDC(h, dc);
+
+    /* WM_PRINT draws the window and its children into another DC, as double-buffering apps
+       (Notepad++'s tab bar) ask DefWindowProc to */
+    wc.lpszClassName = L"RtBlue";
+    wc.hbrBackground = CreateSolidBrush(RGB(0, 0, 255));
+    RegisterClassW(&wc);
+    CreateWindowExW(0, L"RtBlue", L"", WS_CHILD | WS_VISIBLE, 10, 20, 30, 10, h, NULL, GetModuleHandleW(NULL), NULL);
+    HDC mem = CreateCompatibleDC(NULL);
+    DWORD *pb = NULL;
+    HBITMAP pbm = make_dib(80, 40, &pb);
+    HGDIOBJ pold = SelectObject(mem, pbm);
+    SendMessageW(h, WM_PRINT, (WPARAM)mem, PRF_ERASEBKGND | PRF_CLIENT | PRF_CHILDREN);
+    check_num("print_parent", GetPixel(mem, 2, 2) == RGB(255, 0, 0), GetPixel(mem, 2, 2));
+    check_num("print_child_at_its_place", GetPixel(mem, 12, 22) == RGB(0, 0, 255) && GetPixel(mem, 41, 22) == RGB(255, 0, 0),
+              GetPixel(mem, 12, 22));
+    SendMessageW(h, WM_PRINT, (WPARAM)mem, PRF_ERASEBKGND | PRF_CHECKVISIBLE);
+    SelectObject(mem, pold);
+    DeleteObject(pbm);
+    DeleteDC(mem);
     DestroyWindow(h);
 }
 
