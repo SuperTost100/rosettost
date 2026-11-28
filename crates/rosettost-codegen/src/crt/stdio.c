@@ -16,12 +16,24 @@
 #define RT_IOSTRG 0x0040
 #define RT_IORW 0x0080
 
+#ifdef RT_ARCH_X86
+/* msvcrt's x86 FILE: the same fields with 4-byte pointers, 32 bytes, kept in the arena. */
+typedef struct {
+    uint32_t ptr; int32_t cnt;
+    uint32_t base; int32_t flag; int32_t file; int32_t charbuf; int32_t bufsiz;
+    uint32_t tmpfname;
+} RtWinFile;
+_Static_assert(sizeof(RtWinFile) == 32, "msvcrt's x86 FILE is 32 bytes");
+#define RT_CRT_GUEST_PTR(p) rt_x86_va_of(p)
+#else
 typedef struct {
     uint64_t ptr; int32_t cnt; int32_t pad0;
     uint64_t base; int32_t flag; int32_t file; int32_t charbuf; int32_t bufsiz;
     uint64_t tmpfname;
 } RtWinFile;
 _Static_assert(sizeof(RtWinFile) == 48, "msvcrt FILE is 48 bytes");
+#define RT_CRT_GUEST_PTR(p) ((uint64_t)(uintptr_t)(p))
+#endif
 
 /* Text encodings of a stream or descriptor (_setmode / ccs=). */
 #define RT_ENC_ANSI 0
@@ -38,10 +50,18 @@ typedef struct {
     char *tmp_path;      /* tmpfile()/'D' streams: host path deleted at close */
 } RtCrtStream;
 
+#ifdef RT_ARCH_X86
+static RtWinFile *g_crt_iob = NULL; /* RT_CRT_MAX_FILES entries in the arena */
+#else
 static RtWinFile g_crt_iob[RT_CRT_MAX_FILES];
+#endif
 static RtCrtStream g_crt_streams[RT_CRT_MAX_FILES];
 static pthread_mutex_t g_crt_streams_mu = PTHREAD_MUTEX_INITIALIZER;
+#ifdef RT_ARCH_X86
+#define g_crt_dummy_buf (g_x86_crt->dummy_buf)
+#else
 static char g_crt_dummy_buf[8];
+#endif
 
 #define RT_CRT_MAX_FD 4096
 static uint32_t g_crt_fd_mode[RT_CRT_MAX_FD]; /* _setmode value per fd, 0 = default text */
@@ -58,8 +78,8 @@ static int rt_crt_fd_enc(int fd) {
 static void rt_crt_file_setup(int idx, FILE *fp, int flag) {
     RtWinFile *f = &g_crt_iob[idx];
     memset(f, 0, sizeof(*f));
-    f->ptr = (uint64_t)(uintptr_t)g_crt_dummy_buf;
-    f->base = (uint64_t)(uintptr_t)g_crt_dummy_buf;
+    f->ptr = RT_CRT_GUEST_PTR(g_crt_dummy_buf);
+    f->base = RT_CRT_GUEST_PTR(g_crt_dummy_buf);
     f->flag = flag;
     f->file = fp ? fileno(fp) : -1;
     RtCrtStream *s = &g_crt_streams[idx];
@@ -69,6 +89,10 @@ static void rt_crt_file_setup(int idx, FILE *fp, int flag) {
 }
 
 static void rt_crt_init_stdio(void) {
+#ifdef RT_ARCH_X86
+    g_crt_iob = (RtWinFile *)calloc(RT_CRT_MAX_FILES, sizeof(RtWinFile));
+    if (!g_crt_iob) rt_trap("out of guest memory for the stdio streams");
+#endif
     rt_crt_file_setup(0, stdin, RT_IOREAD);
     rt_crt_file_setup(1, stdout, RT_IOWRT);
     rt_crt_file_setup(2, stderr, RT_IOWRT);
@@ -77,7 +101,7 @@ static void rt_crt_init_stdio(void) {
 /* Guest FILE pointer -> slot index, or -1 for anything that is not an open stream. */
 static int rt_crt_stream_index(uint64_t g) {
     uint64_t base = (uint64_t)(uintptr_t)g_crt_iob;
-    if (g < base || g >= base + sizeof(g_crt_iob)) return -1;
+    if (g < base || g >= base + RT_CRT_MAX_FILES * sizeof(RtWinFile)) return -1;
     uint64_t off = g - base;
     if (off % sizeof(RtWinFile)) return -1;
     int idx = (int)(off / sizeof(RtWinFile));

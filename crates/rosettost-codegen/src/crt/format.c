@@ -86,10 +86,33 @@ static size_t rt_out_measure_wunits(bool wide_out, const uint16_t *s, size_t n) 
 }
 
 typedef struct { RtVaSrc src; uint64_t next; } RtVa;
-static uint64_t rt_va_arg(RtVa *v, int pos) {
+#ifdef RT_ARCH_X86
+/* x86 guests: 4-byte slots, 8 bytes for 64-bit integers and doubles; pointers are guest
+   addresses. `next` is a byte offset. */
+#define RT_PTR_BITS 32
+static uint64_t rt_va_arg_n(RtVa *v, int pos, unsigned bytes) {
+    /* shortcut: positional arguments (the _p functions) need each argument's size, which only a
+       pass over the whole format knows; add that pass if an x86 app uses %1$d. */
+    if (pos > 0) rt_trap("positional printf arguments are not supported for x86 guests yet");
+    uint32_t at = v->src.a + (uint32_t)v->next;
+    v->next += bytes;
+    return bytes == 8 ? rd64_x86(at) : rd32_x86(at);
+}
+static uint64_t rt_va_ptr(RtVa *v, int pos) {
+    uint32_t g = (uint32_t)rt_va_arg_n(v, pos, 4);
+    return g ? (uint64_t)(uintptr_t)rt_x86_host(g) : 0;
+}
+#else
+#define RT_PTR_BITS 64
+static uint64_t rt_va_arg_n(RtVa *v, int pos, unsigned bytes) {
+    (void)bytes; /* every argument is an 8-byte slot */
     if (pos > 0) return rt_va_slot(&v->src, (uint64_t)(pos - 1));
     return rt_va_slot(&v->src, v->next++);
 }
+static uint64_t rt_va_ptr(RtVa *v, int pos) { return rt_va_arg_n(v, pos, 8); }
+#endif
+/* An int-sized argument (and anything that is promoted to int). */
+#define rt_va_arg(v, pos) rt_va_arg_n((v), (pos), 4)
 
 static inline uint32_t rt_fmt_unit(const void *f, size_t i, bool wide) {
     return wide ? ((const uint16_t *)f)[i] : ((const uint8_t *)f)[i];
@@ -130,7 +153,7 @@ static void rt_fmt_integer(RtOut *o, const RtSpec *sp, uint32_t conv, uint64_t r
     char tmp[80];
     size_t n = 0;
     while (mag) { tmp[n++] = digits[mag % base]; mag /= base; }
-    int prec = (conv == 'p') ? 16 : sp->prec;
+    int prec = (conv == 'p') ? RT_PTR_BITS / 4 : sp->prec; /* every digit of a pointer */
     size_t want = (prec < 0) ? (n ? n : 1) : (size_t)prec;
     if (prec == 0 && n == 0) want = 0;
     if (conv == 'o' && sp->alt && n >= want) want = n + 1; /* '#' with o: a leading 0 */
@@ -346,9 +369,13 @@ static void rt_fmt_float(RtOut *o, const RtSpec *sp, uint32_t conv, double d, un
 
 /* One counted string (ANSI_STRING or UNICODE_STRING) for %Z. */
 static void rt_fmt_counted(RtOut *o, const RtSpec *sp, uint64_t p, bool wide_str) {
-    if (!p || !rd64(p + 8)) { rt_fmt_emit_padded(o, sp, "", "(null)", 6, false); return; }
+#ifdef RT_ARCH_X86
+    uint64_t buf = p ? (uint64_t)(uintptr_t)rt_x86_host(rd32(p + 4)) : 0; /* Buffer at +4 */
+#else
+    uint64_t buf = p ? rd64(p + 8) : 0;
+#endif
+    if (!p || !buf) { rt_fmt_emit_padded(o, sp, "", "(null)", 6, false); return; }
     uint16_t len = rd16(p);
-    uint64_t buf = rd64(p + 8);
     if (wide_str) {
         size_t n = len / 2;
         size_t w = rt_out_measure_wunits(o->wide, (const uint16_t *)(uintptr_t)buf, n);
@@ -443,28 +470,29 @@ static int rt_crt_format(RtOut *o, const void *fmt, unsigned flags, RtVaSrc va_b
             if (rt_fmt_unit(fmt, i, wide) == 'l') { i++; bits = 64; } else { bits = 32; strw = 1; }
         } else if (s0 == 'L') { i++; bits = 64; }
         else if (s0 == 'w') { i++; strw = 1; }
-        else if (s0 == 'j' || s0 == 'z' || s0 == 't') { i++; bits = 64; }
+        else if (s0 == 'j') { i++; bits = 64; }
+        else if (s0 == 'z' || s0 == 't') { i++; bits = RT_PTR_BITS; }
         else if (s0 == 'I') {
             i++;
             if (rt_fmt_unit(fmt, i, wide) == '6' && rt_fmt_unit(fmt, i + 1, wide) == '4') { i += 2; bits = 64; }
             else if (rt_fmt_unit(fmt, i, wide) == '3' && rt_fmt_unit(fmt, i + 1, wide) == '2') { i += 2; bits = 32; }
-            else bits = 64;
+            else bits = RT_PTR_BITS;
         } else if (s0 == 'T') { i++; strw = wide ? 1 : -1; }
         uint32_t conv = rt_fmt_unit(fmt, i, wide);
         if (!conv) { rt_crt_fail(RT_WEINVAL); return -1; }
         i++;
         switch (conv) {
         case 'd': case 'i':
-            rt_fmt_integer(o, &sp, 'd', rt_va_arg(&va, argpos), bits, true);
+            rt_fmt_integer(o, &sp, 'd', rt_va_arg_n(&va, argpos, bits == 64 ? 8 : 4), bits, true);
             break;
         case 'u': case 'o': case 'x': case 'X':
-            rt_fmt_integer(o, &sp, conv, rt_va_arg(&va, argpos), bits, false);
+            rt_fmt_integer(o, &sp, conv, rt_va_arg_n(&va, argpos, bits == 64 ? 8 : 4), bits, false);
             break;
         case 'p':
-            rt_fmt_integer(o, &sp, 'p', rt_va_arg(&va, argpos), 64, false);
+            rt_fmt_integer(o, &sp, 'p', rt_va_arg_n(&va, argpos, RT_PTR_BITS / 8), RT_PTR_BITS, false);
             break;
         case 'e': case 'E': case 'f': case 'F': case 'g': case 'G': case 'a': case 'A': {
-            uint64_t raw = rt_va_arg(&va, argpos);
+            uint64_t raw = rt_va_arg_n(&va, argpos, 8);
             double d;
             memcpy(&d, &raw, 8);
             rt_fmt_float(o, &sp, conv, d, flags);
@@ -486,7 +514,7 @@ static int rt_crt_format(RtOut *o, const void *fmt, unsigned flags, RtVaSrc va_b
             break;
         }
         case 's': case 'S': {
-            uint64_t p = rt_va_arg(&va, argpos);
+            uint64_t p = rt_va_ptr(&va, argpos);
             bool ws = rt_fmt_wide_arg(conv, strw, wide, flags & RT_PF_LEGACY_WIDE);
             if (ws) {
                 static const uint16_t wnull[] = { '(', 'n', 'u', 'l', 'l', ')', 0 };
@@ -511,12 +539,12 @@ static int rt_crt_format(RtOut *o, const void *fmt, unsigned flags, RtVaSrc va_b
             break;
         }
         case 'Z': {
-            uint64_t p = rt_va_arg(&va, argpos);
+            uint64_t p = rt_va_ptr(&va, argpos);
             rt_fmt_counted(o, &sp, p, strw == 1);
             break;
         }
         case 'n': {
-            uint64_t p = rt_va_arg(&va, argpos);
+            uint64_t p = rt_va_ptr(&va, argpos);
             if (!g_crt_printf_count_output || !p) { rt_crt_fail(RT_WEINVAL); return -1; }
             uint64_t cnt = o->len;
             if (bits == 8) wr8(p, (uint8_t)cnt);
@@ -794,19 +822,20 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, RtVaSrc va_bas
         else if (s0 == 'l') { i++; if (rt_fmt_unit(fmt, i, wf) == 'l') { i++; bits = 64; } else { dbl = true; strw = 1; } }
         else if (s0 == 'L') { i++; bits = 64; dbl = true; }
         else if (s0 == 'w') { i++; strw = 1; }
-        else if (s0 == 'j' || s0 == 'z' || s0 == 't') { i++; bits = 64; }
+        else if (s0 == 'j') { i++; bits = 64; }
+        else if (s0 == 'z' || s0 == 't') { i++; bits = RT_PTR_BITS; }
         else if (s0 == 'I') {
             i++;
             if (rt_fmt_unit(fmt, i, wf) == '6' && rt_fmt_unit(fmt, i + 1, wf) == '4') { i += 2; bits = 64; }
             else if (rt_fmt_unit(fmt, i, wf) == '3' && rt_fmt_unit(fmt, i + 1, wf) == '2') { i += 2; bits = 32; }
-            else bits = 64;
+            else bits = RT_PTR_BITS;
         }
         uint32_t conv = rt_fmt_unit(fmt, i, wf);
         if (!conv) break;
         i++;
         if (conv == 'n') {
             if (!suppress) {
-                uint64_t p = rt_va_arg(&va, 0);
+                uint64_t p = rt_va_ptr(&va, 0);
                 if (bits == 8) wr8(p, (uint8_t)in->consumed);
                 else if (bits == 16) wr16(p, (uint16_t)in->consumed);
                 else if (bits == 64) wr64(p, in->consumed);
@@ -866,7 +895,7 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, RtVaSrc va_bas
             }
             any_conversion = true;
             if (!suppress) {
-                uint64_t p = rt_va_arg(&va, 0);
+                uint64_t p = rt_va_ptr(&va, 0);
                 bool term = !(conv == 'c' || conv == 'C');
                 if (flags & RT_SF_SECURE) {
                     uint32_t cap = (uint32_t)rt_va_arg(&va, 0);
@@ -886,7 +915,7 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, RtVaSrc va_bas
         if (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X' || conv == 'p') {
             size_t limit = width ? width : SIZE_MAX;
             int base = (conv == 'd' || conv == 'u') ? 10 : (conv == 'o') ? 8 : (conv == 'i') ? 0 : 16;
-            if (conv == 'p') bits = 64;
+            if (conv == 'p') bits = RT_PTR_BITS;
             /* u is the next character, already read; n counts accepted ones. Nothing is read once
                the field width is used up (-2), so a pipe that has sent the whole field never
                blocks the call. */
@@ -920,7 +949,7 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, RtVaSrc va_bas
             any_conversion = true;
             if (neg) v = (uint64_t)0 - v;
             if (!suppress) {
-                uint64_t p = rt_va_arg(&va, 0);
+                uint64_t p = rt_va_ptr(&va, 0);
                 if (bits == 8) wr8(p, (uint8_t)v);
                 else if (bits == 16) wr16(p, (uint16_t)v);
                 else if (bits == 64) wr64(p, v);
@@ -961,7 +990,7 @@ static int rt_crt_scan(RtIn *in, const void *fmt, unsigned flags, RtVaSrc va_bas
             if (n == 0 || end == tok) { if (in->eof && !any_conversion) { free(buf); return -1; } break; }
             any_conversion = true;
             if (!suppress) {
-                uint64_t p = rt_va_arg(&va, 0);
+                uint64_t p = rt_va_ptr(&va, 0);
                 if (dbl) { memcpy((void *)(uintptr_t)p, &d, 8); }
                 else { float fv = (float)d; memcpy((void *)(uintptr_t)p, &fv, 4); }
                 assigned++;

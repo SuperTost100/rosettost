@@ -1,10 +1,10 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`, `comm_glue`,
-//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, and the late registry pieces of
-//! `registry_glue`) and finds their lowering bodies.
+//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, `ole_shell_glue`, and the late
+//! registry pieces of `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, files_glue, net_glue, process_glue, registry_glue, security_glue, shlwapi_glue,
-    sync_glue, sysinfo_glue,
+    comm_glue, files_glue, net_glue, ole_shell_glue, process_glue, registry_glue, security_glue,
+    shlwapi_glue, sync_glue, sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -53,9 +53,11 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         if f.contains(&Feature::Console) {
             out.push_str(sysinfo_glue::GLUE_CONSOLE_EXT_C);
         }
+        out.push_str(ole_shell_glue::GLUE_OLE_C);
     }
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
+        out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_C);
     }
     if f.contains(&Feature::Sockets) {
         out.push_str(net_glue::GLUE_NET_C);
@@ -85,6 +87,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| comm_glue::api_body(sym))
         .or_else(|| registry_glue::api_body(sym))
         .or_else(|| shlwapi_glue::api_body(sym))
+        .or_else(|| ole_shell_glue::api_body(sym))
 }
 
 #[cfg(test)]
@@ -110,8 +113,13 @@ mod tests {
 
     /// A module importing every system API lowering, with every feature enabled.
     fn module_with_all_apis(arch: Architecture) -> TranslatedModule {
+        module_with(arch, sys_lowering_symbols(), false)
+    }
+
+    /// A module importing `syms`, with every feature enabled (and the C runtime when `crt`).
+    fn module_with(arch: Architecture, syms: Vec<&str>, crt: bool) -> TranslatedModule {
         let mut iat_lowerings = std::collections::BTreeMap::new();
-        for (i, sym) in sys_lowering_symbols().into_iter().enumerate() {
+        for (i, sym) in syms.into_iter().enumerate() {
             iat_lowerings.insert(
                 0x3000 + 8 * i as u32,
                 ResolvedImport {
@@ -143,6 +151,7 @@ mod tests {
             Feature::SystemInfo,
         ]
         .into_iter()
+        .chain(crt.then_some(Feature::Crt))
         .collect();
         TranslatedModule {
             app_name: "fixture".to_string(),
@@ -183,6 +192,65 @@ mod tests {
                 warnings: Vec::new(),
             },
         }
+    }
+
+    /// Checks that `src` compiles warning-free.
+    fn assert_compiles(src: &str, what: &str) {
+        let mut clang = Command::new("clang")
+            .args([
+                "-fsyntax-only",
+                "-Wall",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+                "-Wno-unused-label",
+                "-Wno-unused-but-set-variable",
+                "-x",
+                "c",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("clang is required to build Rosettost output");
+        use std::io::Write as _;
+        clang
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(src.as_bytes())
+            .unwrap();
+        let out = clang.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{what} does not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Every x86 adapter, generated from its signature or written by hand, compiles together
+    /// with the system API glue and the C runtime glue.
+    #[test]
+    fn every_x86_adapter_compiles() {
+        let mut syms: Vec<&str> = sys_lowering_symbols();
+        syms.extend(rosettost_ir::crt_entries().map(|(_, s, _)| s));
+        syms.extend(rosettost_ir::X86_CUSTOM_ADAPTERS.iter().copied());
+        syms.sort_unstable();
+        syms.dedup();
+        let module = module_with(Architecture::X86, syms, true);
+        let src = crate::emit_c_source(&module);
+        let missing: Vec<&str> = module
+            .iat_lowerings
+            .values()
+            .map(|i| i.lowering_symbol.as_str())
+            .filter(|s| rosettost_ir::is_x86_supported_lowering(s))
+            .filter(|s| src.contains(&format!("missing x86 adapter for {s}\"")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "supported x86 lowerings without an adapter: {missing:?}"
+        );
+        assert_compiles(&src, "the x86 runtime with every adapter");
     }
 
     /// The system API glue must compile, warning-free, for every guest architecture.
