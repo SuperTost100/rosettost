@@ -22,6 +22,7 @@ pub const GLUE_PROCESS_C: &str = r#"
 #ifdef __APPLE__
 #include <libproc.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #endif
 
 /* Windows has no SIGPIPE: writes to a closed pipe or socket fail with an error instead. Children
@@ -1039,9 +1040,10 @@ static void rt_proc_live_times(int pid, uint64_t *user, uint64_t *kern) {
 #ifdef __APPLE__
     struct rusage_info_v0 ri;
     if (proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)&ri) == 0) {
-        mach_timebase_info_data_t tb; mach_timebase_info(&tb);
-        *user = ri.ri_user_time * tb.numer / tb.denom / 100u;
-        *kern = ri.ri_system_time * tb.numer / tb.denom / 100u;
+        /* rusage_info times are in Mach absolute time units */
+        mach_timebase_info_data_t timebase; mach_timebase_info(&timebase);
+        *user = ri.ri_user_time * timebase.numer / timebase.denom / 100u;
+        *kern = ri.ri_system_time * timebase.numer / timebase.denom / 100u;
     }
 #else
     char path[64], buf[1024];
