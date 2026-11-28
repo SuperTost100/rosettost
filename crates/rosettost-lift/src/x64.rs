@@ -1408,6 +1408,22 @@ fn lift_instruction(
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
 
+    // `mov r/m, sreg` reads a segment selector. In a 64-bit Windows process these are fixed:
+    // CS 0x33, FS 0x53 (the 32-bit TEB selector), and SS, DS, ES and GS 0x2B. The Free Pascal
+    // runtime reads SS at startup (Double Commander).
+    if m == Mnemonic::Mov
+        && instr.op_count() == 2
+        && instr.op1_kind() == OpKind::Register
+        && instr.op1_register().is_segment_register()
+    {
+        let sel = match instr.op1_register() {
+            Register::CS => 0x33u32,
+            Register::FS => 0x53,
+            _ => 0x2B,
+        };
+        write_op(pe, instr, 0, &format!("0x{sel:x}ULL"), out);
+        return Ok(());
+    }
     // Only GPRs, XMM/YMM registers and (for the modelled x87 subset) ST(i) have state in
     // CpuState. Anything else (MMX, AVX-512 zmm and mask registers, segment and control
     // registers) must not silently alias rax.
