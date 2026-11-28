@@ -42,6 +42,9 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("stubs.c", include_str!("gui/stubs.c")),
     ("api.c", include_str!("gui/api.c")),
     ("api_gdi.c", include_str!("gui/api_gdi.c")),
+    ("comctl.c", include_str!("gui/comctl.c")),
+    ("comctl_imagelist.c", include_str!("gui/comctl_imagelist.c")),
+    ("comctl_tree.c", include_str!("gui/comctl_tree.c")),
 ];
 
 /// Appends the GUI glue. It comes after the system glue it builds on (kernel objects,

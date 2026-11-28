@@ -1,0 +1,88 @@
+//! comctl32 end to end: MinGW fixtures that link comctl32 are converted to native macOS
+//! binaries and run headless. Each fixture drives its controls itself and prints one line per
+//! failed check, then its verdict.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn rosettost_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rosettost"))
+}
+
+/// Compiles a GUI fixture against comctl32. Returns false only when MinGW is missing and
+/// `ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1` allows skipping.
+fn compile_gui_fixture(src: &Path, out_exe: &Path) -> bool {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return false;
+    }
+    let status = Command::new("x86_64-w64-mingw32-gcc")
+        .args(["-O2", "-nostdlib", "-e", "entry", "-mwindows"])
+        .arg(src)
+        .arg("-o")
+        .arg(out_exe)
+        .args(["-lcomctl32", "-luser32", "-lgdi32", "-lkernel32"])
+        .status()
+        .expect("running x86_64-w64-mingw32-gcc");
+    assert!(status.success(), "failed to compile {}", src.display());
+    true
+}
+
+/// Converts and runs `fixture` headless; returns its standard output.
+fn convert_and_run(fixture: &str, tag: &str) -> Option<String> {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let exe = tmp.join(format!("{tag}.exe"));
+    if !compile_gui_fixture(&repo_root().join("tests/fixtures").join(fixture), &exe) {
+        return None;
+    }
+    let native = tmp.join(format!("{tag}_native"));
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let run = Command::new(&native)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout).to_string();
+    assert!(
+        run.status.success(),
+        "{fixture} exited {:?}:\n{stdout}\nstderr: {}",
+        run.status.code(),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let _ = fs::remove_dir_all(&tmp);
+    Some(stdout)
+}
+
+/// InitCommonControlsEx, SetWindowSubclass and friends, image lists and the tree view:
+/// item order and TVGN navigation, notification codes and their order (A or W by
+/// WM_NOTIFYFORMAT), keyboard and mouse selection, and the drawn highlight.
+#[test]
+fn comctl32_subclassing_imagelists_and_tree_view() {
+    let Some(out) = convert_and_run("gui_comctl_win64.c", "gui_comctl") else {
+        return;
+    };
+    assert_eq!(out.trim(), "gui_comctl=ok", "{out}");
+}
