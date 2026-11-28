@@ -1,0 +1,364 @@
+//! oleaut32 BSTRs and VARIANTs, the ole32 COM basics (apartment counts, CoCreateInstance with no
+//! registered classes, the task allocator), LoadLibraryEx, ShellExecute through the host's
+//! `open` command, and the user32 CharUpper/CharLower string helpers.
+
+/// BSTR, VARIANT and COM glue. Emitted with the system information glue, which brings the heap
+/// and the guest callback helper (`rt_guest_call4`) that Release and AddRef go through.
+pub const GLUE_OLE_C: &str = r#"
+/* --- oleaut32 / ole32 --- */
+/* Every helper takes host addresses (the x86 adapters translate guest pointers), and the macros
+   below are the only place that knows the guest pointer size: x86 guests store 4-byte guest
+   addresses inside VARIANTs and BSTR slots. A BSTR points at UTF-16 text with its byte length in
+   the 4 bytes before it and a 2-byte NUL after it. The block starts one pointer before the text,
+   so the text keeps the block's 8-byte alignment on 64-bit Windows. */
+#ifdef RT_ARCH_X86
+#define RT_OLE_PTRSZ 4u
+#define RT_OLE_HOST(va, n) ((void*)(uintptr_t)(va))
+#define RT_OLE_RDP(va) ((uint64_t)(uintptr_t)rt_x86_host(rd32(va)))
+#define RT_OLE_WRP(va, v) wr32((va), rt_x86_ptr_out(v))
+#define RT_OLE_RD16(va) rd16(va)
+#define RT_OLE_WR16(va, v) wr16((va), (v))
+#define RT_OLE_RD32(va) rd32(va)
+#define RT_OLE_ALLOC(n) rt_win_heap_alloc(0, (n))
+#define RT_OLE_REALLOC(va, n) rt_win_heap_realloc(0, (void*)(uintptr_t)(va), (n))
+#define RT_OLE_FREE(va) rt_win_heap_free((void*)(uintptr_t)(va))
+#else
+#define RT_OLE_PTRSZ 8u
+#define RT_OLE_HOST(va, n) ((void*)(uintptr_t)(va))
+#define RT_OLE_RDP(va) rd64(va)
+#define RT_OLE_WRP(va, v) wr64((va), (v))
+#define RT_OLE_RD16(va) rd16(va)
+#define RT_OLE_WR16(va, v) wr16((va), (v))
+#define RT_OLE_RD32(va) rd32(va)
+#define RT_OLE_ALLOC(n) rt_win_heap_alloc(0, (n))
+#define RT_OLE_REALLOC(va, n) rt_win_heap_realloc(0, (void*)(uintptr_t)(va), (n))
+#define RT_OLE_FREE(va) rt_win_heap_free((void*)(uintptr_t)(va))
+#endif
+/* VARIANT: vt at 0, three reserved WORDs, then a union of 8 bytes or two pointers (BRECORD), so
+   16 bytes on 32-bit Windows and 24 on 64-bit. */
+#define RT_VARIANT_SIZE (8u + 2u * RT_OLE_PTRSZ)
+#define RT_BSTR_HDR RT_OLE_PTRSZ
+
+#define RT_S_OK 0u
+#define RT_S_FALSE 1u
+#define RT_OLE_E_POINTER 0x80004003u
+#define RT_OLE_E_INVALIDARG 0x80070057u
+#define RT_OLE_E_OUTOFMEMORY 0x8007000Eu
+#define RT_DISP_E_BADVARTYPE 0x80020008u
+#define RT_RPC_E_CHANGED_MODE 0x80010106u
+#define RT_CO_E_NOTINITIALIZED 0x800401F0u
+#define RT_REGDB_E_CLASSNOTREG 0x80040154u
+
+#define RT_VT_EMPTY 0u
+#define RT_VT_NULL 1u
+#define RT_VT_BSTR 8u
+#define RT_VT_DISPATCH 9u
+#define RT_VT_UNKNOWN 13u
+#define RT_VT_VOID 24u
+#define RT_VT_RECORD 36u
+#define RT_VT_CLSID 72u
+#define RT_VT_VECTOR 0x1000u
+#define RT_VT_ARRAY 0x2000u
+#define RT_VT_BYREF 0x4000u
+#define RT_VT_RESERVED 0x8000u
+
+/* UTF-16 code units before the NUL. */
+static uint32_t rt_ole_wlen(uint64_t s) {
+    uint32_t n = 0;
+    while (RT_OLE_RD16(s + 2u * (uint64_t)n)) n++;
+    return n;
+}
+
+/* A new BSTR of nbytes bytes copied from src (left zeroed when src is 0), or 0. */
+static uint64_t rt_bstr_alloc(uint64_t src, uint64_t nbytes) {
+    if (nbytes > 0xFFFFFFFFu - 64u) return 0;
+    uint64_t blk = RT_OLE_ALLOC((size_t)(RT_BSTR_HDR + nbytes + 2u));
+    if (!blk) return 0;
+    uint8_t *p = (uint8_t*)RT_OLE_HOST(blk, RT_BSTR_HDR + nbytes + 2u);
+    uint32_t n32 = (uint32_t)nbytes;
+    memset(p, 0, RT_BSTR_HDR);
+    memcpy(p + RT_BSTR_HDR - 4u, &n32, 4);
+    if (src && nbytes) memmove(p + RT_BSTR_HDR, RT_OLE_HOST(src, nbytes), (size_t)nbytes);
+    else memset(p + RT_BSTR_HDR, 0, (size_t)nbytes);
+    p[RT_BSTR_HDR + nbytes] = 0;
+    p[RT_BSTR_HDR + nbytes + 1u] = 0;
+    return blk + RT_BSTR_HDR;
+}
+
+static uint32_t rt_bstr_byte_len(uint64_t b) { return b ? RT_OLE_RD32(b - 4u) : 0u; }
+
+static void rt_bstr_free(uint64_t b) { if (b) RT_OLE_FREE(b - RT_BSTR_HDR); }
+
+/* SysReAllocString(Len): the new string is built before the old one is freed, because the
+   source may point into the old string. */
+static uint32_t rt_bstr_realloc(uint64_t pbstr, uint64_t src, uint64_t nbytes) {
+    if (!pbstr) return 0;
+    uint64_t nb = rt_bstr_alloc(src, nbytes);
+    if (!nb) return 0;
+    rt_bstr_free(RT_OLE_RDP(pbstr));
+    RT_OLE_WRP(pbstr, nb);
+    return 1;
+}
+
+/* Calls IUnknown method `slot` (1 = AddRef, 2 = Release) of a guest object. */
+static uint32_t rt_com_call(CpuState *c, uint64_t obj, uint32_t slot) {
+    uint64_t fn = RT_OLE_RDP(RT_OLE_RDP(obj) + (uint64_t)slot * RT_OLE_PTRSZ);
+    return (uint32_t)rt_guest_call4(c, fn, obj, 0, 0, 0);
+}
+
+/* The types a VARIANT may hold, as oleaut32 checks them. */
+static uint32_t rt_variant_check_type(uint16_t vt) {
+    uint32_t extra = vt & 0xF000u, base = vt & 0x0FFFu;
+    if (extra & (RT_VT_VECTOR | RT_VT_RESERVED)) return RT_DISP_E_BADVARTYPE;
+    if (!(base < RT_VT_VOID || base == RT_VT_RECORD || base == RT_VT_CLSID)) return RT_DISP_E_BADVARTYPE;
+    if ((extra & (RT_VT_BYREF | RT_VT_ARRAY)) && base <= RT_VT_NULL) return RT_DISP_E_BADVARTYPE;
+    if (base == 15u) return RT_DISP_E_BADVARTYPE;
+    return RT_S_OK;
+}
+
+/* shortcut: there is no SAFEARRAY or IRecordInfo support, so a VARIANT holding a non-NULL array
+   or record is refused with DISP_E_BADVARTYPE and left unchanged; free and copy them here once
+   SafeArray* is lowered. */
+static bool rt_variant_unsupported(uint64_t v, uint16_t vt) {
+    if (vt & RT_VT_BYREF) return false;
+    if (vt & RT_VT_ARRAY) return RT_OLE_RDP(v + 8u) != 0;
+    if (vt == RT_VT_RECORD) return RT_OLE_RDP(v + 8u + RT_OLE_PTRSZ) != 0;
+    return false;
+}
+
+static uint32_t rt_variant_clear(CpuState *c, uint64_t v) {
+    if (!v) return RT_OLE_E_INVALIDARG;
+    uint16_t vt = RT_OLE_RD16(v);
+    uint32_t hr = rt_variant_check_type(vt);
+    if (hr) return hr;
+    if (rt_variant_unsupported(v, vt)) return RT_DISP_E_BADVARTYPE;
+    /* A VT_BYREF value belongs to someone else: only the type is reset. */
+    if (!(vt & RT_VT_BYREF)) {
+        uint64_t val = RT_OLE_RDP(v + 8u);
+        if (vt == RT_VT_BSTR) rt_bstr_free(val);
+        else if ((vt == RT_VT_DISPATCH || vt == RT_VT_UNKNOWN) && val) rt_com_call(c, val, 2);
+    }
+    RT_OLE_WR16(v, RT_VT_EMPTY);
+    return RT_S_OK;
+}
+
+/* Clears dst, copies src into it, then gives dst its own BSTR or its own object reference. */
+static uint32_t rt_variant_copy(CpuState *c, uint64_t dst, uint64_t src) {
+    if (!dst || !src) return RT_OLE_E_INVALIDARG;
+    uint16_t vt = RT_OLE_RD16(src);
+    uint32_t hr = rt_variant_check_type(vt);
+    if (hr) return hr;
+    if (dst == src) return RT_S_OK;
+    if (rt_variant_unsupported(src, vt)) return RT_DISP_E_BADVARTYPE;
+    hr = rt_variant_clear(c, dst);
+    if (hr) return hr;
+    memmove(RT_OLE_HOST(dst, RT_VARIANT_SIZE), RT_OLE_HOST(src, RT_VARIANT_SIZE), RT_VARIANT_SIZE);
+    if (vt & RT_VT_BYREF) return RT_S_OK;
+    uint64_t val = RT_OLE_RDP(src + 8u);
+    if (vt == RT_VT_BSTR && val) {
+        uint64_t b = rt_bstr_alloc(val, rt_bstr_byte_len(val));
+        RT_OLE_WRP(dst + 8u, b);
+        if (!b) return RT_OLE_E_OUTOFMEMORY;
+    } else if ((vt == RT_VT_DISPATCH || vt == RT_VT_UNKNOWN) && val) {
+        rt_com_call(c, val, 1);
+    }
+    return RT_S_OK;
+}
+
+/* COM apartments: each thread counts its CoInitialize calls and remembers its first concurrency
+   model. Threads that never initialized COM join the multithreaded apartment implicitly while
+   any thread is in it. */
+static _Thread_local uint32_t g_com_inits;
+static _Thread_local bool g_com_sta;
+static uint32_t g_com_mta_threads;
+
+static uint32_t rt_co_initialize_ex(uint32_t flags) {
+    bool sta = (flags & 2u) != 0; /* COINIT_APARTMENTTHREADED */
+    if (g_com_inits) {
+        if (g_com_sta != sta) return RT_RPC_E_CHANGED_MODE;
+        g_com_inits++;
+        return RT_S_FALSE;
+    }
+    g_com_inits = 1;
+    g_com_sta = sta;
+    if (!sta) __atomic_add_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    return RT_S_OK;
+}
+
+static void rt_co_uninitialize(void) {
+    if (!g_com_inits) return;
+    if (--g_com_inits == 0 && !g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+}
+
+/* No COM servers are registered on a Mac, so every class is unknown. */
+static uint32_t rt_co_create_instance(uint64_t ppv) {
+    if (!ppv) return RT_OLE_E_POINTER;
+    RT_OLE_WRP(ppv, 0);
+    if (!g_com_inits && !__atomic_load_n(&g_com_mta_threads, __ATOMIC_SEQ_CST)) return RT_CO_E_NOTINITIALIZED;
+    return RT_REGDB_E_CLASSNOTREG;
+}
+
+/* CoTaskMemRealloc: NULL allocates, a size of 0 frees and returns NULL. */
+static uint64_t rt_co_task_mem_realloc(uint64_t p, size_t n) {
+    if (!p) return RT_OLE_ALLOC(n);
+    if (n == 0) { RT_OLE_FREE(p); return 0; }
+    return RT_OLE_REALLOC(p, n);
+}
+"#;
+
+/// ShellExecute glue. Emitted with the process glue, which brings path mapping and the file
+/// system error codes.
+pub const GLUE_SHELL_EXECUTE_C: &str = r#"
+/* --- shell32 ShellExecute --- */
+#include <spawn.h>
+#include <sys/wait.h>
+#define RT_SE_ERR_FNF 2u
+#define RT_SE_ERR_PNF 3u
+#define RT_SE_ERR_BAD_FORMAT 11u
+#define RT_SE_ERR_NOASSOC 31u
+#define RT_SE_OK 42u
+
+/* "scheme:" with at least two characters, so "C:\x" stays a path. */
+static bool rt_shell_is_url(const char *s) {
+    if (!isalpha((unsigned char)s[0])) return false;
+    size_t i = 1;
+    while (isalnum((unsigned char)s[i]) || s[i] == '+' || s[i] == '-' || s[i] == '.') i++;
+    return i >= 2 && s[i] == ':';
+}
+
+static bool rt_shell_ends_with(const char *s, const char *suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcasecmp(s + n - m, suffix) == 0;
+}
+
+/* Opens a URL or an existing file with the host's default handler: /usr/bin/open on macOS and
+   xdg-open elsewhere, started without a shell. Only the default verb and "open" are known.
+   Parameters only matter for programs, and Windows programs cannot run here, so they are not
+   passed on. */
+static uint64_t rt_shell_execute(const char *verb, const char *file, const char *dir) {
+    if (!file || !*file) { g_last_error = 2; return RT_SE_ERR_FNF; }
+    char target[2048];
+    if (rt_shell_is_url(file)) {
+        if (strlen(file) >= sizeof(target)) { g_last_error = 206; return RT_SE_ERR_FNF; }
+        snprintf(target, sizeof(target), "%s", file);
+    } else {
+        char win[2048];
+        bool absolute = file[0] == '\\' || file[0] == '/' || (isalpha((unsigned char)file[0]) && file[1] == ':');
+        int n = (dir && *dir && !absolute) ? snprintf(win, sizeof(win), "%s\\%s", dir, file) : snprintf(win, sizeof(win), "%s", file);
+        if (n < 0 || (size_t)n >= sizeof(win)) { g_last_error = 206; return RT_SE_ERR_FNF; }
+        struct stat st;
+        if (!rt_map_existing(win, target, sizeof(target), &st)) {
+            if (g_last_error != 3) g_last_error = 2;
+            return g_last_error;
+        }
+        if (rt_shell_ends_with(win, ".exe") || rt_shell_ends_with(win, ".com")) { g_last_error = 11; return RT_SE_ERR_BAD_FORMAT; }
+    }
+    if (verb && *verb && strcasecmp(verb, "open") != 0) { g_last_error = 1155; return RT_SE_ERR_NOASSOC; }
+    extern char **environ;
+#ifdef __APPLE__
+    char *argv[] = { (char*)"open", target, NULL };
+    const char *prog = "/usr/bin/open";
+#else
+    char *argv[] = { (char*)"xdg-open", target, NULL };
+    const char *prog = "xdg-open";
+#endif
+    pid_t pid;
+    if (posix_spawnp(&pid, prog, NULL, NULL, argv, environ) != 0) { g_last_error = 1155; return RT_SE_ERR_NOASSOC; }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { g_last_error = 1155; return RT_SE_ERR_NOASSOC; }
+    return RT_SE_OK;
+}
+"#;
+
+/// The C body of one of these lowerings.
+pub fn api_body(sym: &str) -> Option<&'static str> {
+    Some(match sym {
+        // BSTRs. SysAllocString(psz), SysAllocStringLen(str, cch), SysAllocStringByteLen(psz, cb).
+        "rt_api_sys_alloc_string" => {
+            "c->rax = c->rcx ? rt_bstr_alloc(c->rcx, 2u * (uint64_t)rt_ole_wlen(c->rcx)) : 0;"
+        }
+        "rt_api_sys_alloc_string_len" => {
+            "c->rax = rt_bstr_alloc(c->rcx, 2u * (uint64_t)(uint32_t)c->rdx);"
+        }
+        "rt_api_sys_alloc_string_byte_len" => "c->rax = rt_bstr_alloc(c->rcx, (uint32_t)c->rdx);",
+        // SysReAllocString(pbstr, psz), SysReAllocStringLen(pbstr, psz, cch). A NULL psz gives an
+        // empty string in the first and an uninitialized one (zeroed here) in the second.
+        "rt_api_sys_realloc_string" => {
+            "c->rax = rt_bstr_realloc(c->rcx, c->rdx, c->rdx ? 2u * (uint64_t)rt_ole_wlen(c->rdx) : 0u);"
+        }
+        "rt_api_sys_realloc_string_len" => {
+            "c->rax = rt_bstr_realloc(c->rcx, c->rdx, 2u * (uint64_t)(uint32_t)c->r8);"
+        }
+        "rt_api_sys_free_string" => "rt_bstr_free(c->rcx);",
+        "rt_api_sys_string_len" => "c->rax = rt_bstr_byte_len(c->rcx) / 2u;",
+        "rt_api_sys_string_byte_len" => "c->rax = rt_bstr_byte_len(c->rcx);",
+        // VariantInit(pvarg), VariantClear(pvarg), VariantCopy(pvargDest, pvargSrc).
+        "rt_api_variant_init" => "if (c->rcx) RT_OLE_WR16(c->rcx, RT_VT_EMPTY);",
+        "rt_api_variant_clear" => "c->rax = rt_variant_clear(c, c->rcx);",
+        "rt_api_variant_copy" => "c->rax = rt_variant_copy(c, c->rcx, c->rdx);",
+        // CoInitialize(pvReserved), CoInitializeEx(pvReserved, dwCoInit), CoUninitialize(),
+        // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv at [rsp+0x20]).
+        "rt_api_co_initialize" => "c->rax = rt_co_initialize_ex(2u);",
+        "rt_api_co_initialize_ex" => "c->rax = rt_co_initialize_ex((uint32_t)c->rdx);",
+        "rt_api_co_uninitialize" => "rt_co_uninitialize();",
+        "rt_api_co_create_instance" => "c->rax = rt_co_create_instance(rd64(c->rsp + 0x20));",
+        // CoTaskMemAlloc(cb), CoTaskMemRealloc(pv, cb), CoTaskMemFree(pv).
+        "rt_api_co_task_mem_alloc" => "c->rax = RT_OLE_ALLOC((size_t)c->rcx);",
+        "rt_api_co_task_mem_realloc" => "c->rax = rt_co_task_mem_realloc(c->rcx, (size_t)c->rdx);",
+        "rt_api_co_task_mem_free" => "if (c->rcx) RT_OLE_FREE(c->rcx);",
+        // LoadLibraryEx(name, hFile, flags). Every module is linked in at conversion time, so the
+        // search-path flags change nothing, DONT_RESOLVE_DLL_REFERENCES returns the handle of the
+        // module that is already initialized, and a data-file load of a loaded module gets its
+        // normal handle, as on Windows. hFile must be NULL, and LOAD_WITH_ALTERED_SEARCH_PATH
+        // cannot be combined with a LOAD_LIBRARY_SEARCH_* flag.
+        // shortcut: a data-file or image-resource load of a file that was not linked in fails
+        // with ERROR_MOD_NOT_FOUND; map the file and teach FindResource about data-file handles
+        // if an app loads resource-only DLLs that way.
+        "rt_api_load_library_ex_a" => {
+            "uint32_t _f = (uint32_t)c->r8; if (!c->rcx || c->rdx || ((_f & 0x8u) && (_f & 0x5F00u))) { g_last_error = 87; c->rax = 0; } else { c->rax = rt_win_load_library_a((const char*)(uintptr_t)c->rcx); if (!c->rax) g_last_error = 126; }"
+        }
+        "rt_api_load_library_ex_w" => {
+            "uint32_t _f = (uint32_t)c->r8; if (!c->rcx || c->rdx || ((_f & 0x8u) && (_f & 0x5F00u))) { g_last_error = 87; c->rax = 0; } else { c->rax = rt_win_load_library_w((const uint16_t*)(uintptr_t)c->rcx); if (!c->rax) g_last_error = 126; }"
+        }
+        // ShellExecute(hwnd, lpOperation, lpFile, lpParameters, lpDirectory at [rsp+0x20],
+        // nShowCmd at [rsp+0x28]).
+        "rt_api_shell_execute_a" => {
+            "c->rax = rt_shell_execute((const char*)(uintptr_t)c->rdx, (const char*)(uintptr_t)c->r8, (const char*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_shell_execute_w" => {
+            "char _v[64], _f[2048], _d[2048]; const uint16_t *_wv = (const uint16_t*)(uintptr_t)c->rdx, *_wf = (const uint16_t*)(uintptr_t)c->r8, *_wd = (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x20); if (_wv && !rt_utf16_to_utf8(_wv, _v, sizeof(_v))) { g_last_error = 1155; c->rax = 31; return; } if (_wf && !rt_utf16_to_utf8(_wf, _f, sizeof(_f))) { g_last_error = 2; c->rax = 2; return; } if (_wd && !rt_utf16_to_utf8(_wd, _d, sizeof(_d))) { g_last_error = 3; c->rax = 3; return; } c->rax = rt_shell_execute(_wv ? _v : NULL, _wf ? _f : NULL, _wd ? _d : NULL);"
+        }
+        // CharUpper/CharLower(psz): an argument whose high word is zero is one character, and
+        // the converted character comes back; otherwise the string changes in place and the
+        // pointer comes back. CharUpperBuff/CharLowerBuff(psz, cch) convert cch characters and
+        // return cch. The case mapping is LCMapString's.
+        // shortcut: only ASCII letters change case, like the LCMapString and CompareString glue;
+        // use full Unicode case tables when the locale glue gets them.
+        "rt_api_char_upper_a" => {
+            "if ((c->rcx >> 16) == 0) { uint8_t _ch = (uint8_t)c->rcx; c->rax = (_ch >= 'a' && _ch <= 'z') ? _ch - 32u : _ch; } else { for (uint8_t *_p = (uint8_t*)(uintptr_t)c->rcx; *_p; _p++) if (*_p >= 'a' && *_p <= 'z') *_p -= 32u; c->rax = c->rcx; }"
+        }
+        "rt_api_char_lower_a" => {
+            "if ((c->rcx >> 16) == 0) { uint8_t _ch = (uint8_t)c->rcx; c->rax = (_ch >= 'A' && _ch <= 'Z') ? _ch + 32u : _ch; } else { for (uint8_t *_p = (uint8_t*)(uintptr_t)c->rcx; *_p; _p++) if (*_p >= 'A' && *_p <= 'Z') *_p += 32u; c->rax = c->rcx; }"
+        }
+        "rt_api_char_upper_w" => {
+            "if ((c->rcx >> 16) == 0) { uint16_t _ch = (uint16_t)c->rcx; c->rax = (_ch >= 'a' && _ch <= 'z') ? _ch - 32u : _ch; } else { for (uint64_t _p = c->rcx; rd16(_p); _p += 2) { uint16_t _ch = rd16(_p); if (_ch >= 'a' && _ch <= 'z') wr16(_p, (uint16_t)(_ch - 32u)); } c->rax = c->rcx; }"
+        }
+        "rt_api_char_lower_w" => {
+            "if ((c->rcx >> 16) == 0) { uint16_t _ch = (uint16_t)c->rcx; c->rax = (_ch >= 'A' && _ch <= 'Z') ? _ch + 32u : _ch; } else { for (uint64_t _p = c->rcx; rd16(_p); _p += 2) { uint16_t _ch = rd16(_p); if (_ch >= 'A' && _ch <= 'Z') wr16(_p, (uint16_t)(_ch + 32u)); } c->rax = c->rcx; }"
+        }
+        "rt_api_char_upper_buff_a" => {
+            "uint32_t _n = (uint32_t)c->rdx; uint8_t *_p = (uint8_t*)(uintptr_t)c->rcx; if (!_p) { c->rax = 0; return; } for (uint32_t _i = 0; _i < _n; _i++) if (_p[_i] >= 'a' && _p[_i] <= 'z') _p[_i] -= 32u; c->rax = _n;"
+        }
+        "rt_api_char_lower_buff_a" => {
+            "uint32_t _n = (uint32_t)c->rdx; uint8_t *_p = (uint8_t*)(uintptr_t)c->rcx; if (!_p) { c->rax = 0; return; } for (uint32_t _i = 0; _i < _n; _i++) if (_p[_i] >= 'A' && _p[_i] <= 'Z') _p[_i] += 32u; c->rax = _n;"
+        }
+        "rt_api_char_upper_buff_w" => {
+            "uint32_t _n = (uint32_t)c->rdx; uint64_t _p = c->rcx; if (!_p) { c->rax = 0; return; } for (uint32_t _i = 0; _i < _n; _i++) { uint16_t _ch = rd16(_p + 2u * _i); if (_ch >= 'a' && _ch <= 'z') wr16(_p + 2u * _i, (uint16_t)(_ch - 32u)); } c->rax = _n;"
+        }
+        "rt_api_char_lower_buff_w" => {
+            "uint32_t _n = (uint32_t)c->rdx; uint64_t _p = c->rcx; if (!_p) { c->rax = 0; return; } for (uint32_t _i = 0; _i < _n; _i++) { uint16_t _ch = rd16(_p + 2u * _i); if (_ch >= 'A' && _ch <= 'Z') wr16(_p + 2u * _i, (uint16_t)(_ch + 32u)); } c->rax = _n;"
+        }
+        _ => return None,
+    })
+}

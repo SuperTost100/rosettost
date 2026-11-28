@@ -59,7 +59,8 @@ These parts are not done yet:
 
 - C++ exceptions and structured exceptions. The frame handlers (`__CxxFrameHandler3/4`, `__C_specific_handler`) link, because registering them costs nothing, but a `throw` (`_CxxThrowException`) stops the app with a message that names the thrown type.
 - `setjmp` in ARM64 guests and `setjmp` reached through a function pointer stop the app with a message.
-- 32-bit x86 guests use only the 18 C runtime functions that existed before the full CRT lowering.
+- x86 guests: positional `printf` arguments (`%1$d`, the `_p` functions) stop the app with a message, and so does a `setjmp` reached through a function pointer.
+- A program that starts itself (busybox's pipes and `$(...)`) fails, because it checks its own file for the `MZ` header and the converted program is a Mac binary.
 - Without an invalid-parameter handler, Windows ends the process on an invalid CRT argument. Here the call returns the documented error instead.
 
 ## Unsupported APIs and binaries

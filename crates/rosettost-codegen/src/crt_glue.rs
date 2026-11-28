@@ -39,6 +39,54 @@ pub fn emit_data_import_patches(out: &mut String, module: &TranslatedModule) {
     }
 }
 
+/// x86 version of [`emit_data_import_patches`]: each slot gets the guest address of an
+/// x86-sized object in the arena (see `RtX86CrtData` in `crt/core.c`).
+pub fn emit_data_import_patches_x86(out: &mut String, module: &TranslatedModule) {
+    for (&iat_rva, imp) in &module.iat_lowerings {
+        if let Some(name) = imp.lowering_symbol.strip_prefix(CRT_DATA_PREFIX) {
+            let expr = data_va_x86(name).unwrap_or("0u");
+            writeln!(
+                out,
+                "    wr32_x86(g_x86_img_va + 0x{iat_rva:x}u, (uint32_t)({expr}));"
+            )
+            .unwrap();
+        }
+    }
+}
+
+fn data_va_x86(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "__argc" => "rt_x86_va_of(&g_x86_crt->argc)",
+        "__argv" => "rt_x86_va_of(&g_x86_crt->argv)",
+        "__wargv" => "rt_x86_va_of(&g_x86_crt->wargv)",
+        "_environ" => "rt_x86_va_of(&g_x86_crt->environ_)",
+        "_wenviron" => "rt_x86_va_of(&g_x86_crt->wenviron)",
+        "__initenv" => "rt_x86_va_of(&g_x86_crt->initenv)",
+        "__winitenv" => "rt_x86_va_of(&g_x86_crt->winitenv)",
+        "_acmdln" => "rt_x86_va_of(&g_x86_crt->acmdln)",
+        "_wcmdln" => "rt_x86_va_of(&g_x86_crt->wcmdln)",
+        "_pgmptr" => "rt_x86_va_of(&g_x86_crt->pgmptr)",
+        "_wpgmptr" => "rt_x86_va_of(&g_x86_crt->wpgmptr)",
+        "_fmode" => "rt_x86_va_of(&g_x86_crt->fmode)",
+        "_commode" => "rt_x86_va_of(&g_x86_crt->commode)",
+        "_iob" => "rt_x86_va_of(g_crt_iob)",
+        "_pctype" => "rt_x86_va_of(&g_x86_crt->pctype)",
+        "_pwctype" => "rt_x86_va_of(&g_x86_crt->pwctype)",
+        "_ctype" => "rt_x86_va_of(g_x86_crt->ctype)",
+        "_mbctype" => "rt_x86_va_of(g_x86_crt->mbctype)",
+        "__mb_cur_max" => "rt_x86_va_of(&g_x86_crt->mb_cur_max)",
+        "_sys_errlist" => "g_x86_crt->errlist",
+        "_sys_nerr" => "rt_x86_va_of(&g_x86_crt->nerr)",
+        "_timezone" => "rt_x86_va_of(&g_x86_crt->timezone)",
+        "_daylight" => "rt_x86_va_of(&g_x86_crt->daylight)",
+        "_dstbias" => "rt_x86_va_of(&g_x86_crt->dstbias)",
+        "_tzname" => "rt_x86_va_of(g_x86_crt->tzname)",
+        "_HUGE" => "rt_x86_va_of(&g_x86_crt->huge)",
+        "_adjust_fdiv" => "rt_x86_va_of(&g_x86_crt->adjust_fdiv)",
+        _ => return None,
+    })
+}
+
 fn data_address(name: &str) -> Option<&'static str> {
     Some(match name {
         "__argc" => "&g_crt_argc",

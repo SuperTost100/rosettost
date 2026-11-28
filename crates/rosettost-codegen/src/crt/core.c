@@ -58,6 +58,14 @@ static inline uint64_t rt_crt_arg(CpuState *c, int i) {
    every argument is contiguous from c->rsp. On ARM64, x0-x7 are contiguous in the bridge frame
    and the rest are read from the guest stack, however many there are. A va_list is the address
    of its next slot in guest memory. */
+#ifdef RT_ARCH_X86
+/* x86: arguments are 4-byte stack slots (8 for 64-bit integers and doubles) at a guest address,
+   the first one at g_x86_va, which the adapter sets; a va_list is the guest address of the next
+   argument. */
+typedef struct { uint32_t a; } RtVaSrc;
+static inline RtVaSrc rt_crt_va_list(uint64_t ap) { RtVaSrc v = { (uint32_t)ap }; return v; }
+static inline RtVaSrc rt_crt_va_start(CpuState *c, int first) { (void)c; (void)first; RtVaSrc v = { g_x86_va }; return v; }
+#else
 typedef struct { uint64_t a, na, b; } RtVaSrc;
 static inline RtVaSrc rt_crt_va_list(uint64_t ap) { RtVaSrc v = { ap, UINT64_MAX, 0 }; return v; }
 static inline uint64_t rt_va_slot(const RtVaSrc *v, uint64_t k) {
@@ -76,6 +84,7 @@ static inline RtVaSrc rt_crt_va_start(CpuState *c, int first) {
     return rt_crt_va_list(c->rsp + 8u * (uint64_t)first);
 #endif
 }
+#endif
 
 /* Floating-point arguments and results. Win64 assigns argument registers by position (a double
    in position 1 is in xmm1); Windows ARM64 numbers FP arguments separately (the first double is
@@ -127,8 +136,25 @@ static inline void rt_crt_ret_f(CpuState *c, float v) { memset(c->xmm[0], 0, 16)
 #define RT_WSTRUNCATE 80
 #define RT_WEOVERFLOW 132
 
+#ifdef RT_ARCH_X86
+/* x86 guests take the address of errno and _doserrno (_errno, __doserrno), so each thread keeps
+   them in a small block in the arena. */
+typedef struct { int32_t err; uint32_t doserr; } RtX86CrtThread;
+static _Thread_local RtX86CrtThread *g_x86_crt_thread = NULL;
+static RtX86CrtThread *rt_x86_crt_thread(void) {
+    if (!g_x86_crt_thread) {
+        uint32_t va = rt_x86_alloc(sizeof(RtX86CrtThread), true);
+        if (!va) rt_trap("out of guest memory for the C runtime's thread data");
+        g_x86_crt_thread = (RtX86CrtThread *)(void *)(g_x86_mem + va);
+    }
+    return g_x86_crt_thread;
+}
+#define g_crt_errno (rt_x86_crt_thread()->err)
+#define g_crt_doserrno (rt_x86_crt_thread()->doserr)
+#else
 static _Thread_local int g_crt_errno = 0;
 static _Thread_local uint32_t g_crt_doserrno = 0;
+#endif
 
 static int rt_crt_win_errno(int e) {
     switch (e) {
@@ -289,6 +315,14 @@ static void rt_crt_invalid_param(CpuState *c, int err) {
    private stack. */
 static uint64_t rt_crt_call_guest(CpuState *c, uint64_t fn, int nargs, const uint64_t *args) {
     if (fn == 0) return 0;
+#ifdef RT_ARCH_X86
+    /* cdecl with 32-bit stack arguments; arena pointers (qsort's elements) become guest addresses. */
+    (void)c;
+    uint32_t a32[16];
+    if (nargs > 16) nargs = 16;
+    for (int i = 0; i < nargs; i++) a32[i] = rt_x86_to_guest(args[i]);
+    return rt_x86_guest_call((uint32_t)fn, nargs, a32);
+#endif
     CpuState cb;
     void *stk = NULL;
     const size_t stk_size = 512 * 1024;
@@ -392,7 +426,45 @@ static size_t rt_crt_utf8_encode(uint32_t cp, char *out) {
 }
 
 /* ---- process start: argv, environment, command line ---- */
+#ifdef RT_ARCH_X86
+/* x86 guests reach the CRT's variables through 32-bit pointers: every variable whose address
+   the guest can take lives in this arena block, and each pointer vector (argv, the environment,
+   _sys_errlist, _tzname) has an x86 copy with 4-byte guest addresses. */
+typedef struct {
+    int32_t argc, fmode, commode, mb_cur_max, timezone, daylight, dstbias, nerr, adjust_fdiv;
+    uint32_t argv, wargv, environ_, wenviron, initenv, winitenv, acmdln, wcmdln, pgmptr, wpgmptr;
+    uint32_t pctype, pwctype, errlist, tzname[2];
+    double huge;
+    uint16_t ctype[257];
+    uint8_t mbctype[257];
+    char tzname_std[64], tzname_dst[64];
+    char dummy_buf[8];
+} RtX86CrtData;
+static RtX86CrtData *g_x86_crt = NULL;
+#define g_crt_argc (g_x86_crt->argc)
+#define g_crt_fmode (g_x86_crt->fmode)
+#define g_crt_commode (g_x86_crt->commode)
+static void rt_x86_crt_alloc(void) {
+    uint32_t va = rt_x86_alloc(sizeof(RtX86CrtData), true);
+    if (!va) rt_trap("out of guest memory for the C runtime's data");
+    g_x86_crt = (RtX86CrtData *)(void *)(g_x86_mem + va);
+    g_x86_crt->mb_cur_max = 1;
+    g_x86_crt->dstbias = -3600;
+    g_x86_crt->huge = HUGE_VAL;
+}
+/* An x86 copy of a NULL-terminated vector of arena strings; returns its guest address. */
+static uint32_t rt_x86_crt_vec(void *const *v) {
+    size_t n = 0;
+    while (v && v[n]) n++;
+    uint32_t va = rt_x86_alloc(4u * (n + 1), true);
+    if (!va) return 0;
+    for (size_t i = 0; i < n; i++) wr32_x86(va + 4u * (uint32_t)i, rt_x86_va_of(v[i]));
+    return va;
+}
+static void rt_x86_crt_init_tables(void);
+#else
 static int g_crt_argc = 0;
+#endif
 static char **g_crt_argv = NULL;
 static uint16_t **g_crt_wargv = NULL;
 static char **g_crt_environ = NULL;    /* the CRT's own copy, which getenv and _putenv use */
@@ -403,8 +475,10 @@ static char *g_crt_acmdln = NULL;
 static uint16_t *g_crt_wcmdln = NULL;
 static char *g_crt_pgmptr = NULL;
 static uint16_t *g_crt_wpgmptr = NULL;
+#ifndef RT_ARCH_X86
 static int32_t g_crt_fmode = 0;
 static int32_t g_crt_commode = 0;
+#endif
 static pthread_mutex_t g_crt_env_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static uint16_t **rt_crt_wide_vector(char **v) {
@@ -420,6 +494,10 @@ static uint16_t **rt_crt_wide_vector(char **v) {
    the guest may still hold pointers into them, as it may on Windows until the next change. */
 static void rt_crt_env_changed_locked(void) {
     g_crt_wenviron = rt_crt_wide_vector(g_crt_environ);
+#ifdef RT_ARCH_X86
+    g_x86_crt->environ_ = rt_x86_crt_vec((void *const *)g_crt_environ);
+    g_x86_crt->wenviron = rt_x86_crt_vec((void *const *)g_crt_wenviron);
+#endif
 }
 
 static void rt_crt_init_env(void) {
@@ -440,13 +518,20 @@ static void rt_crt_init_time(void);
 
 /* Called from main before any guest code runs. */
 static void rt_crt_init(int argc, char **argv) {
+#ifdef RT_ARCH_X86
+    rt_x86_crt_alloc();
+#endif
     if (argc < 1) argc = 1;
     g_crt_argc = argc;
     g_crt_argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
     if (g_crt_argv) {
         /* argv[0] is the Windows path of the program, as GetCommandLine and GetModuleFileName show it. */
         g_crt_argv[0] = strdup(g_exe_path);
+#ifdef RT_ARCH_X86
+        for (int i = 1; i < argc; i++) g_crt_argv[i] = strdup(argv[i]); /* in the arena */
+#else
         for (int i = 1; i < argc; i++) g_crt_argv[i] = argv[i];
+#endif
     }
     g_crt_wargv = rt_crt_wide_vector(g_crt_argv);
     g_crt_acmdln = g_cmdline_a;
@@ -457,6 +542,17 @@ static void rt_crt_init(int argc, char **argv) {
     rt_crt_init_ctype();
     rt_crt_init_stdio();
     rt_crt_init_time();
+#ifdef RT_ARCH_X86
+    g_x86_crt->argv = rt_x86_crt_vec((void *const *)g_crt_argv);
+    g_x86_crt->wargv = rt_x86_crt_vec((void *const *)g_crt_wargv);
+    g_x86_crt->environ_ = rt_x86_crt_vec((void *const *)g_crt_environ);
+    g_x86_crt->wenviron = rt_x86_crt_vec((void *const *)g_crt_wenviron);
+    g_x86_crt->initenv = g_x86_crt->environ_;
+    g_x86_crt->winitenv = g_x86_crt->wenviron;
+    g_x86_crt->pgmptr = rt_x86_va_of(g_crt_pgmptr);
+    g_x86_crt->wpgmptr = rt_x86_va_of(g_crt_wpgmptr);
+    rt_x86_crt_init_tables();
+#endif
 }
 
 /* The command line after the program name, by the rules WinMain's lpCmdLine follows. */
@@ -782,6 +878,9 @@ static void rt_sj_forget_buf(uint64_t buf) {
 jmp_buf *rt_sj_prepare(CpuState *c, RtSjFrame *frame) {
 #ifdef RT_ARCH_ARM64
     uint64_t buf = c->x[0];
+#elif defined(RT_ARCH_X86)
+    /* Keyed by host address, which is what longjmp's adapter passes. */
+    uint64_t buf = (uint64_t)(uintptr_t)rt_x86_host(rd32_x86((uint32_t)c->rsp));
 #else
     uint64_t buf = c->rcx;
 #endif

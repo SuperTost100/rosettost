@@ -1,7 +1,96 @@
 
 /* ---- helpers for individual lowerings ---- */
+#ifdef RT_ARCH_X86
+#define g_crt_nerr (g_x86_crt->nerr)
+#define g_crt_huge (g_x86_crt->huge)
+
+/* The x86 copies of the CRT's tables: _sys_errlist as guest pointers to arena strings, the
+   _tzname pair, the _pctype pointers and the strings localeconv returns. */
+static void rt_x86_crt_init_tables(void) {
+    g_x86_crt->nerr = RT_CRT_NERR;
+    if (!g_x86_crt->tzname_std[0]) snprintf(g_x86_crt->tzname_std, sizeof(g_x86_crt->tzname_std), "UTC");
+    if (!g_x86_crt->tzname_dst[0]) snprintf(g_x86_crt->tzname_dst, sizeof(g_x86_crt->tzname_dst), "UTC");
+    g_x86_crt->tzname[0] = rt_x86_va_of(g_x86_crt->tzname_std);
+    g_x86_crt->tzname[1] = rt_x86_va_of(g_x86_crt->tzname_dst);
+    g_x86_crt->pctype = rt_x86_va_of(g_crt_pctype);
+    g_x86_crt->pwctype = rt_x86_va_of(g_crt_pwctype);
+    uint32_t list = rt_x86_alloc(4u * RT_CRT_NERR, true);
+    for (int i = 0; list && i < RT_CRT_NERR; i++) wr32_x86(list + 4u * (uint32_t)i, rt_x86_va_of(strdup(g_crt_errlist[i])));
+    g_x86_crt->errlist = list;
+}
+
+/* localeconv: the x86 struct lconv (10 char*, 8 chars, 8 wchar_t*), per thread like msvcrt's,
+   with its strings after it. */
+static uint32_t rt_x86_crt_localeconv(void) {
+    static _Thread_local uint32_t buf, cap;
+    uint32_t va = rt_x86_tls_buf(&buf, &cap, 128u);
+    uint32_t dot = va + 104u, empty = va + 106u, wdot = va + 108u, wempty = va + 112u;
+    wr8_x86(dot, '.'); wr8_x86(dot + 1u, 0); wr8_x86(empty, 0);
+    wr16_x86(wdot, '.'); wr16_x86(wdot + 2u, 0); wr16_x86(wempty, 0);
+    for (uint32_t i = 0; i < 10; i++) wr32_x86(va + 4u * i, i == 0 ? dot : empty);
+    memset(rt_x86_ptr(va + 40u, 8), 127, 8);
+    for (uint32_t i = 0; i < 8; i++) wr32_x86(va + 48u + 4u * i, i == 0 ? wdot : wempty);
+    return va;
+}
+
+/* msvcrt __dllonexit(fn, &begin, &end): the DLL's own table of 4-byte entries. */
+static uint32_t rt_x86_crt_dllonexit(uint32_t fn, uint32_t pbegin, uint32_t pend) {
+    if (!pbegin || !pend) return 0;
+    pthread_mutex_lock(&g_crt_atexit_mu);
+    uint32_t begin = rd32_x86(pbegin), end = rd32_x86(pend);
+    uint32_t n = (begin && end >= begin) ? (end - begin) / 4u : 0;
+    uint32_t nt = rt_x86_realloc(begin, 4u * (n + 1), false);
+    if (!nt) { pthread_mutex_unlock(&g_crt_atexit_mu); return 0; }
+    wr32_x86(nt + 4u * n, fn);
+    wr32_x86(pbegin, nt);
+    wr32_x86(pend, nt + 4u * (n + 1));
+    pthread_mutex_unlock(&g_crt_atexit_mu);
+    return fn;
+}
+
+/* UCRT _onexit_table_t {first, last, end} of 4-byte guest pointers. */
+static uint32_t rt_x86_crt_onexit_init(uint32_t t) {
+    if (!t) return (uint32_t)-1;
+    wr32_x86(t, 0); wr32_x86(t + 4u, 0); wr32_x86(t + 8u, 0);
+    return 0;
+}
+static uint32_t rt_x86_crt_onexit_push(uint32_t t, uint32_t fn) {
+    if (!t) return (uint32_t)-1;
+    pthread_mutex_lock(&g_crt_atexit_mu);
+    uint32_t first = rd32_x86(t), last = rd32_x86(t + 4u), end = rd32_x86(t + 8u);
+    if (last == end) {
+        uint32_t n = first ? (last - first) / 4u : 0, cap = n ? n * 2u : 32u;
+        uint32_t g = rt_x86_realloc(first, 4u * cap, false);
+        if (!g) { pthread_mutex_unlock(&g_crt_atexit_mu); return (uint32_t)-1; }
+        first = g; last = g + 4u * n; end = g + 4u * cap;
+    }
+    wr32_x86(last, fn);
+    wr32_x86(t, first); wr32_x86(t + 4u, last + 4u); wr32_x86(t + 8u, end);
+    pthread_mutex_unlock(&g_crt_atexit_mu);
+    return 0;
+}
+static uint32_t rt_x86_crt_onexit_run(uint32_t t) {
+    if (!t) return (uint32_t)-1;
+    for (;;) {
+        pthread_mutex_lock(&g_crt_atexit_mu);
+        uint32_t first = rd32_x86(t), last = rd32_x86(t + 4u);
+        if (!first || last <= first) { pthread_mutex_unlock(&g_crt_atexit_mu); break; }
+        last -= 4u;
+        uint32_t fn = rd32_x86(last);
+        wr32_x86(t + 4u, last);
+        pthread_mutex_unlock(&g_crt_atexit_mu);
+        if (fn) rt_x86_guest_call(fn, 0, NULL);
+    }
+    pthread_mutex_lock(&g_crt_atexit_mu);
+    rt_x86_free(rd32_x86(t));
+    wr32_x86(t, 0); wr32_x86(t + 4u, 0); wr32_x86(t + 8u, 0);
+    pthread_mutex_unlock(&g_crt_atexit_mu);
+    return 0;
+}
+#else
 static const int g_crt_nerr = RT_CRT_NERR;
 static const double g_crt_huge = HUGE_VAL;
+#endif
 
 /* Windows math functions report domain errors as EDOM and pole/overflow errors as ERANGE. The
    host libm raises the matching FP exception flags, which the caller cleared before the call;
@@ -279,7 +368,24 @@ static int rt_crt_wmakepath(uint16_t *out, size_t cap, const uint16_t *drive, co
 static void rt_crt_cxx_throw(uint64_t obj, uint64_t info) {
     (void)obj;
     char name[256] = "unknown type";
+#ifdef RT_ARCH_X86
+    /* x86 ThrowInfo holds absolute guest addresses: CatchableTypeArray at +12, each
+       CatchableType's TypeDescriptor at +4, and the decorated name at +8 in it. */
+    uint32_t cta = info ? rd32(info + 12) : 0;
+    uint32_t ct = (cta && rd32_x86(cta) > 0) ? rd32_x86(cta + 4) : 0;
+    uint32_t td = ct ? rd32_x86(ct + 4) : 0;
+    if (td) {
+        const char *dec = (const char *)rt_x86_ptr(td + 8u, 1);
+        char *n = rt_crt_undecorate_type(dec);
+        if (n) { snprintf(name, sizeof(name), "%s", n); free(n); }
+        /* Integral exception values (HRESULTs, error codes) are worth showing. */
+        if (obj && (!strcmp(dec, ".H") || !strcmp(dec, ".I") || !strcmp(dec, ".J") || !strcmp(dec, ".K")))
+            snprintf(name + strlen(name), sizeof(name) - strlen(name), " 0x%08x", rd32(obj));
+    }
+    uint64_t base = 0;
+#else
     uint64_t base = info ? rt_find_module_by_address(info) : 0;
+#endif
     if (base) {
         uint32_t cta = rd32(info + 12);
         if (cta) {

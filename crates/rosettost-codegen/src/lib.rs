@@ -7,6 +7,7 @@ mod glue;
 mod gui_glue;
 mod loader_glue;
 mod net_glue;
+mod ole_shell_glue;
 mod process_glue;
 mod registry_glue;
 mod security_glue;
@@ -16,6 +17,7 @@ mod sys_glue;
 mod sysinfo_glue;
 mod x64_simd_glue;
 mod x86_bridge;
+mod x86_custom;
 
 use rosettost_ir::{Feature, TranslatedModule};
 use rosettost_pe::{Architecture, RelocationKind, Subsystem};
@@ -703,8 +705,11 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     // Guest MXCSR, per thread like the real register (read by stmxcsr and cvtsd2si).
     out.push_str("extern _Thread_local uint32_t rt_mxcsr;\n");
     out.push_str(X87_HELPERS_C);
+    if matches!(module.architecture, Architecture::X64 | Architecture::X86) {
+        out.push_str(x64_simd_glue::SIMD_HELPERS_H);
+    }
     if module.architecture == Architecture::X64 {
-        out.push_str(x64_simd_glue::X64_SIMD_HELPERS_H);
+        out.push_str(x64_simd_glue::X64_ONLY_HELPERS_H);
     }
     if !single_file {
         out.push_str("extern uint64_t g_image_base;\n");
@@ -1023,24 +1028,32 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     // Native entry point `main`.
     out.push_str("int main(int argc, char **argv) {\n");
     out.push_str("    rt_install_crash_handler();\n");
+    let x86 = module.architecture == Architecture::X86;
+    if x86 {
+        // The glue's allocations come from the arena on x86, so it exists before anything else.
+        out.push_str("    if (!rt_x86_arena_init()) return 1;\n");
+        out.push_str("    memcpy(g_x86_mem + g_x86_img_va, g_pe_image_bytes, g_pe_image_size);\n");
+        out.push_str("    g_image_base = (uint64_t)(uintptr_t)(g_x86_mem + g_x86_img_va);\n");
+        out.push_str("    rt_x86_teb_fill(RT_X86_MAIN_TEB_VA, RT_X86_HEAP_END, RT_X86_STACK_TOP + 0x100u, (uint32_t)rt_thread_id());\n");
+        out.push_str("    rt_x86_peb_fill();\n");
+    }
     if module.required_features.contains(&Feature::ProcessEnv) {
         out.push_str("    rt_init_cmdline(argc, argv);\n");
+        if x86 {
+            out.push_str("    if (g_cmdline_a) { size_t n = strlen(g_cmdline_a) + 1; g_x86_cmdline_a_va = rt_x86_alloc(n, false); if (g_x86_cmdline_a_va) memcpy(g_x86_mem + g_x86_cmdline_a_va, g_cmdline_a, n); }\n");
+            out.push_str("    if (g_cmdline_w) { size_t n = 0; while (g_cmdline_w[n]) n++; size_t bytes = (n + 1) * 2; g_x86_cmdline_w_va = rt_x86_alloc(bytes, false); if (g_x86_cmdline_w_va) memcpy(g_x86_mem + g_x86_cmdline_w_va, g_cmdline_w, bytes); }\n");
+        }
         if crt_glue::uses_crt(module) {
             out.push_str("    rt_crt_init(argc, argv);\n");
+            if x86 {
+                out.push_str("    g_x86_crt->acmdln = g_x86_cmdline_a_va; g_x86_crt->wcmdln = g_x86_cmdline_w_va;\n");
+            }
         }
     } else {
         out.push_str("    (void)argc; (void)argv;\n");
     }
 
-    if module.architecture == Architecture::X86 {
-        out.push_str("    if (!rt_x86_arena_init()) return 1;\n");
-        out.push_str("    memcpy(g_x86_mem + g_x86_img_va, g_pe_image_bytes, g_pe_image_size);\n");
-        out.push_str("    g_image_base = (uint64_t)(uintptr_t)(g_x86_mem + g_x86_img_va);\n");
-        out.push_str("    wr32_x86(RT_X86_TEB_VA + 0x18u, RT_X86_TEB_VA);\n");
-        if module.required_features.contains(&Feature::ProcessEnv) {
-            out.push_str("    if (g_cmdline_a) { size_t n = strlen(g_cmdline_a) + 1; g_x86_cmdline_a_va = rt_x86_alloc(n, false); if (g_x86_cmdline_a_va) memcpy(g_x86_mem + g_x86_cmdline_a_va, g_cmdline_a, n); }\n");
-            out.push_str("    if (g_cmdline_w) { size_t n = 0; while (g_cmdline_w[n]) n++; size_t bytes = (n + 1) * 2; g_x86_cmdline_w_va = rt_x86_alloc(bytes, false); if (g_x86_cmdline_w_va) memcpy(g_x86_mem + g_x86_cmdline_w_va, g_cmdline_w, bytes); }\n");
-        }
+    if x86 {
         out.push_str("    for (size_t i = 0; g_relocs[i].kind != 0; i++) {\n");
         out.push_str("        uint16_t m = g_relocs[i].mod_idx;\n");
         out.push_str("        uint32_t mod_va = g_x86_img_va + g_mod_meta[m].rva_offset;\n");
@@ -1062,6 +1075,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
             )
             .unwrap();
         }
+        crt_glue::emit_data_import_patches_x86(&mut out, module);
         out.push_str("    rt_loader_init_process();\n");
         out.push_str("    CpuState cpu; memset(&cpu, 0, sizeof(cpu));\n");
         out.push_str("    cpu.rsp = RT_X86_STACK_TOP;\n");

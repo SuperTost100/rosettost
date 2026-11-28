@@ -1,3 +1,5 @@
+use crate::x86_custom as x86_crt_custom;
+use rosettost_ir::{X86Arg, X86Ret, X86Sig};
 use std::fmt::Write as _;
 
 pub const X86_HEADER_H: &str = r#"
@@ -8,7 +10,8 @@ pub const X86_HEADER_H: &str = r#"
    API sentinel addresses. rosettost-ir's X86_* constants describe the same layout. */
 #define RT_X86_ARENA_SIZE   0x80000000u
 #define RT_X86_NULL_GUARD   0x00010000u /* guest addresses below this trap like an unmapped NULL page */
-#define RT_X86_TEB_VA       0x00010000u
+#define RT_X86_MAIN_TEB_VA  0x00010000u /* the main thread's TEB; other threads get theirs from the heap */
+#define RT_X86_PEB_VA       0x00011000u
 #define RT_X86_STACK_SIZE   0x01000000u
 #define RT_X86_STACK_TOP    0x7FFDFF00u
 #define RT_X86_HEAP_END     (RT_X86_STACK_TOP + 0x100u - RT_X86_STACK_SIZE)
@@ -17,6 +20,11 @@ pub const X86_HEADER_H: &str = r#"
 
 extern uint8_t *g_x86_mem;
 extern uint32_t g_x86_img_va;
+/* GetCommandLineA/W as guest strings. */
+extern uint32_t g_x86_cmdline_a_va, g_x86_cmdline_w_va;
+/* This thread's TEB (the base of FS:), its own for every guest thread. */
+extern _Thread_local uint32_t g_x86_teb;
+#define RT_X86_TEB_VA g_x86_teb
 
 static inline __attribute__((noreturn)) void rt_x86_oob(uint32_t va, uint64_t sz) {
     fprintf(stderr, "[rosettost trap] x86 out-of-bounds memory access at 0x%08x (size %llu)\n", va, (unsigned long long)sz);
@@ -36,80 +44,308 @@ static inline void wr16_x86(uint32_t a, uint16_t v) { memcpy(rt_x86_ptr(a, 2), &
 static inline void wr32_x86(uint32_t a, uint32_t v) { memcpy(rt_x86_ptr(a, 4), &v, 4); }
 static inline void wr64_x86(uint32_t a, uint64_t v) { memcpy(rt_x86_ptr(a, 8), &v, 8); }
 
-/* --- SSE scalar helpers (XMM0-7 live in CpuState.xmm) --- */
-static inline float rt_x86_rdf32(uint32_t a) { float f; memcpy(&f, rt_x86_ptr(a, 4), 4); return f; }
-static inline double rt_x86_rdf64(uint32_t a) { double d; memcpy(&d, rt_x86_ptr(a, 8), 8); return d; }
-static inline void rt_x86_wrf32(uint32_t a, float f) { memcpy(rt_x86_ptr(a, 4), &f, 4); }
-static inline void rt_x86_wrf64(uint32_t a, double d) { memcpy(rt_x86_ptr(a, 8), &d, 8); }
-static inline void rt_xmm_set_f32(uint8_t r[16], float f) { memcpy(r, &f, 4); }
-static inline void rt_xmm_set_f64(uint8_t r[16], double d) { memcpy(r, &d, 8); }
-/* ZF/PF/CF as set by UCOMISD, COMISD and FCOMI: unordered = 111, less = 001, equal = 100, greater = 000. */
+/* ZF/PF/CF as set by FCOMI and FUCOMI: unordered = 111, less = 001, equal = 100, greater = 000. */
 static inline void rt_x86_fcmp_flags(CpuState *c, long double a, long double b) {
     bool unordered = (a != a) || (b != b);
     c->zf = unordered || a == b; c->pf = unordered; c->cf = unordered || a < b;
     c->of = 0; c->sf = 0;
 }
-/* Float to integer: NaN and out-of-range values give the x86 "integer indefinite" value. */
-static inline uint32_t rt_x86_f2i32(long double v) {
-    return (v > -2147483649.0L && v < 2147483648.0L) ? (uint32_t)(int32_t)v : 0x80000000u;
-}
-static inline uint16_t rt_x86_f2i16(long double v) {
-    return (v > -32769.0L && v < 32768.0L) ? (uint16_t)(int16_t)v : 0x8000u;
-}
-static inline uint64_t rt_x86_f2i64(long double v) {
-    return (v >= -9223372036854775808.0L && v < 9223372036854775808.0L) ? (uint64_t)(int64_t)v : 0x8000000000000000ULL;
-}
 
-/* --- x87 register stack (per thread, like the guest's FPU) --- */
+/* --- x87 register stack (x86 guests) ---
+   ST(i) are long doubles: the x87's own 64-bit significand on an x86-64 host, a double on
+   Apple Silicon, where long double is double. The status word (condition codes and exception
+   bits), the control word and the top of the stack are rt_x87_sw, rt_x87_fpcw and rt_x87_top,
+   shared with the x64 helpers. Arithmetic, FSQRT, FRNDINT, FIST and FST round with the
+   control word's rounding mode.
+   shortcut: precision control and the tag word are not modelled (results keep the host long
+   double's precision and every register reads as valid); model them if a guest depends on
+   53-bit rounding of intermediate results or on FXAM reporting empty registers. */
 typedef struct {
     long double st[8];
-    uint32_t top;  /* physical index of ST(0) */
-    uint16_t cw_x; /* control word XOR 0x037F, so the zeroed state is the FNINIT default */
-    uint16_t cc;   /* C0-C3 condition bits of the status word */
 } RtX87;
 extern _Thread_local RtX87 g_x87;
-#define RT_ST(i) g_x87.st[(g_x87.top + (uint32_t)(i)) & 7u]
-static inline void rt_x87_push(long double v) { g_x87.top = (g_x87.top - 1u) & 7u; g_x87.st[g_x87.top] = v; }
-static inline long double rt_x87_pop(void) { long double v = g_x87.st[g_x87.top]; g_x87.top = (g_x87.top + 1u) & 7u; return v; }
-static inline uint16_t rt_x87_cw(void) { return (uint16_t)(g_x87.cw_x ^ 0x037Fu); }
-static inline void rt_x87_set_cw(uint16_t cw) { g_x87.cw_x = (uint16_t)(cw ^ 0x037Fu); }
-static inline uint16_t rt_x86_fpu_sw(void) { return (uint16_t)(g_x87.cc | ((g_x87.top & 7u) << 11)); }
-static inline void rt_x87_init(void) { g_x87.top = 0; g_x87.cc = 0; g_x87.cw_x = 0; }
-/* Rounds to an integer with the control word's rounding mode (FIST, FRNDINT). */
-static inline long double rt_x87_round(long double v) {
-    switch ((rt_x87_cw() >> 10) & 3u) {
-    case 0: return __builtin_rintl(v);
+extern _Thread_local unsigned rt_x87_top;
+extern _Thread_local uint16_t rt_x87_sw;
+extern _Thread_local uint16_t rt_x87_fpcw;
+extern _Thread_local uint32_t rt_mxcsr;
+#define RT_ST(i) g_x87.st[(rt_x87_top + (unsigned)(i)) & 7u]
+static inline void rt_x87_push(long double v) { rt_x87_top = (rt_x87_top - 1u) & 7u; g_x87.st[rt_x87_top] = v; }
+static inline long double rt_x87_pop(void) { long double v = g_x87.st[rt_x87_top]; rt_x87_top = (rt_x87_top + 1u) & 7u; return v; }
+/* The x87 "real indefinite", the result of an invalid operation. */
+#define RT_X87L_INDEF (-__builtin_nanl(""))
+#if __LDBL_MANT_DIG__ == 64
+#define RT_X87L_QBIT 0x4000000000000000ULL /* quiet bit of the 64-bit significand */
+#define RT_X87L_FRAC 0x7FFFFFFFFFFFFFFFULL
+#elif __LDBL_MANT_DIG__ == 53
+#define RT_X87L_QBIT 0x0008000000000000ULL
+#define RT_X87L_FRAC 0x000FFFFFFFFFFFFFULL
+#else
+#error "x86 guests need a host long double with a 64-bit or 53-bit significand"
+#endif
+/* The significand bits (x86-64 host) or all bits (double host) of v, and v with its quiet bit set. */
+static inline uint64_t rt_x87l_bits(long double v) {
+    uint64_t u;
+#if __LDBL_MANT_DIG__ == 64
+    memcpy(&u, &v, 8);
+#else
+    double d = (double)v; memcpy(&u, &d, 8);
+#endif
+    return u;
+}
+static inline long double rt_x87l_quiet(long double v) {
+    uint64_t u = rt_x87l_bits(v) | RT_X87L_QBIT;
+#if __LDBL_MANT_DIG__ == 64
+    memcpy(&v, &u, 8);
+    return v;
+#else
+    double d; memcpy(&d, &u, 8);
+    return d;
+#endif
+}
+static inline int rt_x87l_fe(void) {
+    switch ((rt_x87_fpcw >> 10) & 3u) { case 0: return FE_TONEAREST; case 1: return FE_DOWNWARD; case 2: return FE_UPWARD; default: return FE_TOWARDZERO; }
+}
+/* A NaN operand is the result, quieted; with two NaNs the larger significand wins, and on a
+   tie the positive one. */
+static inline long double rt_x87l_nan(long double a, long double b) {
+    if (b == b) return rt_x87l_quiet(a);
+    if (a == a) return rt_x87l_quiet(b);
+    long double x = rt_x87l_quiet(a), y = rt_x87l_quiet(b);
+    uint64_t fx = rt_x87l_bits(x) & RT_X87L_FRAC, fy = rt_x87l_bits(y) & RT_X87L_FRAC;
+    if (fx != fy) return fx > fy ? x : y;
+    return __builtin_signbit(x) ? y : x;
+}
+/* op: 0 add, 1 sub, 2 mul, 3 div. */
+static inline long double rt_x87l_arith(long double a, long double b, int op) {
+    if (a != a || b != b) return rt_x87l_nan(a, b);
+    int m = fegetround(), want = rt_x87l_fe();
+    if (m != want) fesetround(want);
+    long double r = op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b;
+    if (m != want) fesetround(m);
+    return r != r ? RT_X87L_INDEF : r;
+}
+static inline long double rt_x87l_sqrt(long double a) {
+    if (a != a) return rt_x87l_quiet(a);
+    if (a < 0) return RT_X87L_INDEF;
+    int m = fegetround(), want = rt_x87l_fe();
+    if (m != want) fesetround(want);
+    long double r = __builtin_sqrtl(a);
+    if (m != want) fesetround(m);
+    return r;
+}
+static inline long double rt_x87l_rint(long double v) {
+    if (v != v) return rt_x87l_quiet(v);
+    switch ((rt_x87_fpcw >> 10) & 3u) {
+    case 0: return __builtin_roundevenl(v);
     case 1: return __builtin_floorl(v);
     case 2: return __builtin_ceill(v);
     default: return __builtin_truncl(v);
     }
 }
-/* FCOM/FUCOM/FTST condition bits: C3 C2 C0 = 000 greater, 001 less, 100 equal, 111 unordered. */
-static inline void rt_x87_fcom(long double a, long double b) {
-    uint16_t cc = (a > b) ? 0x0000u : (a < b) ? 0x0100u : (a == b) ? 0x4000u : 0x4500u;
-    g_x87.cc = (uint16_t)((g_x87.cc & ~0x4700u) | cc);
+/* FIST, FISTP and FISTTP: out-of-range values and NaN store the integer indefinite. */
+static inline uint64_t rt_x87l_to_int(long double v, int bits, int trunc) {
+    long double t = trunc ? __builtin_truncl(v) : rt_x87l_rint(v);
+    long double lim = bits == 16 ? 32768.0L : bits == 32 ? 2147483648.0L : 9223372036854775808.0L;
+    if (t >= -lim && t < lim) return (uint64_t)(int64_t)t;
+    return bits == 16 ? 0x8000u : bits == 32 ? 0x80000000u : 0x8000000000000000ULL;
 }
-/* 80-bit extended values in guest memory (FLD/FSTP TBYTE), converted portably. */
-static inline long double rt_x86_rdf80(uint32_t a) {
-    const uint8_t *p = (const uint8_t*)rt_x86_ptr(a, 10);
-    uint64_t mant; uint16_t se; memcpy(&mant, p, 8); memcpy(&se, p + 8, 2);
-    int exp = se & 0x7FFF;
-    long double v;
-    if (exp == 0x7FFF) v = (mant << 1) ? __builtin_nanl("") : __builtin_infl();
-    else v = __builtin_ldexpl((long double)mant, (exp ? exp : 1) - 16383 - 63);
-    return (se & 0x8000u) ? -v : v;
+static inline float rt_x87l_to_f32(long double v) {
+    int m = fegetround(), want = rt_x87l_fe();
+    if (m != want) fesetround(want);
+    float f = (float)v;
+    if (m != want) fesetround(m);
+    return f;
 }
-static inline void rt_x86_wrf80(uint32_t a, long double v) {
-    uint64_t mant = 0; uint16_t se = __builtin_signbit(v) ? 0x8000u : 0u;
-    if (v != v) { mant = 0xC000000000000000ULL; se |= 0x7FFFu; }
-    else if (__builtin_isinf(v)) { mant = 0x8000000000000000ULL; se |= 0x7FFFu; }
-    else if (v != 0) {
-        int e; long double f = __builtin_frexpl(__builtin_fabsl(v), &e); /* f in [0.5, 1) */
-        mant = (uint64_t)__builtin_ldexpl(f, 64);
-        se |= (uint16_t)(e - 1 + 16383);
+static inline double rt_x87l_to_f64(long double v) {
+    int m = fegetround(), want = rt_x87l_fe();
+    if (m != want) fesetround(want);
+    double d = (double)v;
+    if (m != want) fesetround(m);
+    return d;
+}
+/* 80-bit values at host address a (FLD and FSTP m80, FSAVE, FXSAVE). An x86-64 host's long
+   double is the same format, so values copy bit for bit. */
+static inline long double rt_x87l_from80(uint64_t a) {
+#if __LDBL_MANT_DIG__ == 64
+    long double v = 0;
+    memcpy(&v, (const void *)(uintptr_t)a, 10);
+    return v;
+#else
+    uint64_t m; uint16_t se;
+    memcpy(&m, (const void *)(uintptr_t)a, 8); memcpy(&se, (const void *)(uintptr_t)(a + 8), 2);
+    int e = se & 0x7FFF;
+    double r;
+    if (e == 0x7FFF) {
+        uint64_t u = (m << 1) == 0 ? 0x7FF0000000000000ULL : 0x7FF8000000000000ULL | ((m >> 11) & 0x000FFFFFFFFFFFFFULL);
+        memcpy(&r, &u, 8);
+    } else {
+        r = m == 0 ? 0.0 : __builtin_ldexp((double)m, (e ? e : 1) - 16383 - 63);
     }
-    uint8_t *p = (uint8_t*)rt_x86_ptr(a, 10);
-    memcpy(p, &mant, 8); memcpy(p + 8, &se, 2);
+    return (se & 0x8000u) ? -r : r;
+#endif
+}
+static inline void rt_x87l_to80(uint64_t a, long double v) {
+#if __LDBL_MANT_DIG__ == 64
+    memcpy((void *)(uintptr_t)a, &v, 10);
+#else
+    double d = (double)v;
+    uint64_t u, m; memcpy(&u, &d, 8);
+    uint16_t se = (uint16_t)((u >> 48) & 0x8000u);
+    if (d != d) { m = 0xC000000000000000ULL | ((u & 0x000FFFFFFFFFFFFFULL) << 11); se |= 0x7FFF; }
+    else if (__builtin_isinf(d)) { m = 0x8000000000000000ULL; se |= 0x7FFF; }
+    else if (d == 0) { m = 0; }
+    else {
+        int k; double f = __builtin_frexp(__builtin_fabs(d), &k);
+        m = (uint64_t)__builtin_ldexp(f, 64);
+        se |= (uint16_t)(k - 1 + 16383);
+    }
+    memcpy((void *)(uintptr_t)a, &m, 8); memcpy((void *)(uintptr_t)(a + 8), &se, 2);
+#endif
+}
+/* FCOM, FUCOM, FICOM, FTST: C3 C2 C0 = 000 greater, 001 less, 100 equal, 111 unordered. */
+static inline void rt_x87l_compare(long double a, long double b) {
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    if (a != a || b != b) rt_x87_sw |= 0x4500u;
+    else if (a < b) rt_x87_sw |= 0x0100u;
+    else if (a == b) rt_x87_sw |= 0x4000u;
+}
+/* FXAM: C1 is the sign, C3 C2 C0 the class. */
+static inline void rt_x87l_fxam(long double v) {
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    if (__builtin_signbit(v)) rt_x87_sw |= 0x0200u;
+    if (v != v) rt_x87_sw |= 0x0100u;                         /* NaN: C0 */
+    else if (__builtin_isinf(v)) rt_x87_sw |= 0x0500u;         /* infinity: C2 C0 */
+    else if (v == 0) rt_x87_sw |= 0x4000u;                     /* zero: C3 */
+    else if (__builtin_fpclassify(0, 0, 0, 1, 0, v)) rt_x87_sw |= 0x4400u; /* denormal: C3 C2 */
+    else rt_x87_sw |= 0x0400u;                                 /* normal: C2 */
+}
+/* FPREM (truncated quotient, ieee = 0) and FPREM1 (nearest quotient, ieee = 1) of ST0 by ST1,
+   done in one step (C2 = 0), with the low three bits of the quotient in C0, C3 and C1.
+   shortcut: when the exponents differ by 64 or more the CPU reduces in several steps of an
+   implementation-defined size, and its quotient bits are those of the last step; here they
+   are the bits of the whole quotient. Model the steps if a guest reads them after such a loop. */
+static inline void rt_x87l_prem(int ieee) {
+    long double a = RT_ST(0), b = RT_ST(1);
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    if (a != a || b != b) { RT_ST(0) = rt_x87l_nan(a, b); return; }
+    if (b == 0 || __builtin_isinf(a)) { RT_ST(0) = RT_X87L_INDEF; rt_x87_sw |= 1u; return; }
+    int q;
+    long double rn = __builtin_remquol(a, b, &q);
+    unsigned u = (unsigned)(q < 0 ? -q : q);
+    if (ieee) {
+        RT_ST(0) = rn;
+    } else {
+        long double r = __builtin_fmodl(a, b);
+        if (r != rn) u -= 1u; /* the nearest quotient is one further from zero */
+        RT_ST(0) = r;
+    }
+    rt_x87_sw |= (uint16_t)(((u & 4u) ? 0x0100u : 0) | ((u & 2u) ? 0x4000u : 0) | ((u & 1u) ? 0x0200u : 0));
+}
+static inline void rt_x87l_fprem(void) { rt_x87l_prem(0); }
+static inline void rt_x87l_fprem1(void) { rt_x87l_prem(1); }
+/* FSCALE: a * 2^trunc(b). */
+static inline long double rt_x87l_scale(long double a, long double b) {
+    if (a != a || b != b) return rt_x87l_nan(a, b);
+    if (__builtin_isinf(b)) {
+        if (b > 0 ? a == 0 : __builtin_isinf(a)) return RT_X87L_INDEF;
+        return __builtin_copysignl(b > 0 ? __builtin_infl() : 0.0L, a);
+    }
+    long double t = __builtin_truncl(b);
+    int n = t > 100000.0L ? 100000 : t < -100000.0L ? -100000 : (int)t;
+    int m = fegetround(), want = rt_x87l_fe();
+    if (m != want) fesetround(want);
+    long double r = __builtin_ldexpl(a, n);
+    if (m != want) fesetround(m);
+    return r;
+}
+/* FSIN, FCOS, FSINCOS and FPTAN leave an operand of 2^63 or more in magnitude in place and
+   set C2; an infinite operand is an invalid operation. Results come from the host C library,
+   which on an x86-64 host computes them with the x87 itself. */
+static inline int rt_x87l_trig_in_range(long double v) {
+    rt_x87_sw &= (uint16_t)~0x0400u;
+    if (__builtin_fabsl(v) >= 0x1p63L && !__builtin_isinf(v)) { rt_x87_sw |= 0x0400u; return 0; }
+    if (__builtin_isinf(v)) rt_x87_sw |= 1u;
+    return 1;
+}
+/* The result for a NaN (quieted) or infinite (indefinite) operand. */
+static inline long double rt_x87l_trig_bad(long double v) { return v != v ? rt_x87l_quiet(v) : RT_X87L_INDEF; }
+static inline void rt_x87l_fsin(void) {
+    long double v = RT_ST(0);
+    if (rt_x87l_trig_in_range(v)) RT_ST(0) = __builtin_isfinite(v) ? __builtin_sinl(v) : rt_x87l_trig_bad(v);
+}
+static inline void rt_x87l_fcos(void) {
+    long double v = RT_ST(0);
+    if (rt_x87l_trig_in_range(v)) RT_ST(0) = __builtin_isfinite(v) ? __builtin_cosl(v) : rt_x87l_trig_bad(v);
+}
+static inline void rt_x87l_fsincos(void) {
+    long double v = RT_ST(0);
+    if (!rt_x87l_trig_in_range(v)) return;
+    bool ok = __builtin_isfinite(v);
+    RT_ST(0) = ok ? __builtin_sinl(v) : rt_x87l_trig_bad(v);
+    rt_x87_push(ok ? __builtin_cosl(v) : rt_x87l_trig_bad(v));
+}
+/* FPTAN pushes 1.0 after the tangent, or the NaN again when the tangent is a NaN. */
+static inline void rt_x87l_fptan(void) {
+    long double v = RT_ST(0);
+    if (!rt_x87l_trig_in_range(v)) return;
+    long double t = __builtin_isfinite(v) ? __builtin_tanl(v) : rt_x87l_trig_bad(v);
+    RT_ST(0) = t;
+    rt_x87_push(t != t ? t : 1.0L);
+}
+/* ST1 = op(ST1, ST0), then pop. An invalid operation (log of a negative number, 0 * infinity)
+   gives the indefinite. */
+static inline void rt_x87l_binary_pop(long double r) {
+    long double x = RT_ST(0), y = RT_ST(1);
+    if (x != x || y != y) r = rt_x87l_nan(x, y);
+    else if (r != r) r = RT_X87L_INDEF;
+    (void)rt_x87_pop();
+    RT_ST(0) = r;
+}
+static inline void rt_x87l_fpatan(void) { rt_x87l_binary_pop(__builtin_atan2l(RT_ST(1), RT_ST(0))); }
+static inline void rt_x87l_fyl2x(void) { rt_x87l_binary_pop(RT_ST(1) * __builtin_log2l(RT_ST(0))); }
+static inline void rt_x87l_fyl2xp1(void) {
+    rt_x87l_binary_pop(RT_ST(1) * (__builtin_log1pl(RT_ST(0)) * 1.44269504088896340735992468100189214L));
+}
+/* F2XM1: 2^ST0 - 1. */
+static inline void rt_x87l_f2xm1(void) {
+    long double v = RT_ST(0);
+    RT_ST(0) = v != v ? rt_x87l_quiet(v) : __builtin_expm1l(v * 0.693147180559945309417232121458176568L);
+}
+/* FXTRACT: ST0 becomes the unbiased exponent, then the significand (in [1, 2)) is pushed. */
+static inline void rt_x87l_fxtract(void) {
+    long double v = RT_ST(0), e, s;
+    if (v != v) { e = s = rt_x87l_quiet(v); }
+    else if (__builtin_isinf(v)) { e = __builtin_infl(); s = v; }
+    else if (v == 0) { e = -__builtin_infl(); s = v; rt_x87_sw |= 4u; /* divide by zero */ }
+    else { int k; s = __builtin_frexpl(v, &k) * 2.0L; e = (long double)(k - 1); }
+    RT_ST(0) = e;
+    rt_x87_push(s);
+}
+/* FXSAVE and FXRSTOR in the 32-bit layout: x87 control and status words at 0 and 2, the
+   abridged tag byte at 4, MXCSR and its mask at 24 and 28, ST0-ST7 at 32 (16 bytes each) and
+   XMM0-XMM7 at 160.
+   shortcut: x87 tags read as all valid and the last-instruction pointers as zero; track them
+   if a guest inspects a saved image instead of only restoring it. */
+static inline void rt_x86_fxsave(CpuState *c, uint32_t va) {
+    uint8_t *p = (uint8_t *)rt_x86_ptr(va, 288);
+    uint16_t fsw = (uint16_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11));
+    uint32_t mx[2] = {rt_mxcsr, 0xFFFFu};
+    memset(p, 0, 24); memset(p + 32, 0, 128);
+    memcpy(p, &rt_x87_fpcw, 2); memcpy(p + 2, &fsw, 2); p[4] = 0xFF;
+    memcpy(p + 24, mx, 8);
+    for (int i = 0; i < 8; i++) rt_x87l_to80((uint64_t)(uintptr_t)(p + 32 + 16 * i), RT_ST(i));
+    for (int i = 0; i < 8; i++) memcpy(p + 160 + 16 * i, c->xmm[i], 16);
+}
+static inline void rt_x86_fxrstor(CpuState *c, uint32_t va) {
+    const uint8_t *p = (const uint8_t *)rt_x86_ptr(va, 288);
+    uint16_t fsw; uint32_t mx;
+    memcpy(&rt_x87_fpcw, p, 2); memcpy(&fsw, p + 2, 2); memcpy(&mx, p + 24, 4);
+    rt_x87_sw = (uint16_t)(fsw & ~0x3800u); rt_x87_top = (fsw >> 11) & 7u;
+    for (int i = 0; i < 8; i++) RT_ST(i) = rt_x87l_from80((uint64_t)(uintptr_t)(p + 32 + 16 * i));
+    for (int i = 0; i < 8; i++) memcpy(c->xmm[i], p + 160 + 16 * i, 16);
+    unsigned rc = (mx >> 13) & 3u;
+    rt_mxcsr = mx;
+    fesetround(rc == 0 ? FE_TONEAREST : rc == 1 ? FE_DOWNWARD : rc == 2 ? FE_UPWARD : FE_TOWARDZERO);
 }
 
 /* --- EFLAGS, CPUID, RDTSC --- */
@@ -123,14 +359,37 @@ static inline void rt_x86_set_eflags(CpuState *c, uint32_t f) {
     c->df = (f >> 10) & 1u; c->of = (f >> 11) & 1u;
     g_x86_eflags_hi = f & 0x240000u;
 }
-/* Reports a family-6 CPU with only what the lifter implements: FPU, TSC, CX8, CMOV. No MMX/SSE bits,
-   so runtime-dispatching code stays on scalar paths. */
+/* CPUID reports exactly what the x86 lifter implements, so CPU dispatch in the guest (CRT
+   memcpy, codecs, crypto) only picks paths that are translated: the x87, CMOV, CMPXCHG8B,
+   FXSAVE, SSE through SSE4.2, POPCNT, LZCNT, BMI1, BMI2, ADX, MOVBE, AES-NI, PCLMULQDQ and
+   SHA. MMX, AVX and XSAVE are not lifted for x86 guests, so they are off and OSXSAVE is
+   clear. */
 static inline void rt_x86_cpuid(CpuState *c) {
-    uint32_t leaf = (uint32_t)c->rax, a = 0, b = 0, cx = 0, d = 0;
-    if (leaf == 0) { a = 1; b = 0x756E6547u; d = 0x49656E69u; cx = 0x6C65746Eu; } /* "GenuineIntel" */
-    else if (leaf == 1) { a = 0x00000633u; d = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 15); }
-    else if (leaf >= 0x80000000u) { a = 0x80000000u; }
+    uint32_t leaf = (uint32_t)c->rax, sub = (uint32_t)c->rcx, a = 0, b = 0, cx = 0, d = 0;
+    switch (leaf) {
+    case 0: a = 7; b = 0x756E6547u; d = 0x49656E69u; cx = 0x6C65746Eu; break; /* GenuineIntel */
+    case 1:
+        a = 0x000706A1u; b = 0x00000800u; /* family 6, 64-byte CLFLUSH line */
+        /* SSE3 PCLMULQDQ SSSE3 SSE4.1 SSE4.2 MOVBE POPCNT AES */
+        cx = (1u << 0) | (1u << 1) | (1u << 9) | (1u << 19) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 25);
+        /* FPU TSC CX8 CMOV CLFSH FXSR SSE SSE2 and system bits; MMX is not lifted, so it is off. */
+        d = 0x070BFBFFu;
+        break;
+    case 7:
+        if (sub == 0) b = (1u << 3) | (1u << 8) | (1u << 19) | (1u << 29); /* BMI1 BMI2 ADX SHA */
+        break;
+    case 0x80000000u: a = 0x80000004u; break;
+    case 0x80000001u: cx = 0x00000121u; d = 0x00100000u; break; /* LAHF LZCNT PREFETCHW, NX */
+    case 0x80000002u: a = 0x65736f52u; b = 0x736f7474u; cx = 0x72742074u; d = 0x6c736e61u; break;
+    case 0x80000003u: a = 0x64657461u; b = 0x36387820u; cx = 0x55504320u; break; /* "Rosettost translated x86 CPU" */
+    default: break;
+    }
     c->rax = a; c->rbx = b; c->rcx = cx; c->rdx = d;
+}
+/* XCR0: only x87 and SSE state, as there is no AVX. */
+static inline void rt_x86_xgetbv(CpuState *c) {
+    c->rax = (uint32_t)c->rcx == 0 ? 3u : 0u;
+    c->rdx = 0;
 }
 static inline uint64_t rt_x86_rdtsc(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -151,6 +410,88 @@ static inline uint32_t rt_x86_import_pop(uint32_t t, uint32_t mod_va, const uint
     }
     return 0;
 }
+
+/* ---- guest and host addresses ----
+   The native lowerings take host pointers. A guest address `va` is the host pointer
+   g_x86_mem + va, so a lowering may only hand the guest memory that lies inside the arena:
+   every allocation the glue makes for the guest comes from the arena (see the malloc macros
+   below), and the adapters turn arena pointers back into guest addresses. */
+static inline bool rt_x86_in_arena(uint64_t p) {
+    uint64_t base = (uint64_t)(uintptr_t)g_x86_mem;
+    return g_x86_mem && p >= base && p < base + RT_X86_ARENA_SIZE;
+}
+/* Guest address of an arena host pointer (0 for NULL). */
+static inline uint32_t rt_x86_va_of(const void *p) {
+    return p ? (uint32_t)((const uint8_t *)p - g_x86_mem) : 0u;
+}
+/* Host pointer for a guest address (NULL for 0); traps outside the arena or below the NULL guard. */
+static inline void *rt_x86_host(uint32_t va) { return va ? rt_x86_ptr(va, 0) : NULL; }
+/* A 64-bit value the native side hands the guest as a 32-bit slot: arena pointers become guest
+   addresses, everything else (handles, sizes, -1) keeps its low 32 bits. */
+static inline uint32_t rt_x86_to_guest(uint64_t v) {
+    return rt_x86_in_arena(v) ? (uint32_t)(v - (uint64_t)(uintptr_t)g_x86_mem) : (uint32_t)v;
+}
+
+/* The guest stack pointer of the API call in progress on this thread (0 while guest code runs),
+   so callbacks the lowering makes run on the guest stack below the caller's arguments. */
+extern _Thread_local uint32_t g_x86_cb_esp;
+/* Guest address of the first variable argument of the C runtime call in progress. */
+extern _Thread_local uint32_t g_x86_va;
+/* Calls guest function `fn` with `n` 32-bit stack arguments and returns EAX. */
+uint32_t rt_x86_guest_call(uint32_t fn, int n, const uint32_t *args);
+/* Pointer results: arena pointers become guest addresses, API sentinels their guest sentinel,
+   the kernel32 pseudo-module its x86 value; anything else that isn't a 32-bit value traps. */
+uint32_t rt_x86_ptr_out(uint64_t v);
+uint64_t rt_x86_hmod_in(uint32_t va);
+/* Guest address of a per-thread arena buffer of `n` bytes, kept in *slot between calls. */
+uint32_t rt_x86_tls_buf(uint32_t *slot, uint32_t *cap, uint32_t n);
+
+/* ---- the guest heap ----
+   rt_x86_alloc and friends work on guest addresses; the host-pointer versions back the glue's
+   malloc family, so everything the glue allocates is reachable by the guest. free and realloc
+   of a pointer outside the arena (memory libc allocated itself, such as getline's buffers) go
+   to the host allocator. */
+uint32_t rt_x86_alloc(size_t n, bool zero);
+uint32_t rt_x86_free(uint32_t va);
+uint32_t rt_x86_size(uint32_t va);
+uint32_t rt_x86_realloc(uint32_t va, size_t n, bool zero);
+/* Page-granular memory for VirtualAlloc, thread stacks and file views: `align` is a power of
+   two of at least 4 KiB, and the pages come back zeroed. */
+uint32_t rt_x86_pages_alloc(size_t len, uint32_t align, uint32_t type);
+void rt_x86_pages_free(uint32_t va, size_t len);
+void *rt_x86_hmalloc(size_t n);
+void *rt_x86_hcalloc(size_t a, size_t b);
+void *rt_x86_hrealloc(void *p, size_t n);
+void rt_x86_hfree(void *p);
+char *rt_x86_hstrdup(const char *s);
+char *rt_x86_hstrndup(const char *s, size_t n);
+int rt_x86_hmemalign(void **out, size_t align, size_t n);
+void *rt_x86_haligned(size_t align, size_t n);
+size_t rt_x86_hsize(const void *p);
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
+#endif
+#define malloc(n) rt_x86_hmalloc(n)
+#define calloc(a, b) rt_x86_hcalloc((a), (b))
+#define realloc(p, n) rt_x86_hrealloc((p), (n))
+#define free(p) rt_x86_hfree(p)
+#define strdup(s) rt_x86_hstrdup(s)
+#define strndup(s, n) rt_x86_hstrndup((s), (n))
+#define posix_memalign(o, a, n) rt_x86_hmemalign((o), (a), (n))
+#define aligned_alloc(a, n) rt_x86_haligned((a), (n))
+#define malloc_size(p) rt_x86_hsize(p)
+#define malloc_usable_size(p) rt_x86_hsize(p)
+
+/* x86 guest threads get a stack and a TEB of their own in the arena; rt_x86_thread_enter makes
+   them this thread's and returns the initial ESP. */
+typedef struct { uint32_t teb, stack; } RtX86Thread;
+bool rt_x86_thread_enter(RtX86Thread *t, uint32_t tid, uint32_t *esp_out);
+void rt_x86_thread_leave(RtX86Thread *t);
+
+/* The kernel32 pseudo-module handle (RT_KERNEL32_MOD_HANDLE natively) as an x86 guest sees it. */
+#define RT_X86_K32_HMOD 0x7FFF0000u
 "#;
 
 pub const X86_RUNTIME_C: &str = r#"
@@ -158,32 +499,530 @@ uint8_t *g_x86_mem = NULL;
 uint32_t g_x86_img_va = RT_X86_IMG_VA;
 _Thread_local RtX87 g_x87;
 _Thread_local uint32_t g_x86_eflags_hi;
-static uint32_t g_x86_cmdline_a_va = 0;
-static uint32_t g_x86_cmdline_w_va = 0;
+_Thread_local uint32_t g_x86_teb = RT_X86_MAIN_TEB_VA;
+_Thread_local uint32_t g_x86_cb_esp = 0;
+_Thread_local uint32_t g_x86_va = 0;
+uint32_t g_x86_cmdline_a_va = 0;
+uint32_t g_x86_cmdline_w_va = 0;
 
+/* Bytes reserved after the arena with no access, so a lowering that writes past the end of a
+   guest buffer whose size it can't know (sprintf, strcpy) faults instead of reaching host
+   memory. */
+#define RT_X86_GUARD_SIZE 0x10000000u
+
+/* ---- pages: free ranges of the heap area and the regions VirtualQuery reports ----
+   Both tables live in host memory, so the guest can't corrupt them. */
+typedef struct { uint32_t va, len; } RtX86Range;
 typedef struct {
-    uint32_t size;
-    uint32_t in_use;
-    uint32_t pad0;
-    uint32_t pad1;
-} RtX86HeapHdr;
-
-/* Start of the heap (set by rt_x86_arena_init) and its break, which only grows. */
+    uint32_t va, len;      /* page-aligned */
+    uint32_t base;         /* AllocationBase */
+    uint32_t state;        /* MEM_COMMIT 0x1000 or MEM_RESERVE 0x2000 */
+    uint32_t type;         /* MEM_PRIVATE 0x20000, MEM_MAPPED 0x40000, MEM_IMAGE 0x1000000 */
+} RtX86Region;
+/* Allocations VirtualAlloc made (only those may be VirtualFree'd), marked in the type's low bit. */
+#define RT_X86_VA_OWNED 1u
+static RtX86Range *g_x86_free_ranges = NULL;
+static size_t g_x86_nfree = 0, g_x86_capfree = 0;
+static RtX86Region *g_x86_regions = NULL;
+static size_t g_x86_nregions = 0, g_x86_capregions = 0;
+static pthread_mutex_t g_x86_pages_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_x86_heap_va = 0;
-static uint32_t g_x86_heap_brk = 0;
+static uint64_t g_x86_free_bytes = 0;
+
+static void *rt_x86_grow(void *arr, size_t *cap, size_t elem) {
+    size_t ncap = *cap ? *cap * 2 : 256;
+    void *n = (realloc)(arr, ncap * elem);
+    if (!n) rt_trap("out of host memory for the x86 page tables");
+    *cap = ncap;
+    return n;
+}
+
+/* Index of the first free range starting at or after va. */
+static size_t rt_x86_free_lower(uint32_t va) {
+    size_t lo = 0, hi = g_x86_nfree;
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (g_x86_free_ranges[mid].va < va) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static void rt_x86_free_insert(uint32_t va, uint32_t len) {
+    size_t i = rt_x86_free_lower(va);
+    bool merge_prev = i > 0 && g_x86_free_ranges[i - 1].va + g_x86_free_ranges[i - 1].len == va;
+    bool merge_next = i < g_x86_nfree && va + len == g_x86_free_ranges[i].va;
+    if (merge_prev && merge_next) {
+        g_x86_free_ranges[i - 1].len += len + g_x86_free_ranges[i].len;
+        memmove(&g_x86_free_ranges[i], &g_x86_free_ranges[i + 1], (g_x86_nfree - i - 1) * sizeof(RtX86Range));
+        g_x86_nfree--;
+    } else if (merge_prev) {
+        g_x86_free_ranges[i - 1].len += len;
+    } else if (merge_next) {
+        g_x86_free_ranges[i].va = va;
+        g_x86_free_ranges[i].len += len;
+    } else {
+        if (g_x86_nfree == g_x86_capfree) g_x86_free_ranges = (RtX86Range *)rt_x86_grow(g_x86_free_ranges, &g_x86_capfree, sizeof(RtX86Range));
+        memmove(&g_x86_free_ranges[i + 1], &g_x86_free_ranges[i], (g_x86_nfree - i) * sizeof(RtX86Range));
+        g_x86_free_ranges[i].va = va;
+        g_x86_free_ranges[i].len = len;
+        g_x86_nfree++;
+    }
+}
+/* Takes [va, va+len) out of free range i, which contains it. */
+static void rt_x86_free_take(size_t i, uint32_t va, uint32_t len) {
+    RtX86Range r = g_x86_free_ranges[i];
+    uint32_t before = va - r.va, after = (r.va + r.len) - (va + len);
+    if (before && after) {
+        g_x86_free_ranges[i].len = before;
+        if (g_x86_nfree == g_x86_capfree) g_x86_free_ranges = (RtX86Range *)rt_x86_grow(g_x86_free_ranges, &g_x86_capfree, sizeof(RtX86Range));
+        memmove(&g_x86_free_ranges[i + 2], &g_x86_free_ranges[i + 1], (g_x86_nfree - i - 1) * sizeof(RtX86Range));
+        g_x86_free_ranges[i + 1].va = va + len;
+        g_x86_free_ranges[i + 1].len = after;
+        g_x86_nfree++;
+    } else if (before) {
+        g_x86_free_ranges[i].len = before;
+    } else if (after) {
+        g_x86_free_ranges[i].va = va + len;
+        g_x86_free_ranges[i].len = after;
+    } else {
+        memmove(&g_x86_free_ranges[i], &g_x86_free_ranges[i + 1], (g_x86_nfree - i - 1) * sizeof(RtX86Range));
+        g_x86_nfree--;
+    }
+}
+
+static size_t rt_x86_region_lower(uint32_t va) {
+    size_t lo = 0, hi = g_x86_nregions;
+    while (lo < hi) { size_t mid = (lo + hi) / 2; if (g_x86_regions[mid].va < va) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static void rt_x86_region_add(uint32_t va, uint32_t len, uint32_t base, uint32_t state, uint32_t type) {
+    size_t i = rt_x86_region_lower(va);
+    if (g_x86_nregions == g_x86_capregions) g_x86_regions = (RtX86Region *)rt_x86_grow(g_x86_regions, &g_x86_capregions, sizeof(RtX86Region));
+    memmove(&g_x86_regions[i + 1], &g_x86_regions[i], (g_x86_nregions - i) * sizeof(RtX86Region));
+    RtX86Region r = { va, len, base, state, type };
+    g_x86_regions[i] = r;
+    g_x86_nregions++;
+}
+/* The region containing va, or -1. */
+static long rt_x86_region_find(uint32_t va) {
+    size_t i = rt_x86_region_lower(va + 1u);
+    if (i == 0) return -1;
+    RtX86Region *r = &g_x86_regions[i - 1];
+    return (va >= r->va && va - r->va < r->len) ? (long)(i - 1) : -1;
+}
+/* Removes every region of the allocation that starts at base. */
+static void rt_x86_region_drop_alloc(uint32_t base) {
+    size_t w = 0;
+    for (size_t i = 0; i < g_x86_nregions; i++) if (g_x86_regions[i].base != base) g_x86_regions[w++] = g_x86_regions[i];
+    g_x86_nregions = w;
+}
+/* Gives [va, va+len) (inside one allocation) the state `state`, splitting regions as needed,
+   then merges neighbours of the same allocation and state. */
+static void rt_x86_region_set_state(uint32_t va, uint32_t len, uint32_t state) {
+    uint32_t end = va + len;
+    for (size_t i = 0; i < g_x86_nregions; i++) {
+        RtX86Region r = g_x86_regions[i];
+        uint32_t rend = r.va + r.len;
+        if (rend <= va || r.va >= end || r.state == state) continue;
+        uint32_t a = r.va > va ? r.va : va, b = rend < end ? rend : end;
+        /* Split r into [r.va, a), [a, b) and [b, rend). */
+        g_x86_regions[i].len = a - r.va;
+        if (b < rend) rt_x86_region_add(b, rend - b, r.base, r.state, r.type);
+        rt_x86_region_add(a, b - a, r.base, state, r.type);
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < g_x86_nregions; i++) {
+        RtX86Region r = g_x86_regions[i];
+        if (r.len == 0) continue;
+        if (w && g_x86_regions[w - 1].base == r.base && g_x86_regions[w - 1].state == r.state
+            && g_x86_regions[w - 1].va + g_x86_regions[w - 1].len == r.va) { g_x86_regions[w - 1].len += r.len; continue; }
+        g_x86_regions[w++] = r;
+    }
+    g_x86_nregions = w;
+}
+
+/* Puts fresh zero pages under [va, va+len), so freed memory gives its RAM back. */
+static void rt_x86_zero_pages(uint32_t va, uint32_t len) {
+    if (len >= 0x10000u) {
+        int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        if (mmap(g_x86_mem + va, len, PROT_READ | PROT_WRITE, flags, -1, 0) != MAP_FAILED) return;
+    }
+    memset(g_x86_mem + va, 0, len);
+}
+
+static uint32_t rt_x86_pages_alloc_locked(size_t len, uint32_t align, uint32_t type) {
+    if (len == 0 || len > RT_X86_ARENA_SIZE) return 0;
+    uint32_t n = (uint32_t)((len + 0xFFFu) & ~(size_t)0xFFFu);
+    for (size_t i = 0; i < g_x86_nfree; i++) {
+        RtX86Range r = g_x86_free_ranges[i];
+        uint64_t start = ((uint64_t)r.va + align - 1u) & ~(uint64_t)(align - 1u);
+        if (start + n > (uint64_t)r.va + r.len) continue;
+        rt_x86_free_take(i, (uint32_t)start, n);
+        rt_x86_region_add((uint32_t)start, n, (uint32_t)start, 0x1000u, type);
+        g_x86_free_bytes -= n;
+        return (uint32_t)start;
+    }
+    return 0;
+}
+uint32_t rt_x86_pages_alloc(size_t len, uint32_t align, uint32_t type) {
+    pthread_mutex_lock(&g_x86_pages_mu);
+    uint32_t va = rt_x86_pages_alloc_locked(len, align, type);
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    return va;
+}
+/* Reserves exactly [va, va+len) when it is free (VirtualAlloc at an address). */
+static uint32_t rt_x86_pages_alloc_at(uint32_t va, size_t len, uint32_t type) {
+    uint32_t n = (uint32_t)((len + 0xFFFu) & ~(size_t)0xFFFu);
+    pthread_mutex_lock(&g_x86_pages_mu);
+    size_t i = rt_x86_free_lower(va + 1u);
+    if (i > 0) {
+        RtX86Range r = g_x86_free_ranges[i - 1];
+        if (va >= r.va && (uint64_t)va + n <= (uint64_t)r.va + r.len) {
+            rt_x86_free_take(i - 1, va, n);
+            rt_x86_region_add(va, n, va, 0x1000u, type);
+            g_x86_free_bytes -= n;
+            pthread_mutex_unlock(&g_x86_pages_mu);
+            return va;
+        }
+    }
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    return 0;
+}
+void rt_x86_pages_free(uint32_t va, size_t len) {
+    uint32_t n = (uint32_t)((len + 0xFFFu) & ~(size_t)0xFFFu);
+    pthread_mutex_lock(&g_x86_pages_mu);
+    long ri = rt_x86_region_find(va);
+    bool mapped = ri >= 0 && (g_x86_regions[ri].type & 0x40000u);
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    /* A file view is replaced by fresh pages; zeroing it in place would write to the file. */
+    if (mapped) {
+        int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
+#ifdef MAP_NORESERVE
+        flags |= MAP_NORESERVE;
+#endif
+        if (mmap(g_x86_mem + va, n, PROT_READ | PROT_WRITE, flags, -1, 0) == MAP_FAILED) rt_trap("cannot unmap an x86 file view");
+    } else {
+        rt_x86_zero_pages(va, n);
+    }
+    pthread_mutex_lock(&g_x86_pages_mu);
+    rt_x86_region_drop_alloc(va);
+    rt_x86_free_insert(va, n);
+    g_x86_free_bytes += n;
+    pthread_mutex_unlock(&g_x86_pages_mu);
+}
+/* Size of the allocation that starts at va, or 0. */
+static uint32_t rt_x86_alloc_extent(uint32_t va) {
+    uint32_t n = 0;
+    pthread_mutex_lock(&g_x86_pages_mu);
+    for (size_t i = 0; i < g_x86_nregions; i++) if (g_x86_regions[i].base == va) n += g_x86_regions[i].len;
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    return n;
+}
+
+
+/* ---- VirtualAlloc, VirtualFree and VirtualQuery over the guest address space ---- */
+static uint32_t rt_x86_virtual_alloc(uint32_t addr, uint32_t size, uint32_t type) {
+    if (type & 0x20000000u) { g_last_error = 1314; return 0; } /* MEM_LARGE_PAGES needs a privilege */
+    if (type & 0x80000u) { if (!addr) { g_last_error = 87; return 0; } return addr & ~0xFFFu; } /* MEM_RESET */
+    if (!(type & 0x3000u) || size == 0) { g_last_error = 87; return 0; }
+    uint32_t owned = 0x20000u | RT_X86_VA_OWNED;
+    if (!addr || (type & 0x2000u)) {
+        uint32_t va;
+        uint64_t end = ((uint64_t)addr + size + 0xFFFu) & ~(uint64_t)0xFFFu;
+        if (!addr) va = rt_x86_pages_alloc(size, 0x10000u, owned);
+        else va = (end <= RT_X86_ARENA_SIZE) ? rt_x86_pages_alloc_at(addr & ~0xFFFFu, (size_t)(end - (addr & ~0xFFFFu)), owned) : 0;
+        if (!va) { g_last_error = addr ? 487u : 8u; return 0; }
+        if (!(type & 0x1000u)) {
+            pthread_mutex_lock(&g_x86_pages_mu);
+            rt_x86_region_set_state(va, addr ? (uint32_t)(end - va) : (size + 0xFFFu) & ~0xFFFu, 0x2000u);
+            pthread_mutex_unlock(&g_x86_pages_mu);
+        }
+        return addr ? addr & ~0xFFFu : va;
+    }
+    /* MEM_COMMIT inside an existing reservation: the pages are already there, and zero. */
+    uint32_t lo = addr & ~0xFFFu;
+    uint64_t hi = ((uint64_t)addr + size + 0xFFFu) & ~(uint64_t)0xFFFu;
+    pthread_mutex_lock(&g_x86_pages_mu);
+    long r = rt_x86_region_find(lo);
+    bool ok = r >= 0 && (g_x86_regions[r].type & RT_X86_VA_OWNED);
+    if (ok) {
+        uint32_t base = g_x86_regions[r].base, ext = 0;
+        for (size_t i = 0; i < g_x86_nregions; i++) if (g_x86_regions[i].base == base) ext += g_x86_regions[i].len;
+        ok = hi <= (uint64_t)base + ext;
+        if (ok) rt_x86_region_set_state(lo, (uint32_t)(hi - lo), 0x1000u);
+    }
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    if (!ok) { g_last_error = 487; return 0; }
+    return lo;
+}
+
+static uint32_t rt_x86_virtual_free(uint32_t addr, uint32_t size, uint32_t type) {
+    pthread_mutex_lock(&g_x86_pages_mu);
+    long r = rt_x86_region_find(addr & ~0xFFFu);
+    bool owned = r >= 0 && (g_x86_regions[r].type & RT_X86_VA_OWNED);
+    uint32_t base = owned ? g_x86_regions[r].base : 0, ext = 0;
+    for (size_t i = 0; owned && i < g_x86_nregions; i++) if (g_x86_regions[i].base == base) ext += g_x86_regions[i].len;
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    if (type == 0x8000u) { /* MEM_RELEASE: the whole reservation, by its base, with size 0 */
+        if (size != 0) { g_last_error = 87; return 0; }
+        if (!owned || addr != base) { g_last_error = 487; return 0; }
+        rt_x86_pages_free(base, ext);
+        return 1;
+    }
+    if (type == 0x4000u) { /* MEM_DECOMMIT: back to reserved, and zero when committed again */
+        if (!owned) { g_last_error = 487; return 0; }
+        uint32_t lo = addr & ~0xFFFu;
+        uint64_t hi = size ? (((uint64_t)addr + size + 0xFFFu) & ~(uint64_t)0xFFFu) : (uint64_t)base + ext;
+        if (hi > (uint64_t)base + ext) { g_last_error = 487; return 0; }
+        rt_x86_zero_pages(lo, (uint32_t)(hi - lo));
+        pthread_mutex_lock(&g_x86_pages_mu);
+        rt_x86_region_set_state(lo, (uint32_t)(hi - lo), 0x2000u);
+        pthread_mutex_unlock(&g_x86_pages_mu);
+        return 1;
+    }
+    g_last_error = 87;
+    return 0;
+}
+
+/* MEMORY_BASIC_INFORMATION (28 bytes on x86). Committed memory reads as PAGE_READWRITE, which is
+   what the arena really is (see VirtualProtect). */
+static uint32_t rt_x86_virtual_query(uint32_t va, uint32_t out_va, uint32_t len) {
+    if (len < 28u) { g_last_error = 24; return 0; }
+    if (va >= RT_X86_SENTINEL_VA) { g_last_error = 87; return 0; }
+    uint32_t page = va & ~0xFFFu, mbi[7] = { page, 0, 0, 0, 0, 0, 0 };
+    pthread_mutex_lock(&g_x86_pages_mu);
+    long r = rt_x86_region_find(page);
+    if (r >= 0) {
+        RtX86Region g = g_x86_regions[r];
+        mbi[1] = g.base; mbi[2] = 0x04u; mbi[3] = g.va + g.len - page; mbi[4] = g.state;
+        mbi[5] = g.state == 0x1000u ? 0x04u : 0u; mbi[6] = g.type & ~RT_X86_VA_OWNED;
+    } else {
+        size_t i = rt_x86_region_lower(page);
+        uint32_t next = i < g_x86_nregions ? g_x86_regions[i].va : RT_X86_SENTINEL_VA;
+        mbi[3] = next - page; mbi[4] = 0x10000u; mbi[5] = 0x01u; /* MEM_FREE, PAGE_NOACCESS */
+    }
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    memcpy(rt_x86_ptr(out_va, 28), mbi, 28);
+    return 28;
+}
+
+/* ---- malloc: size classes carved from 64 KiB page runs, larger blocks get pages of their own ----
+   Every block has a 16-byte header before it: the class (or the page count) and a magic word.
+   Free blocks of a class form a list through their first word. Headers and links live in
+   guest-writable memory, so each one is checked before use; a bad link drops the list. */
+#define RT_X86_HMAGIC 0x5A11B10Cu
+#define RT_X86_HMAGIC_BIG 0x1A46EB10u
+#define RT_X86_HMAGIC_FREE 0xF4EEB10Cu
+#define RT_X86_HMAGIC_ALIGNED 0xA11A11A1u
+#define RT_X86_SMALL_MAX 32768u
+static const uint32_t g_x86_class_size[] = {
+    16, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192, 10240, 12288, 14336,
+    16384, 20480, 24576, 28672, 32768,
+};
+#define RT_X86_NCLASS (sizeof(g_x86_class_size) / sizeof(g_x86_class_size[0]))
+static uint32_t g_x86_class_head[RT_X86_NCLASS];
 static pthread_mutex_t g_x86_heap_mu = PTHREAD_MUTEX_INITIALIZER;
 
-/* Reserves the arena and places the heap after the image. */
+static unsigned rt_x86_class_of(size_t n) {
+    unsigned lo = 0, hi = RT_X86_NCLASS - 1;
+    while (lo < hi) { unsigned mid = (lo + hi) / 2; if (g_x86_class_size[mid] < n) lo = mid + 1; else hi = mid; }
+    return lo;
+}
+static bool rt_x86_heap_block_ok(uint32_t va) {
+    return va >= g_x86_heap_va + 16u && va < RT_X86_HEAP_END && (va & 15u) == 0;
+}
+
+uint32_t rt_x86_alloc(size_t n, bool zero) {
+    if (n == 0) n = 1;
+    if (n > RT_X86_ARENA_SIZE) return 0;
+    if (n > RT_X86_SMALL_MAX) {
+        uint32_t pages = rt_x86_pages_alloc(n + 16u, 0x1000u, 0x20000u);
+        if (!pages) return 0;
+        uint32_t hdr[4] = { (uint32_t)((n + 16u + 0xFFFu) >> 12), RT_X86_HMAGIC_BIG, (uint32_t)n, 0 };
+        memcpy(g_x86_mem + pages, hdr, 16);
+        return pages + 16u; /* fresh pages are already zero */
+    }
+    unsigned k = rt_x86_class_of(n);
+    uint32_t bsz = g_x86_class_size[k] + 16u;
+    pthread_mutex_lock(&g_x86_heap_mu);
+    uint32_t va = g_x86_class_head[k];
+    if (va && !rt_x86_heap_block_ok(va)) va = g_x86_class_head[k] = 0;
+    bool fresh = false;
+    if (!va) {
+        uint32_t chunk = bsz * 16u > 0x10000u ? (bsz * 16u + 0xFFFFu) & ~0xFFFFu : 0x10000u;
+        uint32_t run = rt_x86_pages_alloc(chunk, 0x1000u, 0x20000u);
+        if (!run) { pthread_mutex_unlock(&g_x86_heap_mu); return 0; }
+        /* Thread the run's blocks onto the free list; the first one is handed out now. */
+        uint32_t count = chunk / bsz;
+        for (uint32_t i = count; i-- > 1;) {
+            uint32_t b = run + i * bsz + 16u;
+            uint32_t hdr[4] = { k, RT_X86_HMAGIC_FREE, 0, 0 };
+            memcpy(g_x86_mem + b - 16u, hdr, 16);
+            memcpy(g_x86_mem + b, &g_x86_class_head[k], 4);
+            g_x86_class_head[k] = b;
+        }
+        va = run + 16u;
+        fresh = true;
+    } else {
+        uint32_t next; memcpy(&next, g_x86_mem + va, 4);
+        g_x86_class_head[k] = (next == 0 || rt_x86_heap_block_ok(next)) ? next : 0;
+    }
+    uint32_t hdr[4] = { k, RT_X86_HMAGIC, (uint32_t)n, 0 };
+    memcpy(g_x86_mem + va - 16u, hdr, 16);
+    pthread_mutex_unlock(&g_x86_heap_mu);
+    if (zero && !fresh) memset(g_x86_mem + va, 0, g_x86_class_size[k]); /* fresh runs are zero */
+    return va;
+}
+
+/* Usable size of a live heap block, or 0 for anything else. */
+static uint32_t rt_x86_block_cap(uint32_t va, uint32_t *magic_out) {
+    if (!rt_x86_heap_block_ok(va)) return 0;
+    uint32_t hdr[4]; memcpy(hdr, g_x86_mem + va - 16u, 16);
+    if (magic_out) *magic_out = hdr[1];
+    if (hdr[1] == RT_X86_HMAGIC && hdr[0] < RT_X86_NCLASS) return g_x86_class_size[hdr[0]];
+    if (hdr[1] == RT_X86_HMAGIC_BIG && hdr[0] && hdr[0] <= (RT_X86_HEAP_END - va + 16u) >> 12) return (hdr[0] << 12) - 16u;
+    return 0;
+}
+
+/* The real block behind an aligned block's header, or 0. */
+static uint32_t rt_x86_aligned_base(uint32_t va) {
+    if (!rt_x86_heap_block_ok(va)) return 0;
+    uint32_t hdr[4]; memcpy(hdr, g_x86_mem + va - 16u, 16);
+    return (hdr[1] == RT_X86_HMAGIC_ALIGNED && hdr[0] < va && va - hdr[0] <= 0x10000u) ? hdr[0] : 0;
+}
+
+uint32_t rt_x86_free(uint32_t va) {
+    uint32_t raw = rt_x86_aligned_base(va);
+    if (raw) { memset(g_x86_mem + va - 16u, 0, 16); return rt_x86_free(raw); }
+    uint32_t magic = 0;
+    uint32_t cap = rt_x86_block_cap(va, &magic);
+    if (!cap) return 1;
+    if (magic == RT_X86_HMAGIC_BIG) {
+        uint32_t pages; memcpy(&pages, g_x86_mem + va - 16u, 4);
+        memset(g_x86_mem + va - 16u, 0, 16);
+        rt_x86_pages_free(va - 16u, (size_t)pages << 12);
+        return 1;
+    }
+    pthread_mutex_lock(&g_x86_heap_mu);
+    uint32_t k; memcpy(&k, g_x86_mem + va - 16u, 4);
+    uint32_t hdr[4] = { k, RT_X86_HMAGIC_FREE, 0, 0 };
+    memcpy(g_x86_mem + va - 16u, hdr, 16);
+    memcpy(g_x86_mem + va, &g_x86_class_head[k], 4);
+    g_x86_class_head[k] = va;
+    pthread_mutex_unlock(&g_x86_heap_mu);
+    return 1;
+}
+
+uint32_t rt_x86_size(uint32_t va) {
+    if (rt_x86_aligned_base(va)) { uint32_t req; memcpy(&req, g_x86_mem + va - 8u, 4); return req; }
+    uint32_t cap = rt_x86_block_cap(va, NULL);
+    if (!cap) return 0xFFFFFFFFu;
+    uint32_t req; memcpy(&req, g_x86_mem + va - 8u, 4);
+    return req <= cap ? req : cap;
+}
+
+uint32_t rt_x86_realloc(uint32_t va, size_t n, bool zero) {
+    if (va == 0) return rt_x86_alloc(n, zero);
+    if (rt_x86_aligned_base(va)) { /* the new block need not keep the alignment, as with realloc */
+        uint32_t old = rt_x86_size(va), nv = rt_x86_alloc(n, zero);
+        if (!nv) return 0;
+        memcpy(g_x86_mem + nv, g_x86_mem + va, old < n ? old : n);
+        rt_x86_free(va);
+        return nv;
+    }
+    uint32_t cap = rt_x86_block_cap(va, NULL);
+    if (!cap) return 0;
+    uint32_t old = rt_x86_size(va);
+    if (n && n <= cap) {
+        if (zero && n > old) memset(g_x86_mem + va + old, 0, n - old);
+        uint32_t req = (uint32_t)n; memcpy(g_x86_mem + va - 8u, &req, 4);
+        return va;
+    }
+    uint32_t nv = rt_x86_alloc(n, zero);
+    if (!nv) return 0;
+    memcpy(g_x86_mem + nv, g_x86_mem + va, old < n ? old : n);
+    rt_x86_free(va);
+    return nv;
+}
+
+/* The glue's malloc family (see the macros in the header). */
+void *rt_x86_hmalloc(size_t n) { uint32_t va = rt_x86_alloc(n, false); return va ? g_x86_mem + va : NULL; }
+void *rt_x86_hcalloc(size_t a, size_t b) {
+    if (a && b > SIZE_MAX / a) return NULL;
+    uint32_t va = rt_x86_alloc(a * b, true);
+    return va ? g_x86_mem + va : NULL;
+}
+void rt_x86_hfree(void *p) {
+    if (!p) return;
+    if (rt_x86_in_arena((uint64_t)(uintptr_t)p)) rt_x86_free(rt_x86_va_of(p));
+    else (free)(p);
+}
+void *rt_x86_hrealloc(void *p, size_t n) {
+    if (p && !rt_x86_in_arena((uint64_t)(uintptr_t)p)) return (realloc)(p, n);
+    if (p && n == 0) { rt_x86_hfree(p); return NULL; }
+    uint32_t va = rt_x86_realloc(rt_x86_va_of(p), n, false);
+    return va ? g_x86_mem + va : NULL;
+}
+char *rt_x86_hstrdup(const char *s) {
+    size_t n = strlen(s) + 1;
+    char *d = (char *)rt_x86_hmalloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+char *rt_x86_hstrndup(const char *s, size_t n) {
+    size_t len = strnlen(s, n);
+    char *d = (char *)rt_x86_hmalloc(len + 1);
+    if (d) { memcpy(d, s, len); d[len] = 0; }
+    return d;
+}
+size_t rt_x86_hsize(const void *p) {
+    if (!p) return 0;
+    if (!rt_x86_in_arena((uint64_t)(uintptr_t)p)) {
+#ifdef __APPLE__
+        return (malloc_size)(p);
+#else
+        return (malloc_usable_size)((void *)p);
+#endif
+    }
+    uint32_t s = rt_x86_size(rt_x86_va_of(p));
+    return s == 0xFFFFFFFFu ? 0 : s;
+}
+/* Aligned blocks (posix_memalign, aligned_alloc): over-allocate, and put a header just below
+   the result that names the real block, so free and the size query find it. */
+void *rt_x86_haligned(size_t align, size_t n) {
+    if (align <= 16) return rt_x86_hmalloc(n);
+    if (align & (align - 1) || n > RT_X86_ARENA_SIZE || align > RT_X86_ARENA_SIZE) return NULL;
+    uint8_t *raw = (uint8_t *)rt_x86_hmalloc(n + align + 16u);
+    if (!raw) return NULL;
+    uintptr_t a = ((uintptr_t)(raw + 16u) + align - 1u) & ~(uintptr_t)(align - 1u);
+    uint32_t hdr[4] = { rt_x86_va_of(raw), RT_X86_HMAGIC_ALIGNED, (uint32_t)n, 0 };
+    memcpy((void *)(a - 16u), hdr, 16);
+    return (void *)a;
+}
+int rt_x86_hmemalign(void **out, size_t align, size_t n) {
+    void *p = rt_x86_haligned(align, n);
+    if (!p) return ENOMEM;
+    *out = p;
+    return 0;
+}
+
+/* Reserves the arena and places the heap after the image. Runs first in main, before anything
+   allocates. */
 static bool rt_x86_arena_init(void) {
     int flags = MAP_PRIVATE | MAP_ANON;
 #ifdef MAP_NORESERVE
     flags |= MAP_NORESERVE;
 #endif
-    void *mem = mmap(NULL, (size_t)RT_X86_ARENA_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    size_t total = (size_t)RT_X86_ARENA_SIZE + RT_X86_GUARD_SIZE;
+    void *mem = mmap(NULL, total, PROT_NONE, flags, -1, 0);
     if (mem == MAP_FAILED) { perror("mmap x86 arena"); return false; }
+    if (mprotect((uint8_t *)mem + RT_X86_NULL_GUARD, (size_t)RT_X86_ARENA_SIZE - RT_X86_NULL_GUARD, PROT_READ | PROT_WRITE) != 0) {
+        perror("mprotect x86 arena");
+        return false;
+    }
     g_x86_mem = (uint8_t*)mem;
     uint64_t img_end = (uint64_t)g_x86_img_va + g_pe_image_size;
-    if (g_x86_img_va < RT_X86_TEB_VA + 0x10000u || img_end + 0x100000u > RT_X86_HEAP_END) {
+    if (g_x86_img_va < RT_X86_MAIN_TEB_VA + 0x10000u || img_end + 0x100000u > RT_X86_HEAP_END) {
         fprintf(stderr, "x86 image does not fit in the guest address space\n");
         return false;
     }
@@ -192,76 +1031,33 @@ static bool rt_x86_arena_init(void) {
         return false;
     }
     g_x86_heap_va = (uint32_t)((img_end + 0xFFFFu) & ~(uint64_t)0xFFFFu);
-    g_x86_heap_brk = g_x86_heap_va;
+    rt_x86_free_insert(g_x86_heap_va, RT_X86_HEAP_END - g_x86_heap_va);
+    g_x86_free_bytes = RT_X86_HEAP_END - g_x86_heap_va;
+    uint32_t img_pages = (uint32_t)((g_pe_image_size + 0xFFFu) & ~(size_t)0xFFFu);
+    rt_x86_region_add(RT_X86_MAIN_TEB_VA, 0x2000u, RT_X86_MAIN_TEB_VA, 0x1000u, 0x20000u);
+    rt_x86_region_add(g_x86_img_va, img_pages, g_x86_img_va, 0x1000u, 0x1000000u);
+    rt_x86_region_add(RT_X86_HEAP_END, RT_X86_STACK_SIZE, RT_X86_HEAP_END, 0x1000u, 0x20000u);
     return true;
 }
 
-static uint32_t rt_x86_alloc(size_t n, bool zero) {
-    if (n == 0) n = 1;
-    const size_t max_payload = (size_t)(RT_X86_HEAP_END - g_x86_heap_va - 32u);
-    if (n > max_payload) return 0;
-    size_t aligned = (n + 15u) & ~(size_t)15u;
-    if (aligned > max_payload) return 0;
-    pthread_mutex_lock(&g_x86_heap_mu);
-    uint32_t cur = g_x86_heap_va;
-    while (cur < g_x86_heap_brk) {
-        RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + cur);
-        /* Headers sit in guest-writable memory: stop at one whose size leaves the heap. A corrupted
-           size can also leave cur less than a header below brk, where brk - cur - 16 would wrap. */
-        if (g_x86_heap_brk - cur < 16u || h->size > g_x86_heap_brk - cur - 16u) break;
-        if (!h->in_use && h->size >= aligned) {
-            h->in_use = 1;
-            uint32_t va = cur + 16u;
-            if (zero) memset(g_x86_mem + va, 0, aligned);
-            pthread_mutex_unlock(&g_x86_heap_mu);
-            return va;
-        }
-        cur += 16u + h->size;
-    }
-    if ((uint64_t)g_x86_heap_brk + 16u + (uint64_t)aligned > RT_X86_HEAP_END) {
-        pthread_mutex_unlock(&g_x86_heap_mu);
-        return 0;
-    }
-    uint32_t block = g_x86_heap_brk;
-    RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + block);
-    h->size = (uint32_t)aligned;
-    h->in_use = 1;
-    g_x86_heap_brk = block + 16u + (uint32_t)aligned;
-    uint32_t va = block + 16u;
-    /* Memory past the old break was never handed out, so it still holds mmap's zero pages:
-       skipping the memset keeps a large VirtualAlloc reservation from using RAM up front. */
-    (void)zero;
-    pthread_mutex_unlock(&g_x86_heap_mu);
-    return va;
+/* Fills a TEB and, for the main thread, the PEB. */
+static void rt_x86_teb_fill(uint32_t teb, uint32_t stack_lo, uint32_t stack_hi, uint32_t tid) {
+    wr32_x86(teb + 0x00u, 0xFFFFFFFFu);      /* ExceptionList: end of the SEH chain */
+    wr32_x86(teb + 0x04u, stack_hi);         /* StackBase */
+    wr32_x86(teb + 0x08u, stack_lo);         /* StackLimit */
+    wr32_x86(teb + 0x18u, teb);              /* Self */
+    wr32_x86(teb + 0x20u, (uint32_t)getpid());
+    wr32_x86(teb + 0x24u, tid);
+    wr32_x86(teb + 0x30u, RT_X86_PEB_VA);
 }
-
-static uint32_t rt_x86_free(uint32_t va) {
-    if (va < g_x86_heap_va + 16u || va >= g_x86_heap_brk) return 1;
-    pthread_mutex_lock(&g_x86_heap_mu);
-    RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + va - 16u);
-    h->in_use = 0;
-    pthread_mutex_unlock(&g_x86_heap_mu);
-    return 1;
-}
-
-static uint32_t rt_x86_size(uint32_t va) {
-    if (va < g_x86_heap_va + 16u || va >= g_x86_heap_brk) return 0xFFFFFFFFu;
-    RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + va - 16u);
-    return h->size;
-}
-
-static uint32_t rt_x86_realloc(uint32_t va, size_t n, bool zero) {
-    if (va == 0) return rt_x86_alloc(n, zero);
-    uint32_t old_sz = rt_x86_size(va);
-    if (old_sz == 0xFFFFFFFFu) return 0;
-    if (n <= old_sz) return va;
-    /* The header is guest-writable: never copy past the end of the heap. */
-    if (old_sz > RT_X86_HEAP_END - va) old_sz = RT_X86_HEAP_END - va;
-    uint32_t nv = rt_x86_alloc(n, zero);
-    if (!nv) return 0;
-    memcpy(g_x86_mem + nv, g_x86_mem + va, old_sz);
-    rt_x86_free(va);
-    return nv;
+static void rt_x86_peb_fill(void) {
+    wr32_x86(RT_X86_PEB_VA + 0x08u, g_x86_img_va); /* ImageBaseAddress */
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    wr32_x86(RT_X86_PEB_VA + 0x64u, cpus > 0 ? (uint32_t)cpus : 1u);
+    wr32_x86(RT_X86_PEB_VA + 0xA4u, 10u);    /* OSMajorVersion, as GetVersionEx reports */
+    wr32_x86(RT_X86_PEB_VA + 0xA8u, 0u);
+    wr16_x86(RT_X86_PEB_VA + 0xACu, 19045u);
+    wr32_x86(RT_X86_PEB_VA + 0xB0u, 2u);     /* VER_PLATFORM_WIN32_NT */
 }
 
 /* Host pointer for a guest buffer argument of `sz` bytes. Guest NULL stays NULL; any other
@@ -298,20 +1094,282 @@ static inline uint64_t rt_x86_str(uint32_t va, unsigned unit) {
     rt_x86_strspan(va, unit, UINT64_MAX);
     return va ? (uint64_t)(uintptr_t)(g_x86_mem + va) : 0;
 }
+/* A string of `len` units, or NUL-terminated when len is negative (MultiByteToWideChar). */
+static inline uint64_t rt_x86_strn(uint32_t va, unsigned unit, int32_t len) {
+    return len < 0 ? rt_x86_str(va, unit) : rt_x86_buf(va, (uint64_t)(uint32_t)len * unit);
+}
+/* A resource or procedure name: a string, or an integer atom below 0x10000 passed as is. */
+static inline uint64_t rt_x86_str_or_atom(uint32_t va, unsigned unit) {
+    return va < 0x10000u ? (uint64_t)va : rt_x86_str(va, unit);
+}
+/* A guest pointer whose extent the lowering knows (a freed block, a SID): its start must be
+   inside the arena, and the guard pages catch a read past the end of the arena. */
+static inline uint64_t rt_x86_addr(uint32_t va) {
+    if (va == 0) return 0;
+    if (va < RT_X86_NULL_GUARD || va >= RT_X86_ARENA_SIZE) rt_x86_oob(va, 1);
+    return (uint64_t)(uintptr_t)(g_x86_mem + va);
+}
+/* A handle that is a pointer to a native object (find handles): translated like a pointer,
+   while INVALID_HANDLE_VALUE and small values keep their meaning. */
+static inline uint64_t rt_x86_hp_in(uint32_t v) {
+    if (v >= RT_X86_NULL_GUARD && v < RT_X86_ARENA_SIZE) return (uint64_t)(uintptr_t)(g_x86_mem + v);
+    return (uint64_t)(int64_t)(int32_t)v;
+}
+uint64_t rt_x86_hmod_in(uint32_t va) {
+    if (va == RT_X86_K32_HMOD) return 0x4B45524E454C3332ULL; /* RT_KERNEL32_MOD_HANDLE */
+    return va ? rt_x86_addr(va) : 0;
+}
+uint32_t rt_x86_ptr_out(uint64_t v) {
+    if (rt_x86_in_arena(v)) return (uint32_t)(v - (uint64_t)(uintptr_t)g_x86_mem);
+    uint64_t sent = (uint64_t)(uintptr_t)g_api_sentinels;
+    if (g_api_sentinel_count && v >= sent && v < sent + g_api_sentinel_count) return RT_X86_SENTINEL_VA + (uint32_t)(v - sent);
+    if (v == 0x4B45524E454C3332ULL) return RT_X86_K32_HMOD;
+    if ((v >> 32) == 0 || (v >> 32) == 0xFFFFFFFFu) return (uint32_t)v;
+    fprintf(stderr, "[rosettost trap] a lowering returned host pointer 0x%llx to an x86 guest\n", (unsigned long long)v);
+    _exit(125);
+}
 
-/* The native file lowerings expect the 32-byte Win64 OVERLAPPED (Offset at +16, InternalHigh at +8);
-   the guest passes the 20-byte Win32 one (InternalHigh at +4, Offset at +8). */
+/* Per-thread copies of static results (strerror, localtime, inet_ntoa): msvcrt keeps them per
+   thread too. shortcut: the buffers of a thread that ends are not freed; free them in the
+   thread teardown if an app starts many threads that call these functions. */
+uint32_t rt_x86_tls_buf(uint32_t *slot, uint32_t *cap, uint32_t n) {
+    if (*slot && *cap >= n) return *slot;
+    if (*slot) rt_x86_free(*slot);
+    *slot = rt_x86_alloc(n < 64u ? 64u : n, true);
+    *cap = *slot ? (n < 64u ? 64u : n) : 0;
+    if (!*slot) rt_trap("out of guest memory for a static result buffer");
+    return *slot;
+}
+/* Copies a static host string result into the per-thread buffer; arena results pass through. */
+static uint32_t rt_x86_static_str(uint32_t *slot, uint32_t *cap, uint64_t p, unsigned unit) {
+    if (!p) return 0;
+    if (rt_x86_in_arena(p)) return rt_x86_va_of((const void *)(uintptr_t)p);
+    size_t n = 0;
+    if (unit == 1) n = strlen((const char *)(uintptr_t)p) + 1;
+    else { const uint16_t *w = (const uint16_t *)(uintptr_t)p; while (w[n]) n++; n = (n + 1) * 2; }
+    uint32_t va = rt_x86_tls_buf(slot, cap, (uint32_t)n);
+    memcpy(g_x86_mem + va, (const void *)(uintptr_t)p, n);
+    return va;
+}
+static uint32_t rt_x86_static_buf(uint32_t *slot, uint32_t *cap, uint64_t p, uint32_t n) {
+    if (!p) return 0;
+    if (rt_x86_in_arena(p)) return rt_x86_va_of((const void *)(uintptr_t)p);
+    uint32_t va = rt_x86_tls_buf(slot, cap, n);
+    memcpy(g_x86_mem + va, (const void *)(uintptr_t)p, n);
+    return va;
+}
+
+/* Runs guest code as fn(args...) with 32-bit stack arguments: below the caller's arguments when
+   a lowering is running on this thread, else on a private stack. The callee's own convention
+   (cdecl or stdcall) doesn't matter, because this frame is thrown away afterwards. */
+uint32_t rt_x86_guest_call(uint32_t fn, int n, const uint32_t *args) {
+    if (!fn) return 0;
+    const uint32_t private_size = 0x40000u;
+    uint32_t top = g_x86_cb_esp, stk = 0;
+    if (!top) {
+        stk = rt_x86_pages_alloc(private_size, 0x1000u, 0x20000u);
+        if (!stk) rt_trap("out of guest memory for a callback stack");
+        top = stk + private_size;
+    }
+    /* Leave room below the caller's arguments, and align the arguments like a GCC call site. */
+    uint32_t sp = ((top - 0x40u - 4u * (uint32_t)n) & ~0xFu);
+    for (int i = 0; i < n; i++) wr32_x86(sp + 4u * (uint32_t)i, args[i]);
+    CpuState cb; memset(&cb, 0, sizeof(cb));
+    cb.rsp = sp;
+    uint32_t saved = g_x86_cb_esp;
+    g_x86_cb_esp = 0;
+    rt_call_indirect(&cb, fn, 0ULL);
+    g_x86_cb_esp = saved;
+    if (stk) rt_x86_pages_free(stk, private_size);
+    return (uint32_t)cb.rax;
+}
+
+/* ---- structures whose x86 layout differs, converted at the boundary ----
+   Each converter pair turns the guest structure at `va` into the native one in `n` (returning
+   the pointer the lowering gets) and back. */
+
+/* SECURITY_ATTRIBUTES: 12 bytes on x86, 24 natively (bInheritHandle at +16). */
+static inline uint64_t rt_x86_sa_in(uint32_t va, uint8_t n[24]) {
+    if (!va) return 0;
+    memset(n, 0, 24);
+    uint32_t len = 24u; memcpy(n, &len, 4);
+    uint64_t sd = rt_x86_addr(rd32_x86(va + 4u)); memcpy(n + 8, &sd, 8);
+    uint32_t inh = rd32_x86(va + 8u); memcpy(n + 16, &inh, 4);
+    return (uint64_t)(uintptr_t)n;
+}
+
+/* OVERLAPPED: 20 bytes on x86 (InternalHigh at +4, Offset at +8, hEvent at +16), 32 natively. */
 static inline uint64_t rt_x86_overlapped_in(uint32_t va, uint8_t native[32]) {
     if (!va) return 0;
     const uint8_t *g = (const uint8_t*)(uintptr_t)rt_x86_buf(va, 20);
     memset(native, 0, 32);
     memcpy(native + 16, g + 8, 8);
+    uint64_t ev = (uint64_t)(int64_t)(int32_t)rd32_x86(va + 16u);
+    memcpy(native + 24, &ev, 8);
     return (uint64_t)(uintptr_t)native;
 }
 static inline void rt_x86_overlapped_out(uint32_t va, const uint8_t native[32]) {
     if (!va) return;
     memcpy(rt_x86_ptr(va, 4), native, 4);
     memcpy(rt_x86_ptr(va + 4u, 4), native + 8, 4);
+}
+
+/* STARTUPINFOA/W (CreateProcess): 68 bytes on x86, 104 natively. */
+#define RT_X86_CV_NSIZE_sia 104
+#define RT_X86_CV_NSIZE_siw 104
+static uint64_t rt_x86_si_in(uint32_t va, uint8_t *n, unsigned unit) {
+    memset(n, 0, 104);
+    uint32_t cb = 104u; memcpy(n, &cb, 4);
+    static const int ptr_off[3][2] = { { 4, 8 }, { 8, 16 }, { 12, 24 } };
+    for (int i = 0; i < 3; i++) { uint64_t p = rt_x86_str(rd32_x86(va + (uint32_t)ptr_off[i][0]), unit); memcpy(n + ptr_off[i][1], &p, 8); }
+    memcpy(n + 32, rt_x86_ptr(va + 16u, 36), 36); /* dwX .. cbReserved2 */
+    uint64_t r2 = rt_x86_addr(rd32_x86(va + 52u)); memcpy(n + 72, &r2, 8);
+    for (int i = 0; i < 3; i++) {
+        uint64_t h = (uint64_t)(int64_t)(int32_t)rd32_x86(va + 56u + 4u * (uint32_t)i);
+        memcpy(n + 80 + 8 * i, &h, 8);
+    }
+    return (uint64_t)(uintptr_t)n;
+}
+static uint64_t rt_x86_cv_sia_in(uint32_t va, uint8_t *n) { return va ? rt_x86_si_in(va, n, 1) : 0; }
+static uint64_t rt_x86_cv_siw_in(uint32_t va, uint8_t *n) { return va ? rt_x86_si_in(va, n, 2) : 0; }
+static void rt_x86_cv_sia_out(const uint8_t *n, uint32_t va) { (void)n; (void)va; }
+static void rt_x86_cv_siw_out(const uint8_t *n, uint32_t va) { (void)n; (void)va; }
+
+/* PROCESS_INFORMATION: two handles and two IDs, 16 bytes on x86, 24 natively. */
+#define RT_X86_CV_NSIZE_pi 24
+static uint64_t rt_x86_cv_pi_in(uint32_t va, uint8_t *n) {
+    if (!va) return 0;
+    rt_x86_ptr(va, 16);
+    memset(n, 0, 24);
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_cv_pi_out(const uint8_t *n, uint32_t va) {
+    uint64_t hp, ht; uint32_t ids[2];
+    memcpy(&hp, n, 8); memcpy(&ht, n + 8, 8); memcpy(ids, n + 16, 8);
+    wr32_x86(va, (uint32_t)hp); wr32_x86(va + 4u, (uint32_t)ht);
+    wr32_x86(va + 8u, ids[0]); wr32_x86(va + 12u, ids[1]);
+}
+
+/* PROCESSENTRY32(W): th32DefaultHeapID is pointer-sized, so the x86 structure is 296 bytes
+   (556 wide) and the native one 304 (568). */
+#define RT_X86_CV_NSIZE_pe32 304
+#define RT_X86_CV_NSIZE_pe32w 568
+static uint64_t rt_x86_pe32_in(uint32_t va, uint8_t *n, uint32_t gsz, uint32_t nsz) {
+    if (!va) return 0;
+    uint32_t sz = rd32_x86(va);
+    memset(n, 0, nsz);
+    uint32_t want = sz >= gsz ? nsz : sz; memcpy(n, &want, 4);
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_pe32_out(const uint8_t *n, uint32_t va, uint32_t name_bytes) {
+    uint8_t *g = (uint8_t *)rt_x86_ptr(va, 36u + name_bytes);
+    memcpy(g + 4, n + 4, 8);                 /* cntUsage, th32ProcessID */
+    uint64_t heap; memcpy(&heap, n + 16, 8);
+    uint32_t heap32 = (uint32_t)heap; memcpy(g + 12, &heap32, 4);
+    memcpy(g + 16, n + 24, 20);              /* th32ModuleID .. dwFlags */
+    memcpy(g + 36, n + 44, name_bytes);      /* szExeFile */
+}
+static uint64_t rt_x86_cv_pe32_in(uint32_t va, uint8_t *n) { return rt_x86_pe32_in(va, n, 296u, 304u); }
+static void rt_x86_cv_pe32_out(const uint8_t *n, uint32_t va) { rt_x86_pe32_out(n, va, 260u); }
+static uint64_t rt_x86_cv_pe32w_in(uint32_t va, uint8_t *n) { return rt_x86_pe32_in(va, n, 556u, 568u); }
+static void rt_x86_cv_pe32w_out(const uint8_t *n, uint32_t va) { rt_x86_pe32_out(n, va, 520u); }
+
+/* fd_set: SOCKET is pointer-sized, so 4 + 64 * 4 bytes on x86 and 8 + 64 * 8 natively. */
+#define RT_X86_CV_NSIZE_fdset 520
+static uint64_t rt_x86_cv_fdset_in(uint32_t va, uint8_t *n) {
+    if (!va) return 0;
+    uint32_t count = rd32_x86(va);
+    if (count > 64u) count = 64u;
+    memset(n, 0, 520);
+    memcpy(n, &count, 4);
+    for (uint32_t i = 0; i < count; i++) { uint64_t s = rd32_x86(va + 4u + 4u * i); memcpy(n + 8 + 8 * i, &s, 8); }
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_cv_fdset_out(const uint8_t *n, uint32_t va) {
+    uint32_t count; memcpy(&count, n, 4);
+    if (count > 64u) count = 64u;
+    wr32_x86(va, count);
+    for (uint32_t i = 0; i < count; i++) { uint64_t s; memcpy(&s, n + 8 + 8 * i, 8); wr32_x86(va + 4u + 4u * i, (uint32_t)s); }
+}
+
+/* WSADATA: the x86 layout puts the two strings first (400 bytes), the native one after
+   iMaxSockets, iMaxUdpDg and lpVendorInfo (408). */
+#define RT_X86_CV_NSIZE_wsadata 408
+static uint64_t rt_x86_cv_wsadata_in(uint32_t va, uint8_t *n) {
+    if (!va) return 0;
+    rt_x86_ptr(va, 400);
+    memset(n, 0, 408);
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_cv_wsadata_out(const uint8_t *n, uint32_t va) {
+    uint8_t *g = (uint8_t *)rt_x86_ptr(va, 400);
+    memset(g, 0, 400);
+    memcpy(g, n, 4);                /* wVersion, wHighVersion */
+    memcpy(g + 4, n + 16, 257);     /* szDescription */
+    memcpy(g + 261, n + 273, 129);  /* szSystemStatus */
+    memcpy(g + 390, n + 4, 4);      /* iMaxSockets, iMaxUdpDg */
+}
+
+/* MEMORYSTATUS: SIZE_T fields, 32 bytes on x86. As on Windows, values above 4 GiB read as
+   0xFFFFFFFF, and the virtual sizes describe the guest's 2 GiB address space. */
+#define RT_X86_CV_NSIZE_memstatus 56
+static uint64_t rt_x86_cv_memstatus_in(uint32_t va, uint8_t *n) {
+    if (!va) return 0;
+    rt_x86_ptr(va, 32);
+    memset(n, 0, 56);
+    uint32_t len = 56u; memcpy(n, &len, 4);
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_cv_memstatus_out(const uint8_t *n, uint32_t va) {
+    uint32_t g[8];
+    memcpy(&g[0], n, 4);
+    g[0] = 32u;
+    memcpy(&g[1], n + 4, 4);
+    for (int i = 0; i < 4; i++) { uint64_t v; memcpy(&v, n + 8 + 8 * i, 8); g[2 + i] = v > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)v; }
+    g[6] = 0x7FFE0000u;
+    pthread_mutex_lock(&g_x86_pages_mu);
+    g[7] = (uint32_t)g_x86_free_bytes;
+    pthread_mutex_unlock(&g_x86_pages_mu);
+    memcpy(rt_x86_ptr(va, 32), g, 32);
+}
+
+/* Absolute SECURITY_DESCRIPTOR: four pointers, 20 bytes on x86 and 40 natively. A self-relative
+   one (SE_SELF_RELATIVE) holds offsets and is the same on both, so it passes unchanged. */
+#define RT_X86_CV_NSIZE_sd 40
+static uint64_t rt_x86_cv_sd_in(uint32_t va, uint8_t *n) {
+    if (!va) return 0;
+    uint16_t control = rd16_x86(va + 2u);
+    if (control & 0x8000u) return rt_x86_addr(va);
+    memset(n, 0, 40);
+    memcpy(n, rt_x86_ptr(va, 20), 4);
+    for (int i = 0; i < 4; i++) { uint64_t p = rt_x86_addr(rd32_x86(va + 4u + 4u * (uint32_t)i)); memcpy(n + 8 + 8 * i, &p, 8); }
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_cv_sd_out(const uint8_t *n, uint32_t va) {
+    uint8_t *g = (uint8_t *)rt_x86_ptr(va, 20);
+    memcpy(g, n, 4);
+    for (int i = 0; i < 4; i++) { uint64_t p; memcpy(&p, n + 8 + 8 * i, 8); uint32_t gv = rt_x86_to_guest(p); memcpy(g + 4 + 4 * i, &gv, 4); }
+}
+/* InitializeSecurityDescriptor writes a fresh absolute descriptor and reads nothing. */
+#define RT_X86_CV_NSIZE_sdinit 40
+static uint64_t rt_x86_cv_sdinit_in(uint32_t va, uint8_t *n) {
+    if (!va) return 0;
+    rt_x86_ptr(va, 20);
+    memset(n, 0, 40);
+    return (uint64_t)(uintptr_t)n;
+}
+static void rt_x86_cv_sdinit_out(const uint8_t *n, uint32_t va) { rt_x86_cv_sd_out(n, va); }
+
+/* NULL-terminated arrays of string pointers (argv and envp for _spawn and _exec), copied into
+   a host array of host pointers that the caller frees with the host free. */
+static uint64_t rt_x86_argv_in(uint32_t va, unsigned unit) {
+    if (!va) return 0;
+    size_t n = 0;
+    while (rd32_x86(va + 4u * (uint32_t)n)) { if (++n > 65536u) rt_x86_oob(va, 4u * n); }
+    uint64_t *host = (uint64_t *)(calloc)(n + 1, sizeof(uint64_t));
+    if (!host) rt_trap("out of host memory for an argument vector");
+    for (size_t i = 0; i < n; i++) host[i] = rt_x86_str(rd32_x86(va + 4u * (uint32_t)i), unit);
+    return (uint64_t)(uintptr_t)host;
 }
 
 /* Calls a shared native lowering with already-translated arguments (Win64 register/stack layout),
@@ -333,7 +1391,10 @@ static void rt_x86_call_native(
     w.rcx = args[0]; w.rdx = args[1]; w.r8 = args[2]; w.r9 = args[3];
     for (int i = 4; i < 12; i++) frame[i] = args[i];
     w.rsp = (uint64_t)(uintptr_t)frame;
+    uint32_t saved = g_x86_cb_esp;
+    g_x86_cb_esp = esp;
     api_fn(&w);
+    g_x86_cb_esp = saved;
     c->rsp = (uint64_t)(uint32_t)(esp + pop_bytes);
     if (ret_kind == 1) {
         c->rax = (uint64_t)(uint32_t)w.rax;
@@ -344,152 +1405,25 @@ static void rt_x86_call_native(
         c->rax = (uint64_t)(uint32_t)w.rax;
     }
 }
+
+/* ---- x86 guest threads: a stack and a TEB of their own in the arena ---- */
+#define RT_X86_THREAD_STACK (4u * 1024u * 1024u)
+bool rt_x86_thread_enter(RtX86Thread *t, uint32_t tid, uint32_t *esp_out) {
+    t->stack = rt_x86_pages_alloc(RT_X86_THREAD_STACK, 0x10000u, 0x20000u);
+    t->teb = rt_x86_pages_alloc(0x1000u, 0x1000u, 0x20000u);
+    if (!t->stack || !t->teb) return false;
+    g_x86_teb = t->teb;
+    rt_x86_teb_fill(t->teb, t->stack, t->stack + RT_X86_THREAD_STACK, tid);
+    *esp_out = t->stack + RT_X86_THREAD_STACK - 0x100u;
+    return true;
+}
+void rt_x86_thread_leave(RtX86Thread *t) {
+    g_x86_teb = RT_X86_MAIN_TEB_VA;
+    if (t->stack) rt_x86_pages_free(t->stack, RT_X86_THREAD_STACK);
+    if (t->teb) rt_x86_pages_free(t->teb, 0x1000u);
+    t->stack = t->teb = 0;
+}
 "#;
-
-/// How an x86 adapter passes one 32-bit stack argument to the native lowering. Every pointer kind
-/// names the exact byte range the native code touches, so the adapter can check all of it.
-#[derive(Clone, Copy)]
-enum Arg {
-    /// Plain value, zero-extended.
-    Val,
-    /// Plain value, sign-extended.
-    SVal,
-    /// Pointer to a fixed-size buffer.
-    Fixed(u32),
-    /// Pointer to a buffer of `args[k] * unit` bytes.
-    Sized(usize, u32),
-    /// Pointer to a buffer whose byte size is the DWORD that `args[k]` points to.
-    SizedByRef(usize),
-    /// NUL-terminated string of `unit`-byte characters.
-    Str(u32),
-    /// Byte string read up to its NUL or `args[k]` bytes, whichever comes first (strncmp).
-    StrMax(usize),
-    /// Destination as long as the string at `args[k]`, terminator included (strcpy).
-    StrDest(usize),
-    /// Win32 OVERLAPPED, translated to and from the native layout.
-    Overlapped,
-}
-
-/// Argument layout, popped bytes (0 = cdecl, or a caller-popped stdcall stand-in) and return kind
-/// of each import that goes through `rt_x86_call_native`.
-fn bridge_spec(sym: &str) -> Option<(&'static [Arg], u32, u32)> {
-    use Arg::*;
-    Some(match sym {
-        "rt_api_exit_process"
-        | "rt_api_sleep"
-        | "rt_api_set_last_error"
-        | "rt_api_close_handle"
-        | "rt_api_get_file_type"
-        | "rt_api_flush_file_buffers"
-        | "rt_api_set_end_of_file"
-        | "rt_api_reg_close_key"
-        | "rt_api_tls_free"
-        | "rt_api_is_valid_code_page" => (&[Val], 4, 0),
-        "rt_api_get_std_handle" => (&[SVal], 4, 0),
-        // GetCurrentThread is 0xFFFFFFFE in the guest.
-        "rt_api_resume_thread" => (&[SVal], 4, 0),
-        "rt_api_get_tick_count64" => (&[], 0, 1),
-        // rt_api_return_* stand in for stdcall APIs with different argument counts, so they pop
-        // nothing and the lifter pops the import's arguments at the call site.
-        "rt_api_get_tick_count"
-        | "rt_api_get_current_process_id"
-        | "rt_api_get_current_thread_id"
-        | "rt_api_get_current_process"
-        | "rt_api_get_current_thread"
-        | "rt_api_get_last_error"
-        | "rt_api_get_process_heap"
-        | "rt_api_get_utf8_cp"
-        | "rt_api_get_default_lcid"
-        | "rt_api_tls_alloc"
-        | "rt_api_return_zero"
-        | "rt_api_return_one" => (&[], 0, 0),
-        "rt_api_write_file" | "rt_api_read_file" => {
-            (&[Val, Sized(2, 1), Val, Fixed(4), Overlapped], 20, 0)
-        }
-        "rt_api_write_console_w" | "rt_api_read_console_w" => {
-            (&[Val, Sized(2, 2), Val, Fixed(4), Val], 20, 0)
-        }
-        "rt_api_create_file_a" => (&[Str(1), Val, Val, Val, Val, Val, Val], 28, 0),
-        "rt_api_create_file_w" => (&[Str(2), Val, Val, Val, Val, Val, Val], 28, 0),
-        "rt_api_delete_file_a"
-        | "rt_api_output_debug_a"
-        | "rt_api_set_current_directory_a"
-        | "rt_api_get_file_attributes_a"
-        | "rt_api_remove_directory_a"
-        | "rt_api_get_drive_type_a" => (&[Str(1)], 4, 0),
-        "rt_api_delete_file_w"
-        | "rt_api_get_file_attributes_w"
-        | "rt_api_output_debug_w"
-        | "rt_api_set_current_directory_w"
-        | "rt_api_remove_directory_w"
-        | "rt_api_get_drive_type_w" => (&[Str(2)], 4, 0),
-        "rt_api_set_file_attributes_a" => (&[Str(1), Val], 8, 0),
-        "rt_api_set_file_attributes_w" => (&[Str(2), Val], 8, 0),
-        "rt_api_get_console_cp" | "rt_api_get_console_output_cp" | "rt_api_get_version" => {
-            (&[], 0, 0)
-        }
-        "rt_api_set_console_cp" | "rt_api_set_console_output_cp" => (&[Val], 4, 0),
-        "rt_api_mul_div" => (&[SVal, SVal, SVal], 12, 0),
-        "rt_api_create_directory_a" => (&[Str(1), Val], 8, 0),
-        "rt_api_create_directory_w" => (&[Str(2), Val], 8, 0),
-        "rt_api_get_file_size" => (&[Val, Fixed(4)], 8, 0),
-        "rt_api_set_file_pointer" => (&[Val, SVal, Fixed(4), Val], 16, 0),
-        // GetCurrentProcess gives the guest 0xFFFFFFFF; sign-extend it so the native side sees ~0.
-        "rt_api_terminate_process" => (&[SVal, Val], 8, 0),
-        "rt_api_set_std_handle" => (&[Val, Val], 8, 0),
-        "rt_api_query_performance_counter"
-        | "rt_api_query_performance_frequency"
-        | "rt_api_get_system_time_as_file_time" => (&[Fixed(8)], 4, 0),
-        "rt_api_get_system_time" => (&[Fixed(16)], 4, 0),
-        "rt_api_message_box_a" => (&[Val, Str(1), Str(1), Val], 16, 0),
-        "rt_api_message_box_w" => (&[Val, Str(2), Str(2), Val], 16, 0),
-        "rt_api_get_current_directory_a" => (&[Val, Sized(0, 1)], 8, 0),
-        "rt_api_get_current_directory_w" => (&[Val, Sized(0, 2)], 8, 0),
-        "rt_api_get_environment_variable_a" => (&[Str(1), Sized(2, 1), Val], 12, 0),
-        "rt_api_reg_query_value_ex_a" => (
-            &[Val, Str(1), Val, Fixed(4), SizedByRef(5), Fixed(4)],
-            24,
-            0,
-        ),
-        "rt_api_reg_query_value_ex_w" => (
-            &[Val, Str(2), Val, Fixed(4), SizedByRef(5), Fixed(4)],
-            24,
-            0,
-        ),
-        "rt_api_reg_set_value_ex_a" => (&[Val, Str(1), Val, Val, Sized(5, 1), Val], 24, 0),
-        "rt_api_reg_set_value_ex_w" => (&[Val, Str(2), Val, Val, Sized(5, 1), Val], 24, 0),
-        "rt_api_reg_delete_value_a" | "rt_api_reg_delete_key_a" => (&[Val, Str(1)], 8, 0),
-        "rt_api_reg_delete_value_w" | "rt_api_reg_delete_key_w" => (&[Val, Str(2)], 8, 0),
-        // C runtime: cdecl, the caller pops.
-        "rt_api_crt_strlen" | "rt_api_crt_puts" | "rt_api_crt_atoi" => (&[Str(1)], 0, 0),
-        "rt_api_crt_putchar" | "rt_api_crt_exit" => (&[Val], 0, 0),
-        "rt_api_crt_abort" => (&[], 0, 0),
-        "rt_api_crt_strcmp" => (&[Str(1), Str(1)], 0, 0),
-        "rt_api_crt_strncmp" => (&[StrMax(2), StrMax(2), Val], 0, 0),
-        "rt_api_crt_strcpy" => (&[StrDest(1), Str(1)], 0, 2),
-        "rt_api_crt_memcpy" | "rt_api_crt_memmove" => (&[Sized(2, 1), Sized(2, 1), Val], 0, 2),
-        "rt_api_crt_memcmp" => (&[Sized(2, 1), Sized(2, 1), Val], 0, 0),
-        "rt_api_crt_memset" => (&[Sized(2, 1), Val, Val], 0, 2),
-        _ => return None,
-    })
-}
-
-/// C expression that turns guest stack argument `a[i]` into the native argument.
-fn arg_expr(i: usize, arg: Arg) -> String {
-    match arg {
-        Arg::Val => format!("(uint64_t)a[{i}]"),
-        Arg::SVal => format!("(uint64_t)(int64_t)(int32_t)a[{i}]"),
-        Arg::Fixed(n) => format!("rt_x86_buf(a[{i}], {n}u)"),
-        Arg::Sized(k, unit) => format!("rt_x86_buf(a[{i}], (uint64_t)a[{k}] * {unit}u)"),
-        Arg::SizedByRef(k) => format!("rt_x86_buf(a[{i}], a[{k}] ? rd32_x86(a[{k}]) : 0u)"),
-        Arg::Str(unit) => format!("rt_x86_str(a[{i}], {unit}u)"),
-        Arg::StrMax(k) => {
-            format!("rt_x86_buf(a[{i}], rt_x86_strspan(a[{i}], 1u, (uint64_t)a[{k}]))")
-        }
-        Arg::StrDest(k) => format!("rt_x86_buf(a[{i}], rt_x86_strspan(a[{k}], 1u, UINT64_MAX))"),
-        Arg::Overlapped => format!("rt_x86_overlapped_in(a[{i}], ov)"),
-    }
-}
 
 /// Emits a 32-bit x86 (`stdcall` / `cdecl`) adapter `void x86_<sym>(CpuState *c)`
 /// bridging guest 32-bit stack arguments + guest pointers directly to the shared native macOS lowering.
@@ -502,252 +1436,252 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         .unwrap();
         return;
     }
-
-    match sym {
-        "rt_api_heap_alloc" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t flags = rd32_x86(esp + 4u), sz = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_alloc(sz, (flags & 8u) != 0);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_heap_realloc" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t flags = rd32_x86(esp + 4u), ptr = rd32_x86(esp + 8u), sz = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    c->rax = rt_x86_realloc(ptr, sz, (flags & 8u) != 0);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_heap_free" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t ptr = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_free(ptr);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_heap_size" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t ptr = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_size(ptr);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_virtual_alloc" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t sz = rd32_x86(esp + 4u);\n    c->rsp = (uint32_t)(esp + 16u);\n    c->rax = rt_x86_alloc(sz ? sz : 4096u, true);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_virtual_free" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t ptr = rd32_x86(esp + 0u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_free(ptr);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_virtual_protect" => {
-            // shortcut: x86 guest memory is one read-write arena, so the call checks its arguments
-            // and reports PAGE_READWRITE without changing anything; track per-page protection here
-            // if a 32-bit app depends on a read-only page faulting.
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t va = rd32_x86(esp), sz = rd32_x86(esp + 4u), old_va = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    if (va < RT_X86_NULL_GUARD || va >= RT_X86_ARENA_SIZE || sz > RT_X86_ARENA_SIZE - va) {{ g_last_error = 487; c->rax = 0; return; }}\n    if (!old_va) {{ g_last_error = 998; c->rax = 0; return; }}\n    wr32_x86(old_va, 0x04u); c->rax = 1;\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_get_overlapped_result" => {
-            // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4.
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    uint8_t ov[32]; memset(ov, 0, sizeof(ov));\n    if (ov_va) {{ uint64_t st = rd32_x86(ov_va), n = rd32_x86(ov_va + 4u); memcpy(ov, &st, 8); memcpy(ov + 8, &n, 8); }}\n    c->rax = (uint32_t)rt_win_overlapped_result((uint64_t)(int64_t)(int32_t)h, ov_va ? ov : NULL, (uint32_t*)(uintptr_t)rt_x86_buf(n_va, 4), wait != 0);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_crt_malloc" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ c->rax = rt_x86_alloc(rd32_x86((uint32_t)c->rsp), false); }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_crt_calloc" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ uint32_t esp = (uint32_t)c->rsp; size_t a = rd32_x86(esp), b = rd32_x86(esp + 4u); if (a != 0 && b > (size_t)-1 / a) {{ c->rax = 0; return; }} c->rax = rt_x86_alloc(a * b, true); }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_crt_realloc" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ uint32_t esp = (uint32_t)c->rsp; c->rax = rt_x86_realloc(rd32_x86(esp), rd32_x86(esp + 4u), false); }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_crt_free" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ rt_x86_free(rd32_x86((uint32_t)c->rsp)); }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_get_command_line_a" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ c->rax = g_x86_cmdline_a_va; }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_get_command_line_w" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ c->rax = g_x86_cmdline_w_va; }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_get_system_info" => {
-            // Win32 x86 SYSTEM_INFO is 36 bytes (not 48 bytes as on Win64).
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n\
-    uint32_t esp = (uint32_t)c->rsp; uint32_t dst_va = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u);\n\
-    if (!dst_va) return;\n\
-    uint8_t *dst = (uint8_t*)rt_x86_ptr(dst_va, 36); memset(dst, 0, 36);\n\
-    uint32_t page = (uint32_t)sysconf(_SC_PAGESIZE); uint32_t cpus = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN); if (!cpus) cpus = 1;\n\
-    uint32_t min_a = 0x10000u, max_a = 0x7FFEFFFFu, gran = 0x10000u, proc_ty = 586u;\n\
-    memcpy(dst + 4, &page, 4); memcpy(dst + 8, &min_a, 4); memcpy(dst + 12, &max_a, 4);\n\
-    memcpy(dst + 20, &cpus, 4); memcpy(dst + 24, &proc_ty, 4); memcpy(dst + 28, &gran, 4);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_get_startup_info_w" => {
-            // Win32 x86 STARTUPINFOW is 68 bytes (not 104 bytes as on Win64).
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n\
-    uint32_t esp = (uint32_t)c->rsp; uint32_t dst_va = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u);\n\
-    if (!dst_va) return;\n\
-    uint8_t *dst = (uint8_t*)rt_x86_ptr(dst_va, 68); memset(dst, 0, 68);\n\
-    uint32_t cb = 68u; memcpy(dst, &cb, 4);\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_get_module_handle_a" | "rt_api_get_module_handle_w" => {
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{ uint32_t esp = (uint32_t)c->rsp; uint32_t p = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u); c->rax = (p == 0u) ? g_x86_img_va : 0u; }}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_reg_create_key_ex_a" | "rt_api_reg_create_key_ex_w" => {
-            let helper = if sym.ends_with("_w") {
-                "rt_win_reg_create_key_w"
-            } else {
-                "rt_win_reg_create_key_a"
-            };
-            let (ptr_ty, unit) = if sym.ends_with("_w") {
-                ("const uint16_t*", 2)
-            } else {
-                ("const char*", 1)
-            };
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n\
-    uint32_t esp = (uint32_t)c->rsp;\n\
-    uint64_t hk = (uint64_t)rd32_x86(esp + 0u);\n\
-    uint32_t sub_va = rd32_x86(esp + 4u), sam = rd32_x86(esp + 20u), out_va = rd32_x86(esp + 28u), disp_va = rd32_x86(esp + 32u);\n\
-    uint64_t res_hk = 0; uint32_t disp = 0;\n\
-    uint64_t st = {helper}(hk, ({ptr_ty})(uintptr_t)rt_x86_str(sub_va, {unit}u), sam, &res_hk, disp_va ? &disp : NULL);\n\
-    if (st == 0 && out_va) wr32_x86(out_va, (uint32_t)res_hk);\n\
-    if (st == 0 && disp_va) wr32_x86(disp_va, disp);\n\
-    c->rsp = (uint32_t)(esp + 36u); c->rax = (uint32_t)st;\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        "rt_api_reg_open_key_ex_a" | "rt_api_reg_open_key_ex_w" => {
-            let helper = if sym.ends_with("_w") {
-                "rt_win_reg_open_key_w"
-            } else {
-                "rt_win_reg_open_key_a"
-            };
-            let (ptr_ty, unit) = if sym.ends_with("_w") {
-                ("const uint16_t*", 2)
-            } else {
-                ("const char*", 1)
-            };
-            writeln!(
-                out,
-                "void x86_{sym}(CpuState *c) {{\n\
-    uint32_t esp = (uint32_t)c->rsp;\n\
-    uint64_t hk = (uint64_t)rd32_x86(esp + 0u);\n\
-    uint32_t sub_va = rd32_x86(esp + 4u), sam = rd32_x86(esp + 12u), out_va = rd32_x86(esp + 16u);\n\
-    uint64_t res_hk = 0;\n\
-    uint64_t st = {helper}(hk, ({ptr_ty})(uintptr_t)rt_x86_str(sub_va, {unit}u), sam, &res_hk);\n\
-    if (st == 0 && out_va) wr32_x86(out_va, (uint32_t)res_hk);\n\
-    c->rsp = (uint32_t)(esp + 20u); c->rax = (uint32_t)st;\n}}\n"
-            )
-            .unwrap();
-            return;
-        }
-        _ => {}
+    if let Some(body) = custom_adapter(sym) {
+        writeln!(out, "void x86_{sym}(CpuState *c) {{\n{body}}}\n").unwrap();
+        return;
     }
-
-    let Some((args, pop, ret_kind)) = bridge_spec(sym) else {
+    if sym.starts_with(rosettost_ir::CRT_DATA_PREFIX) {
+        // Data exports get an address in their IAT slot; reaching this means a call through it.
         writeln!(
             out,
-            "void x86_{sym}(CpuState *c) {{ (void)c; rt_trap(\"missing x86 adapter for {sym}\"); }}\n"
+            "void x86_{sym}(CpuState *c) {{ (void)c; rt_trap(\"a CRT data export was called as a function\"); }}\n"
         )
         .unwrap();
         return;
-    };
-    let argc = args.len();
+    }
+    match rosettost_ir::x86_signature(sym) {
+        Some(sig) => emit_from_signature(out, sym, &sig),
+        None => writeln!(
+            out,
+            "void x86_{sym}(CpuState *c) {{ (void)c; rt_trap(\"missing x86 adapter for {sym}\"); }}\n"
+        )
+        .unwrap(),
+    }
+}
+
+/// Generates an adapter from its signature (see `rosettost_ir::x86_abi`).
+fn emit_from_signature(out: &mut String, sym: &str, sig: &X86Sig) {
+    let n = sig.args.len();
+    // Byte offset of each argument on the guest stack.
+    let mut offs = Vec::with_capacity(n);
+    let mut off = 0u32;
+    for a in &sig.args {
+        offs.push(off);
+        off += a.slot_bytes();
+    }
+    let fixed = sig.args.iter().filter(|a| **a != X86Arg::Varargs).count();
     writeln!(out, "void x86_{sym}(CpuState *c) {{").unwrap();
+    writeln!(out, "    uint32_t esp = (uint32_t)c->rsp;").unwrap();
+    // a[k] is argument k's first 4-byte slot (the size expressions read it), hi[k] the second.
     writeln!(
         out,
-        "    uint32_t esp = (uint32_t)c->rsp, a[{}];",
-        argc.max(1)
+        "    uint32_t a[{}] = {{0}}, hi[{}] = {{0}};",
+        n.max(1),
+        n.max(1)
     )
     .unwrap();
-    writeln!(out, "    uint64_t v[12] = {{0}};").unwrap();
-    let overlapped = args.iter().position(|a| matches!(a, Arg::Overlapped));
-    if overlapped.is_some() {
-        writeln!(out, "    uint8_t ov[32];").unwrap();
+    writeln!(out, "    (void)a; (void)hi;").unwrap();
+    for (k, arg) in sig.args.iter().enumerate() {
+        if *arg == X86Arg::Varargs {
+            continue;
+        }
+        writeln!(out, "    a[{k}] = rd32_x86(esp + {}u);", offs[k]).unwrap();
+        if arg.slot_bytes() == 8 {
+            writeln!(out, "    hi[{k}] = rd32_x86(esp + {}u);", offs[k] + 4).unwrap();
+        }
+    }
+    writeln!(out, "    CpuState w; memset(&w, 0, sizeof(w));").unwrap();
+    writeln!(out, "    uint64_t v[16] = {{0}};").unwrap();
+    let mut post: Vec<String> = Vec::new();
+    for (k, arg) in sig.args.iter().enumerate() {
+        let e = match arg {
+            X86Arg::U32 | X86Arg::Callback | X86Arg::VaList => format!("(uint64_t)a[{k}]"),
+            X86Arg::I32 | X86Arg::Handle => format!("(uint64_t)(int64_t)(int32_t)a[{k}]"),
+            X86Arg::PtrHandle => format!("rt_x86_hp_in(a[{k}])"),
+            X86Arg::U64 => format!("(uint64_t)a[{k}] | ((uint64_t)hi[{k}] << 32)"),
+            X86Arg::F64 => {
+                let bits = format!("((uint64_t)a[{k}] | ((uint64_t)hi[{k}] << 32))");
+                if k < 4 {
+                    writeln!(
+                        out,
+                        "    {{ uint64_t _b = {bits}; memcpy(w.xmm[{k}], &_b, 8); }}"
+                    )
+                    .unwrap();
+                }
+                bits
+            }
+            X86Arg::F32 => {
+                if k < 4 {
+                    writeln!(out, "    memcpy(w.xmm[{k}], &a[{k}], 4);").unwrap();
+                }
+                format!("(uint64_t)a[{k}]")
+            }
+            X86Arg::Addr => format!("rt_x86_addr(a[{k}])"),
+            X86Arg::Fixed(sz) => format!("rt_x86_buf(a[{k}], {sz}u)"),
+            X86Arg::SizedBy(i, u) => format!("rt_x86_buf(a[{k}], (uint64_t)a[{i}] * {u}u)"),
+            X86Arg::SizedByRef(i, u) => {
+                format!("rt_x86_buf(a[{k}], a[{i}] ? (uint64_t)rd32_x86(a[{i}]) * {u}u : 0u)")
+            }
+            X86Arg::SizedExpr(expr) => format!("rt_x86_buf(a[{k}], (uint64_t)({expr}))"),
+            X86Arg::Str(u) => format!("rt_x86_str(a[{k}], {u}u)"),
+            X86Arg::StrLen(u, i) => format!("rt_x86_strn(a[{k}], {u}u, (int32_t)a[{i}])"),
+            X86Arg::StrOrAtom(u) => format!("rt_x86_str_or_atom(a[{k}], {u}u)"),
+            X86Arg::Module => format!("rt_x86_hmod_in(a[{k}])"),
+            X86Arg::OutHandle | X86Arg::OutSize | X86Arg::OutPtr => {
+                let init = match arg {
+                    X86Arg::OutHandle => format!("(uint64_t)(int64_t)(int32_t)rd32_x86(a[{k}])"),
+                    X86Arg::OutSize => format!("(uint64_t)rd32_x86(a[{k}])"),
+                    _ => format!("rt_x86_addr(rd32_x86(a[{k}]))"),
+                };
+                writeln!(out, "    uint64_t t{k} = a[{k}] ? {init} : 0;").unwrap();
+                let back = if *arg == X86Arg::OutPtr {
+                    format!("rt_x86_ptr_out(t{k})")
+                } else {
+                    format!("rt_x86_to_guest(t{k})")
+                };
+                post.push(format!("    if (a[{k}]) wr32_x86(a[{k}], {back});"));
+                format!("a[{k}] ? (uint64_t)(uintptr_t)&t{k} : 0")
+            }
+            X86Arg::HandleArray(i) => {
+                writeln!(
+                    out,
+                    "    uint64_t t{k}[64]; uint32_t n{k} = a[{i}] < 64u ? a[{i}] : 64u;"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    for (uint32_t _j = 0; a[{k}] && _j < n{k}; _j++) t{k}[_j] = (uint64_t)(int64_t)(int32_t)rd32_x86(a[{k}] + 4u * _j);"
+                )
+                .unwrap();
+                // More than MAXIMUM_WAIT_OBJECTS: the lowering rejects the count itself.
+                format!("a[{k}] ? (uint64_t)(uintptr_t)t{k} : 0")
+            }
+            X86Arg::Argv(u) => {
+                writeln!(out, "    uint64_t t{k} = rt_x86_argv_in(a[{k}], {u}u);").unwrap();
+                post.push(format!("    (free)((void *)(uintptr_t)t{k});"));
+                format!("t{k}")
+            }
+            X86Arg::SecAttrs => {
+                writeln!(out, "    uint8_t t{k}[24];").unwrap();
+                format!("rt_x86_sa_in(a[{k}], t{k})")
+            }
+            X86Arg::Overlapped => {
+                writeln!(out, "    uint8_t t{k}[32];").unwrap();
+                post.push(format!("    rt_x86_overlapped_out(a[{k}], t{k});"));
+                format!("rt_x86_overlapped_in(a[{k}], t{k})")
+            }
+            X86Arg::Struct(name) => {
+                writeln!(
+                    out,
+                    "    uint8_t t{k}[RT_X86_CV_NSIZE_{name}]; uint64_t n{k} = rt_x86_cv_{name}_in(a[{k}], t{k});"
+                )
+                .unwrap();
+                post.push(format!(
+                    "    if (a[{k}] && n{k} == (uint64_t)(uintptr_t)t{k}) rt_x86_cv_{name}_out(t{k}, a[{k}]);"
+                ));
+                format!("n{k}")
+            }
+            X86Arg::Varargs => {
+                // Lowerings with optional arguments (_open's mode) read them by position, so
+                // the slots after the fixed arguments fill the next native positions too.
+                let base = sig.arg_bytes();
+                writeln!(out, "    g_x86_va = esp + {base}u;").unwrap();
+                for (j, pos) in (fixed..16).enumerate() {
+                    writeln!(
+                        out,
+                        "    v[{pos}] = rd32_x86(esp + {}u);",
+                        base + 4 * j as u32
+                    )
+                    .unwrap();
+                }
+                continue;
+            }
+        };
+        writeln!(out, "    v[{k}] = {e};").unwrap();
     }
     writeln!(
         out,
-        "    for (int i = 0; i < {argc}; i++) a[i] = rd32_x86(esp + 4u * (uint32_t)i);"
+        "    w.rcx = v[0]; w.rdx = v[1]; w.r8 = v[2]; w.r9 = v[3]; w.rsp = (uint64_t)(uintptr_t)v;"
     )
     .unwrap();
-    for (i, &arg) in args.iter().enumerate() {
-        writeln!(out, "    v[{i}] = {};", arg_expr(i, arg)).unwrap();
-    }
-    let raw0 = if argc > 0 { "a[0]" } else { "0u" };
     writeln!(
         out,
-        "    rt_x86_call_native(c, {sym}, v, {pop}u, {ret_kind}, {raw0});"
+        "    uint32_t _saved_esp = g_x86_cb_esp; g_x86_cb_esp = esp;"
     )
     .unwrap();
-    if let Some(i) = overlapped {
-        writeln!(out, "    rt_x86_overlapped_out(a[{i}], ov);").unwrap();
+    writeln!(out, "    {sym}(&w);").unwrap();
+    writeln!(out, "    g_x86_cb_esp = _saved_esp;").unwrap();
+    for p in post {
+        writeln!(out, "{p}").unwrap();
     }
-    writeln!(out, "}}\n").unwrap();
+    let ret = match &sig.ret {
+        X86Ret::Void | X86Ret::U32 | X86Ret::I32 | X86Ret::Handle => {
+            "c->rax = (uint32_t)w.rax;".to_string()
+        }
+        X86Ret::PtrHandle | X86Ret::Ptr | X86Ret::Module => {
+            "c->rax = rt_x86_ptr_out(w.rax);".to_string()
+        }
+        X86Ret::U64 => "c->rax = (uint32_t)w.rax; c->rdx = (uint32_t)(w.rax >> 32);".to_string(),
+        X86Ret::F64 => {
+            "{ double _d; memcpy(&_d, w.xmm[0], 8); rt_x87_push((long double)_d); }".to_string()
+        }
+        X86Ret::F32 => {
+            "{ float _f; memcpy(&_f, w.xmm[0], 4); rt_x87_push((long double)_f); }".to_string()
+        }
+        X86Ret::StaticStr(u) => format!(
+            "static _Thread_local uint32_t _buf, _cap; c->rax = rt_x86_static_str(&_buf, &_cap, w.rax, {u}u);"
+        ),
+        X86Ret::StaticBuf(n) => format!(
+            "static _Thread_local uint32_t _buf, _cap; c->rax = rt_x86_static_buf(&_buf, &_cap, w.rax, {n}u);"
+        ),
+    };
+    writeln!(out, "    {ret}").unwrap();
+    writeln!(
+        out,
+        "    c->rsp = (uint32_t)(esp + {}u);\n}}\n",
+        sig.pop_bytes()
+    )
+    .unwrap();
+}
+
+/// Hand-written adapters (`rosettost_ir::X86_CUSTOM_ADAPTERS`): the body of
+/// `void x86_<sym>(CpuState *c)`.
+fn custom_adapter(sym: &str) -> Option<String> {
+    let body: String = match sym {
+        "rt_api_virtual_alloc" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t addr = rd32_x86(esp), sz = rd32_x86(esp + 4u), type = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 16u);\n    c->rax = rt_x86_virtual_alloc(addr, sz, type);\n".into(),
+        "rt_api_virtual_free" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t addr = rd32_x86(esp), sz = rd32_x86(esp + 4u), type = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_virtual_free(addr, sz, type);\n".into(),
+        // shortcut: x86 guest memory is one read-write arena, so the call checks its arguments
+        // and reports PAGE_READWRITE without changing anything; track per-page protection here
+        // if a 32-bit app depends on a read-only page faulting.
+        "rt_api_virtual_protect" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t va = rd32_x86(esp), sz = rd32_x86(esp + 4u), old_va = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    if (va < RT_X86_NULL_GUARD || va >= RT_X86_ARENA_SIZE || sz > RT_X86_ARENA_SIZE - va) { g_last_error = 487; c->rax = 0; return; }\n    if (!old_va) { g_last_error = 998; c->rax = 0; return; }\n    wr32_x86(old_va, 0x04u); c->rax = 1;\n".into(),
+        "rt_api_virtual_query" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t va = rd32_x86(esp), out_va = rd32_x86(esp + 4u), len = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_virtual_query(va, out_va, len);\n".into(),
+        // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4.
+        "rt_api_get_overlapped_result" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    uint8_t ov[32]; memset(ov, 0, sizeof(ov));\n    if (ov_va) { uint64_t st = rd32_x86(ov_va), n = rd32_x86(ov_va + 4u); memcpy(ov, &st, 8); memcpy(ov + 8, &n, 8); }\n    c->rax = (uint32_t)rt_win_overlapped_result((uint64_t)(int64_t)(int32_t)h, ov_va ? ov : NULL, (uint32_t*)(uintptr_t)rt_x86_buf(n_va, 4), wait != 0);\n".into(),
+        "rt_api_get_command_line_a" => "    c->rax = g_x86_cmdline_a_va;\n".into(),
+        "rt_api_get_command_line_w" => "    c->rax = g_x86_cmdline_w_va;\n".into(),
+        // Win32 x86 SYSTEM_INFO is 36 bytes (not 48 bytes as on Win64).
+        "rt_api_get_system_info" | "rt_api_get_native_system_info" => "    uint32_t esp = (uint32_t)c->rsp; uint32_t dst_va = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u);\n    if (!dst_va) return;\n    uint8_t *dst = (uint8_t*)rt_x86_ptr(dst_va, 36); memset(dst, 0, 36);\n    uint32_t page = 4096u; uint32_t cpus = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN); if (!cpus) cpus = 1;\n    uint32_t min_a = 0x10000u, max_a = 0x7FFEFFFFu, gran = 0x10000u, proc_ty = 586u, mask = cpus >= 32u ? 0xFFFFFFFFu : ((1u << cpus) - 1u);\n    uint16_t level = 6, rev = 0x3A09;\n    memcpy(dst + 4, &page, 4); memcpy(dst + 8, &min_a, 4); memcpy(dst + 12, &max_a, 4); memcpy(dst + 16, &mask, 4);\n    memcpy(dst + 20, &cpus, 4); memcpy(dst + 24, &proc_ty, 4); memcpy(dst + 28, &gran, 4); memcpy(dst + 32, &level, 2); memcpy(dst + 34, &rev, 2);\n".into(),
+        // Win32 x86 STARTUPINFO is 68 bytes (not 104 bytes as on Win64).
+        "rt_api_get_startup_info_a" | "rt_api_get_startup_info_w" => "    uint32_t esp = (uint32_t)c->rsp; uint32_t dst_va = rd32_x86(esp); c->rsp = (uint32_t)(esp + 4u);\n    if (!dst_va) return;\n    uint8_t *dst = (uint8_t*)rt_x86_ptr(dst_va, 68); memset(dst, 0, 68);\n    uint32_t cb = 68u; memcpy(dst, &cb, 4);\n".into(),
+        "rt_api_reg_create_key_ex_a" | "rt_api_reg_create_key_ex_w" => {
+            let w = sym.ends_with("_w");
+            let (helper, ty, unit) = if w {
+                ("rt_win_reg_create_key_w", "const uint16_t*", 2)
+            } else {
+                ("rt_win_reg_create_key_a", "const char*", 1)
+            };
+            format!("    uint32_t esp = (uint32_t)c->rsp;\n    uint64_t hk = (uint64_t)rd32_x86(esp + 0u);\n    uint32_t sub_va = rd32_x86(esp + 4u), sam = rd32_x86(esp + 20u), out_va = rd32_x86(esp + 28u), disp_va = rd32_x86(esp + 32u);\n    uint64_t res_hk = 0; uint32_t disp = 0;\n    uint64_t st = {helper}(hk, ({ty})(uintptr_t)rt_x86_str(sub_va, {unit}u), sam, &res_hk, disp_va ? &disp : NULL);\n    if (st == 0 && out_va) wr32_x86(out_va, (uint32_t)res_hk);\n    if (st == 0 && disp_va) wr32_x86(disp_va, disp);\n    c->rsp = (uint32_t)(esp + 36u); c->rax = (uint32_t)st;\n")
+        }
+        "rt_api_reg_open_key_ex_a" | "rt_api_reg_open_key_ex_w" => {
+            let w = sym.ends_with("_w");
+            let (helper, ty, unit) = if w {
+                ("rt_win_reg_open_key_w", "const uint16_t*", 2)
+            } else {
+                ("rt_win_reg_open_key_a", "const char*", 1)
+            };
+            format!("    uint32_t esp = (uint32_t)c->rsp;\n    uint64_t hk = (uint64_t)rd32_x86(esp + 0u);\n    uint32_t sub_va = rd32_x86(esp + 4u), sam = rd32_x86(esp + 12u), out_va = rd32_x86(esp + 16u);\n    uint64_t res_hk = 0;\n    uint64_t st = {helper}(hk, ({ty})(uintptr_t)rt_x86_str(sub_va, {unit}u), sam, &res_hk);\n    if (st == 0 && out_va) wr32_x86(out_va, (uint32_t)res_hk);\n    c->rsp = (uint32_t)(esp + 20u); c->rax = (uint32_t)st;\n")
+        }
+        _ => return x86_crt_custom::custom_adapter(sym),
+    };
+    Some(body)
 }

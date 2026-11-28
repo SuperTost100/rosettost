@@ -1,4 +1,10 @@
 pub const CPU_AND_HELPERS_H: &str = r#"
+/* Bytes in a guest pointer-sized slot (SRWLOCK, CONDITION_VARIABLE). */
+#ifdef RT_ARCH_X86
+#define RT_PTR_SLOT 4
+#else
+#define RT_PTR_SLOT 8
+#endif
 typedef struct CpuState {
     uint64_t rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
@@ -1723,8 +1729,15 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     bool is_write = (access & 2u) != 0;
     int prot = PROT_READ | ((is_write || is_copy) ? PROT_WRITE : 0);
     int flags = (fd < 0) ? (MAP_PRIVATE | MAP_ANON) : (is_copy ? MAP_PRIVATE : MAP_SHARED);
+#ifdef RT_ARCH_X86
+    uint32_t view_va = rt_x86_pages_alloc(len, 0x10000u, 0x40000u);
+    if (!view_va) { g_last_error = 8; return 0; }
+    void *p = mmap(g_x86_mem + view_va, len, prot, flags | MAP_FIXED, fd, (off_t)off);
+    if (p == MAP_FAILED) { int e = errno; rt_x86_pages_free(view_va, len); g_last_error = rt_errno_to_win32(e); return 0; }
+#else
     void *p = mmap(NULL, len, prot, flags, fd, (off_t)off);
     if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
+#endif
     pthread_mutex_lock(&g_maps_mu);
     for (int i = 0; i < 128; i++) if (!g_map_views[i].addr) { g_map_views[i].addr = p; g_map_views[i].len = len; break; }
     pthread_mutex_unlock(&g_maps_mu);
@@ -1738,7 +1751,12 @@ static uint64_t rt_win_unmap_view_of_file(void *addr) {
             size_t len = g_map_views[i].len;
             g_map_views[i].addr = NULL;
             pthread_mutex_unlock(&g_maps_mu);
+#ifdef RT_ARCH_X86
+            rt_x86_pages_free(rt_x86_va_of(addr), len); /* puts fresh arena pages back */
+            return 1;
+#else
             return (munmap(addr, len) == 0) ? 1ULL : 0ULL;
+#endif
         }
     }
     pthread_mutex_unlock(&g_maps_mu);
@@ -2674,16 +2692,26 @@ static void rt_win_delete_cs(void *slot) {
     if (cs) { pthread_mutex_destroy(&cs->mu); free(cs); memset(slot, 0, sizeof(cs)); }
 }
 
+/* A pointer-sized guest slot holding a native object the glue created: 8 bytes on 64-bit guests,
+   a 4-byte guest address on x86 (the object comes from the arena). */
+#ifdef RT_ARCH_X86
+static inline void *rt_slot_get(const void *slot) { uint32_t g; memcpy(&g, slot, 4); return rt_x86_host(g); }
+static inline void rt_slot_set(void *slot, const void *p) { uint32_t g = rt_x86_va_of(p); memcpy(slot, &g, 4); }
+#else
+static inline void *rt_slot_get(const void *slot) { void *p; memcpy(&p, slot, sizeof(p)); return p; }
+static inline void rt_slot_set(void *slot, const void *p) { memcpy(slot, &p, sizeof(p)); }
+#endif
+
 /* An SRWLOCK (pointer-sized, SRWLOCK_INIT is 0) holds a lazily created reader/writer lock. */
 static pthread_rwlock_t *rt_ensure_srw(void *slot) {
-    pthread_rwlock_t *m = NULL; memcpy(&m, slot, sizeof(m));
+    pthread_rwlock_t *m = (pthread_rwlock_t*)rt_slot_get(slot);
     if (!m) {
         pthread_mutex_lock(&g_srw_init_mu);
-        memcpy(&m, slot, sizeof(m));
+        m = (pthread_rwlock_t*)rt_slot_get(slot);
         if (!m) {
             m = (pthread_rwlock_t*)calloc(1, sizeof(pthread_rwlock_t));
             pthread_rwlock_init(m, NULL);
-            memcpy(slot, &m, sizeof(m));
+            rt_slot_set(slot, m);
         }
         pthread_mutex_unlock(&g_srw_init_mu);
     }
@@ -2839,9 +2867,15 @@ static uint64_t rt_guest_stack_top(void *stack) {
 
 /* ExitThread: DLL_THREAD_DETACH (also on the main thread), release the guest stack and signal
    waiters like a normal return, then stop. */
+#ifdef RT_ARCH_X86
+static _Thread_local RtX86Thread g_cur_x86_thread;
+#endif
 static void rt_win_exit_thread(uint32_t code) {
     rt_loader_exit_thread();
     if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
+#ifdef RT_ARCH_X86
+    rt_x86_thread_leave(&g_cur_x86_thread);
+#endif
     RtThreadSlot *slot = g_cur_thread_slot;
     g_cur_thread_slot = NULL;
     if (slot) { slot->exit_code = code; rt_finish_thread(slot); }
@@ -2856,6 +2890,28 @@ static void *rt_thread_trampoline(void *p) {
     pthread_mutex_lock(&slot->mu);
     while (slot->suspended) pthread_cond_wait(&slot->cv, &slot->mu);
     pthread_mutex_unlock(&slot->mu);
+#ifdef RT_ARCH_X86
+    g_cur_thread_id = slot->win_tid;
+    g_cur_thread_slot = slot;
+    uint32_t esp = 0;
+    if (!rt_x86_thread_enter(&g_cur_x86_thread, slot->win_tid, &esp)) rt_trap("out of guest memory for a thread stack");
+    fesetround(FE_TONEAREST); /* Windows starts threads with the default MXCSR (rt_mxcsr 0x1F80). */
+    rt_loader_thread_attach(esp);
+    CpuState xcpu; memset(&xcpu, 0, sizeof(xcpu));
+    /* ThreadProc(param) is stdcall; the thread pool's callbacks take two more arguments. */
+    uint32_t sp = (esp - 16u) & ~0xFu;
+    /* Thread pool arguments the glue made (PTP_WORK) are arena pointers: pass guest addresses. */
+    wr32_x86(sp, rt_x86_to_guest(slot->param)); wr32_x86(sp + 4u, rt_x86_to_guest(slot->arg2)); wr32_x86(sp + 8u, rt_x86_to_guest(slot->arg3));
+    xcpu.rsp = sp;
+    rt_call_indirect(&xcpu, slot->start_va, 0ULL);
+    uint32_t xret = (uint32_t)xcpu.rax;
+    slot->exit_code = xret;
+    rt_loader_thread_detach(esp);
+    rt_x86_thread_leave(&g_cur_x86_thread);
+    g_cur_thread_slot = NULL;
+    rt_finish_thread(slot);
+    return (void*)(uintptr_t)xret;
+#endif
     const size_t stack_size = RT_GUEST_STACK_SIZE;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stack == MAP_FAILED) rt_trap("out of memory allocating a guest thread stack");

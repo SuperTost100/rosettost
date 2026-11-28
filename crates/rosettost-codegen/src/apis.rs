@@ -228,7 +228,9 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
         "rt_api_leave_critical_section" => "rt_win_leave_cs((void*)(uintptr_t)c->rcx);",
         "rt_api_delete_critical_section" => "rt_win_delete_cs((void*)(uintptr_t)c->rcx);",
-        "rt_api_init_srw_lock" => "if (c->rcx) wr64(c->rcx, 0);",
+        "rt_api_init_srw_lock" => {
+            "if (c->rcx) { uint64_t _z = 0; memcpy((void*)(uintptr_t)c->rcx, &_z, RT_PTR_SLOT); }"
+        }
         "rt_api_acquire_srw_exclusive" => "rt_win_acquire_srw((void*)(uintptr_t)c->rcx);",
         "rt_api_try_acquire_srw_exclusive" => {
             "c->rax = rt_win_try_acquire_srw((void*)(uintptr_t)c->rcx);"

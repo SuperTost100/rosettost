@@ -243,6 +243,9 @@ static int rt_std_fd_for(uint64_t h, int fallback_fd, int *opened) {
     return fallback_fd;
 }
 
+/* The process record's destructor: free() itself, which is a macro for x86 guests. */
+static void rt_proc_ext_free(void *p) { free(p); }
+
 /* CreateProcessA/W after string conversion. si points at STARTUPINFO(EX)W/A (the layouts match
    for the fields used here), pi at PROCESS_INFORMATION. */
 static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint32_t flags, const void *env,
@@ -338,7 +341,7 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint
     if (!hp) { free(x); kill(pid, SIGKILL); waitpid(pid, NULL, 0); return 0; }
     pthread_mutex_lock(&g_ko_mu);
     o->pid = (int)pid;
-    o->ext = x; o->ext_free = free;
+    o->ext = x; o->ext_free = rt_proc_ext_free;
     uint64_t ht = rt_ko_add_handle_locked(o); /* the primary thread handle names the same object */
     o->refs++;                                /* the reaper's reference */
     pthread_mutex_unlock(&g_ko_mu);
