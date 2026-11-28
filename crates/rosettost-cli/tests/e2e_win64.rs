@@ -716,6 +716,68 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn far_branches_through_memory_trap_instead_of_breaking_the_build() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_far_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("far_branch_win64.exe");
+    let src = repo_root().join("tests/fixtures/far_branch_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    // Each far call or jump is one unsupported site. The scalar paths have no 48- or 80-bit
+    // memory helpers, so lifting them as near calls used to emit `rd48` and fail in clang.
+    let json = Command::new(rosettost_bin())
+        .args(["inspect", "--json"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(json.status.success(), "{json:?}");
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(report["status"], "READY_WITH_UNSUPPORTED_INSTRUCTIONS");
+    assert_eq!(report["unsupported_instructions"]["total_sites"], 3);
+    let by_mnemonic: Vec<(String, u64)> = report["unsupported_instructions"]["by_mnemonic"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["mnemonic"].as_str().unwrap().to_string(),
+                m["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by_mnemonic,
+        vec![("call".to_string(), 2), ("jmp".to_string(), 1)]
+    );
+
+    let native_bin = tmp.join("far_branch_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).trim(),
+        "far_gate=skipped"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[cfg(unix)]
 #[test]
 fn rosettost_run_reuses_cached_translation() {

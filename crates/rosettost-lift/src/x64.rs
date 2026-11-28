@@ -1627,6 +1627,16 @@ fn lift_instruction(
                 emit_cond_branch(rva_offset, target_rva, cond, fn_insns, known_funcs, out);
             }
         }
+        // A far call or jump loads a new code segment, which user-mode Windows code never
+        // does on purpose; the decoder reaches these when it runs into data.
+        Mnemonic::Call | Mnemonic::Jmp
+            if instr.is_call_far()
+                || instr.is_call_far_indirect()
+                || instr.is_jmp_far()
+                || instr.is_jmp_far_indirect() =>
+        {
+            out.push(unimplemented_trap(rva, instr));
+        }
         Mnemonic::Jmp => {
             if instr.op0_kind() == OpKind::NearBranch64 {
                 if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
@@ -2424,13 +2434,29 @@ fn lift_instruction(
             // Emit a runtime trap with the exact RVA and instruction text so any
             // unreachable exotic opcode in cold CRT startup code doesn't block lifting,
             // while executing it fails loudly with the exact instruction to implement next.
-            out.push(format!(
-                "rt_trap(\"unimplemented x64 instruction at RVA 0x{rva:x}: {instr}\");"
-            ));
+            out.push(unimplemented_trap(rva, instr));
         }
     }
 
     Ok(())
+}
+
+/// The runtime trap for an instruction the lifter does not translate. `inspect` counts these
+/// by the message prefix.
+fn unimplemented_trap(rva: u32, instr: &Instruction) -> String {
+    format!("rt_trap(\"unimplemented x64 instruction at RVA 0x{rva:x}: {instr}\");")
+}
+
+/// Memory operands the scalar paths can read and write: the glue has rd/wr helpers for 8, 16,
+/// 32 and 64 bits only. Wider operands (far pointers, tbytes, vectors) belong to the paths that
+/// know their layout.
+fn scalar_mem_bits(bits: u32) -> bool {
+    matches!(bits, 8 | 16 | 32 | 64)
+}
+
+fn mem_operand_trap(pe: &PeFile, instr: &Instruction) -> String {
+    let rva = va_to_rva(pe, instr.ip()).unwrap_or(0);
+    unimplemented_trap(rva, instr)
 }
 
 /// cvt(t)sd2si / cvt(t)ss2si. `src` is a double expression. Out-of-range and NaN inputs give
@@ -2943,6 +2969,10 @@ fn read_op(pe: &PeFile, instr: &Instruction, op: u32) -> String {
         OpKind::Memory => {
             let addr = mem_addr_expr(pe, instr);
             let bits = op_bit_width(instr, op);
+            if !scalar_mem_bits(bits) {
+                let trap = mem_operand_trap(pe, instr);
+                return format!("({}, 0ULL)", trap.trim_end_matches(';'));
+            }
             format!("rd{bits}({addr})")
         }
         OpKind::Immediate8 => format!("0x{:x}ULL", instr.immediate8()),
@@ -2964,6 +2994,10 @@ fn write_op(pe: &PeFile, instr: &Instruction, op: u32, val: &str, out: &mut Vec<
         OpKind::Memory => {
             let addr = mem_addr_expr(pe, instr);
             let bits = op_bit_width(instr, op);
+            if !scalar_mem_bits(bits) {
+                out.push(mem_operand_trap(pe, instr));
+                return;
+            }
             out.push(format!("wr{bits}({addr}, (uint{bits}_t)({val}));"));
         }
         kind => out.push(format!(
