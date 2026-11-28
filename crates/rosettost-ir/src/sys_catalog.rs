@@ -762,14 +762,10 @@ sys_table! {
     "advapi32": "CryptHashData" => Security, "rt_api_crypt_hash_data", "hash update";
     "advapi32": "CryptGetHashParam" => Security, "rt_api_crypt_get_hash_param", "digest, size, algorithm";
     "advapi32": "CryptDestroyHash" => Security, "rt_api_crypt_destroy_hash", "free";
-    // --- userenv, dbghelp, exception handlers ---
+    // --- userenv, dbghelp (exception handlers are in seh_catalog.rs) ---
     "userenv": "GetUserProfileDirectoryW" => Security, "rt_api_get_user_profile_directory_w", "$HOME as C:\\...";
     "userenv": "GetProfilesDirectoryW" => Security, "rt_api_get_profiles_directory_w", "parent of $HOME as C:\\...";
     "dbghelp": "ImageNtHeader" => Security, "rt_api_image_nt_header", "PE header lookup";
-    "kernel32": "AddVectoredExceptionHandler" => Security, "rt_api_add_veh", "registration (handlers are not called)";
-    "kernel32": "AddVectoredContinueHandler" => Security, "rt_api_add_veh", "registration (handlers are not called)";
-    "kernel32": "RemoveVectoredExceptionHandler" => Security, "rt_api_remove_veh", "unregister";
-    "kernel32": "RemoveVectoredContinueHandler" => Security, "rt_api_remove_veh", "unregister";
     // --- secur32 (SSPI) and crypt32: no providers or stores ---
     "secur32": "InitSecurityInterfaceA" => Security, "rt_api_init_security_interface_a", "table of the imported SSPI calls";
     "secur32": "InitSecurityInterfaceW" => Security, "rt_api_init_security_interface_w", "table of the imported SSPI calls";

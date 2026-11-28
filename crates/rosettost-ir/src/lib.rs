@@ -12,6 +12,8 @@ pub use x86_abi::{
     X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_x86_supported_lowering, parse_x86_sig,
     x86_adapter_pops, x86_signature,
 };
+mod seh_catalog;
+pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
 
 /// Minimal per-feature native macOS glue modules.
 /// Only features actually imported by the input PE are compiled into the output `.app`.
@@ -238,6 +240,10 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ImportSymbol::ByName(name) => name.as_str(),
         ImportSymbol::ByOrdinal(ord) => sys_catalog::ordinal_name(dll, *ord)?,
     };
+    // Exceptions first: sys_catalog keeps registration-only vectored-handler entries.
+    if let Some(spec) = seh_catalog::lookup(dll, name) {
+        return Some(spec);
+    }
     if let Some(spec) = sys_catalog::lookup(dll, name) {
         return Some(spec);
     }
@@ -315,37 +321,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "identity pointer transform",
             "rt_api_encode_pointer"
         ),
-        ("kernel32.dll", "SetUnhandledExceptionFilter") => direct!(
-            "kernel32!SetUnhandledExceptionFilter",
-            "return previous filter (NULL)",
-            "rt_api_return_zero"
-        ),
-        ("kernel32.dll", "UnhandledExceptionFilter") => direct!(
-            "kernel32!UnhandledExceptionFilter",
-            "return EXCEPTION_CONTINUE_SEARCH",
-            "rt_api_return_zero"
-        ),
-        (
-            "kernel32.dll",
-            "RtlCaptureContext" | "RtlVirtualUnwind" | "RtlUnwind" | "RtlUnwindEx",
-        ) => direct!(
-            "kernel32!RtlUnwind",
-            "no-op SEH unwind stub",
-            "rt_api_return_zero"
-        ),
-        ("kernel32.dll", "RtlLookupFunctionEntry" | "RtlPcToFileHeader") => direct!(
-            "kernel32!RtlLookupFunctionEntry",
-            "return NULL",
-            "rt_api_return_zero"
-        ),
-        ("kernel32.dll", "RaiseException") => direct!(
-            "kernel32!RaiseException",
-            "trap on unhandled guest exception",
-            "rt_api_raise_exception"
-        ),
-        ("kernel32.dll", "DebugBreak") => {
-            direct!("kernel32!DebugBreak", "no-op", "rt_api_return_zero")
-        }
         ("kernel32.dll", "OutputDebugStringA") => direct!(
             "kernel32!OutputDebugStringA",
             "fputs to stderr",

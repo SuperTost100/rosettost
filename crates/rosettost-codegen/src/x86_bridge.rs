@@ -1440,6 +1440,12 @@ pub fn emit_x86_api_wrapper(out: &mut String, sym: &str, is_stub: bool) {
         writeln!(out, "void x86_{sym}(CpuState *c) {{\n{body}}}\n").unwrap();
         return;
     }
+    if rosettost_ir::eh_x86_noop(sym) {
+        // Unwinding helpers have nothing to do for x86 guests yet: return 0, and the call
+        // site pops the arguments.
+        writeln!(out, "void x86_{sym}(CpuState *c) {{ c->rax = 0; }}\n").unwrap();
+        return;
+    }
     if sym.starts_with(rosettost_ir::CRT_DATA_PREFIX) {
         // Data exports get an address in their IAT slot; reaching this means a call through it.
         writeln!(

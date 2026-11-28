@@ -352,7 +352,8 @@ pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
 
 /// True when an x86 guest can call the lowering `sym`.
 pub fn is_x86_supported_lowering(sym: &str) -> bool {
-    sym.starts_with(crate::CRT_DATA_PREFIX) && x86_data_supported(sym)
+    crate::eh_x86_noop(sym)
+        || sym.starts_with(crate::CRT_DATA_PREFIX) && x86_data_supported(sym)
         || X86_CUSTOM_ADAPTERS.contains(&sym)
         || x86_sig_text(sym).is_some()
 }
