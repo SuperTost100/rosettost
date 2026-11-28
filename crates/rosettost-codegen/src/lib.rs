@@ -6,6 +6,7 @@ mod eh_glue;
 mod files_glue;
 mod glue;
 mod gui_glue;
+mod ldap_glue;
 mod loader_glue;
 mod net_glue;
 mod ole_shell_glue;

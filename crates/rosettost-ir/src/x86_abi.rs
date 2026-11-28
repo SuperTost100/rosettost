@@ -519,6 +519,11 @@ pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
     {
         return Some(n);
     }
+    // wldap32 exports are cdecl (LDAPAPI): the caller pops their arguments itself, so the call
+    // site pops nothing more.
+    if crate::sys_catalog::lookup("wldap32.dll", name).is_some() {
+        return Some(0);
+    }
     Some(match name {
         "GetProcessHeap"
         | "TlsAlloc"
