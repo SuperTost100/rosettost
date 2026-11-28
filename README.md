@@ -28,6 +28,8 @@ cargo run --release -p rosettost-cli -- run path/to/app.exe -- --version
 
 `run` keeps each translation in `~/Library/Caches/rosettost` on macOS and `~/.cache/rosettost` (or `$XDG_CACHE_HOME/rosettost`) on Linux, so running the same `.exe` again starts it straight away. The cache key covers the `.exe` and companion DLL bytes, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
 
+Translation spends most of its time in clang. Rosettost splits the lifted code into translation units of similar size and compiles them in parallel, one clang process per core, as long as the estimated memory of the running processes fits in three quarters of the free memory. Set `ROSETTOST_JOBS` to use fewer processes. `convert` ends with a line that says where the time went, and on a terminal both `convert` and `run` show the compile progress while a translation takes longer than a second.
+
 On Linux, emit the `.app` bundle skeleton and generated C/Objective-C source (`--emit-only`), or build a host-native verification binary (`--host-binary`):
 
 ```bash

@@ -37,6 +37,7 @@ fn build(cc: &str, src: &str, dir: &Path, name: &str, libs: &[&str]) -> PathBuf 
     let exe = dir.join(format!("{name}.exe"));
     let out = Command::new(cc)
         .args(["-O2", "-Wall", "-Werror", "-D__USE_MINGW_ANSI_STDIO=0"])
+        .args(common::mingw_msvcrt_flags(cc))
         .arg(fixture(src))
         .arg("-o")
         .arg(&exe)

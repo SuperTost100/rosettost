@@ -113,7 +113,7 @@ pub fn custom_adapter(sym: &str) -> Option<String> {
         // _ftol, _ftol2 and _ftol2_sse pop ST(0) and return it truncated to a 64-bit integer in
         // EDX:EAX; out-of-range values give the integer indefinite 0x8000000000000000.
         "rt_api_crt__ftol" | "rt_api_crt__ftol2" | "rt_api_crt__ftol2_sse" => {
-            "    long double v = rt_x87_pop();\n    uint64_t r = rt_x87l_to_int(v, 64, 1);\n    c->rax = (uint32_t)r; c->rdx = (uint32_t)(r >> 32);\n".into()
+            "    RtF80 v = rt_x87_pop();\n    uint64_t r = rt_x87l_to_int(v, 64, 1);\n    c->rax = (uint32_t)r; c->rdx = (uint32_t)(r >> 32);\n".into()
         }
         // Exceptions (eh/seh_x86.c and eh/msvc_x86.c). The kernel32 and ntdll ones are stdcall
         // and pop their arguments there; the C runtime's are cdecl, except _CxxThrowException.

@@ -634,19 +634,19 @@ fn decode_function_pass(
             // register feeding the jump gives the table. Without either, every table candidate
             // is tried, each read only up to the next candidate.
             let count = jump_table_entry_count(&insns, jmp_rva);
-            let read = |t: u32| {
+            let read = |t: u32, known_base: bool| {
                 let stop_at = candidates.range(t.saturating_add(1)..).next().copied();
-                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at)
+                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at, known_base)
             };
             let exact = jump_table_base(pe, &insns, jmp_rva)
-                .map(|t| (t, read(t)))
+                .map(|t| (t, read(t, true)))
                 .filter(|(_, t)| !t.is_empty());
             let mut tables: Vec<(u32, Vec<u32>)> = match exact {
                 Some(t) => vec![t],
                 None => table_candidates
                     .iter()
                     .rev()
-                    .map(|&c| (c, read(c)))
+                    .map(|&c| (c, read(c, false)))
                     .collect(),
             };
             if let Some(n) = count
@@ -661,6 +661,12 @@ fn decode_function_pass(
                     .map(|(r, _)| *r),
             );
             for t in tables.into_iter().flat_map(|(_, t)| t) {
+                // A case outside the function is code GCC moved to a `.cold` partition. The
+                // dispatch reaches it as a tail call, like a branch into that partition.
+                if t < table_lo || t >= table_hi || outside(t) {
+                    callees.push(t);
+                    continue;
+                }
                 local_switch_targets.insert(t);
                 if visited_blocks.insert(t) {
                     block_queue.push_back(t);
@@ -912,9 +918,15 @@ fn jump_table_base(pe: &PeFile, insns: &BTreeMap<u32, Instruction>, jmp_rva: u32
     None
 }
 
+/// Turns the bytes of one switch table entry into the RVA it jumps to.
+type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
+
 /// Reads the switch table at `table_rva`. Entries are read until one does not point into the
 /// function, until `count` entries when the bounds check gave the size, and never into the
-/// next table at `stop_at`.
+/// next table at `stop_at`. When both the size and the table (`known_base`, from the code that
+/// indexes it) are known and no reading stays inside the function, a table whose entries all
+/// point at code, some inside the function, is taken too: GCC points cases, often the default,
+/// at the function's `.cold` partition.
 fn recover_jump_table(
     pe: &PeFile,
     table_rva: u32,
@@ -922,6 +934,7 @@ fn recover_jump_table(
     fn_end: u32,
     count: Option<usize>,
     stop_at: Option<u32>,
+    known_base: bool,
 ) -> Vec<u32> {
     let Some(off) = pe.rva_to_offset(table_rva) else {
         return Vec::new();
@@ -929,35 +942,46 @@ fn recover_jump_table(
     let in_fn = |rva: u32| rva >= fn_rva && rva < fn_end && is_exec_rva(pe, rva);
     let max = count.unwrap_or(1024).min(4096);
     let max_bytes = stop_at.map_or(usize::MAX, |s| s.saturating_sub(table_rva) as usize);
-    let read = |width: usize, decode: &dyn Fn(&[u8]) -> Option<u32>| {
-        let mut out = Vec::new();
-        let mut pos = off;
-        while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
-            match decode(&pe.raw[pos..pos + width]).filter(|&t| in_fn(t)) {
-                Some(t) => out.push(t),
-                None => break,
+    let read =
+        |width: usize, decode: &dyn Fn(&[u8]) -> Option<u32>, accept: &dyn Fn(u32) -> bool| {
+            let mut out = Vec::new();
+            let mut pos = off;
+            while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
+                match decode(&pe.raw[pos..pos + width]).filter(|&t| accept(t)) {
+                    Some(t) => out.push(t),
+                    None => break,
+                }
+                pos += width;
             }
-            pos += width;
-        }
-        out
-    };
-    let modes = [
+            out
+        };
+    let decoders: [(usize, &EntryDecoder<'_>); 3] = [
         // MSVC 32-bit RVA table (`image_base + entry_u32`).
-        read(4, &|b| Some(u32::from_le_bytes(b.try_into().unwrap()))),
+        (4, &|b| Some(u32::from_le_bytes(b.try_into().unwrap()))),
         // GCC/MinGW/Clang table-relative signed 32-bit offsets (`table_rva + entry_i32`).
-        read(4, &|b| {
+        (4, &|b| {
             let rel = i32::from_le_bytes(b.try_into().unwrap());
             (i64::from(table_rva) + i64::from(rel)).try_into().ok()
         }),
         // Absolute 64-bit VA table (`entry_u64 - image_base`).
-        read(8, &|b| {
+        (8, &|b| {
             va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap()))
         }),
     ];
-    if let Some(n) = count
-        && let Some(exact) = modes.iter().find(|m| m.len() == n)
-    {
-        return exact.clone();
+    let modes: Vec<Vec<u32>> = decoders.iter().map(|(w, d)| read(*w, *d, &in_fn)).collect();
+    if let Some(n) = count {
+        if let Some(exact) = modes.iter().find(|m| m.len() == n) {
+            return exact.clone();
+        }
+        let any_code = |rva: u32| is_exec_rva(pe, rva);
+        if known_base
+            && let Some(split) = decoders
+                .iter()
+                .map(|(w, d)| read(*w, *d, &any_code))
+                .find(|m| m.len() == n && m.iter().any(|&t| in_fn(t)))
+        {
+            return split;
+        }
     }
     let min = count.unwrap_or(2).min(2);
     modes

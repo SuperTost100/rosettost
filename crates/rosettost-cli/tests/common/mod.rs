@@ -25,3 +25,30 @@ pub fn tool_missing(tool: &str) {
          or set ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 to skip the tests that need it."
     );
 }
+
+/// Extra flags that make the MinGW `compiler` (gcc or g++) link a fixture against msvcrt.dll.
+/// Ubuntu's MinGW defaults to msvcrt.dll and needs none; Homebrew's defaults to the UCRT, so
+/// it gets the msvcrt headers and import library instead.
+#[allow(dead_code)]
+pub fn mingw_msvcrt_flags(compiler: &str) -> Vec<&'static str> {
+    use std::io::Write as _;
+    let Ok(mut child) = Command::new(compiler)
+        .args(["-E", "-x", "c", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let _ =
+        child.stdin.take().unwrap().write_all(
+            b"#include <_mingw.h>\n#ifdef _UCRT\nrosettost_default_crt_is_ucrt\n#endif\n",
+        );
+    let out = child.wait_with_output().unwrap();
+    if String::from_utf8_lossy(&out.stdout).contains("rosettost_default_crt_is_ucrt") {
+        vec!["-mcrtdll=msvcrt-os", "-D__MSVCRT_VERSION__=0x700"]
+    } else {
+        Vec::new()
+    }
+}

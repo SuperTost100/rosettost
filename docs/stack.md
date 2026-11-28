@@ -39,6 +39,12 @@ flowchart LR
 - **Static TLS.** Each module with a TLS directory gets an index written to its `AddressOfIndex`, and each thread gets a block per module copied from the template, reached through `TEB.ThreadLocalStoragePointer` (`gs:[0x58]` on x64, `[x18, #0x58]` on ARM64, `fs:[0x2C]` on x86). TLS callbacks and `DllMain` get process and thread attach and detach notifications in load order, one at a time under a loader lock.
 - **IAT and indirect calls.** Direct calls to PE Import Address Table slots (and thunks that jump straight to an IAT slot) are lowered directly at the call site. Indirect calls through registers or function pointers dispatch through a generated guest-address lookup table covering both lifted guest functions and imported API entry points.
 
+## How the generated C is compiled
+
+- **Translation units.** A shared header (`rt_common.h`) holds the CPU state, the helpers and a declaration of every lifted function. The image bytes go into `rt_image.c` as one string literal (compiled at `-O0`), the glue and the dispatchers into `rt_runtime.c` (`-O2`), and the lifted functions, in address order, into `rt_code_NNN.c` units of about 1/24 of the code each, between 256 KB and 2 MB of C. Code units build at `-O1` when the module has more than 256 functions and at `-O2` otherwise (`ROSETTOST_OPT_LEVEL` overrides that).
+- **Indirect calls.** `rt_call_indirect` and `rt_tail_indirect` find the lifted function for a guest address in a hash table generated with the code, so their cost at compile time doesn't grow with the number of functions.
+- **Scheduling.** Units compile largest first on one worker per core (`ROSETTOST_JOBS` sets fewer). A worker starts a unit only when the estimated peak memory of the running clang processes, this one included, fits in three quarters of the memory that was free when the build started. A function too large to optimize in about 1.5 GB builds at `-O0`.
+
 ## Build and verification workflow
 
 Development, unit tests and MinGW-compiled Windows PE integration tests run on `devbox` (Linux x86_64), where generated C code can also be compiled with host `clang` to verify translated execution, stdout, exit codes and file I/O automatically. Apple Silicon Mach-O compilation, `otool -L` linkage checks, `codesign --verify` and live `.app` execution tests run on Tost's linked MacBook Pro.

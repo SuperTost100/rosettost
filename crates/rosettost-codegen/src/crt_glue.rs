@@ -2195,10 +2195,11 @@ mod tests {
                     "-Werror=implicit-function-declaration",
                     "-Werror=incompatible-pointer-types",
                     "-Werror=int-conversion",
-                    "-x",
-                    "c",
-                    "-",
                 ])
+                .args(crate::syntax_check_args(&module_with_every_crt_import(
+                    arch,
+                )))
+                .arg("-")
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
