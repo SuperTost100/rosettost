@@ -26,7 +26,7 @@ These are the official Windows builds, translated and run with `rosettost run` (
 | XZ Utils 5.8.4              | x64, x86      | Compresses with `-9` and with four threads, and decompresses to the same bytes as the host's `xz`             |
 | Ninja 1.13.2                | x64           | Builds a two-step `build.ninja` whose rules run native programs, then finds nothing to do on the second run   |
 | just 1.59.0                 | x64           | Lists a justfile's recipes and runs recipes with arguments through `/bin/sh`                                  |
-| bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting (with `--allow-stubs`, see below)                                   |
+| bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting                                                                     |
 | Perl 5.32 (Strawberry Perl) | x64           | `perl -e` scripts, and ExifTool 13.64 reading the size and comment of a PNG (with `--allow-stubs`, see below) |
 
 Python loads its extension modules by name, so pass the ones a script needs with `--load-dll`:
@@ -44,7 +44,7 @@ for m in Fcntl POSIX File/Glob List/Util Cwd Encode Time/HiRes Data/Dumper Diges
 rosettost run --allow-stubs $DLLS $E/perl.exe -- $E/exiftool.pl photo.png
 ```
 
-bat and Perl import a few calls that belong to the GUI lowerings, which don't have them yet: `user32` keyboard-layout and window-owner queries in bat (`GetKeyboardLayout`, `ToUnicodeEx`, `GetWindowThreadProcessId`), and `InitCommonControls`, `CallMsgFilterA` and `PostThreadMessageA` in Perl, which also imports `WSCEnumProtocols` and msvcrt's `__pioinfo` table. `--allow-stubs` links them as stubs, and neither app calls them for the tasks above.
+Perl imports `WSCEnumProtocols` and msvcrt's `__pioinfo` table, which Rosettost doesn't lower yet. `--allow-stubs` links them as stubs, and Perl doesn't use them for the tasks above.
 
 ### GUI apps
 
