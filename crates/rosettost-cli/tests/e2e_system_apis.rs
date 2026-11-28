@@ -78,6 +78,24 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
     Some(bin)
 }
 
+/// Runs `cmd` and returns its output, killing it if it runs longer than `secs` seconds.
+fn output_within(cmd: &mut Command, secs: u64) -> Output {
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
 fn assert_all_checks_passed(out: &Output, done_marker: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -147,7 +165,16 @@ fn system_information_messages_locale_and_resources() {
     let Some(bin) = build_fixture(&tmp, "glue_sysinfo_win64", &["-lntdll", "-lversion"]) else {
         return;
     };
-    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    // A FIFO with no writer: GetBinaryType must reject it instead of waiting.
+    #[cfg(unix)]
+    {
+        let status = Command::new("mkfifo")
+            .arg(tmp.join("binary_type_fifo"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+    }
+    let out = output_within(Command::new(&bin).current_dir(&tmp), 120);
     assert_all_checks_passed(&out, "glue_sysinfo=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -332,6 +359,8 @@ fn console_cells_and_cursor_on_a_terminal() {
         "\x1b[?25h",
         "\x1b7\x1b[2;3H\x1b[0;92;40mHi",
         "\x1b[4;79H\x1b[0;37;40mzz\x1b[0m\x1b8",
+        // Byte 0xC4 in code page 437 is U+2500.
+        "\x1b7\x1b[7;6H\x1b[0;37;40m\u{2500}",
     ] {
         assert!(text.contains(want), "missing {want:?} in {text:?}");
     }
@@ -355,6 +384,44 @@ fn raise_fail_fast_exception_ends_the_process_at_once() {
     {
         // The exit status keeps the low byte of the code, as a Unix process can.
         assert_eq!(out.status.code(), Some(0x34), "{:?}", out.status);
+    }
+
+    // A call outside the program names the address and the caller, and keeps the native stack
+    // that ROSETTOST_TRACE_CRASH asks for.
+    let out = Command::new(&bin)
+        .arg("badcall")
+        .env("ROSETTOST_TRACE_CRASH", "1")
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(125)
+            && stderr.contains("indirect call target 0x1234 outside guest image")
+            && stderr.lines().count() > 2,
+        "exit {:?}, stderr {stderr:?}",
+        out.status.code()
+    );
+
+    // Failing fast gives the terminal back as it was: echo is on again afterwards.
+    #[cfg(target_os = "linux")]
+    if Command::new("script")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let out = Command::new("script")
+            .arg("-qfec")
+            .arg(format!("stty sane; {} tty; stty -a", bin.display()))
+            .arg("/dev/null")
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("0xE0001234") && text.contains(" echo ") && text.contains(" icanon"),
+            "{text}"
+        );
     }
     let _ = fs::remove_dir_all(&tmp);
 }

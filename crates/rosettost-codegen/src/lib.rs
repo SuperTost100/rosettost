@@ -1545,7 +1545,8 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
         )
         .unwrap();
     } else if arch == Architecture::X64 {
-        out.push_str("        fprintf(stderr, \"[rosettost trap] indirect call target 0x%llx outside guest image (caller ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(ret_va - g_image_base)); _exit(125);\n    }\n");
+        // Through rt_trap, which adds the native stack under ROSETTOST_TRACE_CRASH=1.
+        out.push_str("        char _m[160]; snprintf(_m, sizeof(_m), \"indirect call target 0x%llx outside guest image (caller ret RVA 0x%llx)\", (unsigned long long)target, (unsigned long long)(ret_va - g_image_base)); rt_trap(_m);\n    }\n");
     } else {
         writeln!(
             out,

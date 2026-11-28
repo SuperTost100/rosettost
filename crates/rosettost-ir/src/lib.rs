@@ -105,8 +105,9 @@ pub struct CompatibilityReport {
     pub is_dotnet: bool,
     pub relocs_stripped: bool,
     /// A module without relocations can't be placed at its preferred base. A main executable
-    /// without relocations is supported: x64 and ARM64 ones are mapped at their preferred base
-    /// when the program starts, and an x86 one when its combined image fits there in the arena.
+    /// without relocations is supported: an x64 one is mapped at its preferred base when the
+    /// program starts, and an x86 one when its combined image fits there in the arena. Windows
+    /// doesn't load ARM64 images without relocations, so those are refused.
     pub relocs_stripped_unsupported: bool,
     pub has_tls: bool,
     pub has_delay_imports: bool,
@@ -1234,6 +1235,7 @@ pub fn audit_pe_graph(
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
+        || (pe.relocs_stripped && pe.architecture == Architecture::Arm64)
         || (pe.relocs_stripped
             && pe.architecture == Architecture::X86
             && u64::from(x86_image_va(

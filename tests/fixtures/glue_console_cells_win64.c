@@ -36,6 +36,15 @@ void entry(void) {
     for (int i = 0; i < 8; i++) { row[i].Char.UnicodeChar = L'z'; row[i].Attributes = 7; }
     check("write_cells_clipped", WriteConsoleOutputW(g_out, row, wide, from, &clipped) && clipped.Left == 78 && clipped.Right == 79);
 
+    /* An ANSI cell is a byte in the output code page: 0xC4 is a horizontal line in CP437. */
+    check("output_cp_437", SetConsoleOutputCP(437));
+    CHAR_INFO line[1];
+    line[0].Char.AsciiChar = (CHAR)0xC4; line[0].Attributes = 7;
+    COORD one = { 1, 1 };
+    SMALL_RECT at = { 5, 6, 5, 6 };
+    check("write_cp437_cell", WriteConsoleOutputA(g_out, line, one, from, &at));
+    SetConsoleOutputCP(CP_UTF8);
+
     put("\n");
     finish("glue_console_cells");
 }

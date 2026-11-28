@@ -972,8 +972,11 @@ static uint64_t rt_win_get_binary_type(const char *path, uint32_t *type) {
     char host[2048]; struct stat lst;
     if (!type) { g_last_error = 87; return 0; }
     if (!rt_map_existing(path, host, sizeof(host), &lst)) return 0;
-    int fd = open(host, O_RDONLY | O_CLOEXEC);
+    /* O_NONBLOCK: a FIFO must not wait for a writer; only regular files can be programs. */
+    int fd = open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); g_last_error = 193; return 0; } /* ERROR_BAD_EXE_FORMAT */
     uint8_t h[512];
     ssize_t n = pread(fd, h, sizeof(h), 0);
     uint32_t pe_off = 0;

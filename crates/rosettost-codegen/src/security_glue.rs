@@ -43,7 +43,7 @@ static size_t rt_well_known_sid(uint32_t type, uint8_t out[68]) {
     switch (type) {
     case 1: return rt_sid_make(out, 1, 1, &z);
     case 2: return rt_sid_make(out, 2, 1, &z);
-    case 4: return rt_sid_make(out, 5, 1, &w4);
+    case 11: return rt_sid_make(out, 5, 1, &w4); /* WinInteractiveSid, S-1-5-4 */
     case 17: return rt_sid_make(out, 5, 1, &e);
     case 22: return rt_sid_make(out, 5, 1, &sy);
     case 26: return rt_sid_make(out, 5, 2, ba);

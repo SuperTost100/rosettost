@@ -1,5 +1,6 @@
-/* An x64 exe linked with /fixed (no base relocations), built with clang for
-   x86_64-pc-windows-msvc. Old MinGW builds (Lua, Perl) and Go programs look like this. It must
+/* An x64 or ARM64 exe linked with /fixed (no base relocations), built with clang for
+   x86_64-pc-windows-msvc or aarch64-pc-windows-msvc. Old MinGW builds (Lua, Perl) and Go
+   programs look like this. It must
    load at its preferred base, because its absolute addresses (a function pointer table and a
    pointer to a global in its data) are never relocated. Prints "ok <check>" or "FAIL <check>",
    then "x64_fixed_base=ok". */

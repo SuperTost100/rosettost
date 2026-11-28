@@ -281,7 +281,13 @@ static void rt_ko_ov_complete(int fd, void *ov) {
     }
     if (!no_port && status == 0 && fd >= 0 && fd < 4096 && !(g_fd_iocp_modes[fd] & 1u)) rt_iocp_post_for_fd(fd, (const uint8_t*)ov, 0, bytes);
 }
-__attribute__((constructor)) static void rt_kobj_glue_init(void) { g_rt_ov_complete_hook = rt_ko_ov_complete; }
+static void rt_iocp_retain(uint64_t port);
+static void rt_iocp_release(uint64_t port);
+__attribute__((constructor)) static void rt_kobj_glue_init(void) {
+    g_rt_ov_complete_hook = rt_ko_ov_complete;
+    g_rt_iocp_retain_hook = rt_iocp_retain;
+    g_rt_iocp_release_hook = rt_iocp_release;
+}
 #endif
 
 /* --- APC queue --- */
@@ -1005,8 +1011,22 @@ static bool rt_iocp_push_locked(RtKObj *o, uint64_t key, uint64_t ov, uint64_t s
 static void rt_iocp_post_for_fd(int fd, const uint8_t *ov, uint64_t status, uint64_t bytes) {
     if (fd < 0 || fd >= 4096) return;
     pthread_mutex_lock(&g_ko_mu);
-    RtKObj *o = g_fd_iocp_port[fd] ? rt_iocp_get_locked(g_fd_iocp_port[fd]) : NULL;
-    if (o) rt_iocp_push_locked(o, g_fd_iocp_key[fd], (uint64_t)(uintptr_t)ov, status, (uint32_t)bytes);
+    /* The association holds the port object itself, so a port whose handles are all closed
+       still gets its packets, and a new port that reuses the handle number gets none. */
+    RtKObj *o = (RtKObj*)(uintptr_t)g_fd_iocp_port[fd];
+    if (o && o->type == RT_KO_IOCP) rt_iocp_push_locked(o, g_fd_iocp_key[fd], (uint64_t)(uintptr_t)ov, status, (uint32_t)bytes);
+    pthread_mutex_unlock(&g_ko_mu);
+}
+
+static void rt_iocp_retain(uint64_t port) {
+    pthread_mutex_lock(&g_ko_mu);
+    ((RtKObj*)(uintptr_t)port)->refs++;
+    pthread_mutex_unlock(&g_ko_mu);
+}
+
+static void rt_iocp_release(uint64_t port) {
+    pthread_mutex_lock(&g_ko_mu);
+    rt_ko_unref_locked((RtKObj*)(uintptr_t)port);
     pthread_mutex_unlock(&g_ko_mu);
 }
 
@@ -1024,10 +1044,10 @@ static uint64_t rt_win_create_io_completion_port(uint64_t file, uint64_t port, u
         g_last_error = 87; return 0;
     }
     uint64_t h = port;
+    RtKObj *o = NULL;
     if (!port) {
         RtIocp *io = (RtIocp*)calloc(1, sizeof(RtIocp));
         if (!io) { g_last_error = 8; return 0; }
-        RtKObj *o = NULL;
         h = rt_ko_create(RT_KO_IOCP, NULL, &o, NULL);
         if (!h) { free(io); return 0; }
         pthread_mutex_lock(&g_ko_mu);
@@ -1035,11 +1055,17 @@ static uint64_t rt_win_create_io_completion_port(uint64_t file, uint64_t port, u
         pthread_mutex_unlock(&g_ko_mu);
     } else {
         pthread_mutex_lock(&g_ko_mu);
-        bool ok = rt_iocp_get_locked(port) != NULL;
+        o = rt_iocp_get_locked(port);
         pthread_mutex_unlock(&g_ko_mu);
-        if (!ok) { g_last_error = 6; return 0; }
+        if (!o) { g_last_error = 6; return 0; }
     }
-    if (fd >= 0) { g_fd_iocp_key[fd] = key; g_fd_iocp_port[fd] = h; }
+    if (fd >= 0) {
+        pthread_mutex_lock(&g_ko_mu);
+        o->refs++; /* released when the descriptor closes */
+        pthread_mutex_unlock(&g_ko_mu);
+        g_fd_iocp_key[fd] = key;
+        g_fd_iocp_port[fd] = (uint64_t)(uintptr_t)o;
+    }
     g_last_error = 0;
     return h;
 }
@@ -1119,7 +1145,7 @@ static uint64_t rt_win_set_file_completion_notification_modes(uint64_t h, uint32
     int fd = rt_handle_to_fd(h);
     if (fd < 0 || fd >= 4096) { g_last_error = 6; return 0; }
     if (flags & ~3u) { g_last_error = 87; return 0; }
-    g_fd_iocp_modes[fd] = (uint8_t)flags;
+    g_fd_iocp_modes[fd] |= (uint8_t)flags; /* a mode can't be turned off again */
     return 1;
 }
 

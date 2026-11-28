@@ -355,6 +355,45 @@ fn x64_exe_without_relocations_runs_at_its_preferred_base() {
     let _ = fs::remove_dir_all(&tc.dir);
 }
 
+/// Windows doesn't load ARM64 images without relocations, and lld-link refuses to make one, so
+/// the test marks a normal one as relocation-free. Rosettost must refuse it rather than run it
+/// with the functions its data points to undiscovered.
+#[test]
+fn arm64_exe_without_relocations_is_refused() {
+    let Some(tc) = toolchain("arm64_fixed") else {
+        return;
+    };
+    let k32 = tc.import_lib("loader_kernel32.def", "arm64");
+    let obj = tc.compile(
+        "aarch64-pc-windows-msvc",
+        "x64_fixed_base.c",
+        "fixed_a64.obj",
+        &["FIXED_BASE=0x140000000ull"],
+    );
+    let exe = tc.link(
+        &["/entry:entry", "/subsystem:console"],
+        &[&obj, &k32],
+        "fixed_a64.exe",
+    );
+    let mut bytes = fs::read(&exe).unwrap();
+    let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    bytes[pe + 22] |= 1; // IMAGE_FILE_RELOCS_STRIPPED in the COFF characteristics
+    fs::write(&exe, &bytes).unwrap();
+    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(tc.path("fixed_a64.bin"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&conv.stderr);
+    assert!(
+        !conv.status.success() && stderr.contains("ARM64 executable without relocations"),
+        "convert of a relocation-free ARM64 exe: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&tc.dir);
+}
+
 #[test]
 fn x86_exe_without_relocations_runs_at_its_preferred_base() {
     let Some(tc) = toolchain("x86_fixed") else {

@@ -319,6 +319,14 @@ void entry(void) {
     check("well_known_world", CreateWellKnownSid(WinWorldSid, NULL, wk, &wk_len) && IsWellKnownSid(wk, WinWorldSid) && !IsWellKnownSid(wk, WinBuiltinAdministratorsSid));
     wk_len = sizeof(wk);
     check("well_known_admins", CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, wk, &wk_len) && IsWellKnownSid(wk, WinBuiltinAdministratorsSid) && !IsWellKnownSid(wk, WinWorldSid));
+    /* Against a literal SID, so the two calls can't agree on the same wrong mapping: S-1-5-4 is
+       Interactive (type 11); Creator Group (type 4) is S-1-3-1. */
+    PSID interactive = NULL;
+    wk_len = sizeof(wk);
+    check("well_known_interactive", ConvertStringSidToSidA("S-1-5-4", &interactive) && IsWellKnownSid(interactive, WinInteractiveSid)
+          && !IsWellKnownSid(interactive, WinCreatorGroupSid)
+          && CreateWellKnownSid(WinInteractiveSid, NULL, wk, &wk_len) && EqualSid(wk, interactive));
+    if (interactive) LocalFree(interactive);
 
     finish("glue_security");
 }

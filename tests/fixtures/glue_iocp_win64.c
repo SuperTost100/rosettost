@@ -9,6 +9,15 @@ NTSTATUS NTAPI NtCreateNamedPipeFile(PHANDLE, ULONG, POBJECT_ATTRIBUTES, PIO_STA
 
 static HANDLE g_port;
 static volatile LONG g_waiter_got;
+static HANDLE g_late_writer;
+
+static DWORD WINAPI late_write(LPVOID arg) {
+    (void)arg;
+    Sleep(400);
+    DWORD w;
+    WriteFile(g_late_writer, "late", 4, &w, NULL);
+    return 0;
+}
 
 static DWORD WINAPI waiter(LPVOID arg) {
     (void)arg;
@@ -129,7 +138,88 @@ static void named_pipe_on_port(void) {
     SetLastError(0);
     check_num("eof_read_queues_nothing", !GetQueuedCompletionStatus(g_port, &n, &key, &ov, 0) && GetLastError() == WAIT_TIMEOUT, GetLastError());
     CloseHandle(pipe);
+
+    /* A read on an overlapped pipe with no data returns ERROR_IO_PENDING at once and completes
+       through the port when data arrives, so one quiet child doesn't stall ninja's loop. */
+    name[len - 1] = 'c';
+    pipe = CreateNamedPipeA(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 0, 0, INFINITE, NULL);
+    CreateIoCompletionPort(pipe, g_port, 88, 0);
+    zero(&conn, sizeof(conn));
+    ConnectNamedPipe(pipe, &conn);
+    client = CreateFileA(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    check("third_connect_on_port", GetQueuedCompletionStatus(g_port, &n, &key, &ov, 5000) && key == 88 && ov == &conn);
+    g_late_writer = client;
+    HANDLE writer = CreateThread(NULL, 0, late_write, NULL, 0, NULL);
+    zero(&rd, sizeof(rd));
+    ULONGLONG t0 = GetTickCount64();
+    SetLastError(0);
+    r = ReadFile(pipe, buf, sizeof(buf), NULL, &rd);
+    DWORD err = GetLastError();
+    ULONGLONG took = GetTickCount64() - t0;
+    check_num("empty_pipe_read_pending", !r && err == ERROR_IO_PENDING, err);
+    check_num("empty_pipe_read_returns_at_once", took < 200, took);
+    check("pending_read_not_done", !GetOverlappedResult(pipe, &rd, &bytes, FALSE) && GetLastError() == ERROR_IO_INCOMPLETE);
+    check("pending_read_completes_on_port", GetQueuedCompletionStatus(g_port, &n, &key, &ov, 5000) && key == 88 && ov == &rd && n == 4 && buf[0] == 'l' && buf[3] == 'e');
+    WaitForSingleObject(writer, 5000);
+    CloseHandle(writer);
+
+    /* CancelIoEx ends a pending read with ERROR_OPERATION_ABORTED and queues that packet. */
+    ev = CreateEventA(NULL, TRUE, TRUE, NULL);
+    zero(&rd, sizeof(rd));
+    rd.hEvent = ev;
+    SetLastError(0);
+    r = ReadFile(pipe, buf, sizeof(buf), NULL, &rd);
+    check_num("second_read_pending", !r && GetLastError() == ERROR_IO_PENDING, GetLastError());
+    check("pending_read_resets_event", WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+    check("cancel_pending_read", CancelIoEx(pipe, &rd));
+    SetLastError(0);
+    check_num("cancelled_read_result", !GetOverlappedResult(pipe, &rd, &bytes, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED, GetLastError());
+    check("cancelled_read_sets_event", WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+    SetLastError(0);
+    BOOL cq = GetQueuedCompletionStatus(g_port, &n, &key, &ov, 5000);
+    check_num("cancelled_read_packet", !cq && GetLastError() == ERROR_OPERATION_ABORTED && key == 88 && ov == &rd, GetLastError());
+    CloseHandle(ev);
+    CloseHandle(client);
+    CloseHandle(pipe);
     check("close_port", CloseHandle(g_port));
+}
+
+/* Associations hold the port object: a port that reuses a closed port's handle number gets
+   none of its packets. Duplicates share the association, and completion modes only add up. */
+static void association_lifetime(void) {
+    HANDLE rp, wp;
+    check("anon_pipe", CreatePipe(&rp, &wp, NULL, 0));
+    HANDLE port_a = CreateIoCompletionPort(rp, NULL, 1, 0);
+    check("associate_new_port", port_a != NULL);
+    CloseHandle(port_a);
+    HANDLE port_b = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    DWORD w, n = 0, bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED ov = NULL;
+    char buf[8];
+    OVERLAPPED rd;
+    WriteFile(wp, "x", 1, &w, NULL);
+    zero(&rd, sizeof(rd));
+    check("read_for_closed_port", ReadFile(rp, buf, sizeof(buf), &bytes, &rd) && bytes == 1);
+    SetLastError(0);
+    check_num("closed_port_packet_not_redirected", !GetQueuedCompletionStatus(port_b, &n, &key, &ov, 0) && GetLastError() == WAIT_TIMEOUT, key);
+
+    HANDLE rp2, wp2;
+    CreatePipe(&rp2, &wp2, NULL, 0);
+    check("associate_second_pipe", CreateIoCompletionPort(rp2, port_b, 2, 0) == port_b);
+    HANDLE dup = NULL;
+    DuplicateHandle(GetCurrentProcess(), rp2, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    WriteFile(wp2, "y", 1, &w, NULL);
+    zero(&rd, sizeof(rd));
+    ReadFile(dup, buf, sizeof(buf), &bytes, &rd);
+    check("duplicate_shares_association", GetQueuedCompletionStatus(port_b, &n, &key, &ov, 1000) && key == 2 && ov == &rd && n == 1);
+
+    check("skip_port_mode", SetFileCompletionNotificationModes(rp2, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS));
+    check("skip_event_mode", SetFileCompletionNotificationModes(rp2, FILE_SKIP_SET_EVENT_ON_HANDLE));
+    WriteFile(wp2, "z", 1, &w, NULL);
+    zero(&rd, sizeof(rd));
+    ReadFile(rp2, buf, sizeof(buf), &bytes, &rd);
+    SetLastError(0);
+    check_num("modes_add_up", !GetQueuedCompletionStatus(port_b, &n, &key, &ov, 0) && GetLastError() == WAIT_TIMEOUT, key);
+    CloseHandle(dup); CloseHandle(rp2); CloseHandle(wp2); CloseHandle(rp); CloseHandle(wp); CloseHandle(port_b);
 }
 
 /* Rust's std: NtOpenFile on the pipe file system, an unnamed pipe made under it, then its other
@@ -169,6 +259,20 @@ static void unnamed_nt_pipe(void) {
     SetLastError(0);
     check_num("read_after_writer_closed", !ReadFile(ours, buf, sizeof(buf), &r, NULL) && GetLastError() == ERROR_BROKEN_PIPE, GetLastError());
     CloseHandle(ours);
+
+    /* A pipe closed before its other end was opened takes that end with it. */
+    HANDLE first = NULL, after_r = NULL, after_w = NULL;
+    oa.RootDirectory = fs;
+    for (int i = 0; i < 300; i++) {
+        HANDLE p = NULL;
+        NtCreateNamedPipeFile(&p, SYNCHRONIZE | GENERIC_READ, &oa, &iosb, FILE_SHARE_WRITE, 2, 0x20, 0, 0, 0, 1, 4096, 4096, &timeout);
+        if (i == 0) first = p;
+        CloseHandle(p);
+    }
+    /* With the other ends leaked, the next descriptors would come after 300 of them. */
+    CreatePipe(&after_r, &after_w, NULL, 0);
+    check_num("abandoned_pipes_release_their_other_end", first && after_w && (ULONG_PTR)after_w - (ULONG_PTR)first < 16, (ULONG_PTR)after_w - (ULONG_PTR)first);
+    CloseHandle(after_r); CloseHandle(after_w);
     CloseHandle(fs);
 }
 
@@ -192,6 +296,7 @@ void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     completion_ports();
     named_pipe_on_port();
+    association_lifetime();
     unnamed_nt_pipe();
     compare_object_handles();
     finish("glue_iocp");

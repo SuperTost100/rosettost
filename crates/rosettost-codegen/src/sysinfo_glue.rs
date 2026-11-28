@@ -1081,7 +1081,10 @@ static uint64_t rt_win_get_system_times(uint64_t *idle, uint64_t *kernel, uint64
 #ifdef __APPLE__
     host_cpu_load_info_data_t li;
     mach_msg_type_number_t cnt = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&li, &cnt) != KERN_SUCCESS) { g_last_error = 31; return 0; }
+    mach_port_t host = mach_host_self();
+    kern_return_t kr = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&li, &cnt);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) { g_last_error = 31; return 0; }
     t_user = (uint64_t)li.cpu_ticks[CPU_STATE_USER] + li.cpu_ticks[CPU_STATE_NICE];
     t_sys = li.cpu_ticks[CPU_STATE_SYSTEM];
     t_idle = li.cpu_ticks[CPU_STATE_IDLE];
@@ -1108,6 +1111,7 @@ static void rt_win_raise_fail_fast(const uint8_t *record) {
     if (record) memcpy(&code, record, 4);
     fprintf(stderr, "[rosettost] fail fast: exception 0x%08X\n", code);
     fflush(stderr);
+    rt_run_exit_hook(); /* puts the terminal back; no guest exit routine runs */
     _exit((int)code);
 }
 "##;
@@ -1609,7 +1613,14 @@ static uint64_t rt_win_write_console_output(uint64_t h, const uint8_t *cells, ui
                 cur_attr = attr;
             }
             char out[8] = { 0 };
-            uint16_t w1[2] = { wide ? ch : (uint16_t)(uint8_t)ch, 0 };
+            /* An ANSI cell is a byte in the console output code page. */
+            uint16_t u = ch;
+            if (!wide) {
+                uint8_t b = (uint8_t)ch;
+                u = rt_cp_kind(g_console_out_cp) == 1 ? rt_sb_to_u(g_console_out_cp, b) : (b < 0x80 ? b : 0xFFFD);
+                if (u == 0xFFFF) u = '?';
+            }
+            uint16_t w1[2] = { u, 0 };
             if (!w1[0] || !rt_utf16_to_utf8(w1, out, sizeof(out)) || !out[0]) { out[0] = ' '; out[1] = 0; }
             rt_write_all(fd, out, strlen(out));
         }

@@ -821,12 +821,21 @@ static void (*g_rt_ov_complete_hook)(int fd, void *ov) = NULL;
 /* The I/O completion port each descriptor is associated with (CreateIoCompletionPort), its
    completion key, and its SetFileCompletionNotificationModes flags. Closing the handle ends the
    association. */
-static uint64_t g_fd_iocp_port[4096];
+static uint64_t g_fd_iocp_port[4096]; /* the port object (RtKObj*), which the association holds a reference to */
 static uint64_t g_fd_iocp_key[4096];
 static uint8_t g_fd_iocp_modes[4096];
+/* Take and drop a reference to a port object; set by the kernel object glue. */
+static void (*g_rt_iocp_retain_hook)(uint64_t port) = NULL;
+static void (*g_rt_iocp_release_hook)(uint64_t port) = NULL;
 static void rt_fd_iocp_forget(int fd) {
-    if (fd >= 0 && fd < 4096) { g_fd_iocp_port[fd] = 0; g_fd_iocp_key[fd] = 0; g_fd_iocp_modes[fd] = 0; }
+    if (fd < 0 || fd >= 4096) return;
+    uint64_t port = g_fd_iocp_port[fd];
+    g_fd_iocp_port[fd] = 0; g_fd_iocp_key[fd] = 0; g_fd_iocp_modes[fd] = 0;
+    if (port && g_rt_iocp_release_hook) g_rt_iocp_release_hook(port);
 }
+/* Starts an overlapped read that can't complete yet on a handle opened for overlapped I/O, and
+   returns true when it did (the caller reports ERROR_IO_PENDING). Set by the pipe glue. */
+static bool (*g_rt_async_read_hook)(int fd, void *buf, uint32_t len, void *ov) = NULL;
 /* Cancels pending I/O that a family keeps on its own threads (overlapped ConnectNamedPipe): on
    descriptor `fd`, only the request using `ov` when it is set, only requests issued by thread
    `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
@@ -1333,6 +1342,7 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         memcpy(&off_lo, (const uint8_t*)ov + 16, 4);
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
+        if (len > 0 && g_rt_async_read_hook && g_rt_async_read_hook(fd, buf, len, ov)) { g_last_error = 997; return 0; } /* ERROR_IO_PENDING */
         n = pread(fd, buf, (size_t)len, off);
         bool seekable = true;
         if (n < 0 && errno == ESPIPE) { seekable = false; n = read(fd, buf, (size_t)len); } /* pipes and sockets have no offset */
@@ -1384,6 +1394,13 @@ static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
     if (fd < 0 || !dst_out) { g_last_error = 6; return 0; }
     int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0); /* bInheritHandle decides, after the call */
     if (nfd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    /* The duplicate names the same file, so it shares its completion port association.
+       shortcut: a duplicate made before CreateIoCompletionPort doesn't share it; track open file
+       identities across duplicates if an app associates a handle after duplicating it. */
+    if (fd < 4096 && nfd < 4096 && g_fd_iocp_port[fd]) {
+        if (g_rt_iocp_retain_hook) g_rt_iocp_retain_hook(g_fd_iocp_port[fd]);
+        g_fd_iocp_port[nfd] = g_fd_iocp_port[fd]; g_fd_iocp_key[nfd] = g_fd_iocp_key[fd]; g_fd_iocp_modes[nfd] = g_fd_iocp_modes[fd];
+    }
     pthread_mutex_lock(&g_open_files_mu);
     for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
         if (g_open_files[i].in_use && g_open_files[i].fd == fd) {
@@ -2505,9 +2522,13 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
         alloc_base = rb; alloc_prot = r->alloc_protect; region = a - base;
         state = first ? 0x1000u : 0x2000u; prot = first; type = 0x20000u; /* MEM_PRIVATE */
     } else if (rt_stack_find(base, &alloc_base, &region)) {
-        /* A guest stack: one committed read-write reservation. */
-        region -= base;
-        alloc_prot = 0x04u; state = 0x1000u; prot = 0x04u; type = 0x20000u;
+        /* A guest stack: one committed read-write reservation, whose pages keep the protection
+           VirtualProtect gave them. */
+        uintptr_t hi = (uintptr_t)region, a = base;
+        prot = rt_logical_prot_locked(base);
+        while (a < hi && rt_logical_prot_locked(a) == prot) a += RT_GPAGE;
+        region = a - base;
+        alloc_prot = 0x04u; state = 0x1000u; type = 0x20000u;
     } else {
         bool in_image = base >= g_image_base && base < g_image_base + g_pe_image_size;
         bool mapped = in_image || rt_page_mapped(base);

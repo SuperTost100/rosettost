@@ -83,7 +83,7 @@ The lifted CPUID reports exactly the x64 set above, so code behind a CPUID check
 
 ## Programs and DLLs
 
-- **Executables without base relocations** (old MinGW builds such as the official Lua and Perl ones) load at their preferred base, which their code and data hold as constants. A Mac reserves the low 4 GB of every process, so there only executables based above 4 GB can load; this hasn't been checked on a Mac yet.
+- **x64 executables without base relocations** (old MinGW builds such as the official Lua and Perl ones) load at their preferred base, which their code and data hold as constants. Windows itself doesn't load ARM64 images without relocations, so Rosettost refuses those. A Mac reserves the low 4 GB of every process, so there only executables based above 4 GB can load; this hasn't been checked on a Mac yet.
 - **Companion DLLs** next to the `.exe` are found recursively and linked into one image, with export forwarders, `DllMain` attach and detach (thread notifications included), and `LoadLibrary` and `GetProcAddress`. A DLL the program only loads by name goes in with `--load-dll`.
 - **Static TLS** (`__declspec(thread)`, `thread_local`) gets a block per thread and module, and TLS callbacks run for process and thread attach and detach.
 - **Delay-loaded imports** are resolved at startup like normal imports.

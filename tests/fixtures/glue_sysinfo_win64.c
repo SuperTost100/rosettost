@@ -312,6 +312,15 @@ void entry(void) {
     check("stack_query", VirtualQuery(&mbi, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT);
     char *lo = (char *)mbi.AllocationBase, *probe = (char *)&mbi;
     check("stack_allocation_base", lo && lo < probe && probe - lo < (64 << 20) && (char *)tib->StackLimit == lo && (char *)tib->StackBase > probe);
+    /* A stack page VirtualProtect changed reports its own protection, in a region of its own. */
+    char *guard = lo + 2 * 4096;
+    DWORD old_prot = 0;
+    check("protect_stack_page", VirtualProtect(guard, 4096, PAGE_READONLY, &old_prot) && old_prot == PAGE_READWRITE);
+    MEMORY_BASIC_INFORMATION gm;
+    check_num("stack_page_protection", VirtualQuery(guard, &gm, sizeof(gm)) == sizeof(gm) && gm.Protect == PAGE_READONLY
+              && gm.RegionSize == 4096 && gm.AllocationBase == lo, gm.Protect * 100000ull + gm.RegionSize);
+    VirtualProtect(guard, 4096, PAGE_READWRITE, &old_prot);
+    check("stack_page_restored", VirtualQuery(guard, &gm, sizeof(gm)) == sizeof(gm) && gm.Protect == PAGE_READWRITE && gm.RegionSize > 4096);
 
     /* Drive C: is the only DOS device. */
     WCHAR dev[64];
@@ -331,6 +340,11 @@ void entry(void) {
     SetLastError(0);
     check_num("binary_type_text_file", !GetBinaryTypeW(L"not_a_program.txt", &kind) && GetLastError() == ERROR_BAD_EXE_FORMAT, GetLastError());
     DeleteFileA("not_a_program.txt");
+    /* The test makes "binary_type_fifo" a FIFO with no writer: probing it must not wait for one. */
+    if (GetFileAttributesA("binary_type_fifo") != INVALID_FILE_ATTRIBUTES) {
+        SetLastError(0);
+        check_num("binary_type_fifo", !GetBinaryTypeA("binary_type_fifo", &kind) && GetLastError() == ERROR_BAD_EXE_FORMAT, GetLastError());
+    }
 
     finish("glue_sysinfo");
 }
