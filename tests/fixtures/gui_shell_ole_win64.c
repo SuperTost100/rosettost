@@ -155,6 +155,23 @@ static void test_crack_url(void) {
 }
 
 /* ---- GUIDs ---- */
+/* The desktop is the root of the shell namespace: its location is the empty item ID list, whose
+   path is the desktop folder. */
+static void test_desktop_location(void) {
+    LPITEMIDLIST desk = NULL;
+    check_hr("folderlocation_desktop", SHGetFolderLocation(NULL, CSIDL_DESKTOP, NULL, 0, &desk), S_OK);
+    check("desktop_is_empty_id_list", desk && desk->mkid.cb == 0);
+    static WCHAR from_pidl[MAX_PATH];
+    int dn = 0;
+    if (desk && SHGetPathFromIDListW(desk, from_pidl)) dn = wlen(from_pidl);
+    check("desktop_id_list_path", dn > 10 && from_pidl[1] == L':' && wseq(from_pidl + dn - 8, L"\\Desktop"));
+    CoTaskMemFree(desk);
+    desk = NULL;
+    check_hr("special_folderlocation_desktop", SHGetSpecialFolderLocation(NULL, CSIDL_DESKTOP, &desk), S_OK);
+    check("special_desktop_is_empty", desk && desk->mkid.cb == 0);
+    CoTaskMemFree(desk);
+}
+
 static void test_guids(void) {
     static const GUID g = { 0x6B29FC40, 0xCA47, 0x1067, { 0xB3, 0x1D, 0x00, 0xDD, 0x01, 0x06, 0x62, 0xDA } };
     WCHAR b[64];
@@ -822,6 +839,7 @@ void entry(void) {
     GetCurrentDirectoryW(MAX_PATH, g_dir);
     test_wsprintf();
     test_crack_url();
+    test_desktop_location();
     test_guids();
     test_file_operations();
     test_shell_folder();

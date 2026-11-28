@@ -990,14 +990,17 @@ RT_GUI_API(rt_api_get_clip_rgn) {
     GRETI(r);
 }
 RT_GUI_API(rt_api_get_random_rgn) {
-    /* SYSRGN (4): the DC's visible region, in screen coordinates for window DCs */
+    /* SYSRGN (4): the DC's visible region, in screen coordinates for window DCs. CLIPRGN (1):
+       the clip region the app selected, as GetClipRgn gives it, or 0 when there is none. */
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(GA(0));
     RtGdiObj *o = rt_gdi_get(GA(1), RT_GO_REGION);
     int r = -1;
-    if (dc && o) {
+    if (dc && o && GI(2) == 1) {
+        r = dc->st.has_clip ? 1 : 0;
+        if (r) rt_rgn_copy(&o->rgn, &dc->st.clip);
+    } else if (dc && o) {
         rt_rgn_copy(&o->rgn, &dc->vis);
-        if (GI(2) == 1 && dc->st.has_clip) rt_rgn_and(&o->rgn, &dc->st.clip);
         r = 1;
     }
     rt_gdi_unlock();
