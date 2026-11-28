@@ -1015,6 +1015,10 @@ sys_table! {
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
+    "ole32": "RoInitialize" => SystemInfo, "rt_api_ro_initialize", "combase: the COM apartment count";
+    "ole32": "RoUninitialize" => SystemInfo, "rt_api_ro_uninitialize", "combase: the COM apartment count";
+    "ole32": "RoActivateInstance" => SystemInfo, "rt_api_ro_activate_instance", "combase: REGDB_E_CLASSNOTREG, no runtime classes";
+    "ole32": "RoGetActivationFactory" => SystemInfo, "rt_api_ro_get_activation_factory", "combase: REGDB_E_CLASSNOTREG, no runtime classes";
     "ole32": "CoCreateInstance" => SystemInfo, "rt_api_co_create_instance", "REGDB_E_CLASSNOTREG: no COM servers";
     "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";

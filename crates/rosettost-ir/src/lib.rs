@@ -251,8 +251,12 @@ pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
 fn normalize_dll(dll_lower: &str) -> &str {
     if is_crt_dll(dll_lower) {
         "crt"
-    } else if dll_lower == "combase.dll" || dll_lower.starts_with("api-ms-win-core-com-l") {
-        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase.
+    } else if dll_lower == "combase.dll"
+        || dll_lower.starts_with("api-ms-win-core-com-l")
+        || dll_lower.starts_with("api-ms-win-core-winrt-")
+    {
+        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase, which
+        // also implements the WinRT api sets (RoInitialize...).
         "ole32.dll"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
