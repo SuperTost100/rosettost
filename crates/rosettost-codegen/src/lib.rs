@@ -884,6 +884,22 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     {
         out.push_str("#define RT_KERNEL32_MOD_HANDLE 0x4B45524E454C3332ULL\n");
         out.push_str("typedef struct { const char *name; uint32_t rva_offset; uint32_t image_size; } RtLoadedMod;\n");
+        // The system DLLs whose lowered APIs the program reaches: LoadLibrary and
+        // GetModuleHandle give them the system module handle, which GetProcAddress resolves
+        // through the lowered API names.
+        let mut system_dlls: Vec<String> = module
+            .api_lowerings()
+            .filter(|i| !i.is_stub)
+            .map(|i| i.dll.to_ascii_lowercase())
+            .filter(|d| d.ends_with(".dll"))
+            .collect();
+        system_dlls.sort();
+        system_dlls.dedup();
+        out.push_str("static const char *const g_system_dlls[] = {\n");
+        for d in &system_dlls {
+            writeln!(out, "    \"{}\",", escape_c_str(d)).unwrap();
+        }
+        out.push_str("    NULL\n};\n");
         out.push_str("static const RtLoadedMod g_loaded_modules[] = {\n");
         for m in &module.loaded_modules {
             writeln!(
@@ -909,6 +925,10 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
         if (mlen > 4 && strcasecmp(m + mlen - 4, \".dll\") == 0 && blen == mlen - 4 && strncasecmp(base, m, blen) == 0) {\n\
             return g_image_base + g_loaded_modules[i].rva_offset;\n\
         }\n\
+    }\n\
+    for (size_t i = 0; g_system_dlls[i] != NULL; i++) {\n\
+        size_t slen = strlen(g_system_dlls[i]);\n\
+        if (strcasecmp(base, g_system_dlls[i]) == 0 || (blen + 4 == slen && strncasecmp(base, g_system_dlls[i], blen) == 0)) return RT_KERNEL32_MOD_HANDLE;\n\
     }\n\
     if (strcasecmp(base, \"kernel32\") == 0 || strcasecmp(base, \"kernel32.dll\") == 0\n\
         || strcasecmp(base, \"kernelbase\") == 0 || strcasecmp(base, \"kernelbase.dll\") == 0\n\

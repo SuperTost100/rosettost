@@ -254,6 +254,31 @@ macro_rules! glue {
 mod sys_catalog;
 pub use sys_catalog::sys_lowering_symbols;
 
+/// Adds the glue features that the given ones build on.
+pub fn complete_features(required_features: &mut BTreeSet<Feature>) {
+    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
+    // starts _beginthread threads through the CreateThread glue.
+    if required_features.contains(&Feature::Crt) {
+        required_features.insert(Feature::FileIo);
+        required_features.insert(Feature::ProcessEnv);
+        required_features.insert(Feature::Threading);
+    }
+    sys_catalog::add_implied_features(required_features);
+    if required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileMapping)
+    {
+        required_features.insert(Feature::StdIoHandles);
+        required_features.insert(Feature::FileIo);
+    }
+    if required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::ProcessEnv)
+    {
+        required_features.insert(Feature::Locale);
+    }
+}
+
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
     let name = match symbol {
@@ -1526,27 +1551,7 @@ pub fn audit_pe_graph(
         audit_module_imports(dll);
     }
 
-    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
-    // starts _beginthread threads through the CreateThread glue.
-    if required_features.contains(&Feature::Crt) {
-        required_features.insert(Feature::FileIo);
-        required_features.insert(Feature::ProcessEnv);
-        required_features.insert(Feature::Threading);
-    }
-    sys_catalog::add_implied_features(&mut required_features);
-    if required_features.contains(&Feature::FileIo)
-        || required_features.contains(&Feature::Console)
-        || required_features.contains(&Feature::FileMapping)
-    {
-        required_features.insert(Feature::StdIoHandles);
-        required_features.insert(Feature::FileIo);
-    }
-    if required_features.contains(&Feature::Console)
-        || required_features.contains(&Feature::FileIo)
-        || required_features.contains(&Feature::ProcessEnv)
-    {
-        required_features.insert(Feature::Locale);
-    }
+    complete_features(&mut required_features);
 
     let entry_point_executable = pe.entry_point_rva != 0
         && pe

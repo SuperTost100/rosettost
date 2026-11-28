@@ -401,12 +401,14 @@ pub fn lift_pe_with_dlls(
     }
 
     let dynamic_lowerings = if required_features.contains(&Feature::DynamicLoader) {
-        discover_dynamic_lowerings(
+        let found = discover_dynamic_lowerings(
             &combined_image,
             pe.architecture,
             &combined_iat_lowerings,
-            &required_features,
-        )
+            &mut required_features,
+        );
+        rosettost_ir::complete_features(&mut required_features);
+        found
     } else {
         Vec::new()
     };
@@ -633,22 +635,50 @@ fn resolve_module_imports(
     (local_iats, patches)
 }
 
-/// Lowered kernel32 APIs that `GetProcAddress` can return although nothing imports them.
+/// System DLLs whose lowered APIs `GetProcAddress` can return without an import, in the order
+/// a name is looked up.
+const DYNAMIC_DLLS: &[&str] = &[
+    "kernel32.dll",
+    "ws2_32.dll",
+    "advapi32.dll",
+    "user32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "shlwapi.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "secur32.dll",
+    "iphlpapi.dll",
+    "version.dll",
+    "userenv.dll",
+    "dbghelp.dll",
+];
+
+/// Lowered system APIs that `GetProcAddress` can return although nothing imports them.
 ///
-/// Programs look up newer APIs at run time and fall back when they are missing: Rust's std
+/// Programs look up newer APIs at run time and fall back when they are missing (Rust's std
 /// resolves `WaitOnAddress` from `api-ms-win-core-synch-l1-2-0` and panics when neither it nor
-/// the NT keyed events exist. Every lowering is compiled in per import, so the converter has to
-/// know these names in advance. It collects the NUL-terminated identifiers in the image (the
-/// string literals the program passes to `GetProcAddress`) that name a kernel32 lowering. A
-/// lowering whose glue family the program doesn't use already is left out, so a stray string
-/// can't pull in glue such as the GUI.
+/// the NT keyed events exist), and some load a whole DLL by name (PuTTY loads ws2_32.dll and
+/// looks up every Winsock call). Every lowering is compiled in per import, so the converter has
+/// to know these names in advance. It collects the NUL-terminated identifiers in the image (the
+/// string literals the program passes to `GetProcAddress`) that name a lowering in one of the
+/// `DYNAMIC_DLLS`, and adds the glue families they need. A lowering whose family needs a macOS
+/// framework the program doesn't link already (the GUI, the registry) is left out, so a stray
+/// string can't pull AppKit into a console app.
 fn discover_dynamic_lowerings(
     image: &[u8],
     arch: Architecture,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    required_features: &BTreeSet<Feature>,
+    required_features: &mut BTreeSet<Feature>,
 ) -> Vec<ResolvedImport> {
     let imported: BTreeSet<&str> = iat_lowerings.values().map(|r| r.symbol.as_str()).collect();
+    // A DLL other than kernel32 counts only when the image names it, as LoadLibrary needs.
+    let dlls: Vec<&str> = DYNAMIC_DLLS
+        .iter()
+        .copied()
+        .filter(|d| *d == "kernel32.dll" || image_names(image, d.trim_end_matches(".dll")))
+        .collect();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut found = Vec::new();
     for name in nul_terminated_identifiers(image) {
@@ -656,20 +686,26 @@ fn discover_dynamic_lowerings(
             continue;
         }
         let sym = ImportSymbol::ByName(name.to_string());
-        let Some(spec) = lookup_api_for_arch(arch, "kernel32.dll", &sym) else {
+        let Some((dll, spec)) = dlls
+            .iter()
+            .find_map(|d| lookup_api_for_arch(arch, d, &sym).map(|s| (*d, s)))
+        else {
             continue;
         };
         if spec
             .lowering_symbol
             .starts_with(rosettost_ir::CRT_DATA_PREFIX)
-            || spec
-                .feature
-                .is_some_and(|f| !required_features.contains(&f))
+            || spec.feature.is_some_and(|f| {
+                !required_features.contains(&f) && !f.macos_frameworks().is_empty()
+            })
         {
             continue;
         }
+        if let Some(f) = spec.feature {
+            required_features.insert(f);
+        }
         found.push(ResolvedImport {
-            dll: "kernel32.dll".to_string(),
+            dll: dll.to_string(),
             symbol: name.to_string(),
             lowering_symbol: spec.lowering_symbol.to_string(),
             is_stub: false,
@@ -677,6 +713,17 @@ fn discover_dynamic_lowerings(
         });
     }
     found
+}
+
+/// Whether `name` (ASCII) appears in the image, in any case, as narrow or UTF-16LE text.
+fn image_names(image: &[u8], name: &str) -> bool {
+    let narrow = name.as_bytes();
+    let wide: Vec<u8> = narrow.iter().flat_map(|&b| [b, 0]).collect();
+    [narrow, wide.as_slice()].iter().any(|pat| {
+        image
+            .windows(pat.len())
+            .any(|w| w.eq_ignore_ascii_case(pat))
+    })
 }
 
 /// Runs of 4 to 64 identifier characters (starting with a letter) followed by a NUL byte.

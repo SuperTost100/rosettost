@@ -189,6 +189,12 @@ void entry(void) {
     check("GetProcAddress_unimported_WaitOnAddress", wait_on && wake && wait_on(&word, &other, sizeof(LONG), 0));
     if (wake) wake((PVOID)&word);
     check("GetProcAddress_unknown_name", GetProcAddress(synch, "NoSuchApiRosettost") == NULL);
+    /* A system DLL the program loads by name and never imports (PuTTY loads Winsock so). */
+    HMODULE wsmod = LoadLibraryA("ws2_32.dll");
+    typedef int(WINAPI * StartupFn)(WORD, void *);
+    StartupFn startup = wsmod ? (StartupFn)GetProcAddress(wsmod, "WSAStartup") : NULL;
+    static char wsa[512];
+    check("LoadLibrary_unimported_system_dll", wsmod != NULL && startup != NULL && startup(0x0202, wsa) == 0);
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     CloseHandle(ev);
 
