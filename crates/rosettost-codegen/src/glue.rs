@@ -6,6 +6,7 @@ typedef struct CpuState {
     uint8_t xmm[16][16];
     uint64_t x[31];
     uint64_t sp;
+    uint8_t ymmh[16][16]; /* bits 255:128 of ymm0-ymm15 (x64 AVX) */
 } CpuState;
 
 static inline uint8_t rd8(uint64_t a) { uint8_t v; memcpy(&v, (const void*)(uintptr_t)a, 1); return v; }

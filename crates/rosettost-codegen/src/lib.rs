@@ -4,6 +4,7 @@ mod glue;
 mod gui_glue;
 mod loader_glue;
 mod registry_glue;
+mod x64_simd_glue;
 mod x86_bridge;
 
 use rosettost_ir::{Feature, TranslatedModule};
@@ -467,11 +468,13 @@ fn compile_chunked_binary(
 const X87_HELPERS_C: &str = r#"extern _Thread_local double rt_x87[8];
 extern _Thread_local unsigned rt_x87_top;
 extern _Thread_local uint16_t rt_x87_sw;
+extern _Thread_local uint16_t rt_x87_fpcw;
 /* fstp m32 rounds with the x87 control word (round to nearest by default), not MXCSR.RC. */
 static inline float rt_x87_to_f32(double v) {
-    int m = fegetround();
-    if (m == FE_TONEAREST) return (float)v;
-    fesetround(FE_TONEAREST);
+    static const int modes[4] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    int m = fegetround(), want = modes[(rt_x87_fpcw >> 10) & 3u];
+    if (m == want) return (float)v;
+    fesetround(want);
     float f = (float)v;
     fesetround(m);
     return f;
@@ -577,6 +580,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     // Guest MXCSR, per thread like the real register (read by stmxcsr and cvtsd2si).
     out.push_str("extern _Thread_local uint32_t rt_mxcsr;\n");
     out.push_str(X87_HELPERS_C);
+    if module.architecture == Architecture::X64 {
+        out.push_str(x64_simd_glue::X64_SIMD_HELPERS_H);
+    }
     if !single_file {
         out.push_str("extern uint64_t g_image_base;\n");
         out.push_str("extern const size_t g_pe_image_size;\n");
@@ -647,6 +653,10 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     )
     .unwrap();
     out.push_str("_Thread_local uint32_t rt_mxcsr = 0x1F80u;\n");
+    // RFLAGS bits the lifted code does not keep in CpuState (AF, AC, ID), for pushfq/popfq.
+    out.push_str("_Thread_local uint64_t rt_rflags_rest = 0;\n");
+    // The x87 control word of x64 code: Windows starts threads with 0x27F.
+    out.push_str("_Thread_local uint16_t rt_x87_fpcw = 0x027F;\n");
     out.push_str("_Thread_local double rt_x87[8];\n_Thread_local unsigned rt_x87_top;\n_Thread_local uint16_t rt_x87_sw;\n");
     out.push_str(glue::CORE_RUNTIME_C);
     if module.architecture == Architecture::Arm64 {
