@@ -2805,6 +2805,20 @@ static bool rt_close_thread_handle(uint64_t h) {
     return true;
 }
 
+/* Blocks until the CreateThread thread behind `h` has finished. False for a handle that is not
+   an open thread handle. The caller keeps `h` open, so the slot is not reaped while it waits. */
+static bool rt_thread_wait_finished(uint64_t h) {
+    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) return false;
+    RtThreadSlot *slot = &g_threads[h - RT_HANDLE_THREAD_OFFSET];
+    pthread_mutex_lock(&g_threads_mu);
+    if (!slot->in_use || slot->handle_closed) { pthread_mutex_unlock(&g_threads_mu); return false; }
+    pthread_mutex_lock(&slot->mu);
+    pthread_mutex_unlock(&g_threads_mu);
+    while (!slot->finished) pthread_cond_wait(&slot->cv, &slot->mu);
+    pthread_mutex_unlock(&slot->mu);
+    return true;
+}
+
 /* Mark a CreateThread thread finished and wake its waiters. */
 static void rt_finish_thread(RtThreadSlot *slot) {
     if (slot->on_exit) slot->on_exit(slot->on_exit_arg);
