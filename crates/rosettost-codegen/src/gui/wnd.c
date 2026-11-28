@@ -495,6 +495,9 @@ static bool rt_wnd_is_descendant(uint64_t a, uint64_t b) {
 /* ---- window procedure calls ----
    Messages are sent in their Unicode form or their ANSI form; when the receiving procedure
    uses the other, the text in the message is converted (the ANSI code page is UTF-8). */
+static uint64_t rt_wnd_begin_paint(uint64_t hwnd, uint8_t *ps); /* msg.c */
+static void rt_wnd_end_paint(uint64_t hwnd, const uint8_t *ps);
+
 static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode);
 
 static bool rt_msg_has_text_lp(RtWnd *w, uint32_t msg);
@@ -1114,8 +1117,9 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
     case WM_CLOSE: rt_wnd_destroy(hwnd); return 0;
     case WM_ERASEBKGND: return rt_gui_default_erase(hwnd, wp);
     case WM_PAINT: {
-        /* validates the window */
-        rt_wnd_lock(); w = rt_wnd(hwnd); if (w) { w->upd.n = 0; w->upd_erase = false; w->internal_paint = false; } rt_wnd_unlock();
+        /* BeginPaint and EndPaint: this erases the background and validates the window */
+        uint8_t ps[72];
+        if (rt_wnd_begin_paint(hwnd, ps)) rt_wnd_end_paint(hwnd, ps);
         return 0;
     }
     case WM_NCPAINT:

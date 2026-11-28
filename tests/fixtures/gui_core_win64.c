@@ -98,6 +98,12 @@ static DWORD WINAPI sender(LPVOID arg) {
     return 0;
 }
 
+static int g_erases;
+static LRESULT CALLBACK erase_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) g_erases++;
+    return DefWindowProcW(h, m, w, l);
+}
+
 static ATOM register_class(const WCHAR *name, WNDPROC proc) {
     WNDCLASSW wc;
     zero(&wc, sizeof wc);
@@ -435,10 +441,31 @@ static void test_pixels(void) {
     DeleteDC(dc);
 }
 
+/* DefWindowProc's WM_PAINT erases with the class brush through BeginPaint */
+static void test_default_paint(void) {
+    WNDCLASSW wc;
+    zero(&wc, sizeof wc);
+    wc.lpfnWndProc = erase_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"RtErase";
+    wc.hbrBackground = CreateSolidBrush(RGB(255, 0, 0));
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, L"RtErase", L"erase", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 30, 30, 120, 80, NULL, NULL,
+                             GetModuleHandleW(NULL), NULL);
+    UpdateWindow(h);
+    RECT u;
+    check("default_paint_erases", g_erases == 1 && !GetUpdateRect(h, &u, FALSE));
+    HDC dc = GetDC(h);
+    check_num("class_brush_drawn", GetPixel(dc, 5, 5) == RGB(255, 0, 0), GetPixel(dc, 5, 5));
+    ReleaseDC(h, dc);
+    DestroyWindow(h);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
     test_queue();
+    test_default_paint();
     test_dialog();
     test_text();
     test_pixels();
