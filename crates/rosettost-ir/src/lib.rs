@@ -1098,6 +1098,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("crt", "_exit") => direct!("crt!_exit", "_exit(code)", "rt_api_exit_process"),
         ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
         ("crt", other) => crt_catalog::lookup_crt(dll_lower, other),
+        ("msvcp60.dll", other) => crt_catalog::lookup_msvcp60(other),
 
         _ => None,
     }
