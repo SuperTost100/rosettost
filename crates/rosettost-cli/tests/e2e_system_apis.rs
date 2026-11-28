@@ -191,3 +191,21 @@ fn serial_port_calls_on_a_terminal() {
     assert_all_checks_passed(&out, "glue_comm=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn registry_enumeration_and_trees() {
+    let tmp = fresh_dir("registry2");
+    let Some(bin) = build_fixture(&tmp, "glue_registry2_win64", &["-ladvapi32"]) else {
+        return;
+    };
+    // The Linux store lives in ROSETTOST_REG_DIR. HOME points at the temp dir as well, so nothing
+    // reaches the real home folder and %HOME% expands to a known path.
+    let out = Command::new(&bin)
+        .current_dir(&tmp)
+        .env("HOME", &tmp)
+        .env("ROSETTOST_REG_DIR", tmp.join("reg_store"))
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "glue_registry2=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

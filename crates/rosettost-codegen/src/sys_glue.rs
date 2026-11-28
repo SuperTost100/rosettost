@@ -1,8 +1,10 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`,
-//! `sysinfo_glue`, `net_glue`, `security_glue`) and finds their lowering bodies.
+//! `sysinfo_glue`, `net_glue`, `security_glue`, and the late registry pieces of `registry_glue`)
+//! and finds their lowering bodies.
 
 use crate::{
-    comm_glue, files_glue, net_glue, process_glue, security_glue, sync_glue, sysinfo_glue,
+    comm_glue, files_glue, net_glue, process_glue, registry_glue, security_glue, sync_glue,
+    sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -59,6 +61,12 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         }
         out.push_str(security_glue::GLUE_SECURITY_C);
     }
+    if f.contains(&Feature::Registry) {
+        if needs_kobj(f) {
+            out.push_str("#define RT_REG_NOTIFY_EVENTS 1\n");
+        }
+        out.push_str(registry_glue::GLUE_REGISTRY_NOTIFY_C);
+    }
 }
 
 /// The C body of a system API lowering, when one of the families implements it.
@@ -70,6 +78,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| net_glue::api_body(sym))
         .or_else(|| security_glue::api_body(sym))
         .or_else(|| comm_glue::api_body(sym))
+        .or_else(|| registry_glue::api_body(sym))
 }
 
 #[cfg(test)]

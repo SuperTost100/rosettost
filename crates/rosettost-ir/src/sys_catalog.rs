@@ -781,6 +781,40 @@ sys_table! {
     "crypt32": "CryptQueryObject" => Security, "rt_api_crypt_query_object", "CRYPT_E_NO_MATCH";
     "crypt32": "CryptMsgGetParam" => Security, "rt_api_cert_not_found_bool", "CRYPT_E_NOT_FOUND";
     "crypt32": "CryptMsgClose" => Security, "rt_api_crypt_msg_close", "nothing to free";
+    // --- Registry gaps ---
+    "advapi32": "RegEnumKeyExA" => Registry, "rt_api_reg_enum_key_ex_a", "sorted subkeys of the plist store";
+    "advapi32": "RegEnumKeyExW" => Registry, "rt_api_reg_enum_key_ex_w", "sorted subkeys of the plist store";
+    "advapi32": "RegEnumKeyA" => Registry, "rt_api_reg_enum_key_a", "sorted subkeys of the plist store";
+    "advapi32": "RegEnumKeyW" => Registry, "rt_api_reg_enum_key_w", "sorted subkeys of the plist store";
+    "advapi32": "RegEnumValueA" => Registry, "rt_api_reg_enum_value_a", "sorted values of the plist store";
+    "advapi32": "RegEnumValueW" => Registry, "rt_api_reg_enum_value_w", "sorted values of the plist store";
+    "advapi32": "RegQueryInfoKeyA" => Registry, "rt_api_reg_query_info_key_a", "counts and longest names and data";
+    "advapi32": "RegQueryInfoKeyW" => Registry, "rt_api_reg_query_info_key_w", "counts and longest names and data";
+    "advapi32": "RegGetValueA" => Registry, "rt_api_reg_get_value_a", "typed read with RRF_RT_* filter and expansion";
+    "advapi32": "RegGetValueW" => Registry, "rt_api_reg_get_value_w", "typed read with RRF_RT_* filter and expansion";
+    "advapi32": "RegCreateKeyA" => Registry, "rt_api_reg_create_key_a", "RegCreateKeyEx with full access";
+    "advapi32": "RegCreateKeyW" => Registry, "rt_api_reg_create_key_w", "RegCreateKeyEx with full access";
+    "advapi32": "RegOpenKeyA" => Registry, "rt_api_reg_open_key_a", "RegOpenKeyEx with full access";
+    "advapi32": "RegOpenKeyW" => Registry, "rt_api_reg_open_key_w", "RegOpenKeyEx with full access";
+    "advapi32": "RegDeleteKeyExA" => Registry, "rt_api_reg_delete_key_ex_a", "RegDeleteKey (one registry view)";
+    "advapi32": "RegDeleteKeyExW" => Registry, "rt_api_reg_delete_key_ex_w", "RegDeleteKey (one registry view)";
+    "advapi32": "RegDeleteTreeA" => Registry, "rt_api_reg_delete_tree_a", "remove a key subtree from the store";
+    "advapi32": "RegDeleteTreeW" => Registry, "rt_api_reg_delete_tree_w", "remove a key subtree from the store";
+    "advapi32": "RegCopyTreeA" => Registry, "rt_api_reg_copy_tree_a", "copy a key subtree within the store";
+    "advapi32": "RegCopyTreeW" => Registry, "rt_api_reg_copy_tree_w", "copy a key subtree within the store";
+    "advapi32": "RegFlushKey" => Registry, "rt_api_reg_flush_key", "CFPreferencesAppSynchronize";
+    "advapi32": "RegSetKeyValueA" => Registry, "rt_api_reg_set_key_value_a", "create subkey + RegSetValueEx";
+    "advapi32": "RegSetKeyValueW" => Registry, "rt_api_reg_set_key_value_w", "create subkey + RegSetValueEx";
+    "advapi32": "RegDeleteKeyValueA" => Registry, "rt_api_reg_delete_key_value_a", "open subkey + RegDeleteValue";
+    "advapi32": "RegDeleteKeyValueW" => Registry, "rt_api_reg_delete_key_value_w", "open subkey + RegDeleteValue";
+    "advapi32": "RegSaveKeyA" | "RegSaveKeyW" | "RegSaveKeyExA" | "RegSaveKeyExW" => Registry, "rt_api_reg_privilege_not_held", "ERROR_PRIVILEGE_NOT_HELD (needs SeBackupPrivilege)";
+    "advapi32": "RegLoadKeyA" | "RegLoadKeyW" | "RegUnLoadKeyA" | "RegUnLoadKeyW" => Registry, "rt_api_reg_privilege_not_held", "ERROR_PRIVILEGE_NOT_HELD (needs SeRestorePrivilege)";
+    "advapi32": "RegRestoreKeyA" | "RegRestoreKeyW" | "RegReplaceKeyA" | "RegReplaceKeyW" => Registry, "rt_api_reg_privilege_not_held", "ERROR_PRIVILEGE_NOT_HELD (needs SeRestorePrivilege)";
+    "advapi32": "RegConnectRegistryA" => Registry, "rt_api_reg_connect_registry_a", "this machine only (ERROR_BAD_NETPATH otherwise)";
+    "advapi32": "RegConnectRegistryW" => Registry, "rt_api_reg_connect_registry_w", "this machine only (ERROR_BAD_NETPATH otherwise)";
+    "advapi32": "RegGetKeySecurity" => Registry, "rt_api_reg_get_key_security", "descriptor with a NULL DACL (the store has no ACLs)";
+    "advapi32": "RegSetKeySecurity" => Registry, "rt_api_reg_set_key_security", "ERROR_CALL_NOT_IMPLEMENTED (the store has no ACLs)";
+    "advapi32": "RegNotifyChangeKeyValue" => Registry, "rt_api_reg_notify_change_key_value", "polling watcher thread signalling the event";
 }
 
 #[cfg(test)]
