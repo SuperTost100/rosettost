@@ -89,7 +89,23 @@ impl Lifter for Arm64Lifter {
                     noreturn = noreturn_functions(&decoded_funcs);
                     noreturn_stale = false;
                 }
-                let decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn);
+                let mut decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn);
+                if decoded.implausible {
+                    // The bad bytes may follow a call to a helper that never returns and is not
+                    // decoded yet (only this candidate calls it). Decode its direct callees,
+                    // see which of them never return, and try once more.
+                    let callees: BTreeMap<u32, DecodedFunction> = decoded
+                        .callees
+                        .iter()
+                        .filter(|t| !decoded_funcs.contains_key(t))
+                        .map(|&t| (t, decode_function_arm64(pe, t, &known_funcs, &noreturn)))
+                        .collect();
+                    let mut with_callees = noreturn.clone();
+                    with_callees.extend(noreturn_functions_assuming(&callees, &noreturn));
+                    if with_callees.len() > noreturn.len() {
+                        decoded = decode_function_arm64(pe, rva, &known_funcs, &with_callees);
+                    }
+                }
                 if decoded.implausible {
                     rejected_weak.insert(rva);
                     continue;
@@ -241,6 +257,15 @@ fn bl_target(rva: u32, w: u32) -> Option<u32> {
 /// wrappers, throw helpers). Starts from all functions and removes each one with a way out
 /// until nothing changes, so mutually recursive helpers stay in the set.
 fn noreturn_functions(funcs: &BTreeMap<u32, DecodedFunction>) -> BTreeSet<u32> {
+    noreturn_functions_assuming(funcs, &BTreeSet::new())
+}
+
+/// [`noreturn_functions`] for `funcs`, given that the functions in `assumed` (outside `funcs`)
+/// are already known not to return.
+fn noreturn_functions_assuming(
+    funcs: &BTreeMap<u32, DecodedFunction>,
+    assumed: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
     // Per function: whether it certainly has a way out, and the functions it returns through.
     let mut deps: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut returns: BTreeSet<u32> = BTreeSet::new();
@@ -250,6 +275,8 @@ fn noreturn_functions(funcs: &BTreeMap<u32, DecodedFunction>) -> BTreeSet<u32> {
         let mut tail = |t: u32, exit: &mut bool| {
             if funcs.contains_key(&t) {
                 through.push(t);
+            } else if assumed.contains(&t) {
+                // never returns: no way out through it
             } else {
                 *exit = true; // an import thunk or an unresolved target
             }
@@ -482,9 +509,22 @@ fn decode_function_arm64(
     let mut barriers: Vec<(u32, u32)> = Vec::new();
     loop {
         let (decoded, tables) = decode_function_pass(pe, fn_rva, known_funcs, noreturn, &barriers);
+        // A range a branch jumps into is code, whatever the table guess said.
+        let branch_targets: BTreeSet<u32> = decoded
+            .insns
+            .iter()
+            .filter_map(|(&rva, &w)| {
+                conditional_branch_target(rva, w).or_else(|| {
+                    ((w & 0xFC00_0000) == 0x1400_0000).then(|| {
+                        add_signed_rva(rva, sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4)
+                    })?
+                })
+            })
+            .collect();
         let overlapping: Vec<(u32, u32)> = tables
             .into_iter()
             .filter(|&(lo, hi)| decoded.insns.range(lo..hi).next().is_some())
+            .filter(|&(lo, hi)| branch_targets.range(lo..hi).next().is_none())
             .filter(|r| !barriers.contains(r))
             .collect();
         if overlapping.is_empty() || barriers.len() > 64 {
@@ -664,11 +704,12 @@ fn decode_function_pass(
         // The case bodies decoded from here on can reuse the base register (x14 = x27 in a
         // case, then reloaded before the loop goes round), which would make a second look at
         // the same `BR` ambiguous. The table found now stays: see [`Cfg`] for why a wrong one
-        // is harmless.
+        // is harmless as long as it is not also a decoding barrier, so tables found through the
+        // control flow (whose base may be a stale guess) never become one: they are the
+        // compiler-style tables in `.rdata` anyway.
         for (br, table) in recovered {
             pending.remove(&br);
             jump_table_addr_insns.extend(&table.address_insns);
-            table_ranges.push(table.bytes);
             for &t in &table.targets {
                 if visited.insert(t) {
                     queue.push_back(t);
@@ -1234,7 +1275,10 @@ fn classify_nonlocal(fn_rva: u32, insns: &BTreeMap<u32, u32>) -> Option<NonLocal
     let sp_to_reg = body.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x9100_03E0); // mov xN, sp
     let reg_to_sp = body.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x9100_001F); // mov sp, xN
     let returns_zero = before_ret == 0xD280_0000 || before_ret == 0x2A1F_03E0; // mov x0, #0 / mov w0, wzr
-    let returns_x1 = before_ret == 0xAA01_03E0; // mov x0, x1
+    // mov x0, x1 / mov w0, w1, or MinGW's `cmp w1, #0; csinc w0, w1, wzr, ne`, which returns
+    // 1 for a value of 0 (any condition and width: CSINC Rd=0, Rn=1, Rm=ZR).
+    let returns_x1 = matches!(before_ret, 0xAA01_03E0 | 0x2A01_03E0)
+        || (before_ret & 0x7FFF_0FFF) == 0x1A9F_0420;
     if pair_fp_lr(false) && sp_to_reg && returns_zero {
         Some(NonLocal::SetJmp)
     } else if pair_fp_lr(true) && reg_to_sp && returns_x1 {

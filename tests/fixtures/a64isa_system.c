@@ -59,7 +59,7 @@ u64 t_ld4r_post(const u16 *), t_ld2r_clears_upper(const u16 *), t_ld3r_s(const u
 u64 t_dczva(u8 *), t_current_el(void), t_id_isar0(void), t_dit(void);
 u64 t_casp_x(u64 *), t_casp_w(u32 *), t_ldaxp_stlxp(u64 *), t_stxp_after_clrex(u64 *);
 u64 t_switch_sbyte(u64), t_switch_hoisted(const u8 *), t_noreturn_guard(u64), t_adr_data(void);
-u64 t_sj_test(u64 *), t_switch_sub(u64);
+u64 t_sj_test(u64 *), t_switch_sub(u64), t_sj_mingw(u64 *, u64), t_call_cb(void), t_stale_base(void);
 
 __asm__(
     ".text\n.p2align 2\n"
@@ -172,7 +172,39 @@ __asm__(
     "2: ldp x19, x20, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n"
     "t_sj_deep:\n stp x29, x30, [sp, #-16]!\n bl t_sj_deeper\n ldp x29, x30, [sp], #16\n ret\n"
     "t_sj_deeper:\n stp x29, x30, [sp, #-16]!\n mov x1, #42\n bl t_mg_longjmp\n"
-    " ldp x29, x30, [sp], #16\n ret\n");
+    " ldp x29, x30, [sp], #16\n ret\n"
+    /* The same with MinGW's real epilogue, which turns a value of 0 into 1, and the value
+     * passed in x1: t_sj_mingw(buf, value). */
+    "t_mg_longjmp_real:\n"
+    " ldp x19, x20, [x0, #0x10]\n ldp x21, x22, [x0, #0x20]\n ldp x23, x24, [x0, #0x30]\n"
+    " ldp x25, x26, [x0, #0x40]\n ldp x27, x28, [x0, #0x50]\n ldp x29, x30, [x0, #0x60]\n"
+    " ldr x2, [x0, #0x70]\n mov sp, x2\n ldp d8, d9, [x0, #0x80]\n"
+    " cmp w1, #0\n csinc w0, w1, wzr, ne\n ret\n"
+    ".globl t_sj_mingw\nt_sj_mingw:\n"
+    " stp x29, x30, [sp, #-32]!\n stp x19, x20, [sp, #16]\n mov x19, x0\n mov x20, #5\n"
+    " mov x3, x1\n bl t_mg_setjmp\n cbnz x0, 1f\n mov x20, #99\n mov x0, x19\n mov x1, x3\n"
+    " bl t_sj_deep_real\n mov x0, #-1\n b 2f\n"
+    "1: add x0, x0, x20\n"
+    "2: ldp x19, x20, [sp, #16]\n ldp x29, x30, [sp], #32\n ret\n"
+    "t_sj_deep_real:\n stp x29, x30, [sp, #-16]!\n bl t_mg_longjmp_real\n"
+    " ldp x29, x30, [sp], #16\n ret\n"
+    /* --- a callback whose address is taken, with a path into a helper that never returns
+     * and data after that call --- */
+    ".globl t_call_cb\nt_call_cb:\n"
+    " stp x29, x30, [sp, #-16]!\n adr x8, t_cb\n mov x0, #1\n blr x8\n ldp x29, x30, [sp], #16\n ret\n"
+    "t_cb:\n cbz x0, 1f\n mov x0, #7\n ret\n"
+    "1: stp x29, x30, [sp, #-16]!\n bl t_die2\n .word 0x80070057, 0, 0xcccccccc\n"
+    "t_die2: brk #0xf003\n"
+    /* --- a stale table base: x14 holds a code address until the call replaces it, and the
+     * direct branch to that code must still be decoded --- */
+    ".globl t_stale_base\nt_stale_base:\n"
+    " stp x29, x30, [sp, #-16]!\n mov x0, #0\n mov x1, #1\n adr x14, 7f\n b 1f\n"
+    "1: bl t_load_base\n cbnz x1, 7f\n cmp w0, #0\n b.hi 6f\n"
+    " adr x10, 5f\n ldrb w11, [x14, x0]\n add x10, x10, x11, lsl #2\n br x10\n"
+    "5: mov x0, #11\n b 8f\n6: mov x0, #12\n b 8f\n7: mov x0, #13\n"
+    "8: ldp x29, x30, [sp], #16\n ret\n"
+    "t_load_base:\n adrp x14, t_real_tbl\n add x14, x14, :lo12:t_real_tbl\n ret\n"
+    ".section .rdata,\"dr\"\nt_real_tbl: .byte 0\n.text\n");
 
 static u8 g_zva[256] __attribute__((aligned(64)));
 static u64 g_pair[2] __attribute__((aligned(16)));
@@ -233,6 +265,10 @@ void entry(void) {
     static u64 jb[24] __attribute__((aligned(16)));
     check("guest_setjmp_longjmp", t_sj_test(jb), 42 + 5);
     check("guest_setjmp_again", t_sj_test(jb), 42 + 5);
+    check("mingw_longjmp_value", t_sj_mingw(jb, 42), 42 + 5);
+    check("mingw_longjmp_zero_is_one", t_sj_mingw(jb, 0), 1 + 5);
+    check("weak_callback_with_noreturn_path", t_call_cb(), 7);
+    check("stale_table_base", t_stale_base(), 13);
     check("adr_data", t_adr_data(), 0x80070057);
 
     ws(g_bad ? "FAILED\n" : "all ok\n");

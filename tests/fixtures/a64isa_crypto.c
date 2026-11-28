@@ -26,6 +26,8 @@ __declspec(dllimport) int __stdcall IsProcessorFeaturePresent(u32);
 __declspec(dllimport) long __stdcall RegOpenKeyExW(HANDLE, const u16 *, u32, u32, HANDLE *);
 __declspec(dllimport) long __stdcall RegQueryValueExW(HANDLE, const u16 *, u32 *, u32 *, u8 *, u32 *);
 __declspec(dllimport) long __stdcall RegCloseKey(HANDLE);
+__declspec(dllimport) long __stdcall RegSetValueExW(HANDLE, const u16 *, u32, u32, const u8 *, u32);
+__declspec(dllimport) long __stdcall RegDeleteValueW(HANDLE, const u16 *);
 
 static HANDLE g_out;
 static void ws(const char *s) {
@@ -377,6 +379,18 @@ static void test_features(void) {
     RegCloseKey(hk);
     st = RegOpenKeyExW((HANDLE)0x80000002ULL, (const u16 *)L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\4096", 0, 0x20019u, &hk);
     check("reg_open_missing_cpu", (u64)st, 2);
+
+    /* The CPU description is read-only: writes and deletes fail and change nothing. */
+    st = RegOpenKeyExW((HANDLE)0x80000002ULL, (const u16 *)L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", 0, 0xF003Fu, &hk);
+    check("reg_open_cpu0_all_access", (u64)st, 0);
+    u64 fake = 0;
+    check("reg_set_cp4030_denied", (u64)RegSetValueExW(hk, (const u16 *)L"CP 4030", 0, 11, (const u8 *)&fake, 8), 5);
+    check("reg_delete_cp4030_denied", (u64)RegDeleteValueW(hk, (const u16 *)L"CP 4030"), 5);
+    u64 again = 0;
+    size = sizeof(again);
+    st = RegQueryValueExW(hk, (const u16 *)L"CP 4030", 0, &type, (u8 *)&again, &size);
+    check("reg_cp4030_unchanged", again ^ ((u64)st << 63), isar0);
+    RegCloseKey(hk);
 }
 
 void entry(void) {
