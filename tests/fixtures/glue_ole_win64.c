@@ -151,6 +151,21 @@ static void com_checks(void) {
     CoTaskMemFree(m);
 }
 
+/* CoLockObjectExternal holds a strong reference while locked: the lock takes one and the unlock
+   gives it back; an unlock without a lock changes nothing. */
+typedef struct { const void *vtbl; LONG refs; } LockObj;
+static HRESULT STDMETHODCALLTYPE lock_qi(LockObj *o, REFIID iid, void **out) { (void)o; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE lock_addref(LockObj *o) { return (ULONG)++o->refs; }
+static ULONG STDMETHODCALLTYPE lock_release(LockObj *o) { return (ULONG)--o->refs; }
+static const void *const g_lock_vtbl[3] = { (const void *)lock_qi, (const void *)lock_addref, (const void *)lock_release };
+static void lock_checks(void) {
+    LockObj o = { g_lock_vtbl, 1 };
+    check("lock_external", CoLockObjectExternal((IUnknown *)&o, TRUE, FALSE) == S_OK && o.refs == 2);
+    check("unlock_external", CoLockObjectExternal((IUnknown *)&o, FALSE, TRUE) == S_OK && o.refs == 1);
+    check("unlock_without_lock", CoLockObjectExternal((IUnknown *)&o, FALSE, TRUE) == S_OK && o.refs == 1);
+    check("lock_null", CoLockObjectExternal(NULL, TRUE, FALSE) == E_INVALIDARG);
+}
+
 static void loader_checks(void) {
     HMODULE k = LoadLibraryA("kernel32.dll");
     check("plain_load", k != NULL);
@@ -217,6 +232,7 @@ void entry(void) {
     bstr_checks();
     variant_checks();
     com_checks();
+    lock_checks();
     loader_checks();
     shell_checks();
     char_checks();

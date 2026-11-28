@@ -620,6 +620,45 @@ static ULONG STDMETHODCALLTYPE tu_addref(IUnknown *u) { return ++((TestUnk *)u)-
 static ULONG STDMETHODCALLTYPE tu_release(IUnknown *u) { return --((TestUnk *)u)->refs; }
 static IUnknownVtbl g_tu_vtbl = { tu_qi, tu_addref, tu_release };
 
+/* EnumProps and EnumPropsEx: every property once, string properties by name and integer atoms
+   as atoms; the callback may stop the walk, and a window without properties gives -1. The LCL
+   walks a window's properties when it destroys the window. */
+static int g_props_seen, g_props_sum;
+static BOOL CALLBACK enum_props_w(HWND h, LPCWSTR name, HANDLE data) {
+    (void)h;
+    g_props_seen++;
+    if (IS_INTRESOURCE(name)) { if ((ULONG_PTR)name == 0x1234) g_props_sum += (int)(INT_PTR)data * 100; }
+    else if (wseq(name, L"alpha") || wseq(name, L"beta")) g_props_sum += (int)(INT_PTR)data;
+    return TRUE;
+}
+static BOOL CALLBACK enum_props_a(HWND h, LPCSTR name, HANDLE data) {
+    (void)h; (void)data;
+    if (!IS_INTRESOURCE(name) && name[0] == 'a' && name[1] == 'l' && name[5] == 0) g_props_seen += 10;
+    return TRUE;
+}
+static BOOL CALLBACK enum_props_stop(HWND h, LPWSTR name, HANDLE data, ULONG_PTR param) {
+    (void)h; (void)name; (void)data;
+    g_props_seen++;
+    return param == 7 ? FALSE : TRUE;
+}
+static void test_enum_props(HWND main) {
+    HWND w = make_window(L"RtProps", DefWindowProcW, WS_POPUP, main, 40);
+    check("enum_props_none", EnumPropsW(w, enum_props_w) == -1);
+    SetPropW(w, L"alpha", (HANDLE)1);
+    SetPropW(w, L"beta", (HANDLE)2);
+    SetPropW(w, MAKEINTRESOURCEW(0x1234), (HANDLE)3);
+    g_props_seen = g_props_sum = 0;
+    check_num("enum_props_w", EnumPropsW(w, enum_props_w) == TRUE && g_props_seen == 3 && g_props_sum == 303, (unsigned)(g_props_seen * 1000 + g_props_sum));
+    g_props_seen = 0;
+    check_num("enum_props_a_names", EnumPropsA(w, enum_props_a) == TRUE && g_props_seen == 10, (unsigned)g_props_seen);
+    g_props_seen = 0;
+    check_num("enum_props_ex_stops", EnumPropsExW(w, enum_props_stop, 7) == FALSE && g_props_seen == 1, (unsigned)g_props_seen);
+    RemovePropW(w, L"alpha");
+    RemovePropW(w, L"beta");
+    RemovePropW(w, MAKEINTRESOURCEW(0x1234));
+    DestroyWindow(w);
+}
+
 static void test_drag_drop(HWND main) {
     TestTarget tt;
     zero(&tt, sizeof tt);
@@ -828,6 +867,7 @@ void entry(void) {
     test_frame_controls();
     HWND main = make_window(L"RtMain", main_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL, 100);
     test_windows(main);
+    test_enum_props(main);
     test_drag_drop(main);
     test_system();
     DestroyWindow(main);

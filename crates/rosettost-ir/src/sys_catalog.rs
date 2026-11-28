@@ -599,7 +599,8 @@ sys_table! {
     "kernel32": "GetSystemDefaultLangID" => SystemInfo, "rt_api_get_lang_id", "0x0409";
     "kernel32": "GetUserDefaultUILanguage" => SystemInfo, "rt_api_get_lang_id", "0x0409";
     "kernel32": "GetSystemDefaultUILanguage" => SystemInfo, "rt_api_get_lang_id", "0x0409";
-    "kernel32": "GetThreadLocale" => SystemInfo, "rt_api_get_lang_id", "0x0409";
+    "kernel32": "GetThreadLocale" => SystemInfo, "rt_api_get_thread_locale", "SetThreadLocale's LCID, else 0x0409";
+    "kernel32": "SetThreadLocale" => SystemInfo, "rt_api_set_thread_locale", "per-thread LCID";
     "kernel32": "CompareStringOrdinal" => SystemInfo, "rt_api_compare_string_ordinal", "code unit order";
     "kernel32": "CompareStringEx" => SystemInfo, "rt_api_compare_string_ex", "simple collation";
     "kernel32": "LCMapStringEx" => SystemInfo, "rt_api_lc_map_string_ex", "case mapping";
@@ -1013,6 +1014,7 @@ sys_table! {
     "oleaut32": "SafeArrayDestroy" => SystemInfo, "rt_api_safe_array_destroy", "release the elements, free the block";
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
+    "ole32": "CoLockObjectExternal" => SystemInfo, "rt_api_co_lock_object_external", "a strong reference per lock";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
     "ole32": "CoCreateInstance" => SystemInfo, "rt_api_co_create_instance", "REGDB_E_CLASSNOTREG: no COM servers";
     "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";

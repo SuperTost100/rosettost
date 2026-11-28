@@ -298,6 +298,37 @@ static uint32_t rt_co_create_instance(uint64_t ppv) {
     return RT_REGDB_E_CLASSNOTREG;
 }
 
+/* CoLockObjectExternal(punk, fLock, fLastUnlockReleases): a lock holds a strong reference on the
+   object until the matching unlock; an unlock without a lock changes nothing. The last unlock
+   gives back the last reference held, as fLastUnlockReleases asks.
+   shortcut: locks are counted for up to 256 objects at once. */
+typedef struct { uint64_t obj; uint32_t locks; } RtComLock;
+static RtComLock g_com_locks[256];
+static pthread_mutex_t g_com_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t rt_co_lock_object_external(CpuState *c, uint64_t obj, bool lock) {
+    if (!obj) return RT_OLE_E_INVALIDARG;
+    pthread_mutex_lock(&g_com_lock_mu);
+    RtComLock *e = NULL, *free_slot = NULL;
+    for (int i = 0; i < 256 && !e; i++) {
+        if (g_com_locks[i].obj == obj) e = &g_com_locks[i];
+        else if (!g_com_locks[i].obj && !free_slot) free_slot = &g_com_locks[i];
+    }
+    if (lock) {
+        if (!e) e = free_slot;
+        if (!e) { pthread_mutex_unlock(&g_com_lock_mu); return RT_OLE_E_OUTOFMEMORY; }
+        e->obj = obj;
+        e->locks++;
+        pthread_mutex_unlock(&g_com_lock_mu);
+        rt_com_call(c, obj, 1);
+        return RT_S_OK;
+    }
+    if (!e || !e->locks) { pthread_mutex_unlock(&g_com_lock_mu); return RT_S_OK; }
+    if (--e->locks == 0) e->obj = 0;
+    pthread_mutex_unlock(&g_com_lock_mu);
+    rt_com_call(c, obj, 2);
+    return RT_S_OK;
+}
+
 /* StringFromGUID2(rguid, buf, cch): "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}", 39 units with the
    NUL, or 0 when the buffer is smaller. */
 static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cch) {
@@ -669,6 +700,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         // OleInitialize lives in the GUI glue. CLSIDFromProgID(progid, clsid),
         // StringFromGUID2(rguid, lpsz, cchMax), CoCreateGuid(pguid).
+        "rt_api_co_lock_object_external" => {
+            "c->rax = rt_co_lock_object_external(c, c->rcx, (uint32_t)c->rdx != 0);"
+        }
         "rt_api_clsid_from_prog_id" => {
             "c->rax = rt_clsid_from_progid(c->rcx, (uint8_t*)(uintptr_t)c->rdx);"
         }
