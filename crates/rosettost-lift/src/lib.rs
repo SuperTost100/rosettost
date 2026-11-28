@@ -8,7 +8,7 @@ use rosettost_ir::{
     audit_pe_graph, lookup_api, lookup_api_for_arch,
 };
 use rosettost_pe::{Architecture, ImportSymbol, PeError, PeFile, RelocationKind};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -49,10 +49,14 @@ pub enum LiftError {
         module: Option<String>,
     },
     #[error(
-        "Go programs are not supported yet{dll}: the Go scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, which translated code can't do",
-        dll = .0.as_ref().map(|d| format!(" ({d} has Go code)")).unwrap_or_default()
+        "Go programs for {arch} are not supported yet{dll}: the Go scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, and only the x64 lifter generates code that can continue there",
+        dll = dll.as_ref().map(|d| format!(" ({d} has Go code)")).unwrap_or_default()
     )]
-    GoUnsupported(Option<String>),
+    GoUnsupported {
+        arch: &'static str,
+        /// The companion DLL with Go code, when it isn't the executable.
+        dll: Option<String>,
+    },
     #[error(
         "resumable translation (ROSETTOST_RESUMABLE=1) is only implemented for x64 programs so far, not {0}"
     )]
@@ -345,8 +349,11 @@ pub fn lift_pe_to_sink(
                 .or_else(|| main_exe_name.map(str::to_string)),
         });
     }
-    if report.is_go {
-        return Err(LiftError::GoUnsupported(report.go_module.clone()));
+    if report.is_go && pe.architecture != Architecture::X64 {
+        return Err(LiftError::GoUnsupported {
+            arch: pe.architecture.display_name(),
+            dll: report.go_module.clone(),
+        });
     }
     if report.is_dll {
         return Err(LiftError::DllUnsupported);
@@ -397,7 +404,8 @@ pub fn lift_pe_to_sink(
         dll_lookup.insert(dll_name.to_ascii_lowercase(), (offset_u32, dll));
     }
 
-    let resumable = options.resumable;
+    // The Go scheduler jumps to saved return addresses on other goroutine stacks.
+    let resumable = options.resumable || report.is_go;
     if resumable && pe.architecture != Architecture::X64 {
         return Err(LiftError::ResumableUnsupported(
             pe.architecture.display_name(),
@@ -502,6 +510,7 @@ pub fn lift_pe_to_sink(
             pe.architecture,
             &combined_iat_lowerings,
             &mut required_features,
+            report.is_go,
         );
         rosettost_ir::complete_features(&mut required_features);
         found
@@ -765,6 +774,8 @@ const DYNAMIC_DLLS: &[&str] = &[
     // combase's WinRT basics: Free Pascal's LCL loads the api set to ask about dark mode
     "combase.dll",
     "api-ms-win-core-winrt-l1-1-0.dll",
+    // the Winsock extensions: Go's net package loads AcceptEx from it
+    "mswsock.dll",
 ];
 
 /// Lowered system APIs that `GetProcAddress` can return although nothing imports them.
@@ -777,12 +788,15 @@ const DYNAMIC_DLLS: &[&str] = &[
 /// string literals the program passes to `GetProcAddress`) that name a lowering in one of the
 /// `DYNAMIC_DLLS`, and adds the glue families they need. A lowering whose family needs a macOS
 /// framework the program doesn't link already (the GUI, the registry) is left out, so a stray
-/// string can't pull AppKit into a console app.
+/// string can't pull AppKit into a console app. Go strings have no terminator, so for a Go
+/// program (`packed_strings`) the names come from [`packed_identifiers`] instead, and every
+/// family counts, the GUI too.
 fn discover_dynamic_lowerings(
     image: &[u8],
     arch: Architecture,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     required_features: &mut BTreeSet<Feature>,
+    packed_strings: bool,
 ) -> Vec<ResolvedImport> {
     // A name several DLLs export (VerSetConditionMask is in kernel32 and ntdll) is found
     // through each, so the entries are per DLL and name.
@@ -800,7 +814,12 @@ fn discover_dynamic_lowerings(
     // repeated, and keeping a pair for each name and DLL took over a gigabyte.
     let mut seen: HashSet<&str> = HashSet::new();
     let mut found = Vec::new();
-    for name in nul_terminated_identifiers(image) {
+    let names: Box<dyn Iterator<Item = &str>> = if packed_strings {
+        Box::new(packed_identifiers(image).into_iter())
+    } else {
+        Box::new(nul_terminated_identifiers(image))
+    };
+    for name in names {
         if !seen.insert(name) {
             continue;
         }
@@ -812,12 +831,17 @@ fn discover_dynamic_lowerings(
             let Some(spec) = lookup_api_for_arch(arch, dll, &sym) else {
                 continue;
             };
+            // Go programs reach almost every API this way, and Go packages look their functions
+            // up when they start (a clipboard package resolves the user32 clipboard calls, and
+            // `MustFindProc` panics without them), so for them every named family counts: the
+            // registry (time zone names, MIME types) and the GUI too.
+            let framework_ok = |f: Feature| packed_strings || f.macos_frameworks().is_empty();
             if spec
                 .lowering_symbol
                 .starts_with(rosettost_ir::CRT_DATA_PREFIX)
-                || spec.feature.is_some_and(|f| {
-                    !required_features.contains(&f) && !f.macos_frameworks().is_empty()
-                })
+                || spec
+                    .feature
+                    .is_some_and(|f| !required_features.contains(&f) && !framework_ok(f))
             {
                 continue;
             }
@@ -868,6 +892,37 @@ fn nul_terminated_identifiers(image: &[u8]) -> impl Iterator<Item = &str> {
         }
         None
     })
+}
+
+/// The lowered API names that appear anywhere in the image. The Go linker stores string
+/// literals back to back without terminators ("CloseHandleCreateFileWDeleteFileW", and
+/// "RtlGetVersion" right before a lower-case "tls..."), so a name can't be told apart by what
+/// surrounds it; every catalog name is looked for as plain text instead.
+fn packed_identifiers(image: &[u8]) -> BTreeSet<&'static str> {
+    let mut by_prefix: HashMap<[u8; 4], Vec<&'static str>> = HashMap::new();
+    let mut short: Vec<&'static str> = Vec::new();
+    for name in rosettost_ir::api_names() {
+        match name.as_bytes().first_chunk::<4>() {
+            Some(&p) => by_prefix.entry(p).or_default().push(name),
+            None => short.push(name),
+        }
+    }
+    let mut out: BTreeSet<&'static str> = BTreeSet::new();
+    for (i, w) in image.windows(4).enumerate() {
+        if let Some(names) = by_prefix.get(w) {
+            for &name in names {
+                if image[i..].starts_with(name.as_bytes()) {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    for name in short {
+        if image.windows(name.len()).any(|w| w == name.as_bytes()) {
+            out.insert(name);
+        }
+    }
+    out
 }
 
 fn sanitize_ident(s: &str) -> String {

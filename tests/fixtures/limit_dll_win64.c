@@ -1,6 +1,7 @@
 /* A companion DLL that is Go code (-DGO_DLL: it carries Go's build information record) or
    packed (-DPACKED_DLL: its entry point is in a UPX1 section), and the program that imports it
-   (-DHOST). Rosettost must refuse the program and name the DLL. */
+   (-DHOST). Rosettost must refuse the program with the packed DLL and name the DLL, and
+   translate the one with the Go DLL resumable. */
 #include <windows.h>
 
 #ifdef HOST

@@ -1,3 +1,6 @@
+mod go;
+
+pub use go::GoFunc;
 use serde::Serialize;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -241,6 +244,8 @@ pub struct PeFile {
     pub packer: Option<&'static str>,
     /// Go code (the module has Go's build information record).
     pub is_go: bool,
+    /// The Go module's functions, from its function table, sorted by entry.
+    pub go_funcs: Vec<GoFunc>,
     pub warnings: Vec<PackerWarning>,
     iat_index: HashMap<u32, usize>,
 }
@@ -393,10 +398,15 @@ impl PeFile {
         let mut warnings = Vec::new();
         let mut packer = None;
         let is_go = has_go_buildinfo(&bytes, &sections);
+        let go_funcs = if is_go {
+            go::parse_pclntab(&bytes, &sections, image_base)
+        } else {
+            Vec::new()
+        };
         if is_go {
             warnings.push(PackerWarning {
                 kind: "go_runtime".to_string(),
-                detail: "Go program: its scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, which translated code can't do yet"
+                detail: "Go program: its scheduler resumes goroutines at saved addresses in the middle of functions, so it is translated to continue at any return address, and runs with asynchronous preemption off (GODEBUG=asyncpreemptoff=1); x64 only"
                     .to_string(),
             });
         }
@@ -486,6 +496,7 @@ impl PeFile {
             is_dotnet,
             packer,
             is_go,
+            go_funcs,
             warnings,
             iat_index,
         })

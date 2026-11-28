@@ -87,6 +87,11 @@ impl Lifter for X64Lifter {
         for begin_rva in root_pdata_starts {
             enqueue(begin_rva, &mut func_queue, &mut known_funcs);
         }
+        // A Go module lists every function in its function table, assembly helpers without
+        // .pdata among them (runtime.goexit, the callback trampolines).
+        for f in &pe.go_funcs {
+            enqueue(f.entry_rva, &mut func_queue, &mut known_funcs);
+        }
         // Function pointers stored in .rdata/.data via DIR64 relocations (vtables, CRT init tables).
         for reloc in &pe.relocations {
             if reloc.kind == rosettost_pe::RelocationKind::Dir64
@@ -138,6 +143,17 @@ impl Lifter for X64Lifter {
         // Addresses exceptions resume at, per function: from the unwind data, and the catch
         // continuations funclets load with `lea` (collected while decoding).
         let mut resume: BTreeMap<u32, BTreeSet<u32>> = eh_tables.resume.clone();
+        // Code a Go function reaches only when a recovered panic continues there (its
+        // `CALL runtime.deferreturn`) is decoded from that address too.
+        let mut go_roots: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for f in &pe.go_funcs {
+            if f.deferreturn != 0 {
+                go_roots
+                    .entry(f.entry_rva)
+                    .or_default()
+                    .insert(f.entry_rva.saturating_add(f.deferreturn));
+            }
+        }
         let mut interior_refs: BTreeSet<u32> = BTreeSet::new();
         let mut seen_data_refs: BTreeSet<u32> = BTreeSet::new();
         let no_roots = BTreeSet::new();
@@ -147,8 +163,13 @@ impl Lifter for X64Lifter {
                     continue;
                 }
                 let region = code_region(pe, &pdata_ranges, fn_rva);
-                let extra = resume.get(&fn_rva).unwrap_or(&no_roots);
-                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, extra);
+                let extra: BTreeSet<u32> = resume
+                    .get(&fn_rva)
+                    .unwrap_or(&no_roots)
+                    .union(go_roots.get(&fn_rva).unwrap_or(&no_roots))
+                    .copied()
+                    .collect();
+                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, &extra);
                 if weak {
                     if d.implausible {
                         rejected_weak.insert(fn_rva);
@@ -227,6 +248,7 @@ impl Lifter for X64Lifter {
         }
 
         // Second pass: lift every discovered function into C statements, one at a time.
+        let saved_pcs = go_saved_pcs(pe);
         let ctx = FnCtx {
             pe,
             rva_offset,
@@ -234,6 +256,7 @@ impl Lifter for X64Lifter {
             iat_lowerings,
             iat_thunks: &iat_thunks,
             resumable: self.resumable,
+            saved_pcs: &saved_pcs,
         };
         for (&fn_rva, func) in &decoded_funcs {
             let insns = func.insns.decode(pe);
@@ -1335,6 +1358,8 @@ struct FnCtx<'a> {
     iat_lowerings: &'a BTreeMap<u32, ResolvedImport>,
     iat_thunks: &'a BTreeMap<u32, &'a ResolvedImport>,
     resumable: bool,
+    /// Addresses other than return addresses that the program saves and jumps back to.
+    saved_pcs: &'a BTreeSet<u32>,
 }
 
 fn lift_function(
@@ -1351,6 +1376,7 @@ fn lift_function(
         iat_lowerings,
         iat_thunks,
         resumable,
+        saved_pcs,
     } = *ctx;
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
@@ -1381,7 +1407,7 @@ fn lift_function(
         body.extend(eh::resume_prologue(combined_fn, &t));
     }
     let resume_points = if resumable {
-        let points = resume_labels(pe, insns, iat_lowerings, iat_thunks);
+        let points = resume_labels(pe, insns, iat_lowerings, iat_thunks, saved_pcs);
         body.push(resumable_entry(rva_offset, fn_rva, &points));
         points
             .into_iter()
@@ -1457,16 +1483,17 @@ fn lift_function(
 }
 
 /// The labels a resumable function can be entered at: the return address of every call that
-/// pushes one (a call to a lifted function or through a pointer, not an API lowered in place).
-/// A program that switches stacks saves such an address and later jumps back to it, possibly
-/// on another stack, when no C frame that made the call is left.
+/// pushes one (a call to a lifted function or through a pointer, not an API lowered in place),
+/// and the decoded `saved_pcs`. The Go scheduler saves such an address and later jumps back to
+/// it, possibly on another stack, when no C frame that made the call is left.
 fn resume_labels(
     pe: &PeFile,
     insns: &BTreeMap<u32, Instruction>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    saved_pcs: &BTreeSet<u32>,
 ) -> Vec<u32> {
-    let labels: BTreeSet<u32> = insns
+    let mut labels: BTreeSet<u32> = insns
         .iter()
         .filter(|(_, i)| {
             i.mnemonic() == Mnemonic::Call
@@ -1476,7 +1503,26 @@ fn resume_labels(
         .map(|(&rva, i)| rva.saturating_add(i.len() as u32))
         .filter(|r| insns.contains_key(r))
         .collect();
+    if let (Some((&lo, _)), Some((&hi, _))) = (insns.first_key_value(), insns.last_key_value()) {
+        labels.extend(saved_pcs.range(lo..=hi).filter(|r| insns.contains_key(r)));
+    }
     labels.into_iter().collect()
+}
+
+/// The places in a Go module that the runtime jumps to other than return addresses:
+/// `runtime.goexit+1`, the return address `newproc` gives every goroutine's function, and each
+/// function's `CALL runtime.deferreturn`, where a recovered panic continues.
+fn go_saved_pcs(pe: &PeFile) -> BTreeSet<u32> {
+    let mut pcs = BTreeSet::new();
+    for f in &pe.go_funcs {
+        if f.deferreturn != 0 {
+            pcs.insert(f.entry_rva.saturating_add(f.deferreturn));
+        }
+        if f.name == "runtime.goexit" {
+            pcs.insert(f.entry_rva.saturating_add(1));
+        }
+    }
+    pcs
 }
 
 /// The entry of a resumable function: `at` names a resume point to continue at, or is 0 for
@@ -1589,6 +1635,7 @@ fn lift_instruction(
         iat_lowerings,
         iat_thunks,
         resumable,
+        ..
     } = *ctx;
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();

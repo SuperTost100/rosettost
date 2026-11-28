@@ -316,7 +316,15 @@ void entry(void) {
     PSID admins2 = NULL; ConvertStringSidToSidW(L"BA", &admins2);
     check("sddl_owner", GetSecurityDescriptorOwner(psd, &owner, &od) && admins2 && EqualSid(owner, admins2));
     check("sddl_dacl", GetSecurityDescriptorDacl(psd, &present, &dacl, &defaulted) && present && dacl && dacl->AceCount == 2);
-    LocalFree(psd); LocalFree(admins2);
+    LocalFree(psd);
+    PSID group = NULL, system = NULL; BOOL gd = TRUE, sacl_present = TRUE; PACL sacl = (PACL)1;
+    ConvertStringSidToSidW(L"SY", &system);
+    check("sddl_group", ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAG:SYD:(A;;GA;;;WD)", SDDL_REVISION_1, &psd, NULL)
+          && GetSecurityDescriptorGroup(psd, &group, &gd) && system && EqualSid(group, system) && !gd
+          && GetSecurityDescriptorSacl(psd, &sacl_present, &sacl, &gd) && !sacl_present && sacl == NULL);
+    SECURITY_DESCRIPTOR_CONTROL sdc = 0; DWORD sdrev = 0;
+    check_num("sd_control", GetSecurityDescriptorControl(psd, &sdc, &sdrev) && (sdc & SE_SELF_RELATIVE) && (sdc & SE_DACL_PRESENT) && !(sdc & SE_SACL_PRESENT) && sdrev == SECURITY_DESCRIPTOR_REVISION, sdc);
+    LocalFree(psd); LocalFree(admins2); LocalFree(system);
     SetLastError(0);
     check_num("sddl_bad", !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(Z;;GA;;;WD)", SDDL_REVISION_1, &psd, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
     HANDLE f = CreateFileA("owned.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
@@ -324,6 +332,12 @@ void entry(void) {
     PSECURITY_DESCRIPTOR fsd = NULL; PSID fowner = NULL; PACL fdacl = NULL;
     DWORD err = GetNamedSecurityInfoW(L"owned.txt", SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &fowner, NULL, &fdacl, NULL, &fsd);
     check_num("file_owner_is_user", err == ERROR_SUCCESS && fowner && EqualSid(fowner, user) && fdacl && fdacl->AceCount == 3, err);
+    /* The length comes from the descriptor itself, so a copy of it has the same one (Go's
+       x/sys/windows copies the descriptor and then asks). */
+    DWORD fsd_len = fsd ? GetSecurityDescriptorLength(fsd) : 0;
+    static unsigned char sd_copy[1024];
+    if (fsd_len && fsd_len <= sizeof(sd_copy)) for (DWORD i = 0; i < fsd_len; i++) sd_copy[i] = ((unsigned char *)fsd)[i];
+    check_num("sd_length_of_a_copy", fsd_len > 20 && fsd_len <= sizeof(sd_copy) && GetSecurityDescriptorLength(sd_copy) == fsd_len, fsd_len);
     LocalFree(fsd);
 
     /* Random numbers. */
