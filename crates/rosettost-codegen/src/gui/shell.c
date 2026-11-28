@@ -167,6 +167,10 @@ static const uint16_t *rt_pidl_path(const uint8_t *p, char *desk_buf, size_t cap
     }
     return (const uint16_t *)(last + 6);
 }
+/* "This PC" (CSIDL_DRIVES) has no file system path: its item holds the parsing name Windows
+   gives it, and its children are the drive roots GetLogicalDrives reports. */
+static const uint16_t k_this_pc[] = u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+static bool rt_w_is_this_pc(const uint16_t *w) { return w && rt_wcsicmp16(w, k_this_pc) == 0; }
 /* The path of a PIDL as a new UTF-16 string, or NULL. */
 static uint16_t *rt_pidl_dup_path(const uint8_t *p) {
     char desk[2048] = "";
@@ -653,6 +657,10 @@ RT_GUI_API(rt_api_sh_get_known_folder_path) {
 static uint32_t rt_sh_folder_location(int csidl, uint64_t *out) {
     if (!out) return RT_E_INVALIDARG_HR;
     *out = 0;
+    if ((csidl & 0xFF) == 0x11) { /* CSIDL_DRIVES */
+        *out = rt_pidl_from_win(k_this_pc);
+        return *out ? RT_S_OK_HR : RT_E_OUTOFMEMORY_HR;
+    }
     const RtFolder *f = rt_folder_by_csidl(csidl & 0xFF);
     if (!f) return RT_E_INVALIDARG_HR;
     char win[2048];
@@ -672,6 +680,7 @@ static bool rt_sh_path_from_pidl(const uint8_t *pidl, void *out, bool wide) {
     if (wide) *(uint16_t *)out = 0; else *(char *)out = 0;
     uint16_t *w = rt_pidl_dup_path(pidl);
     if (!w) return false;
+    if (rt_w_is_this_pc(w)) { free(w); return false; } /* a virtual folder */
     bool fits = rt_wcslen16(w) < 260;
     if (fits) { if (wide) rt_gui_copy_w((uint16_t *)out, 260, w); else rt_gui_copy_a((char *)out, 260, w); }
     free(w);

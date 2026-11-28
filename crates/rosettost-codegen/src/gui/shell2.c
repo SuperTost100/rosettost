@@ -113,6 +113,9 @@ RT_GUI_API(rt_shfolder_release) {
     if (r == 0) { free(f->path); free(f); }
     GRET(r);
 }
+/* SFGAO_FOLDER | SFGAO_FILESYSANCESTOR | SFGAO_HASSUBFOLDER */
+#define RT_SFGAO_THIS_PC 0xB0000000u
+
 /* ParseDisplayName(hwnd, pbc, name, pchEaten, ppidl, pdwAttributes): a path, absolute from the
    desktop and relative to the folder otherwise. */
 RT_GUI_API(rt_shfolder_parse_display_name) {
@@ -122,8 +125,16 @@ RT_GUI_API(rt_shfolder_parse_display_name) {
     uint32_t *attrs = GP(6);
     if (out) *out = 0;
     if (!name || !out) { GRET(RT_E_INVALIDARG_HR); return; }
-    uint16_t *full;
     size_t nl = rt_wcslen16(name);
+    if (!f->path && rt_w_is_this_pc(name)) {
+        *out = rt_pidl_from_win(k_this_pc);
+        if (!*out) { GRET(RT_E_OUTOFMEMORY_HR); return; }
+        if (GP(4)) { uint32_t eaten = (uint32_t)nl; memcpy(GP(4), &eaten, 4); }
+        if (attrs) *attrs &= RT_SFGAO_THIS_PC;
+        GRET(RT_S_OK_HR);
+        return;
+    }
+    uint16_t *full;
     bool absolute = (nl >= 2 && name[1] == ':') || (nl >= 2 && name[0] == '\\' && name[1] == '\\');
     if (absolute || !f->path) full = rt_gui_wdup(name, -1);
     else {
@@ -153,6 +164,19 @@ RT_GUI_API(rt_shfolder_enum_objects) {
     uint64_t *out = GP(3);
     if (!out) { GRET(RT_E_INVALIDARG_HR); return; }
     *out = 0;
+    if (rt_w_is_this_pc(f->path)) {
+        /* the drive roots GetLogicalDrives reports: C: only */
+        RtShEnum *pe = (RtShEnum *)rt_gui_xalloc(sizeof(RtShEnum));
+        pe->vtbl = (uint64_t)(uintptr_t)g_shenum_vtbl;
+        pe->refs = 1;
+        if (flags & 0x20u) {
+            pe->paths = (uint16_t **)rt_gui_xalloc(sizeof(uint16_t *));
+            pe->paths[pe->n++] = rt_gui_wdup((const uint16_t *)u"C:\\", -1);
+        }
+        *out = (uint64_t)(uintptr_t)pe;
+        GRET(RT_S_OK_HR);
+        return;
+    }
     char host[2048];
     if (f->path) { if (!rt_w_host_path(f->path, host, sizeof(host))) { GRET(RT_HR_FILE_NOT_FOUND); return; } }
     else {
@@ -199,6 +223,7 @@ RT_GUI_API(rt_shfolder_bind_to_object) {
     if (!rt_iid_ole(iid, 0x000214E6u) && !rt_iid_ole(iid, 0)) { GRET(RT_E_NOINTERFACE_HR); return; }
     uint16_t *w = rt_shfolder_item_path(f, GP(1));
     if (!w) { GRET(RT_E_INVALIDARG_HR); return; }
+    if (rt_w_is_this_pc(w)) { *out = rt_shfolder_new(w); free(w); GRET(RT_S_OK_HR); return; }
     char host[2048];
     struct stat st;
     if (!rt_w_host_path(w, host, sizeof(host)) || stat(host, &st) != 0) { free(w); GRET(RT_HR_FILE_NOT_FOUND); return; }
@@ -242,13 +267,14 @@ RT_GUI_API(rt_shfolder_get_attributes_of) {
     if (n == 0 || !items) {
         /* the folder itself */
         char host[2048];
-        if (f->path && rt_w_host_path(f->path, host, sizeof(host))) common = rt_sfgao_of(host);
+        if (rt_w_is_this_pc(f->path)) common = RT_SFGAO_THIS_PC;
+        else if (f->path && rt_w_host_path(f->path, host, sizeof(host))) common = rt_sfgao_of(host);
         else common = 0x20000000u | 0x10000000u | 0x80000000u | 0x40000000u;
     }
     for (uint32_t i = 0; i < n && items; i++) {
         uint16_t *w = rt_shfolder_item_path(f, (const uint8_t *)(uintptr_t)items[i]);
         char host[2048];
-        uint32_t a = (w && rt_w_host_path(w, host, sizeof(host))) ? rt_sfgao_of(host) : 0;
+        uint32_t a = rt_w_is_this_pc(w) ? RT_SFGAO_THIS_PC : (w && rt_w_host_path(w, host, sizeof(host))) ? rt_sfgao_of(host) : 0;
         free(w);
         common &= a;
     }
@@ -256,7 +282,8 @@ RT_GUI_API(rt_shfolder_get_attributes_of) {
     GRET(RT_S_OK_HR);
 }
 /* GetDisplayNameOf(pidl, uFlags, STRRET *): SHGDN_INFOLDER 1 gives the name, SHGDN_FORPARSING
-   0x8000 without INFOLDER the full path; the normal name keeps its extension. */
+   0x8000 without INFOLDER the full path; the normal name keeps its extension. This PC is
+   "This PC" and parses as its CLSID; a drive root is "Local Disk (C:)" and parses as "C:\". */
 RT_GUI_API(rt_shfolder_get_display_name_of) {
     RtShFolder *f = GP(0);
     uint32_t flags = GU(2);
@@ -266,8 +293,19 @@ RT_GUI_API(rt_shfolder_get_display_name_of) {
     bool desktop_root = !w && GP(1) && rd16((uint64_t)(uintptr_t)GP(1)) == 0;
     if (!w && !desktop_root) { GRET(RT_E_INVALIDARG_HR); return; }
     const uint16_t *show;
+    uint16_t drive_name[16];
+    bool parsing = (flags & 0x8000u) != 0;
     if (desktop_root) show = (const uint16_t *)u"Desktop";
-    else if ((flags & 0x8000u) && !(flags & 0x1u)) show = w;
+    else if (rt_w_is_this_pc(w)) show = parsing ? w : (const uint16_t *)u"This PC";
+    else if (!parsing && rt_wcslen16(w) == 3 && w[1] == ':' && w[2] == '\\') {
+        /* shortcut: every drive is a local disk without a volume label */
+        static const uint16_t pre[] = u"Local Disk (";
+        size_t k = 0;
+        for (; pre[k]; k++) drive_name[k] = pre[k];
+        drive_name[k++] = w[0]; drive_name[k++] = ':'; drive_name[k++] = ')'; drive_name[k] = 0;
+        show = drive_name;
+    }
+    else if (parsing && !(flags & 0x1u)) show = w;
     else show = rt_w_leaf(w);
     uint64_t s = rt_co_wstr(show);
     free(w);

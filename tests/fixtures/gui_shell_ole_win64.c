@@ -284,6 +284,57 @@ static void test_file_operations(void) {
 static const GUID k_iid_shell_folder = { 0x000214E6, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
 static const GUID k_iid_shell_item = { 0x43826D1E, 0xE718, 0x42EE, { 0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE } };
 
+/* "This PC" (CSIDL_DRIVES), a virtual folder with no file system path, as Double Commander's
+   shell file source reads it at startup. */
+static void test_this_pc(void) {
+    IShellFolder *desk = NULL, *pc = NULL;
+    if (SHGetDesktopFolder(&desk) != S_OK || !desk) return;
+    LPITEMIDLIST drives = NULL;
+    check_hr("folderlocation_drives", SHGetFolderLocation(NULL, CSIDL_DRIVES, NULL, 0, &drives), S_OK);
+    if (!drives) { IShellFolder_Release(desk); return; }
+    STRRET sr;
+    static WCHAR name[MAX_PATH], path[MAX_PATH];
+    check_hr("drives_infolder", IShellFolder_GetDisplayNameOf(desk, drives, SHGDN_INFOLDER, &sr), S_OK);
+    StrRetToBufW(&sr, drives, name, MAX_PATH);
+    check_w("drives_name", name, L"This PC");
+    IShellFolder_GetDisplayNameOf(desk, drives, SHGDN_FORPARSING, &sr);
+    StrRetToBufW(&sr, drives, name, MAX_PATH);
+    check_w("drives_parsing_name", name, L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
+    path[0] = 'x';
+    check("drives_has_no_path", !SHGetPathFromIDListW(drives, path) && path[0] == 0);
+    ULONG at = SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_HASSUBFOLDER;
+    IShellFolder_GetAttributesOf(desk, 1, (LPCITEMIDLIST *)&drives, &at);
+    check_num("drives_attributes", at == (SFGAO_FOLDER | SFGAO_HASSUBFOLDER), at);
+    LPITEMIDLIST parsed = NULL;
+    ULONG eaten = 0;
+    check_hr("drives_parse", IShellFolder_ParseDisplayName(desk, NULL, NULL, L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", &eaten, &parsed, NULL), S_OK);
+    check("drives_parse_same_item", parsed && HRESULT_CODE(IShellFolder_CompareIDs(desk, 0, parsed, drives)) == 0);
+    CoTaskMemFree(parsed);
+    check_hr("drives_bind", IShellFolder_BindToObject(desk, drives, NULL, &k_iid_shell_folder, (void **)&pc), S_OK);
+    if (pc) {
+        IEnumIDList *e = NULL;
+        LPITEMIDLIST child;
+        int n = 0, saw_c = 0;
+        check_hr("drives_enum", IShellFolder_EnumObjects(pc, NULL, SHCONTF_FOLDERS, &e), S_OK);
+        while (e && IEnumIDList_Next(e, 1, &child, NULL) == S_OK) {
+            n++;
+            static WCHAR shown[MAX_PATH];
+            IShellFolder_GetDisplayNameOf(pc, child, SHGDN_INFOLDER, &sr);
+            StrRetToBufW(&sr, child, shown, MAX_PATH);
+            if (SHGetPathFromIDListW(child, path) && wseq(path, L"C:\\")) saw_c = wseq(shown, L"Local Disk (C:)");
+            CoTaskMemFree(child);
+        }
+        check_num("drives_lists_c", n == 1 && saw_c, (unsigned)n);
+        if (e) IEnumIDList_Release(e);
+        e = NULL;
+        check("drives_no_files", IShellFolder_EnumObjects(pc, NULL, SHCONTF_NONFOLDERS, &e) == S_OK && e && IEnumIDList_Next(e, 1, &child, NULL) == S_FALSE);
+        if (e) IEnumIDList_Release(e);
+        IShellFolder_Release(pc);
+    }
+    CoTaskMemFree(drives);
+    IShellFolder_Release(desk);
+}
+
 static void test_shell_folder(void) {
     make_file(L"one.txt", "12345");
     make_file(L".hidden", "x");
@@ -825,6 +876,7 @@ void entry(void) {
     test_guids();
     test_file_operations();
     test_shell_folder();
+    test_this_pc();
     test_frame_controls();
     HWND main = make_window(L"RtMain", main_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL, 100);
     test_windows(main);
