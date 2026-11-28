@@ -20,6 +20,15 @@ static bool rt_gui_headless(void) {
 #endif
 }
 
+/* Whether the app may make itself the active app. Not while ROSETTOST_GUI_SCRIPT drives it: the
+   script sends its input straight to the app's views, so the app stays in the background and
+   the keyboard stays with whatever app the person at the Mac is using. */
+static __attribute__((unused)) bool rt_ns_may_activate(void) {
+    static int a = -1;
+    if (a < 0) { const char *e = getenv("ROSETTOST_GUI_SCRIPT"); a = (e && *e) ? 0 : 1; }
+    return a == 1;
+}
+
 static bool rt_gui_selftest(void) {
     const char *e = getenv("ROSETTOST_GUI_SELFTEST");
     return e && *e && strcmp(e, "0") != 0;
@@ -588,7 +597,7 @@ static void rt_platform_show(RtWnd *w, bool show, bool activate) {
         } else if (show) {
             if ([nsw isMiniaturized]) [nsw deminiaturize:nil];
             [nsw setFrame:rt_ns_frame_for(ww) display:NO];
-            if (activate) { [nsw makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; }
+            if (activate) { [nsw makeKeyAndOrderFront:nil]; if (rt_ns_may_activate()) [NSApp activateIgnoringOtherApps:YES]; }
             else [nsw orderFront:nil];
             [[nsw contentView] setNeedsDisplay:YES];
             g_selftest_shown = true;

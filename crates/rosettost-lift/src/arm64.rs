@@ -3,6 +3,7 @@ use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile, RelocationKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod eh;
 mod fp_simd;
 
 pub struct Arm64Lifter;
@@ -34,6 +35,14 @@ impl Lifter for Arm64Lifter {
 
         if pe.entry_point_rva != 0 {
             enqueue(pe.entry_point_rva, &mut func_queue, &mut known_funcs);
+        }
+        // Code only the exception dispatcher reaches (language handlers, filters, funclets),
+        // and the addresses exceptions continue at, per function.
+        let eh_tables = eh::scan(pe);
+        let mut resume: BTreeMap<u32, BTreeSet<u32>> = eh_tables.resume.clone();
+        let no_extra: BTreeSet<u32> = BTreeSet::new();
+        for &r in &eh_tables.roots {
+            enqueue(r, &mut func_queue, &mut known_funcs);
         }
         for exp in &pe.exports {
             if exp.forwarder.is_none() {
@@ -76,56 +85,106 @@ impl Lifter for Arm64Lifter {
         let mut decoded_funcs: BTreeMap<u32, DecodedFunction> = BTreeMap::new();
         let mut noreturn: BTreeSet<u32> = BTreeSet::new();
         let mut noreturn_stale = true;
+        // Addresses formed inside a function with a language handler: catch continuations.
+        let mut interior: BTreeSet<u32> = BTreeSet::new();
+        let mut seen_data_refs: BTreeSet<u32> = BTreeSet::new();
         loop {
-            let fn_rva = if let Some((rva, _)) = func_queue.pop_front() {
-                rva
-            } else if let Some(rva) = weak_queue.pop_front() {
-                if known_funcs.contains(&rva) || rejected_weak.contains(&rva) {
-                    continue;
-                }
-                if noreturn_stale {
-                    // Computed once: functions decoded later are absent from the set, which
-                    // only means decoding continues after calls to them.
-                    noreturn = noreturn_functions(&decoded_funcs);
-                    noreturn_stale = false;
-                }
-                let mut decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn);
-                if decoded.implausible {
-                    // The bad bytes may follow a call to a helper that never returns and is not
-                    // decoded yet (only this candidate calls it). Decode its direct callees,
-                    // see which of them never return, and try once more.
-                    let callees: BTreeMap<u32, DecodedFunction> = decoded
-                        .callees
-                        .iter()
-                        .filter(|t| !decoded_funcs.contains_key(t))
-                        .map(|&t| (t, decode_function_arm64(pe, t, &known_funcs, &noreturn)))
-                        .collect();
-                    let mut with_callees = noreturn.clone();
-                    with_callees.extend(noreturn_functions_assuming(&callees, &noreturn));
-                    if with_callees.len() > noreturn.len() {
-                        decoded = decode_function_arm64(pe, rva, &known_funcs, &with_callees);
+            loop {
+                let fn_rva = if let Some((rva, _)) = func_queue.pop_front() {
+                    rva
+                } else if let Some(rva) = weak_queue.pop_front() {
+                    if known_funcs.contains(&rva) || rejected_weak.contains(&rva) {
+                        continue;
                     }
-                }
-                if decoded.implausible {
-                    rejected_weak.insert(rva);
+                    if noreturn_stale {
+                        // Computed once: functions decoded later are absent from the set, which
+                        // only means decoding continues after calls to them.
+                        noreturn = noreturn_functions(&decoded_funcs);
+                        noreturn_stale = false;
+                    }
+                    let extra = resume.get(&rva).unwrap_or(&no_extra);
+                    let mut decoded =
+                        decode_function_arm64(pe, rva, &known_funcs, &noreturn, extra);
+                    if decoded.implausible {
+                        // The bad bytes may follow a call to a helper that never returns and is not
+                        // decoded yet (only this candidate calls it). Decode its direct callees,
+                        // see which of them never return, and try once more.
+                        let callees: BTreeMap<u32, DecodedFunction> = decoded
+                            .callees
+                            .iter()
+                            .filter(|t| !decoded_funcs.contains_key(t))
+                            .map(|&t| {
+                                let extra = resume.get(&t).unwrap_or(&no_extra);
+                                (
+                                    t,
+                                    decode_function_arm64(pe, t, &known_funcs, &noreturn, extra),
+                                )
+                            })
+                            .collect();
+                        let mut with_callees = noreturn.clone();
+                        with_callees.extend(noreturn_functions_assuming(&callees, &noreturn));
+                        if with_callees.len() > noreturn.len() {
+                            decoded =
+                                decode_function_arm64(pe, rva, &known_funcs, &with_callees, extra);
+                        }
+                    }
+                    if decoded.implausible {
+                        rejected_weak.insert(rva);
+                        continue;
+                    }
+                    known_funcs.insert(rva);
+                    for &callee in &decoded.callees {
+                        enqueue(callee, &mut func_queue, &mut known_funcs);
+                    }
+                    split_code_refs(&eh_tables, &decoded, &mut weak_queue, &mut interior);
+                    for &r in &decoded.data_refs {
+                        if seen_data_refs.insert(r) {
+                            for code in crate::x64::eh::throw_info_code(pe, r) {
+                                enqueue(code, &mut func_queue, &mut known_funcs);
+                            }
+                        }
+                    }
+                    decoded_funcs.insert(rva, decoded);
                     continue;
-                }
-                known_funcs.insert(rva);
+                } else {
+                    break;
+                };
+                let extra = resume.get(&fn_rva).unwrap_or(&no_extra);
+                let decoded = decode_function_arm64(pe, fn_rva, &known_funcs, &noreturn, extra);
                 for &callee in &decoded.callees {
                     enqueue(callee, &mut func_queue, &mut known_funcs);
                 }
-                weak_queue.extend(decoded.code_refs.iter().copied());
-                decoded_funcs.insert(rva, decoded);
-                continue;
-            } else {
-                break;
-            };
-            let decoded = decode_function_arm64(pe, fn_rva, &known_funcs, &noreturn);
-            for &callee in &decoded.callees {
-                enqueue(callee, &mut func_queue, &mut known_funcs);
+                split_code_refs(&eh_tables, &decoded, &mut weak_queue, &mut interior);
+                // Destructors and copy constructors of thrown C++ types.
+                for &r in &decoded.data_refs {
+                    if seen_data_refs.insert(r) {
+                        for code in crate::x64::eh::throw_info_code(pe, r) {
+                            enqueue(code, &mut func_queue, &mut known_funcs);
+                        }
+                    }
+                }
+                decoded_funcs.insert(fn_rva, decoded);
             }
-            weak_queue.extend(decoded.code_refs.iter().copied());
-            decoded_funcs.insert(fn_rva, decoded);
+            // Catch continuations: the function holding one resumes there, so decode it again
+            // with the continuation as a start when normal control flow does not reach it.
+            let mut redo: BTreeSet<u32> = BTreeSet::new();
+            for &r in &interior {
+                let Some(lo) = eh_tables.handler_function_around(r) else {
+                    continue;
+                };
+                resume.entry(lo).or_default().insert(r);
+                if decoded_funcs
+                    .get(&lo)
+                    .is_some_and(|d| !d.insns.contains_key(&r))
+                {
+                    redo.insert(lo);
+                }
+            }
+            interior.clear();
+            if redo.is_empty() {
+                break;
+            }
+            func_queue.extend(redo.into_iter().map(|lo| (lo, false)));
         }
 
         // Decode again the functions that call one that never returns, so the bytes after such
@@ -148,7 +207,8 @@ impl Lifter for Arm64Lifter {
                 break;
             }
             for rva in redo {
-                let decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn);
+                let extra = resume.get(&rva).unwrap_or(&no_extra);
+                let decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn, extra);
                 if decoded.insns.len() == decoded_funcs[&rva].insns.len() {
                     // The code after the call is reached another way too.
                     settled.insert(rva);
@@ -181,10 +241,28 @@ impl Lifter for Arm64Lifter {
                 known_funcs: &known_funcs,
                 iat_thunks: &iat_thunks,
                 nonlocal: &nonlocal,
+                resume: resume.get(&fn_rva).unwrap_or(&no_extra),
             };
             lifted.push(lift_function_arm64(&ctx, fn_rva));
         }
         Ok(lifted)
+    }
+}
+
+/// Sends a decoded function's address references on: an address inside a function with a
+/// language handler is a catch continuation, anything else a weak function candidate.
+fn split_code_refs(
+    eh_tables: &eh::EhTables,
+    decoded: &DecodedFunction,
+    weak_queue: &mut VecDeque<u32>,
+    interior: &mut BTreeSet<u32>,
+) {
+    for &r in &decoded.code_refs {
+        if eh_tables.handler_function_around(r).is_some() {
+            interior.insert(r);
+        } else {
+            weak_queue.push_back(r);
+        }
     }
 }
 
@@ -342,6 +420,8 @@ struct DecodedFunction {
     code_refs: Vec<u32>,
     /// The function decoded an encoding compilers never emit (see [`is_implausible_word`]).
     implausible: bool,
+    /// Data addresses formed with ADRP+ADD (a C++ ThrowInfo names code nothing else calls).
+    data_refs: Vec<u32>,
 }
 
 /// Cap on instructions decoded per function.
@@ -371,7 +451,9 @@ fn is_undefined_word(w: u32) -> bool {
 fn falls_through(w: u32) -> bool {
     let is_b = (w & 0xFC00_0000) == 0x1400_0000;
     let is_br_or_ret = (w & 0xFFFF_FC1F) == 0xD61F_0000 || (w & 0xFFFF_FC1F) == 0xD65F_0000;
-    let is_brk = (w & 0xFFE0_001F) == 0xD420_0000;
+    // `brk #0xf000` is __debugbreak, which a handler may step over; other BRKs end the path
+    // (clang's trap after calls that do not return, __fastfail).
+    let is_brk = (w & 0xFFE0_001F) == 0xD420_0000 && (w >> 5) & 0xFFFF != 0xF000;
     !(is_b || is_br_or_ret || is_brk || is_undefined_word(w))
 }
 
@@ -497,18 +579,21 @@ struct PendingBr {
     entry_bound: Option<(u32, u64)>,
 }
 
+/// Decodes the function at `fn_rva`, also from `extra` (addresses exceptions continue at).
 fn decode_function_arm64(
     pe: &PeFile,
     fn_rva: u32,
     known_funcs: &BTreeSet<u32>,
     noreturn: &BTreeSet<u32>,
+    extra: &BTreeSet<u32>,
 ) -> DecodedFunction {
     // Jump tables sit in `.text` too, sometimes right after a call that does not return. Decoding
     // falls through into them before the `BR` that uses them is found, so decode again with the
     // table bytes excluded whenever that happened.
     let mut barriers: Vec<(u32, u32)> = Vec::new();
     loop {
-        let (decoded, tables) = decode_function_pass(pe, fn_rva, known_funcs, noreturn, &barriers);
+        let (decoded, tables) =
+            decode_function_pass(pe, fn_rva, known_funcs, noreturn, &barriers, extra);
         // A range a branch jumps into is code, whatever the table guess said.
         let branch_targets: BTreeSet<u32> = decoded
             .insns
@@ -541,6 +626,7 @@ fn decode_function_pass(
     known_funcs: &BTreeSet<u32>,
     noreturn: &BTreeSet<u32>,
     barriers: &[(u32, u32)],
+    extra: &BTreeSet<u32>,
 ) -> (DecodedFunction, Vec<(u32, u32)>) {
     let mut insns: BTreeMap<u32, u32> = BTreeMap::new();
     let mut jump_tables: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -553,6 +639,7 @@ fn decode_function_pass(
     // references once decoding finishes, unless they turned out to form a jump table anchor or
     // base.
     let mut address_taken: Vec<(u32, u32)> = Vec::new();
+    let mut data_refs: Vec<u32> = Vec::new();
     let mut jump_table_addr_insns: BTreeSet<u32> = BTreeSet::new();
     // Run start -> (index register, entry count) proven by the `CMP; B.LS/B.LO` whose taken edge
     // is the only known way into it, for jump tables placed behind such a branch.
@@ -562,6 +649,11 @@ fn decode_function_pass(
 
     queue.push_back(fn_rva);
     visited.insert(fn_rva);
+    for &r in extra {
+        if r & 3 == 0 && visited.insert(r) {
+            queue.push_back(r);
+        }
+    }
 
     loop {
         while let Some(mut cur) = queue.pop_front() {
@@ -603,10 +695,12 @@ fn decode_function_pass(
                     let imm12 = ((w >> 10) & 0xFFF) << (if shift12 { 12 } else { 0 });
                     if let Some(page) = recent_adrp[rn]
                         && let Some(t) = page.checked_add(imm12)
-                        && (t & 3) == 0
-                        && is_exec_rva(pe, t)
                     {
-                        address_taken.push((cur, t));
+                        if (t & 3) == 0 && is_exec_rva(pe, t) {
+                            address_taken.push((cur, t));
+                        } else if pe.rva_to_offset(t).is_some() {
+                            data_refs.push(t);
+                        }
                     }
                     if rd < 31 {
                         recent_adrp[rd] = None;
@@ -731,6 +825,7 @@ fn decode_function_pass(
             callees,
             code_refs,
             implausible,
+            data_refs,
         },
         table_ranges,
     )
@@ -1233,6 +1328,8 @@ struct LiftCtx<'a> {
     known_funcs: &'a BTreeSet<u32>,
     iat_thunks: &'a BTreeMap<u32, &'a ResolvedImport>,
     nonlocal: &'a BTreeMap<u32, NonLocal>,
+    /// Addresses exceptions continue at while this function's C frame is live.
+    resume: &'a BTreeSet<u32>,
 }
 
 /// A guest function implementing setjmp or longjmp itself (MinGW links its own
@@ -1289,6 +1386,9 @@ fn classify_nonlocal(fn_rva: u32, insns: &BTreeMap<u32, u32>) -> Option<NonLocal
 }
 
 const A64_SETJMP_PREPARE: &str = "rt_a64_sj_prepare(";
+const EH_CAPTURE_CONTEXT: &str = "rt_api_eh_capture_context";
+/// Gives the resume record and the guest-setjmp record of one function the same identity.
+const PAIR_WITH_A64_SETJMP: &str = "{ const void *_lo = (const void *)&_ehf < (const void *)&_a64sjf ? (const void *)&_ehf : (const void *)&_a64sjf; _ehf.low = _lo; _a64sjf.low = _lo; }";
 
 fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     let rva_offset = ctx.rva_offset;
@@ -1297,6 +1397,29 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     body.push(format!(
         "const uint64_t _mod_base = g_image_base + 0x{rva_offset:x}ULL; (void)_mod_base;"
     ));
+    // Exceptions resume at these addresses while this function's C frame is live, and so does
+    // RtlRestoreContext with a context RtlCaptureContext took here.
+    let mut targets: BTreeSet<u32> = ctx
+        .resume
+        .iter()
+        .copied()
+        .filter(|r| ctx.insns.contains_key(r))
+        .collect();
+    for (&rva, &w) in ctx.insns {
+        let next = rva.saturating_add(4);
+        if bl_target(rva, w)
+            .and_then(|t| ctx.iat_thunks.get(&t))
+            .is_some_and(|imp| imp.lowering_symbol == EH_CAPTURE_CONTEXT)
+            && ctx.insns.contains_key(&next)
+        {
+            targets.insert(next);
+        }
+    }
+    let combined_fn = rva_offset.saturating_add(fn_rva);
+    if !targets.is_empty() {
+        let t: Vec<u32> = targets.into_iter().collect();
+        body.extend(crate::x64::eh::resume_prologue(combined_fn, &t));
+    }
     if let Some(&first_rva) = label_rvas.first()
         && first_rva != fn_rva
     {
@@ -1314,7 +1437,8 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
             ));
         }
     }
-    if body.iter().any(|s| s.contains(A64_SETJMP_PREPARE)) {
+    let has_setjmp = body.iter().any(|s| s.contains(A64_SETJMP_PREPARE));
+    if has_setjmp {
         // Where the setjmps in this function register; it unregisters when the function returns.
         body.insert(
             0,
@@ -1322,7 +1446,13 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
                 .to_string(),
         );
     }
-    let combined = rva_offset.saturating_add(fn_rva);
+    if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
+        if has_setjmp {
+            body.insert(push + 1, PAIR_WITH_A64_SETJMP.to_string());
+        }
+        body.insert(0, crate::x64::eh::RESUME_FRAME_DECL.to_string());
+    }
+    let combined = combined_fn;
     LiftedFunction {
         rva: combined,
         name: format!("fn_{combined:x}"),
@@ -1574,9 +1704,13 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         lift_sys(rva, w, out);
         return;
     }
-    // BRK
+    // BRK: a guest exception (a handler may continue at the BRK or after it)
     if (w & 0xFFE0_001F) == 0xD420_0000 {
-        out.push(format!("rt_trap(\"ARM64 BRK at RVA 0x{rva:x}\");"));
+        let labels: Vec<u32> = [rva, next_rva]
+            .into_iter()
+            .filter(|r| ctx.insns.contains_key(r))
+            .collect();
+        out.push(eh::brk_stmt(rva, (w >> 5) & 0xFFFF, &labels));
         return;
     }
 
@@ -1608,7 +1742,12 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             if is_bl {
                 let combined = rva_offset.saturating_add(t);
                 if let Some(imp) = ctx.iat_thunks.get(&t) {
-                    out.push(format!("rt_arm64_call_api(c, {});", imp.lowering_symbol));
+                    // BL links x30 for the API as for any callee (the exception lowerings
+                    // read their return address there).
+                    out.push(format!(
+                        "c->x[30] = _mod_base + 0x{next_rva:x}ULL; rt_arm64_call_api(c, {});",
+                        imp.lowering_symbol
+                    ));
                 } else if ctx.nonlocal.get(&t) == Some(&NonLocal::SetJmp) {
                     // The guest setjmp still fills the guest buffer; the native setjmp in this
                     // function's frame is where a longjmp to that buffer comes back to.
@@ -2221,8 +2360,10 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         };
         out.push(format!("{{ uint64_t _ea = {addr};"));
         if is_ld {
+            // An SP-based pair is on the stack, never in KUSER_SHARED_DATA.
+            let r = if rn == 31 { "_raw" } else { "" };
             out.push(format!(
-                "uint64_t _v1 = rd{bits}(_ea); uint64_t _v2 = rd{bits}(_ea + {scale}ULL);"
+                "uint64_t _v1 = rd{bits}{r}(_ea); uint64_t _v2 = rd{bits}{r}(_ea + {scale}ULL);"
             ));
             if mode == 1 || mode == 3 {
                 wx_sp(
@@ -2267,12 +2408,12 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         if let Some(t) = add_signed_rva(rva, imm19) {
             let addr = format!("(_mod_base + 0x{t:x}ULL)");
             match opc {
-                0 => wx(rt, false, &format!("rd32({addr})"), out),
-                1 => wx(rt, true, &format!("rd64({addr})"), out),
+                0 => wx(rt, false, &format!("rd32_raw({addr})"), out),
+                1 => wx(rt, true, &format!("rd64_raw({addr})"), out),
                 2 => wx(
                     rt,
                     true,
-                    &format!("(uint64_t)(int64_t)(int32_t)rd32({addr})"),
+                    &format!("(uint64_t)(int64_t)(int32_t)rd32_raw({addr})"),
                     out,
                 ),
                 _ => {}
@@ -2290,7 +2431,7 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         let rn = (w >> 5) & 0x1F;
         let rt = w & 0x1F;
         let addr = format!("({} + 0x{imm12:x}ULL)", rx_sp(rn, true));
-        emit_arm64_ldst(size, opc, rt, &addr, out);
+        emit_arm64_ldst(size, opc, rt, &addr, rn == 31, out);
         return;
     }
     if (w & 0x3B20_0000) == 0x3800_0000 && (w & 0x0400_0000) == 0 {
@@ -2308,7 +2449,7 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             format!("({base} + (uint64_t)({imm9}LL))")
         };
         out.push(format!("{{ uint64_t _ea = {ea};"));
-        emit_arm64_ldst(size, opc, rt, "_ea", out);
+        emit_arm64_ldst(size, opc, rt, "_ea", rn == 31, out);
         if idx_mode == 1 || idx_mode == 3 {
             wx_sp(rn, true, &format!("({base} + (uint64_t)({imm9}LL))"), out);
         }
@@ -2327,7 +2468,7 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         let shift = if s_bit != 0 { size } else { 0 };
         let off = extend_reg_expr(&rx(rm, true), opt, shift);
         let addr = format!("({} + {off})", rx_sp(rn, true));
-        emit_arm64_ldst(size, opc, rt, &addr, out);
+        emit_arm64_ldst(size, opc, rt, &addr, false, out);
         return;
     }
 
@@ -2604,12 +2745,15 @@ fn lift_lse_atomic(rva: u32, w: u32, out: &mut Vec<String>) {
     out.push("}".to_string());
 }
 
-fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<String>) {
+/// `raw` marks an address that cannot be inside KUSER_SHARED_DATA (SP-based), whose loads skip
+/// the check in `rd8`..`rd64`.
+fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, raw: bool, out: &mut Vec<String>) {
     // PRFM (prefetch memory): size == 3 && opc == 2 is a non-faulting hint, never writes a register.
     if size == 3 && opc == 2 {
         return;
     }
     let bits = 8u32 << size;
+    let r = if raw { "_raw" } else { "" };
     match opc {
         0 => {
             // STR
@@ -2620,14 +2764,14 @@ fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<Strin
         }
         1 => {
             // LDR unsigned
-            wx(rt, size == 3, &format!("rd{bits}({addr})"), out);
+            wx(rt, size == 3, &format!("rd{bits}{r}({addr})"), out);
         }
         2 => {
             // LDRS -> 64-bit sign-extended
             wx(
                 rt,
                 true,
-                &format!("(uint64_t)(int64_t)(int{bits}_t)rd{bits}({addr})"),
+                &format!("(uint64_t)(int64_t)(int{bits}_t)rd{bits}{r}({addr})"),
                 out,
             );
         }
@@ -2636,7 +2780,7 @@ fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<Strin
             wx(
                 rt,
                 false,
-                &format!("(uint32_t)(int32_t)(int{bits}_t)rd{bits}({addr})"),
+                &format!("(uint32_t)(int32_t)(int{bits}_t)rd{bits}{r}({addr})"),
                 out,
             );
         }
@@ -2651,6 +2795,7 @@ mod tests {
         let jump_tables = BTreeMap::new();
         let iat_thunks = BTreeMap::new();
         let nonlocal = BTreeMap::new();
+        let no_resume = BTreeSet::new();
         let ctx = LiftCtx {
             rva_offset: 0,
             insns,
@@ -2658,6 +2803,7 @@ mod tests {
             known_funcs,
             iat_thunks: &iat_thunks,
             nonlocal: &nonlocal,
+            resume: &no_resume,
         };
         let mut out = Vec::new();
         lift_arm64_word(&ctx, rva, insns[&rva], &mut out);
@@ -2708,6 +2854,35 @@ mod tests {
                 c.contains(load) && !c.contains("c->x[31]"),
                 "0x{word:08x} lifted to: {c}"
             );
+        }
+    }
+
+    /// The KUSER_SHARED_DATA address is a plain number in registers; only the load helpers
+    /// (`rd8`..`rd64` in the glue) send an access inside the page to the runtime's copy.
+    #[test]
+    fn the_kuser_shared_data_address_stays_a_number() {
+        for word in [
+            0xD2AF_FFD0u32, // mov x16, #0x7ffe0000
+            0x52AF_FFC3,    // mov w3, #0x7ffe0000
+            0xB26F_37E0,    // orr x0, xzr, #0x7ffe0000
+            0x320F_37E5,    // orr w5, wzr, #0x7ffe0000
+            0x72AF_FFC2,    // movk w2, #0x7ffe, lsl #16
+        ] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(
+                c.contains("0x7ffe0000ULL") && !c.contains("kuser"),
+                "0x{word:08x} lifted to: {c}"
+            );
+        }
+        // A load through a register is checked; one from the stack is not.
+        for (word, load) in [
+            (0xB940_0020u32, "rd32((c->x[1]"), // ldr w0, [x1]
+            (0xF940_07E0, "rd64_raw((c->sp"),  // ldr x0, [sp, #8]
+        ] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(c.contains(load), "0x{word:08x} lifted to: {c}");
         }
     }
 
