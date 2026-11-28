@@ -299,7 +299,12 @@ __attribute__((noreturn)) static void rt_x86_catch_it(CpuState *w, uint32_t thro
     }
     if (encl) encl->keep = 1;
     rt_x86_unwind(w, 0, rn, thrown, 0, 0);
-    if (encl) encl->keep = 0;
+    if (encl) {
+        /* The unwind unlinked the enclosing catch block's guard: link it again, so an
+           exception leaving the nested catch ends the enclosing one too. */
+        encl->keep = 0;
+        rt_x86_set_fs0(encl->guard->va);
+    }
     rt_x86_unwind_to_state(w, rn, fi, (int32_t)rd32_x86(te));
     wr32_x86(rn + 8, rd32_x86(te + 4) + 1u); /* the catch block's state: past tryHigh */
     uint32_t slot = rt_x86_cur_exc_slot();

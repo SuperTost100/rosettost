@@ -331,6 +331,7 @@ typedef struct RtCxxCatch {
     struct RtCxxCatch *outer;
     uint64_t establisher, func_info;
     uint64_t funclet;  /* the catch funclet's address */
+    const RtEhCall *call; /* the call running it: its stack pointer is the funclet's frame */
     uint32_t try_index;
     RtExcRec *rec;    /* the C++ exception being handled (for `throw;`) */
     RtCtx *ctx;       /* its context (__current_exception_context) */
@@ -399,7 +400,9 @@ static uint64_t rt_cxx_establisher(uint64_t frame, const RtDispCtx *d, const RtC
             *in_try = (int)(i - 1);
 #ifdef RT_ARCH_ARM64
             for (RtCxxCatch *cc = g_cxx_catches; cc; cc = cc->outer) {
-                if (cc->funclet == base + begin) {
+                /* Recursion runs the same funclet for several frames: the call that
+                   runs this one is the one whose stack pointer is its frame. */
+                if (cc->funclet == base + begin && cc->call && cc->call->ret_sp == frame) {
                     *nonvol = cc->nonvol;
                     return cc->establisher;
                 }
@@ -612,6 +615,7 @@ static uint64_t rt_eh_native_consolidate(CpuState *c, RtExcRec *crec, RtCtx *tar
     k.nonvol = nonvol;
     k.on_unwind = rt_cxx_catch_left;
     k.arg = &cc;
+    cc.call = &k;
     uint64_t frame_arg = est;
 #ifdef RT_ARCH_ARM64
     frame_arg = nonvol[10];

@@ -599,7 +599,6 @@
     ("rt_api_crt_logb", "d>d"),
     ("rt_api_crt_logbf", "f>f"),
     ("rt_api_crt_logf", "f>f"),
-    ("rt_api_crt_longjmp", "a,i>v"),
     ("rt_api_crt_lrint", "d>i"),
     ("rt_api_crt_lround", "d>i"),
     ("rt_api_crt_malloc", "u>p"),

@@ -342,8 +342,17 @@ fn decode_function_x86(
                     break;
                 }
                 FlowControl::IndirectCall => cur_rva = next_rva,
-                // A handler can continue after int3 (a debugger-style breakpoint).
-                FlowControl::Interrupt if instr.mnemonic() == Mnemonic::Int3 => cur_rva = next_rva,
+                // A handler can continue after int3 (a debugger-style breakpoint), so decode on,
+                // except into int3 padding.
+                FlowControl::Interrupt
+                    if instr.mnemonic() == Mnemonic::Int3
+                        && pe
+                            .rva_to_offset(next_rva)
+                            .and_then(|o| pe.raw.get(o))
+                            .is_some_and(|&b| b != 0xcc) =>
+                {
+                    cur_rva = next_rva
+                }
                 FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception => break,
                 _ => cur_rva = next_rva,
             }
@@ -1859,6 +1868,57 @@ fn is_setcc(m: Mnemonic) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A minimal PE32 image with one executable section holding `code` at RVA 0x1000.
+    fn pe32_with_code(code: &[u8]) -> PeFile {
+        let mut img = vec![0u8; 0x400];
+        img[0] = b'M';
+        img[1] = b'Z';
+        img[0x3c] = 0x80;
+        img[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        img[coff..coff + 2].copy_from_slice(&0x14cu16.to_le_bytes());
+        img[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        img[coff + 16..coff + 18].copy_from_slice(&224u16.to_le_bytes());
+        img[coff + 18..coff + 20].copy_from_slice(&0x102u16.to_le_bytes());
+        let opt = coff + 20;
+        img[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        img[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 28..opt + 32].copy_from_slice(&0x40_0000u32.to_le_bytes());
+        img[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        img[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+        img[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes());
+        img[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+        let sec = opt + 224;
+        img[sec..sec + 5].copy_from_slice(b".text");
+        img[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&0x400u32.to_le_bytes());
+        img[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let mut data = code.to_vec();
+        data.resize(0x200, 0);
+        img.extend_from_slice(&data);
+        PeFile::parse(img).expect("test image parses")
+    }
+
+    #[test]
+    fn decoding_stops_at_int3_padding() {
+        // int3 that a handler can step over, then code; and int3 followed by more int3 padding
+        // and the next function's code.
+        let pe = pe32_with_code(&[0xcc, 0x90, 0xc3]);
+        let (insns, _, _) = decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(
+            insns.keys().copied().collect::<Vec<_>>(),
+            [0x1000, 0x1001, 0x1002]
+        );
+        let pe = pe32_with_code(&[0xcc, 0xcc, 0xcc, 0x55, 0xc3]);
+        let (insns, _, _) = decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(insns.keys().copied().collect::<Vec<_>>(), [0x1000]);
+    }
 
     #[test]
     fn msvc_mangled_calling_convention() {

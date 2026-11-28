@@ -179,7 +179,7 @@ fn build_msvc_for(
             common::tool_missing("llvm-dlltool");
             return None;
         };
-        for def in ["eh_kernel32_x86", "eh_vcruntime_x86"] {
+        for def in ["eh_kernel32_x86", "eh_vcruntime_x86", "eh_msvcrt_x86"] {
             let lib = dir.join(format!("{def}.lib"));
             let out = Command::new(&dlltool)
                 .args(["-m", "i386", "-k", "-d"])
@@ -446,7 +446,12 @@ fn arm64_fh4_tables_go_through_the_lowered_cxx_frame_handler4() {
 #[test]
 fn arm64_virtual_unwind_walks_packed_and_full_unwind_data() {
     let dir = fresh_dir("arm64_unwind");
-    let Some(bin) = build_msvc_for(Arch::Arm64, &dir, &["eh_unwind_arm64.c"], &[]) else {
+    let Some(bin) = build_msvc_for(
+        Arch::Arm64,
+        &dir,
+        &["eh_unwind_arm64.c", "eh_unwind_any_reg_arm64.s"],
+        &[],
+    ) else {
         return;
     };
     let out = run(&bin, &[]);
@@ -500,5 +505,45 @@ fn mingw_i686_dw2_cxx_exceptions_reach_their_landing_pads() {
         "stderr: {stderr}"
     );
     assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Catch blocks abandoned from a nested catch, and catches nested in a recursive catch.
+fn catch_cases(arch: Arch, name: &str) {
+    let dir = fresh_dir(name);
+    let Some(bin) = build_msvc_for(arch, &dir, &["eh_catch_cases.cpp"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_catch_cases");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn x64_catch_blocks_end_in_unusual_ways() {
+    catch_cases(Arch::X64, "x64_catch_cases");
+}
+
+#[test]
+fn arm64_catch_blocks_end_in_unusual_ways() {
+    catch_cases(Arch::Arm64, "arm64_catch_cases");
+}
+
+#[test]
+fn x86_catch_blocks_end_in_unusual_ways() {
+    catch_cases(Arch::X86, "x86_catch_cases");
+}
+
+/// x86 longjmp out of a __try unwinds the SEH chain back to the setjmp frame.
+#[test]
+fn x86_longjmp_unwinds_the_seh_chain() {
+    let dir = fresh_dir("x86_longjmp");
+    let Some(bin) = build_msvc_for(Arch::X86, &dir, &["eh_longjmp_x86.c"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_longjmp");
+    assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
 }

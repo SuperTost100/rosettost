@@ -1,7 +1,8 @@
 /* The ARM64 unwinder seen from guest code, built by clang for aarch64-pc-windows-msvc like
-   eh_seh_msvc.c: a stack walk with RtlCaptureContext, RtlLookupFunctionEntry and
-   RtlVirtualUnwind over packed and full unwind data, and a vectored handler stepping over a
-   brk. Prints "ok <check>" or "FAIL <check>" and "eh_unwind=ok". */
+   eh_seh_msvc.c and linked with eh_unwind_any_reg_arm64.s: a stack walk with
+   RtlCaptureContext, RtlLookupFunctionEntry and RtlVirtualUnwind over packed and full unwind
+   data and the save_any_reg code, and a vectored handler stepping over a brk. Prints
+   "ok <check>" or "FAIL <check>" and "eh_unwind=ok". */
 typedef unsigned long DWORD;
 typedef unsigned long long U64;
 typedef void *HANDLE;
@@ -58,7 +59,7 @@ static U64 walk_begin[MAX_FRAMES], walk_sp[MAX_FRAMES];
 static int walk_n;
 static volatile int sink;
 
-__declspec(noinline) static void walk(void) {
+__declspec(noinline) void walk(void) {
     CONTEXT c;
     RtlCaptureContext(&c);
     walk_n = 0;
@@ -91,6 +92,18 @@ __declspec(noinline) static int outer(int n) {
     sink += r;
     return r;
 }
+/* In eh_unwind_any_reg_arm64.s: saves q8/q9 pre-indexed (save_any_reg), then calls walk. */
+void any_reg_fn(void);
+static U64 any_reg_caller_sp;
+__declspec(noinline) static int any_reg_caller(int n) {
+    volatile char buf[64];
+    buf[n] = 1;
+    U64 sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    any_reg_caller_sp = sp;
+    any_reg_fn();
+    return buf[n] + sink;
+}
 
 static LONG step_over_brk(EXCEPTION_POINTERS *p) {
     if (p->ExceptionRecord->ExceptionCode != 0x80000003) return 0;
@@ -106,6 +119,10 @@ void entry(void) {
           "RtlVirtualUnwind steps from walk to packed (packed data), big (.xdata), outer");
     check(walk_sp[0] < walk_sp[1] && walk_sp[1] < walk_sp[2] && walk_sp[2] - walk_sp[1] > 3000,
           "establisher frames are the stack pointers at entry, growing outwards");
+    any_reg_caller(3);
+    check(walk_n >= 3 && walk_begin[1] == (U64)any_reg_fn && walk_begin[2] == (U64)any_reg_caller,
+          "RtlVirtualUnwind steps out of a save_any_reg prolog");
+    check(walk_sp[1] == any_reg_caller_sp, "the save_any_reg frame's establisher frame is its caller's sp");
     void *h = AddVectoredExceptionHandler(1, step_over_brk);
     __debugbreak();
     check(1, "a handler steps over brk and execution continues after it");

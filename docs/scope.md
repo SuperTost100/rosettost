@@ -84,6 +84,7 @@ Limits:
 - A host `SIGSEGV` or `SIGBUS` has no precise guest instruction, so it ends the app as an unhandled `EXCEPTION_ACCESS_VIOLATION` instead of reaching `__except` blocks or vectored handlers.
 - An exception thrown in a guest callback that native glue calls (a `qsort` comparator, a window procedure) counts as unhandled there instead of unwinding into the code that called the API.
 - `longjmp` from a statically linked MSVC CRT continues at its `setjmp` only if the lifter gave that call a resume point, which it does not do yet.
+- On x64 and ARM64, the imported `longjmp` jumps straight to its `setjmp` and skips the `__finally` blocks and destructors of the frames it leaves, which MSVC's `longjmp` runs through `RtlUnwindEx`. On x86 it unwinds the `fs:[0]` chain back to the `setjmp` frame, as Windows does.
 - `RtlRestoreContext` can continue at a context `RtlCaptureContext` took only when the capture was a direct call: a call through a function pointer gets no resume point, because giving one to every indirect call would put a jump point in most functions.
 - ARM64 unwind codes for SVE state (`alloc_z`, `save_zreg`, `save_preg`) and the kernel-only custom stacks (`MSFT_OP_TRAP_FRAME`, `MSFT_OP_EC_CONTEXT`) stop the app with a message.
 - `FuncInfo4` tables were checked against the x64 tables MSVC writes (Notepad++). ARM64 `FuncInfo4` reads IP offsets in bytes like x64, which no MSVC-built ARM64 test binary has confirmed yet.

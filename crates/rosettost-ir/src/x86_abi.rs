@@ -357,6 +357,7 @@ pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
     "rt_api_crt__local_unwind2",
     "rt_api_crt__local_unwind4",
     "rt_api_crt___current_exception",
+    "rt_api_crt_longjmp",
     "rt_api_crt___current_exception_context",
     "rt_api_crt_type_info_dtor",
     // The exception APIs, on the x86 SEH runtime (eh/seh_x86.c in codegen).

@@ -170,7 +170,8 @@ static void rt_a64_run_codes(const uint8_t *p, const uint8_t *end, RtCtx *x, uin
             unsigned pair = (b1 >> 6) & 1u, neg = (b1 >> 5) & 1u, reg = b1 & 0x1fu, kind = b2 >> 6, o = b2 & 0x3fu;
             if ((b1 & 0x80u) || kind == 3) rt_trap("ARM64 unwind code save_zreg/save_preg (SVE) is not supported");
             unsigned count = pair ? (save_next > 2 ? save_next : 2) : 1;
-            uint64_t off = (kind == 2 || neg || pair) ? 16u * o : 8u * o;
+            /* A pre-indexed save moves sp by o + 1 units of 16 (as LLVM writes and reads it). */
+            uint64_t off = neg ? 16u * (o + 1u) : (kind == 2 || pair) ? 16u * o : 8u * o;
             uint64_t at = neg ? x->Sp : x->Sp + off;
             for (unsigned i = 0; i < count; i++) {
                 if (kind == 0 && reg + i < 31) x->X[reg + i] = rd64(at + 8u * i);

@@ -142,6 +142,7 @@ pub fn custom_adapter(sym: &str) -> Option<String> {
         "rt_api_crt__local_unwind4" => "    rt_eh_x86_api_local_unwind4(c);\n".into(),
         "rt_api_crt_cxx_frame_handler" => "    rt_eh_x86_api_cxx_frame_handler(c);\n".into(),
         "rt_api_crt_cxx_throw" => "    rt_eh_x86_api_cxx_throw(c);\n".into(),
+        "rt_api_crt_longjmp" => "    rt_eh_x86_api_longjmp(c);\n".into(),
         "rt_api_crt___current_exception" => "    c->rax = rt_x86_cur_exc_slot();\n".into(),
         "rt_api_crt___current_exception_context" => {
             "    c->rax = rt_x86_cur_exc_slot() + 4u;\n".into()

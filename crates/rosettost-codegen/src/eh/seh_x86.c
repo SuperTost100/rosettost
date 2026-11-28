@@ -522,6 +522,21 @@ static void rt_x86_unwind(CpuState *c, uint32_t here, uint32_t target, uint32_t 
 }
 
 /* ---- the API lowerings (custom x86 adapters call these) ---- */
+#ifdef RT_CRT_GLUE
+/* longjmp(buf, val), cdecl. Windows' x86 longjmp unwinds the SEH chain back to the registration
+   that was current at setjmp (as _global_unwind2 does), so the __finally blocks and destructors
+   of the frames it leaves run and fs:[0] points at a live record again.
+   shortcut: the setjmp frame's own scopes are not unwound to the try level setjmp saw (MSVC's
+   _setjmp3 records it); do that if an app longjmps out of a __try in the function that called
+   setjmp. */
+static void rt_eh_x86_api_longjmp(CpuState *c) {
+    uint32_t buf = rd32_x86((uint32_t)c->rsp), fs0 = 0;
+    int val = (int)rd32_x86((uint32_t)c->rsp + 4u);
+    uint64_t key = (uint64_t)(uintptr_t)rt_x86_host(buf);
+    if (rt_sj_saved_fs0(key, &fs0) && rt_x86_fs0() != fs0) rt_x86_unwind(c, 0, fs0, 0, 0, 0);
+    rt_sj_longjmp(key, val);
+}
+#endif
 /* The stdcall lowerings pop their arguments first: the context they raise from is the state
    their caller returns to. */
 #define RT_X86_ARG(i) rd32_x86((uint32_t)c->rsp + 4u * (uint32_t)(i))

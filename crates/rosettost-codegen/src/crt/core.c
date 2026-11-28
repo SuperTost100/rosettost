@@ -854,7 +854,7 @@ static uint64_t rt_crt_type_info_name(uint64_t data) {
 typedef struct RtSjEntry {
     uint64_t guest_buf;
     CpuState *cpu;
-    uint64_t gpr[10]; /* x64: rbx rbp rsi rdi r12 r13 r14 r15 rsp; ARM64 unused */
+    uint64_t gpr[10]; /* x64: rbx rbp rsi rdi r12 r13 r14 r15 rsp; x86: also fs:[0] in [9]; ARM64 unused */
     uint8_t xmm[10][16];
     jmp_buf env;
     struct RtSjEntry *next;
@@ -901,6 +901,9 @@ jmp_buf *rt_sj_prepare(CpuState *c, RtSjFrame *frame) {
     e->gpr[8] = c->rsp;
     memcpy(e->xmm, c->xmm[6], sizeof(e->xmm));
 #endif
+#ifdef RT_ARCH_X86
+    e->gpr[9] = rd32_x86(RT_X86_TEB_VA); /* the SEH registration a longjmp unwinds back to */
+#endif
     e->next = frame->entries;
     frame->entries = e;
     c->rax = 0;
@@ -924,6 +927,15 @@ __attribute__((unused)) static void rt_sj_drop_below(const void *limit) {
         f->active = 0;
     }
 }
+#ifdef RT_ARCH_X86
+/* The SEH registration that headed fs:[0] when the setjmp of `buf` ran. */
+static int rt_sj_saved_fs0(uint64_t buf, uint32_t *fs0) {
+    for (RtSjFrame *f = g_sj_top; f; f = f->outer)
+        for (RtSjEntry *e = f->entries; e; e = e->next)
+            if (e->guest_buf == buf) { *fs0 = (uint32_t)e->gpr[9]; return 1; }
+    return 0;
+}
+#endif
 static void rt_sj_longjmp(uint64_t buf, int val) {
     RtSjEntry *hit = NULL;
     RtSjFrame *owner = NULL;
