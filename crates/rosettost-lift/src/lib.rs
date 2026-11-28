@@ -354,6 +354,40 @@ pub fn lift_pe_with_dlls(
         });
     }
 
+    // APIs the modules look up by name at run time (GetProcAddress) get lowerings too, under
+    // IAT keys from RUNTIME_IMPORT_BASE that no IAT slot uses.
+    let mut known: BTreeSet<String> = combined_iat_lowerings
+        .values()
+        .map(|r| r.symbol.clone())
+        .collect();
+    let mut next_key = rosettost_ir::RUNTIME_IMPORT_BASE;
+    let mut raws: Vec<&[u8]> = vec![&pe.raw];
+    raws.extend(companion_dlls.iter().map(|(_, d)| d.raw.as_slice()));
+    for raw in raws {
+        for (dll, name, spec) in rosettost_ir::runtime_imports(pe.architecture, raw, &known) {
+            if let Some(f) = spec.feature {
+                required_features.insert(f);
+            }
+            known.insert(name.clone());
+            combined_iat_lowerings.insert(
+                next_key,
+                ResolvedImport {
+                    dll: dll.to_string(),
+                    symbol: name,
+                    lowering_symbol: spec.lowering_symbol.to_string(),
+                    is_stub: false,
+                    macos_equivalent: spec.macos_equivalent.to_string(),
+                },
+            );
+            next_key += 1;
+        }
+    }
+    if next_key > rosettost_ir::RUNTIME_IMPORT_BASE {
+        // GetProcAddress needs the loader glue
+        required_features.insert(Feature::DynamicLoader);
+    }
+    rosettost_ir::complete_features(&mut required_features);
+
     Ok(TranslatedModule {
         app_name: app_name.to_string(),
         architecture: pe.architecture,

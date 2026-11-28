@@ -28,6 +28,9 @@ pub fn uses_crt(module: &TranslatedModule) -> bool {
 /// the native variable instead of a call sentinel. Runs in `main` after the sentinel writes.
 pub fn emit_data_import_patches(out: &mut String, module: &TranslatedModule) {
     for (&iat_rva, imp) in &module.iat_lowerings {
+        if iat_rva >= rosettost_ir::RUNTIME_IMPORT_BASE {
+            continue;
+        }
         if let Some(name) = imp.lowering_symbol.strip_prefix(CRT_DATA_PREFIX) {
             let expr = data_address(name).unwrap_or("0");
             writeln!(
@@ -43,6 +46,9 @@ pub fn emit_data_import_patches(out: &mut String, module: &TranslatedModule) {
 /// x86-sized object in the arena (see `RtX86CrtData` in `crt/core.c`).
 pub fn emit_data_import_patches_x86(out: &mut String, module: &TranslatedModule) {
     for (&iat_rva, imp) in &module.iat_lowerings {
+        if iat_rva >= rosettost_ir::RUNTIME_IMPORT_BASE {
+            continue;
+        }
         if let Some(name) = imp.lowering_symbol.strip_prefix(CRT_DATA_PREFIX) {
             let expr = data_va_x86(name).unwrap_or("0u");
             writeln!(

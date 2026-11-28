@@ -898,6 +898,13 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
             .unwrap();
         }
         out.push_str("    { NULL, 0u, 0u }\n};\n");
+        // System DLLs with lowered APIs get module handles (see rosettost_ir::SYSTEM_DLLS).
+        out.push_str("#define RT_SYSMOD_HANDLE_BASE 0x5359534D00000000ULL\n");
+        out.push_str("static const char *const g_sys_dlls[] = {\n");
+        for dll in rosettost_ir::SYSTEM_DLLS {
+            writeln!(out, "    \"{dll}\",").unwrap();
+        }
+        out.push_str("    NULL\n};\n");
         out.push_str(
             "static uint64_t rt_find_loaded_module(const char *name) {\n\
     if (!name || !*name) return g_image_base;\n\
@@ -915,6 +922,11 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     if (strcasecmp(base, \"kernel32\") == 0 || strcasecmp(base, \"kernel32.dll\") == 0\n\
         || strcasecmp(base, \"kernelbase\") == 0 || strcasecmp(base, \"kernelbase.dll\") == 0\n\
         || strncasecmp(base, \"api-ms-win-core-\", 16) == 0) return RT_KERNEL32_MOD_HANDLE;\n\
+    for (size_t i = 0; g_sys_dlls[i] != NULL; i++) {\n\
+        const char *m = g_sys_dlls[i];\n\
+        size_t mlen = strlen(m);\n\
+        if (strcasecmp(base, m) == 0 || (blen == mlen - 4 && strncasecmp(base, m, blen) == 0)) return RT_SYSMOD_HANDLE_BASE + i;\n\
+    }\n\
     return 0;\n\
 }\n\
 static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
@@ -932,14 +944,22 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
 
     // Emit name->sentinel and companion DLL export lookup tables for GetProcAddress if DynamicLoader is needed.
     if module.required_features.contains(&Feature::DynamicLoader) {
-        out.push_str("typedef struct { const char *name; size_t idx; } RtApiNameEntry;\n");
+        out.push_str(
+            "typedef struct { const char *name; size_t idx; const char *dll; } RtApiNameEntry;\n",
+        );
         out.push_str("static const RtApiNameEntry g_api_name_table[] = {\n");
         for (idx, imp) in module.iat_lowerings.values().enumerate() {
             if !imp.is_stub {
-                writeln!(out, "    {{ \"{}\", {idx} }},", escape_c_str(&imp.symbol)).unwrap();
+                writeln!(
+                    out,
+                    "    {{ \"{}\", {idx}, \"{}\" }},",
+                    escape_c_str(&imp.symbol),
+                    escape_c_str(&imp.dll.to_ascii_lowercase())
+                )
+                .unwrap();
             }
         }
-        out.push_str("    { NULL, 0 }\n};\n");
+        out.push_str("    { NULL, 0, NULL }\n};\n");
 
         out.push_str("typedef struct { uint32_t mod_offset; const char *name; uint32_t ordinal; uint32_t target_rva; } RtDllExport;\n");
         out.push_str("static const RtDllExport g_dll_exports[] = {\n");
@@ -1048,6 +1068,10 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
                 escape_c_str(&imp.symbol)
             )
             .unwrap();
+        } else if gui_glue::GUI_OVERRIDES.contains(&imp.lowering_symbol.as_str())
+            && module.required_features.contains(&Feature::GuiWindowing)
+        {
+            // defined by the GUI glue in place of the standalone version
         } else {
             apis::emit_known_api_fn(&mut out, &imp.lowering_symbol);
         }
@@ -1100,6 +1124,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str("        if (g_relocs[i].kind == 3) wr32_x86(addr, (uint32_t)((int32_t)rd32_x86(addr) + reloc_delta));\n");
         out.push_str("    }\n");
         for (idx, (&iat_rva, _)) in module.iat_lowerings.iter().enumerate() {
+            if iat_rva >= rosettost_ir::RUNTIME_IMPORT_BASE {
+                continue; // a run-time import has no IAT slot
+            }
             writeln!(
                 out,
                 "    wr32_x86(g_x86_img_va + 0x{iat_rva:x}u, RT_X86_SENTINEL_VA + {idx}u);"
@@ -1139,6 +1166,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     out.push_str("    }\n");
 
     for (idx, (&iat_rva, _)) in module.iat_lowerings.iter().enumerate() {
+        if iat_rva >= rosettost_ir::RUNTIME_IMPORT_BASE {
+            continue; // a run-time import has no IAT slot
+        }
         writeln!(
             out,
             "    wr64(g_image_base + 0x{iat_rva:x}ULL, (uint64_t)(uintptr_t)&g_api_sentinels[{idx}]);"

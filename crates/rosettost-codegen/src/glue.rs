@@ -3085,19 +3085,40 @@ static bool rt_thread_priority(uint64_t h, bool set, int32_t *prio) {
 
 pub const GLUE_DYNAMIC_LOADER_C: &str = r#"
 static uint64_t rt_win_load_library_a(const char *name) {
-    if (!name) return 0;
-    return rt_find_loaded_module(name);
+    if (!name) { g_last_error = 87; return 0; }
+    uint64_t h = rt_find_loaded_module(name);
+    if (!h) g_last_error = 126; /* ERROR_MOD_NOT_FOUND */
+    return h;
 }
 
 static uint64_t rt_win_load_library_w(const uint16_t *wname) {
-    if (!wname) return 0;
+    if (!wname) { g_last_error = 87; return 0; }
     char utf8[512];
     if (!rt_utf16_to_utf8(wname, utf8, sizeof(utf8))) return 0;
-    return rt_find_loaded_module(utf8);
+    uint64_t h = rt_find_loaded_module(utf8);
+    if (!h) g_last_error = 126;
+    return h;
 }
 
 static uint64_t rt_win_get_proc_address(uint64_t hmod, const char *name) {
     if (!name) return 0;
+    /* a system DLL: the lowered functions the app imports or names (see SYSTEM_DLLS) */
+    if ((hmod & ~0xFFFFULL) == RT_SYSMOD_HANDLE_BASE) {
+        size_t n = 0;
+        while (g_sys_dlls[n]) n++;
+        size_t mi = (size_t)(hmod & 0xFFFFu);
+        if (mi >= n) { g_last_error = 6; return 0; }
+        if ((uintptr_t)name < 0x10000) { g_last_error = 127; return 0; } /* ordinals: shortcut, only names are resolved; add an ordinal table when an app looks one up */
+        const char *dll = g_sys_dlls[mi];
+        bool ws = strcasecmp(dll, "wsock32.dll") == 0 || strcasecmp(dll, "ws2_32.dll") == 0;
+        for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
+            const char *edll = g_api_name_table[i].dll;
+            bool same = strcasecmp(edll, dll) == 0 || (ws && (strcasecmp(edll, "wsock32.dll") == 0 || strcasecmp(edll, "ws2_32.dll") == 0));
+            if (same && strcmp(g_api_name_table[i].name, name) == 0) return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
+        }
+        g_last_error = 127; /* ERROR_PROC_NOT_FOUND */
+        return 0;
+    }
     if (hmod == RT_KERNEL32_MOD_HANDLE) {
         if ((uintptr_t)name < 0x10000) return 0;
         for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {

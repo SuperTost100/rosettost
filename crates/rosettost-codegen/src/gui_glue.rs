@@ -44,6 +44,7 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("edit.c", include_str!("gui/edit.c")),
     ("listbox.c", include_str!("gui/listbox.c")),
     ("dialog.c", include_str!("gui/dialog.c")),
+    ("msgbox.c", include_str!("gui/msgbox.c")),
     ("stubs.c", include_str!("gui/stubs.c")),
     ("api.c", include_str!("gui/api.c")),
     ("api_gdi.c", include_str!("gui/api_gdi.c")),
@@ -83,6 +84,10 @@ pub fn defined_symbols() -> &'static std::collections::BTreeSet<String> {
 pub fn defines(sym: &str) -> bool {
     defined_symbols().contains(sym)
 }
+
+/// Lowerings the GUI glue defines in place of another family's version when an app has
+/// windows: MessageBox becomes a modal dialog instead of a standalone alert.
+pub const GUI_OVERRIDES: &[&str] = &["rt_api_message_box_a", "rt_api_message_box_w"];
 
 #[cfg(test)]
 mod tests {
@@ -164,7 +169,10 @@ int main(void) {{
             .map(String::from)
             .collect();
         let missing: Vec<_> = listed.difference(defined).collect();
-        let unlisted: Vec<_> = defined.difference(&listed).collect();
+        let unlisted: Vec<_> = defined
+            .difference(&listed)
+            .filter(|s| !super::GUI_OVERRIDES.contains(&s.as_str()))
+            .collect();
         assert!(
             missing.is_empty(),
             "catalog symbols with no RT_GUI_API: {missing:?}"

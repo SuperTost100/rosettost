@@ -1302,6 +1302,91 @@ pub fn lookup_api_for_arch(
     x86_abi::lookup_x86_api(spec, dll_lower, name)
 }
 
+/// The system DLLs whose APIs Rosettost lowers. `LoadLibrary` of one of them succeeds, and
+/// `GetProcAddress` on its handle finds the lowered functions the app was built with: its
+/// imports and the ones it names in strings (see [`runtime_imports`]). Others fail with
+/// ERROR_MOD_NOT_FOUND, so apps take their fallback paths.
+pub const SYSTEM_DLLS: &[&str] = &[
+    "kernel32.dll",
+    "user32.dll",
+    "gdi32.dll",
+    "advapi32.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "comctl32.dll",
+    "comdlg32.dll",
+    "ws2_32.dll",
+    "wsock32.dll",
+    "imm32.dll",
+    "uxtheme.dll",
+    "dwmapi.dll",
+    "msimg32.dll",
+    "version.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "secur32.dll",
+    "iphlpapi.dll",
+    "userenv.dll",
+    "psapi.dll",
+    "ntdll.dll",
+];
+
+/// IAT keys from this value up hold [`runtime_imports`], which have no IAT slot.
+pub const RUNTIME_IMPORT_BASE: u32 = 0xFF00_0000;
+
+/// APIs an image may load at run time with `GetProcAddress`: NUL-terminated identifiers in
+/// its bytes that name a function a [`SYSTEM_DLLS`] entry exports and Rosettost lowers, minus
+/// `skip` (names it imports already). The C runtime DLLs are left out: their lowerings bring
+/// in the whole CRT. Returns (dll, name, spec).
+pub fn runtime_imports(
+    arch: Architecture,
+    raw: &[u8],
+    skip: &BTreeSet<String>,
+) -> Vec<(&'static str, String, ApiSpec)> {
+    let mut names = BTreeSet::new();
+    let mut start = None;
+    for (i, &b) in raw.iter().enumerate() {
+        let ident = b.is_ascii_alphanumeric() || b == b'_';
+        match (ident, start) {
+            (true, None) => start = Some(i),
+            (true, Some(_)) => {}
+            (false, Some(s)) => {
+                let len = i - s;
+                if b == 0
+                    && (3..=64).contains(&len)
+                    && raw[s].is_ascii_alphabetic()
+                    && let Ok(name) = std::str::from_utf8(&raw[s..i])
+                {
+                    names.insert(name);
+                }
+                start = None;
+            }
+            (false, None) => {}
+        }
+    }
+    let mut out = Vec::new();
+    for name in names {
+        if skip.contains(name) {
+            continue;
+        }
+        let sym = ImportSymbol::ByName(name.to_string());
+        for &dll in SYSTEM_DLLS {
+            if let Some(spec) = lookup_api_for_arch(arch, dll, &sym) {
+                out.push((dll, name.to_string(), spec));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Adds the features that the given ones depend on (the glue of one needs another's).
+pub fn complete_features(features: &mut BTreeSet<Feature>) {
+    sys_catalog::add_implied_features(features);
+}
+
 fn audit_import_with_dlls(
     arch: Architecture,
     imp: &ImportEntry,

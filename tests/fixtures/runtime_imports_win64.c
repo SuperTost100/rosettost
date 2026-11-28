@@ -1,0 +1,40 @@
+/* APIs found by LoadLibrary + GetProcAddress at run time, never imported: the translator finds
+   their names in the image and compiles their lowerings in. */
+#include <winsock2.h>
+#include "glue_common.h"
+
+typedef int (WINAPI *WSAStartupFn)(WORD, LPWSADATA);
+typedef int (WINAPI *WSACleanupFn)(void);
+typedef SOCKET (WINAPI *SocketFn)(int, int, int);
+typedef int (WINAPI *CloseSocketFn)(SOCKET);
+typedef int (WINAPI *GetSystemMetricsFn)(int);
+
+void entry(void) {
+    g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HMODULE ws = LoadLibraryA("ws2_32.dll");
+    check("load_system_dll", ws != NULL);
+    WSAStartupFn startup = (WSAStartupFn)(void *)GetProcAddress(ws, "WSAStartup");
+    SocketFn sock = (SocketFn)(void *)GetProcAddress(ws, "socket");
+    CloseSocketFn closes = (CloseSocketFn)(void *)GetProcAddress(ws, "closesocket");
+    WSACleanupFn cleanup = (WSACleanupFn)(void *)GetProcAddress(ws, "WSACleanup");
+    check("runtime_procs_found", startup && sock && closes && cleanup);
+    WSADATA wsa;
+    check("call_through_pointer", startup && startup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET s = sock ? sock(AF_INET, SOCK_STREAM, 0) : INVALID_SOCKET;
+    check("socket_works", s != INVALID_SOCKET);
+    if (s != INVALID_SOCKET) closes(s);
+    if (cleanup) cleanup();
+    /* the same DLL with a path, as load_system32_dll-style code passes it */
+    check("load_with_path", LoadLibraryA("C:\\Windows\\System32\\WS2_32.DLL") == ws);
+    /* a function of another DLL is not found through this one */
+    SetLastError(0);
+    check_num("wrong_dll_fails", GetProcAddress(ws, "GetSystemMetrics") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, GetLastError());
+    HMODULE user = LoadLibraryA("user32");
+    GetSystemMetricsFn gsm = user ? (GetSystemMetricsFn)(void *)GetProcAddress(user, "GetSystemMetrics") : NULL;
+    check("user32_by_name", gsm && gsm(SM_CXVSCROLL) > 0);
+    SetLastError(0);
+    check_num("unknown_dll_fails", LoadLibraryA("d3d12.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND, GetLastError());
+    SetLastError(0);
+    check_num("unknown_proc_fails", GetProcAddress(ws, "NoSuchFunction") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND, GetLastError());
+    finish("runtime_imports");
+}

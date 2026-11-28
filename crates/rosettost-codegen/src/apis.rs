@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 pub fn emit_known_api_fn(out: &mut String, sym: &str) {
-    if crate::gui_glue::defines(sym) {
+    if crate::gui_glue::defines(sym) && !crate::gui_glue::GUI_OVERRIDES.contains(&sym) {
         return; // the GUI glue defines it with RT_GUI_API
     }
     if let Some(body) = crate::sys_glue::api_body(sym) {
