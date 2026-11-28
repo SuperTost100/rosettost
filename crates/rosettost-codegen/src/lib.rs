@@ -1377,26 +1377,27 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     out
 }
 
-/// Maps an image that has no relocations at its preferred base, or fails with a message when
-/// that range is in use. macOS reserves the low 4 GB of every 64-bit process (`__PAGEZERO`), so
-/// an image based below that, such as an old MinGW build at 0x400000, can't load on a Mac.
+/// Maps an image that has no relocations at its preferred base when that range is free. When it
+/// isn't (macOS reserves the low 4 GB of every 64-bit process, so an old MinGW build based at
+/// 0x400000 never fits there), the image goes anywhere and the relocations the translator made
+/// for it (rosettost-lift's fixed_base.rs) move it; the old range is recorded so a fault on an
+/// address the translator missed names it. ROSETTOST_TEST_MOVE_IMAGE=1 moves it anyway, so the
+/// tests cover that path on Linux too.
 const RT_MAP_AT_PREFERRED_BASE_C: &str = r#"
 static void *rt_map_at_preferred_base(uint64_t base, size_t size) {
     int flags = MAP_PRIVATE | MAP_ANON;
 #ifdef MAP_FIXED_NOREPLACE
     flags |= MAP_FIXED_NOREPLACE;
 #endif
-    void *p = mmap((void*)(uintptr_t)base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
-    if (p != MAP_FAILED && (uint64_t)(uintptr_t)p != base) { munmap(p, size); p = MAP_FAILED; }
+    void *p = MAP_FAILED;
+    const char *force = getenv("ROSETTOST_TEST_MOVE_IMAGE");
+    if (!(force && *force == '1')) {
+        p = mmap((void*)(uintptr_t)base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (p != MAP_FAILED && (uint64_t)(uintptr_t)p != base) { munmap(p, size); p = MAP_FAILED; }
+    }
     if (p == MAP_FAILED) {
-#ifdef __APPLE__
-        const char *why = base < 0x100000000ULL ? " (macOS reserves the low 4 GB)" : "";
-#else
-        const char *why = "";
-#endif
-        fprintf(stderr, "[rosettost] this program has no relocations and must load at 0x%llx, but that address range is not free%s\n",
-                (unsigned long long)base, why);
-        errno = EADDRINUSE;
+        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p != MAP_FAILED) { g_image_moved_from = base; g_image_moved_size = size; }
     }
     return p;
 }

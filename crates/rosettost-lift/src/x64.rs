@@ -261,6 +261,18 @@ fn va_to_rva(pe: &PeFile, va: u64) -> Option<u32> {
     u32::try_from(delta).ok()
 }
 
+/// The RVA a constant names when it is an address in an image without relocations, from its
+/// preferred base to its end inclusive (a pointer one past the last byte is valid). Such an
+/// image moves when its base can't be mapped (macOS reserves the low 4 GB), so the lifter writes
+/// these constants as `_mod_base + rva`, which is the same value while the image stays put.
+pub(crate) fn fixed_image_rva(pe: &PeFile, value: u64) -> Option<u32> {
+    if !pe.relocs_stripped || value < pe.image_base {
+        return None;
+    }
+    let rva = value - pe.image_base;
+    (rva <= u64::from(pe.size_of_image)).then_some(rva as u32)
+}
+
 fn rip_relative_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
     if instr.is_ip_rel_memory_operand() {
         va_to_rva(pe, instr.ip_rel_memory_address())
@@ -1443,7 +1455,15 @@ fn lift_instruction(
         // --- Data movement ---
         Mnemonic::Mov => {
             let src = read_op(pe, instr, 1);
-            write_op(pe, instr, 0, &src, out);
+            if instr.op0_kind() == OpKind::Register && image_immediate_rva(pe, instr, 1).is_some() {
+                write_reg(
+                    full_register_for_image_address(instr.op0_register()),
+                    &src,
+                    out,
+                );
+            } else {
+                write_op(pe, instr, 0, &src, out);
+            }
         }
         Mnemonic::Movzx => {
             let src = read_op(pe, instr, 1);
@@ -1457,7 +1477,15 @@ fn lift_instruction(
         }
         Mnemonic::Lea => {
             let addr = mem_addr_expr(pe, instr);
-            write_op(pe, instr, 0, &addr, out);
+            if image_displacement_rva(pe, instr).is_some() {
+                write_reg(
+                    full_register_for_image_address(instr.op0_register()),
+                    &addr,
+                    out,
+                );
+            } else {
+                write_op(pe, instr, 0, &addr, out);
+            }
         }
         Mnemonic::Xchg => {
             if instr.op0_kind() == OpKind::Memory || instr.op1_kind() == OpKind::Memory {
@@ -3206,7 +3234,9 @@ fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
         }
     }
     let disp = instr.memory_displacement64() as i64;
-    if disp != 0 || parts.is_empty() {
+    if let Some(rva) = fixed_image_rva(pe, disp as u64).filter(|_| disp > 0) {
+        parts.push(format!("(_mod_base + 0x{rva:x}ULL)"));
+    } else if disp != 0 || parts.is_empty() {
         if disp >= 0 {
             parts.push(format!("0x{:x}ULL", disp as u64));
         } else {
@@ -3232,6 +3262,49 @@ fn outside_kuser_page(pe: &PeFile, instr: &Instruction) -> bool {
         || (instr.memory_base() == Register::RSP && instr.memory_index() == Register::None)
 }
 
+/// The RVA an immediate operand names in an image without relocations (see `fixed_image_rva`).
+/// The base itself doesn't count: as an immediate it is as likely a plain number (0x400000 is
+/// also 4 MiB, and a program may compare its module handle with it), so it stays as it is.
+pub(crate) fn image_immediate_rva(pe: &PeFile, instr: &Instruction, op: u32) -> Option<u32> {
+    image_immediate_value(instr, op)
+        .and_then(|value| fixed_image_rva(pe, value))
+        .filter(|&rva| rva != 0)
+}
+
+/// The value of an immediate operand that can hold an address.
+pub(crate) fn image_immediate_value(instr: &Instruction, op: u32) -> Option<u64> {
+    match instr.op_kind(op) {
+        OpKind::Immediate32 => Some(u64::from(instr.immediate32())),
+        OpKind::Immediate64 => Some(instr.immediate64()),
+        OpKind::Immediate32to64 => Some(instr.immediate32to64() as u64),
+        _ => None,
+    }
+}
+
+/// Whether the memory operand's displacement is an address in an image without relocations.
+pub(crate) fn image_displacement_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
+    if instr.is_ip_rel_memory_operand()
+        || !(0..instr.op_count()).any(|op| instr.op_kind(op) == OpKind::Memory)
+    {
+        return None;
+    }
+    let disp = instr.memory_displacement64() as i64;
+    if disp <= 0 {
+        return None;
+    }
+    fixed_image_rva(pe, disp as u64)
+}
+
+/// A 32-bit register that receives an image address keeps all 64 bits of it: after the image
+/// moves above 4 GB the address no longer fits in 32, and zero-extending it would cut it.
+fn full_register_for_image_address(dest: Register) -> Register {
+    if dest.size() == 4 {
+        dest.full_register()
+    } else {
+        dest
+    }
+}
+
 fn read_op(pe: &PeFile, instr: &Instruction, op: u32) -> String {
     match instr.op_kind(op) {
         OpKind::Register => read_reg(instr.op_register(op)),
@@ -3252,6 +3325,12 @@ fn read_op(pe: &PeFile, instr: &Instruction, op: u32) -> String {
         OpKind::Immediate8 => format!("0x{:x}ULL", instr.immediate8()),
         OpKind::Immediate8_2nd => format!("0x{:x}ULL", instr.immediate8_2nd()),
         OpKind::Immediate16 => format!("0x{:x}ULL", instr.immediate16()),
+        OpKind::Immediate32 | OpKind::Immediate64 | OpKind::Immediate32to64
+            if image_immediate_rva(pe, instr, op).is_some() =>
+        {
+            let rva = image_immediate_rva(pe, instr, op).unwrap_or_default();
+            format!("(_mod_base + 0x{rva:x}ULL)")
+        }
         OpKind::Immediate32 => format!("0x{:x}ULL", instr.immediate32()),
         OpKind::Immediate64 => format!("0x{:x}ULL", instr.immediate64()),
         OpKind::Immediate8to16 => format!("0x{:x}ULL", instr.immediate8to16() as u16),

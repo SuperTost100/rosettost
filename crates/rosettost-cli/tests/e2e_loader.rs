@@ -355,6 +355,127 @@ fn x64_exe_without_relocations_runs_at_its_preferred_base() {
     let _ = fs::remove_dir_all(&tc.dir);
 }
 
+/// The same at base 0x400000, where old MinGW x64 builds (Lua's, Perl's) sit. macOS reserves the
+/// low 4 GB, so there the image moves: the translator found its addresses in code and data and
+/// the loader patches them. On Linux it loads at 0x400000 as before, and the second run forces
+/// the move with ROSETTOST_TEST_MOVE_IMAGE=1 so both systems exercise it.
+#[test]
+fn x64_exe_without_relocations_below_4gb_moves_when_its_base_is_taken() {
+    let Some(tc) = toolchain("x64_fixed_low") else {
+        return;
+    };
+    let k32 = tc.import_lib("loader_kernel32.def", "x64");
+    let obj = tc.compile(
+        "x86_64-pc-windows-msvc",
+        "x64_fixed_base.c",
+        "fixed64_low.obj",
+        &["FIXED_BASE=0x400000ull", "MAY_MOVE", "ABS_REFS"],
+    );
+    let exe = tc.link(
+        &[
+            "/entry:entry",
+            "/subsystem:console",
+            "/fixed",
+            "/base:0x400000",
+            "/largeaddressaware:no",
+        ],
+        &[&obj, &k32],
+        "fixed64_low.exe",
+    );
+    // inspect lists the 32-bit immediates (push and mov r32) as sites to check
+    let inspect = rosettost(&["inspect"], &exe);
+    let report = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        report.contains("[moves_image]") && report.matches("[moved_image_imm32]").count() == 2,
+        "inspect doesn't describe the move:\n{report}"
+    );
+    let out = translate_and_run(&exe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected = if cfg!(target_os = "macos") {
+        "image moved\n"
+    } else {
+        "image at preferred base\n"
+    };
+    assert!(
+        out.status.success()
+            && !stdout.contains("FAIL")
+            && stdout.contains(expected)
+            && stdout.ends_with("x64_fixed_base=ok\n"),
+        "fixed-base x64 exe at 0x400000 exited {:?}:\n{stdout}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let forced = Command::new(exe.with_extension("bin"))
+        .current_dir(exe.parent().unwrap())
+        .env("ROSETTOST_TEST_MOVE_IMAGE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&forced.stdout);
+    assert!(
+        forced.status.success()
+            && !stdout.contains("FAIL")
+            && stdout.contains("image moved\n")
+            && stdout.ends_with("x64_fixed_base=ok\n"),
+        "fixed-base x64 exe moved on purpose exited {:?}:\n{stdout}\nstderr: {}",
+        forced.status.code(),
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let _ = fs::remove_dir_all(&tc.dir);
+}
+
+/// A pointer the translator can't patch (unaligned in a packed struct) faults once the image has
+/// moved, and the fault message says which RVA it was.
+#[test]
+fn x64_moved_image_names_a_pointer_the_translator_missed() {
+    let Some(tc) = toolchain("x64_fixed_missed") else {
+        return;
+    };
+    let k32 = tc.import_lib("loader_kernel32.def", "x64");
+    let obj = tc.compile(
+        "x86_64-pc-windows-msvc",
+        "x64_fixed_base.c",
+        "fixed64_missed.obj",
+        &["FIXED_BASE=0x400000ull", "MAY_MOVE", "MISSED_POINTER"],
+    );
+    let exe = tc.link(
+        &[
+            "/entry:entry",
+            "/subsystem:console",
+            "/fixed",
+            "/base:0x400000",
+        ],
+        &[&obj, &k32],
+        "fixed64_missed.exe",
+    );
+    let inspect = rosettost(&["inspect"], &exe);
+    let report = String::from_utf8_lossy(&inspect.stdout);
+    assert!(
+        report.contains("[moved_image_unaligned]"),
+        "inspect doesn't list the unaligned pointer:\n{report}"
+    );
+    let bin = exe.with_extension("bin");
+    let conv = rosettost(
+        &["convert", "--host-binary", "-o", bin.to_str().unwrap()],
+        &exe,
+    );
+    assert_ok("rosettost convert", &conv);
+    let out = Command::new(&bin)
+        .current_dir(exe.parent().unwrap())
+        .env("ROSETTOST_TEST_MOVE_IMAGE", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && stderr.contains("of the image at the base it was linked for (0x400000)")
+            && stderr.contains("didn't find this pointer"),
+        "the missed pointer exited {:?}\nstdout: {}\nstderr: {stderr}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = fs::remove_dir_all(&tc.dir);
+}
+
 /// Windows doesn't load ARM64 images without relocations, and lld-link refuses to make one, so
 /// the test marks a normal one as relocation-free. Rosettost must refuse it rather than run it
 /// with the functions its data points to undiscovered.

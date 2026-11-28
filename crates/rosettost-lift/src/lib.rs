@@ -1,4 +1,5 @@
 pub mod arm64;
+pub mod fixed_base;
 pub mod x64;
 pub mod x86;
 
@@ -288,7 +289,7 @@ pub fn lift_pe_with_dlls(
     let main_name_lower = main_exe_name
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| format!("{}.exe", app_name.to_ascii_lowercase()));
-    let report = audit_pe_graph(Some(&main_name_lower), pe, companion_dlls);
+    let mut report = audit_pe_graph(Some(&main_name_lower), pe, companion_dlls);
     if report.is_dotnet {
         return Err(LiftError::DotNetUnsupported);
     }
@@ -376,6 +377,9 @@ pub fn lift_pe_with_dlls(
         &mut required_features,
     );
     let main_funcs = lifter.lift(pe, 0, app_name, &main_local_iats)?;
+    // An x64 image without relocations gets the relocations it needs to move (fixed_base.rs).
+    let move_plan = (pe.architecture == Architecture::X64 && pe.relocs_stripped)
+        .then(|| fixed_base::plan(pe, &combined_image, &main_funcs));
     all_functions.extend(main_funcs);
     for (local_rva, resolved) in main_local_iats {
         combined_iat_lowerings.insert(local_rva, resolved);
@@ -389,10 +393,16 @@ pub fn lift_pe_with_dlls(
         image_size: pe.size_of_image,
         preferred_base: pe.image_base,
         dll_main_rva: None,
-        relocations: pe.relocations.clone(),
+        relocations: match &move_plan {
+            Some(plan) => plan.data_relocations.clone(),
+            None => pe.relocations.clone(),
+        },
         exports: collect_module_exports(pe, 0, &dll_lookup),
         tls: pe.tls.clone(),
     });
+    if let Some(plan) = &move_plan {
+        report.warnings.extend(plan.warnings(pe));
+    }
 
     // Lift each companion DLL in topological order.
     for ((dll_name, dll), &rva_offset) in companion_dlls.iter().zip(dll_offsets.iter()) {

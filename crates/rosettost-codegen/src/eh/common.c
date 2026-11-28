@@ -119,6 +119,13 @@ static void rt_eh_fault_signal(int sig, siginfo_t *info, void *uap) {
                      RT_STATUS_ACCESS_VIOLATION, sig == SIGBUS ? "bus error" : "invalid memory access",
                      info ? info->si_addr : NULL, sig);
     if (n > 0) { ssize_t w = write(2, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1); (void)w; }
+    uint64_t fa = info ? (uint64_t)(uintptr_t)info->si_addr : 0;
+    if (g_image_moved_size && fa >= g_image_moved_from && fa - g_image_moved_from <= g_image_moved_size) {
+        char m[400];
+        int k = snprintf(m, sizeof(m), "[rosettost] 0x%llx is RVA 0x%llx of the image at the base it was linked for (0x%llx). The image has no relocations and loads at 0x%llx instead because that range wasn't free, and the translator didn't find this pointer to move it.\n",
+                         (unsigned long long)fa, (unsigned long long)(fa - g_image_moved_from), (unsigned long long)g_image_moved_from, (unsigned long long)g_image_base);
+        if (k > 0) { ssize_t w = write(2, m, (size_t)k < sizeof(m) ? (size_t)k : sizeof(m) - 1); (void)w; }
+    }
     rt_run_exit_hook();
     _exit((int)RT_STATUS_ACCESS_VIOLATION);
 }
