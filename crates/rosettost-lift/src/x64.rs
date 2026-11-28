@@ -1092,9 +1092,9 @@ fn recover_jump_table(
     } else if known_base && is_exec_rva(pe, table_rva) {
         // No bounds check next to the dispatch (MSVC can test the index in another fragment
         // of the function), but the code that indexes the table names it, and the table sits
-        // in the code section as MSVC puts it. Its cases can sit
-        // in the function's other .pdata fragments and its cold section, so read entries while
-        // they point at code; the next table and the int3 padding after the table stop it.
+        // in the code section as MSVC puts it. Its cases can sit in the function's other
+        // .pdata fragments and its cold section, so read entries while they point at code; the
+        // next table and the int3 padding after the table stop it.
         let any_code = |rva: u32| is_exec_rva(pe, rva);
         let mut split: Vec<Vec<u32>> = decoders
             .iter()

@@ -103,6 +103,7 @@ typedef struct {
     uint32_t msg;
     uint64_t wparam;
     uint64_t lparam;
+    uint32_t qs; /* the QS_* class GetQueueStatus reports for it */
 } RtQueuedMsg;
 
 typedef struct {
@@ -190,7 +191,13 @@ static bool rt_gui_is_headless(void) {
 #endif
 }
 
-static bool rt_gui_enqueue(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+/* QS_* classes of queued messages, by how they entered the queue. */
+#define RT_QS_KEY 0x0001u
+#define RT_QS_TIMER 0x0010u
+#define RT_QS_PAINT 0x0020u
+#define RT_QS_POSTED (0x0008u | 0x0100u) /* QS_POSTMESSAGE | QS_ALLPOSTMESSAGE */
+
+static bool rt_gui_enqueue_qs(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint32_t qs) {
     pthread_mutex_lock(&g_msg_mu);
     if (g_msg_count >= RT_MSG_QUEUE_CAP) {
         pthread_mutex_unlock(&g_msg_mu);
@@ -200,9 +207,15 @@ static bool rt_gui_enqueue(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
     g_msg_queue[g_msg_count].msg = msg;
     g_msg_queue[g_msg_count].wparam = wp;
     g_msg_queue[g_msg_count].lparam = lp;
+    g_msg_queue[g_msg_count].qs = qs;
     g_msg_count++;
     pthread_mutex_unlock(&g_msg_mu);
     return true;
+}
+
+/* A posted message: PostMessage, and what the glue posts on the guest's behalf. */
+static bool rt_gui_enqueue(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    return rt_gui_enqueue_qs(hwnd, msg, wp, lp, RT_QS_POSTED);
 }
 
 static bool rt_gui_msg_matches(const RtQueuedMsg *m, uint64_t hwnd_filter, uint32_t msg_min, uint32_t msg_max) {
@@ -354,7 +367,7 @@ static void rt_gui_poll_timers(void) {
     for (int i = 0; i < RT_MAX_TIMERS; i++) {
         if (g_timers[i].in_use && now >= g_timers[i].next_fire_ns) {
             g_timers[i].next_fire_ns = now + g_timers[i].interval_ns;
-            rt_gui_enqueue(g_timers[i].hwnd, RT_WM_TIMER, g_timers[i].timer_id, g_timers[i].callback_va);
+            rt_gui_enqueue_qs(g_timers[i].hwnd, RT_WM_TIMER, g_timers[i].timer_id, g_timers[i].callback_va, RT_QS_TIMER);
         }
     }
     rt_gui_unlock();
@@ -577,16 +590,16 @@ static void rt_gui_selftest_after_paint(RtWindow *w, bool after_worker_invalidat
     NSString *chars = [event characters];
     uint16_t ch = ([chars length] > 0) ? [chars characterAtIndex:0] : 0;
     uint32_t vk = rt_mac_keycode_to_vk([event keyCode], ch);
-    rt_gui_enqueue(self.hwnd, RT_WM_KEYDOWN, (uint64_t)vk, 1ULL);
+    rt_gui_enqueue_qs(self.hwnd, RT_WM_KEYDOWN, (uint64_t)vk, 1ULL, RT_QS_KEY);
     if (ch >= 0x08u && ch != 0x7Fu && ch < 0xF700u) {
-        rt_gui_enqueue(self.hwnd, RT_WM_CHAR, (uint64_t)ch, 1ULL);
+        rt_gui_enqueue_qs(self.hwnd, RT_WM_CHAR, (uint64_t)ch, 1ULL, RT_QS_KEY);
     }
 }
 - (void)keyUp:(NSEvent *)event {
     NSString *chars = [event characters];
     uint16_t ch = ([chars length] > 0) ? [chars characterAtIndex:0] : 0;
     uint32_t vk = rt_mac_keycode_to_vk([event keyCode], ch);
-    rt_gui_enqueue(self.hwnd, RT_WM_KEYUP, (uint64_t)vk, 0xC0000001ULL);
+    rt_gui_enqueue_qs(self.hwnd, RT_WM_KEYUP, (uint64_t)vk, 0xC0000001ULL, RT_QS_KEY);
 }
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -895,13 +908,22 @@ static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
     if (!w) return 0;
     bool was = w->visible;
     w->visible = (cmd_show != 0);
+    /* SW_SHOWMINIMIZED, SW_MINIMIZE, SW_SHOWMINNOACTIVE and SW_FORCEMINIMIZE minimize; the
+       commands that show the window at its normal or maximized size restore it. SW_HIDE,
+       SW_SHOW and SW_SHOWNA keep the state. */
+    bool minimize = cmd_show == 2 || cmd_show == 6 || cmd_show == 7 || cmd_show == 11;
+    bool restore = cmd_show == 1 || cmd_show == 3 || cmd_show == 4 || cmd_show == 9 || cmd_show == 10;
+    if (minimize) w->minimized = true;
+    else if (restore) w->minimized = false;
 #ifdef __APPLE__
     if (!rt_gui_is_headless()) rt_gui_on_main(^{
         @autoreleasepool {
             if (w->ns_window) {
                 NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
                 if (cmd_show == 0) [nsw orderOut:nil];
+                else if (minimize) [nsw miniaturize:nil];
                 else {
+                    if (restore && [nsw isMiniaturized]) [nsw deminiaturize:nil];
                     [nsw makeKeyAndOrderFront:nil];
                     [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
                 }
@@ -911,7 +933,7 @@ static uint64_t rt_win_show_window(uint64_t hwnd, int32_t cmd_show) {
         }
     });
 #endif
-    if (w->visible && w->needs_paint) rt_gui_enqueue(hwnd, RT_WM_PAINT, 0, 0);
+    if (w->visible && w->needs_paint) rt_gui_enqueue_qs(hwnd, RT_WM_PAINT, 0, 0, RT_QS_PAINT);
     return was ? 1ULL : 0ULL;
 }
 
@@ -931,21 +953,11 @@ static uint64_t rt_win_is_iconic(uint64_t hwnd) {
     return (w && w->minimized) ? 1 : 0;
 }
 
-/* The QS_* input class of a queued message, as GetQueueStatus reports it. */
-static uint32_t rt_gui_qs_class(uint32_t msg) {
-    if (msg >= 0x0100u && msg <= 0x0109u) return 0x0001u; /* QS_KEY */
-    if (msg == 0x0200u) return 0x0002u;                    /* QS_MOUSEMOVE */
-    if (msg >= 0x0201u && msg <= 0x020Eu) return 0x0004u;  /* QS_MOUSEBUTTON */
-    if (msg == RT_WM_TIMER) return 0x0010u;                /* QS_TIMER */
-    if (msg == RT_WM_PAINT) return 0x0020u;                /* QS_PAINT */
-    return 0x0008u | 0x0100u;                              /* QS_POSTMESSAGE, QS_ALLPOSTMESSAGE */
-}
-
 static bool rt_gui_queue_has_input(uint32_t wake_mask) {
     bool found = false;
     pthread_mutex_lock(&g_msg_mu);
     for (int i = 0; i < g_msg_count && !found; i++) {
-        if (rt_gui_qs_class(g_msg_queue[i].msg) & wake_mask) found = true;
+        if (g_msg_queue[i].qs & wake_mask) found = true;
     }
     pthread_mutex_unlock(&g_msg_mu);
     return found;
@@ -1323,7 +1335,7 @@ static uint64_t rt_win_invalidate_rect(uint64_t hwnd) {
         return 1;
     }
 #endif
-    rt_gui_enqueue(hwnd, RT_WM_PAINT, 0, 0);
+    rt_gui_enqueue_qs(hwnd, RT_WM_PAINT, 0, 0, RT_QS_PAINT);
     return 1;
 }
 
@@ -1689,15 +1701,17 @@ static uint64_t rt_win_set_menu(uint64_t hwnd, uint64_t hmenu) {
 
 /// MsgWaitForMultipleObjects, emitted after the kernel-object glue whose wait it builds on.
 pub const GLUE_GUI_MSG_WAIT_C: &str = r#"
-/* MsgWaitForMultipleObjects[Ex]: returns WAIT_OBJECT_0 + n when the queue holds input that
-   `wake_mask` selects, otherwise like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns
-   once every object is signaled and input is queued.
+/* MsgWaitForMultipleObjects[Ex]: the queue counts as handle n, so it returns WAIT_OBJECT_0 + n
+   when no handle is signaled and the queue holds input that `wake_mask` selects; otherwise it
+   behaves like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns once every object is
+   signaled and input is queued, and takes no signal before then.
    shortcut: waits in slices of at most 15 ms and checks the queue between them (and counts
    input already queued as new, as MWMO_INPUTAVAILABLE does), upgrade by waking the wait when
    a message is queued. */
 static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, uint32_t wake_mask, uint32_t flags) {
     bool alertable = (flags & 2u) != 0;
     uint64_t deadline = rt_deadline_after_ms(ms);
+    if (wait_all && !rt_ko_wait_valid(n, hs, true)) return RT_WAIT_FAILED;
     for (;;) {
         rt_gui_poll_timers();
 #ifdef __APPLE__
@@ -1712,21 +1726,27 @@ static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, boo
             }
         }
 #endif
+        /* The queue and the handles are checked after every slice, the last one included, so
+           input or a signal that arrives just before the deadline still counts. */
         bool input = rt_gui_queue_has_input(wake_mask);
-        if (input && !wait_all) return n;
+        uint32_t r;
+        if (!wait_all) {
+            r = rt_ko_wait(c, n, hs, false, 0, alertable); /* signaled handles come first */
+            if (r != RT_WAIT_TIMEOUT) return r;
+            if (input) return n;
+        } else if (input) {
+            if (n == 0) return 0;
+            r = rt_ko_wait(c, n, hs, true, 0, alertable); /* takes every signal, or none */
+            if (r != RT_WAIT_TIMEOUT) return r;
+        }
         uint64_t now = rt_monotonic_ns();
-        uint32_t slice = 0;
-        if (now < deadline) {
-            uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
-            slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
-        }
-        uint32_t r = rt_ko_wait(c, n, hs, wait_all, (input || n == 0) && wait_all ? 0 : slice, alertable);
-        if (r == RT_WAIT_FAILED || r == RT_WAIT_IO_COMPLETION) return r;
-        if (r != RT_WAIT_TIMEOUT) {
-            if (!wait_all || input) return r;
-        }
-        if (rt_monotonic_ns() >= deadline) return RT_WAIT_TIMEOUT;
-        if (wait_all && (input || n == 0) && slice) rt_win_sleep(slice);
+        if (now >= deadline) return RT_WAIT_TIMEOUT;
+        uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
+        uint32_t slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
+        /* Wait-all only sleeps here: waiting on its handles would take their signals before
+           any input has arrived. */
+        r = wait_all ? rt_ko_wait(c, 0, NULL, false, slice, alertable) : rt_ko_wait(c, n, hs, false, slice, alertable);
+        if (r != RT_WAIT_TIMEOUT) return r;
     }
 }
 "#;

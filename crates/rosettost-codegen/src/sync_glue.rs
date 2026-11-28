@@ -448,25 +448,39 @@ static bool rt_wait_resolve_locked(uint64_t h, RtWaitItem *it) {
 #define RT_WAIT_TIMEOUT 258u
 #define RT_WAIT_IO_COMPLETION 0xC0u
 
+/* Resolve the handles of a wait into `items`, or set the Win32 error and return false. */
+static bool rt_ko_wait_items_locked(uint32_t n, const uint64_t *hs, bool wait_all, RtWaitItem *items) {
+    if (n > 64 || (n > 0 && !hs)) { g_last_error = 87; return false; }
+    for (uint32_t i = 0; i < n; i++) {
+        if (!rt_wait_resolve_locked(hs[i], &items[i])) { g_last_error = 6; return false; }
+        if (wait_all) {
+            for (uint32_t j = 0; j < i; j++) {
+                bool same = (items[j].obj && items[j].obj == items[i].obj) || items[j].h == items[i].h;
+                if (same) { g_last_error = 87; return false; }
+            }
+        }
+    }
+    return true;
+}
+
+/* Whether a wait on these handles would be accepted, without waiting or taking any signal. */
+static bool rt_ko_wait_valid(uint32_t n, const uint64_t *hs, bool wait_all) {
+    RtWaitItem items[64];
+    pthread_mutex_lock(&g_ko_mu);
+    bool ok = rt_ko_wait_items_locked(n, hs, wait_all, items);
+    pthread_mutex_unlock(&g_ko_mu);
+    return ok;
+}
+
 /* WaitForMultipleObjectsEx over every waitable handle type. n == 0 is a plain (alertable) sleep. */
 static uint32_t rt_ko_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, bool alertable) {
-    if (n > 64 || (n > 0 && !hs)) { g_last_error = 87; return RT_WAIT_FAILED; }
     uint64_t deadline = rt_deadline_after_ms(ms);
     uint32_t me = (uint32_t)rt_thread_id();
     RtWaitItem items[64];
     pthread_mutex_lock(&g_ko_mu);
-    for (uint32_t i = 0; i < n; i++) {
-        if (!rt_wait_resolve_locked(hs[i], &items[i])) {
-            pthread_mutex_unlock(&g_ko_mu);
-            g_last_error = 6;
-            return RT_WAIT_FAILED;
-        }
-        if (wait_all) {
-            for (uint32_t j = 0; j < i; j++) {
-                bool same = (items[j].obj && items[j].obj == items[i].obj) || items[j].h == items[i].h;
-                if (same) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 87; return RT_WAIT_FAILED; }
-            }
-        }
+    if (!rt_ko_wait_items_locked(n, hs, wait_all, items)) {
+        pthread_mutex_unlock(&g_ko_mu);
+        return RT_WAIT_FAILED;
     }
     for (;;) {
         uint64_t now = rt_monotonic_ns();
