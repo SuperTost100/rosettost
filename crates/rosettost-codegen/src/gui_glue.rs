@@ -63,6 +63,8 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("user2.c", include_str!("gui/user2.c")),
     ("shell2.c", include_str!("gui/shell2.c")),
     ("ole_dnd.c", include_str!("gui/ole_dnd.c")),
+    ("gdiplus.c", include_str!("gui/gdiplus.c")),
+    ("gdiplus_draw.c", include_str!("gui/gdiplus_draw.c")),
 ];
 
 /// Appends the GUI glue. It comes after the system glue it builds on (kernel objects,

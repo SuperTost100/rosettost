@@ -109,6 +109,26 @@ fn windows_dialogs_text_and_pixels_behave_like_win32() {
 }
 
 #[test]
+fn gdiplus_draws_measures_and_codes_like_win32() {
+    let tmp = fresh_dir("gdiplus");
+    let Some(bin) = build_fixture(&tmp, "gui_gdiplus_win64", &["-lgdiplus"]) else {
+        return;
+    };
+    let mut run = Command::new(&bin);
+    if !cfg!(target_os = "macos") {
+        // GDI+ draws with CoreGraphics and decodes with ImageIO.
+        run.env("ROSETTOST_TEST_NO_DRAWING", "1");
+    }
+    let out = run
+        .current_dir(&tmp)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "gui_gdiplus=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn shell_ole_and_user32_extras_behave_like_win32() {
     let tmp = fresh_dir("shell_ole");
     let Some(bin) = build_fixture(

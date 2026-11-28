@@ -761,6 +761,7 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
         out.push_str("#import <AppKit/AppKit.h>\n");
         out.push_str("#import <CoreGraphics/CoreGraphics.h>\n");
         out.push_str("#import <CoreText/CoreText.h>\n");
+        out.push_str("#import <ImageIO/ImageIO.h>\n");
         out.push_str("#import <Carbon/Carbon.h>\n");
         out.push_str("#import <objc/runtime.h>\n");
         out.push_str("#elif !defined(__APPLE__)\n");

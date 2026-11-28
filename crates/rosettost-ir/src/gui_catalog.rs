@@ -1,5 +1,5 @@
-//! Catalog of the Win32 GUI APIs (user32, gdi32, msimg32, comctl32, comdlg32, imm32, uxtheme
-//! and the GUI parts of shell32) lowered by the GUI glue in `rosettost-codegen/src/gui`.
+//! Catalog of the Win32 GUI APIs (user32, gdi32, gdiplus, msimg32, comctl32, comdlg32, imm32,
+//! uxtheme and the GUI parts of shell32) lowered by the GUI glue in `rosettost-codegen/src/gui`.
 //!
 //! The table is `gui_catalog.txt`: one `<dll> <export> <lowering symbol>` line per export, with
 //! `#<n>` for exports only reachable by ordinal. Every entry needs the `GuiWindowing` feature.
@@ -75,6 +75,7 @@ fn macos_equivalent(dll: &str) -> &'static str {
         "comdlg32.dll" => "NSOpenPanel / NSSavePanel / NSFontPanel / NSColorPanel",
         "imm32.dll" => "NSTextInputClient",
         "uxtheme.dll" | "dwmapi.dll" => "classic (unthemed) drawing",
+        "gdiplus.dll" => "CoreGraphics drawing, ImageIO codecs, CoreText glyphs",
         _ => "Rosettost GUI glue",
     }
 }
