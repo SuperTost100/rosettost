@@ -9,6 +9,7 @@ pub const GLUE_PROCESS_C: &str = r#"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/uio.h>
+#include <poll.h>
 #ifdef __APPLE__
 #include <libproc.h>
 #include <mach/mach.h>
@@ -666,7 +667,13 @@ typedef struct RtPipeServer {
     uint32_t instances, max_instances;
     bool overlapped;
 } RtPipeServer;
-typedef struct { RtPipeServer *srv; bool connected; } RtPipeInst;
+/* conn_*: an overlapped ConnectNamedPipe still waiting for a client, run by conn_thread.
+   Closing the handle or CancelIo(Ex) sets conn_cancel and joins the thread, so the worker is gone
+   before the descriptor number can be reused. */
+typedef struct {
+    RtPipeServer *srv; bool connected;
+    bool conn_pending, conn_cancel; pthread_t conn_thread; uint8_t *conn_ov; uint64_t conn_tid;
+} RtPipeInst;
 static RtPipeServer *g_pipe_servers = NULL;
 static RtPipeInst g_pipe_inst[4096];
 static pthread_mutex_t g_pipe_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -712,6 +719,7 @@ static int rt_unix_connect(const char *path) {
 }
 
 static bool rt_close_pipe_instance(uint64_t h);
+static bool rt_pipe_cancel_connect(int fd, const uint8_t *ov, uint64_t tid);
 
 static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, uint32_t pipe_mode, uint32_t max_inst) {
     if (pipe_mode & 4u) { g_last_error = 50; return RT_INVALID_HANDLE; } /* PIPE_TYPE_MESSAGE: no message boundaries on stream sockets */
@@ -737,6 +745,10 @@ static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, u
             pthread_mutex_unlock(&g_pipe_mu); g_last_error = rt_errno_to_win32(e); return RT_INVALID_HANDLE;
         }
         fcntl(lfd, F_SETFD, FD_CLOEXEC);
+        /* Every instance shares this listener, so accepts poll first and retry when another
+           instance took the client. */
+        int lfl = fcntl(lfd, F_GETFL);
+        if (lfl >= 0) fcntl(lfd, F_SETFL, lfl | O_NONBLOCK);
         srv = (RtPipeServer*)calloc(1, sizeof(RtPipeServer));
         snprintf(srv->path, sizeof(srv->path), "%s", path);
         srv->listen_fd = lfd;
@@ -750,10 +762,33 @@ static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, u
     srv->overlapped = (open_mode & 0x40000000u) != 0;
     g_pipe_inst[fd].srv = srv;
     g_pipe_inst[fd].connected = false;
+    g_pipe_inst[fd].conn_pending = false;
+    g_pipe_inst[fd].conn_cancel = false;
     rt_mark_win_pipe(fd, true);
+    g_rt_cancel_io_hook = rt_pipe_cancel_connect;
     pthread_mutex_unlock(&g_pipe_mu);
     g_last_error = 0;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
+}
+
+/* Cancels the pending overlapped connect on `fd` (only the one using `ov` when it is set, only
+   one issued by thread `tid` when that is nonzero) and returns once it has completed. */
+static bool rt_pipe_cancel_connect(int fd, const uint8_t *ov, uint64_t tid) {
+    if (fd < 0 || fd >= 4096) return false;
+    pthread_mutex_lock(&g_pipe_mu);
+    RtPipeInst *in = &g_pipe_inst[fd];
+    if (!in->srv || !in->conn_pending || in->conn_cancel || (ov && in->conn_ov != ov) || (tid && in->conn_tid != tid)) {
+        pthread_mutex_unlock(&g_pipe_mu);
+        return false;
+    }
+    in->conn_cancel = true;
+    pthread_t t = in->conn_thread;
+    pthread_mutex_unlock(&g_pipe_mu);
+    pthread_join(t, NULL);
+    pthread_mutex_lock(&g_pipe_mu);
+    in->conn_cancel = false;
+    pthread_mutex_unlock(&g_pipe_mu);
+    return true;
 }
 
 static bool rt_close_pipe_instance(uint64_t h) {
@@ -761,6 +796,14 @@ static bool rt_close_pipe_instance(uint64_t h) {
     if (fd < 0 || fd >= 4096) return false;
     pthread_mutex_lock(&g_pipe_mu);
     RtPipeServer *srv = g_pipe_inst[fd].srv;
+    if (!srv) { pthread_mutex_unlock(&g_pipe_mu); return false; }
+    /* A pending connect completes with STATUS_CANCELLED before the descriptor goes away. */
+    while (g_pipe_inst[fd].conn_pending || g_pipe_inst[fd].conn_cancel) {
+        pthread_mutex_unlock(&g_pipe_mu);
+        if (!rt_pipe_cancel_connect(fd, NULL, 0)) rt_win_sleep(1);
+        pthread_mutex_lock(&g_pipe_mu);
+    }
+    srv = g_pipe_inst[fd].srv;
     if (!srv) { pthread_mutex_unlock(&g_pipe_mu); return false; }
     g_pipe_inst[fd].srv = NULL;
     rt_mark_win_pipe(fd, false);
@@ -777,11 +820,28 @@ static bool rt_close_pipe_instance(uint64_t h) {
     return true;
 }
 
-/* Accept a client into the instance descriptor in place, so the handle value stays the same. */
-static uint32_t rt_pipe_accept_into(int fd) {
+/* Accept a client into the instance descriptor in place, so the handle value stays the same.
+   An overlapped connect (`async`) checks conn_cancel between polls and gives
+   ERROR_OPERATION_ABORTED once it is set. */
+static uint32_t rt_pipe_accept_into(int fd, bool async) {
     int c;
-    do { c = accept(fd, NULL, NULL); } while (c < 0 && errno == EINTR);
-    if (c < 0) return rt_errno_to_win32(errno);
+    for (;;) {
+        if (async) {
+            pthread_mutex_lock(&g_pipe_mu);
+            bool cancel = g_pipe_inst[fd].conn_cancel;
+            pthread_mutex_unlock(&g_pipe_mu);
+            if (cancel) return 995;
+        }
+        struct pollfd p = { fd, POLLIN, 0 };
+        int r = poll(&p, 1, async ? 20 : -1);
+        if (r < 0 && errno != EINTR) return rt_errno_to_win32(errno);
+        if (r <= 0) continue;
+        c = accept(fd, NULL, NULL);
+        if (c >= 0) break;
+        if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED) return rt_errno_to_win32(errno);
+    }
+    int cfl = fcntl(c, F_GETFL); /* BSD accept copies O_NONBLOCK from the listener */
+    if (cfl >= 0) fcntl(c, F_SETFL, cfl & ~O_NONBLOCK);
 #ifdef SO_NOSIGPIPE
     int one = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
@@ -796,8 +856,13 @@ static uint32_t rt_pipe_accept_into(int fd) {
 typedef struct { int fd; uint8_t *ov; } RtPipeConnectJob;
 static void *rt_pipe_connect_thread(void *p) {
     RtPipeConnectJob *j = (RtPipeConnectJob*)p;
-    uint32_t err = rt_pipe_accept_into(j->fd);
-    uint64_t status = err ? 0xC000014BULL : 0ULL, zero = 0, ev = 0; /* STATUS_PIPE_BROKEN */
+    uint32_t err = rt_pipe_accept_into(j->fd, true);
+    /* STATUS_CANCELLED, STATUS_PIPE_BROKEN */
+    uint64_t status = err == 0 ? 0ULL : err == 995 ? 0xC0000120ULL : 0xC000014BULL, zero = 0, ev = 0;
+    pthread_mutex_lock(&g_pipe_mu);
+    g_pipe_inst[j->fd].conn_pending = false;
+    if (!g_pipe_inst[j->fd].conn_cancel) pthread_detach(pthread_self()); /* else the canceller joins */
+    pthread_mutex_unlock(&g_pipe_mu);
     memcpy(j->ov + 8, &zero, 8);
     __atomic_store_n((uint64_t*)(void*)j->ov, status, __ATOMIC_RELEASE);
     memcpy(&ev, j->ov + 24, 8);
@@ -812,24 +877,33 @@ static uint64_t rt_win_connect_named_pipe(uint64_t h, uint8_t *ov) {
     RtPipeServer *srv = (fd >= 0 && fd < 4096) ? g_pipe_inst[fd].srv : NULL;
     bool connected = srv && g_pipe_inst[fd].connected;
     bool overlapped = srv && srv->overlapped;
+    bool pending = srv && g_pipe_inst[fd].conn_pending;
     pthread_mutex_unlock(&g_pipe_mu);
     if (!srv) { g_last_error = 6; return 0; }
     if (connected) { g_last_error = 535; return 0; } /* ERROR_PIPE_CONNECTED */
+    if (pending) { g_last_error = 536; return 0; } /* ERROR_PIPE_LISTENING: a connect is already waiting */
     if (ov && overlapped) {
-        uint64_t pending = 0x103; /* STATUS_PENDING */
-        memcpy(ov, &pending, 8);
-        uint64_t ev = 0; memcpy(&ev, ov + 24, 8);
-        if (ev) rt_win_event_op(ev, 1);
         RtPipeConnectJob *j = (RtPipeConnectJob*)malloc(sizeof(RtPipeConnectJob));
-        pthread_t t;
         if (!j) { g_last_error = 8; return 0; }
         j->fd = fd; j->ov = ov;
-        if (pthread_create(&t, NULL, rt_pipe_connect_thread, j) != 0) { free(j); g_last_error = 8; return 0; }
-        pthread_detach(t);
+        uint64_t st_pending = 0x103; /* STATUS_PENDING */
+        memcpy(ov, &st_pending, 8);
+        uint64_t ev = 0; memcpy(&ev, ov + 24, 8);
+        if (ev) rt_win_event_op(ev, 1);
+        /* The worker is created under the lock, so it cannot finish before it is recorded. */
+        pthread_mutex_lock(&g_pipe_mu);
+        RtPipeInst *in = &g_pipe_inst[fd];
+        in->conn_pending = true; in->conn_cancel = false; in->conn_ov = ov; in->conn_tid = rt_thread_id();
+        if (pthread_create(&in->conn_thread, NULL, rt_pipe_connect_thread, j) != 0) {
+            in->conn_pending = false;
+            pthread_mutex_unlock(&g_pipe_mu);
+            free(j); g_last_error = 8; return 0;
+        }
+        pthread_mutex_unlock(&g_pipe_mu);
         g_last_error = 997; /* ERROR_IO_PENDING */
         return 0;
     }
-    uint32_t err = rt_pipe_accept_into(fd);
+    uint32_t err = rt_pipe_accept_into(fd, false);
     if (err) { g_last_error = err; return 0; }
     return 1;
 }

@@ -705,6 +705,11 @@ static bool rt_is_win_pipe(int fd) {
 /* Completes an OVERLAPPED that finished synchronously (signals its event); set by the kernel
    object glue when it is compiled in. */
 static void (*g_rt_ov_complete_hook)(void *ov) = NULL;
+/* Cancels pending I/O that a family keeps on its own threads (overlapped ConnectNamedPipe): on
+   descriptor `fd`, only the request using `ov` when it is set, only requests issued by thread
+   `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
+   glue when it is compiled in. */
+__attribute__((unused)) static bool (*g_rt_cancel_io_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
 /* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes, with the identity
    of the open file, so a file renamed away is not confused with a new file at the old name. */
 static char *g_fd_delete_path[4096];

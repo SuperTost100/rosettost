@@ -246,5 +246,38 @@ void entry(void) {
         CloseHandle(cli); CloseHandle(srv); CloseHandle(ov.hEvent);
     }
 
+    /* A pending overlapped connect ends with ERROR_OPERATION_ABORTED when it is cancelled or its
+       handle closes, and a later client goes to the instance that is listening. */
+    {
+        const WCHAR *name = L"\\\\.\\pipe\\rosettost-fixture-cancel";
+        HANDLE keep = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, NULL);
+        HANDLE srv = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, NULL);
+        OVERLAPPED ov; zero(&ov, sizeof(ov));
+        ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        BOOL r = ConnectNamedPipe(srv, &ov);
+        check_num("cancel_connect_pending", !r && GetLastError() == ERROR_IO_PENDING, GetLastError());
+        check("cancel_io_ex_connect", CancelIoEx(srv, &ov));
+        DWORD n = 7;
+        r = GetOverlappedResult(srv, &ov, &n, TRUE);
+        check_num("cancelled_connect_aborted", !r && GetLastError() == ERROR_OPERATION_ABORTED && n == 0, GetLastError());
+        SetLastError(0);
+        check_num("cancel_io_ex_nothing_left", !CancelIoEx(srv, &ov) && GetLastError() == ERROR_NOT_FOUND, GetLastError());
+        ResetEvent(ov.hEvent);
+        r = ConnectNamedPipe(srv, &ov);
+        check_num("connect_again_pending", !r && GetLastError() == ERROR_IO_PENDING, GetLastError());
+        CloseHandle(srv);
+        check("close_completes_connect", WaitForSingleObject(ov.hEvent, 2000) == WAIT_OBJECT_0 && ov.Internal == 0xC0000120u);
+        OVERLAPPED kov; zero(&kov, sizeof(kov));
+        kov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        r = ConnectNamedPipe(keep, &kov);
+        HANDLE cli = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        check("listening_instance_gets_client", cli != INVALID_HANDLE_VALUE && WaitForSingleObject(kov.hEvent, 5000) == WAIT_OBJECT_0 && kov.Internal == 0);
+        WriteFile(cli, "k", 1, &w, NULL);
+        char c1 = 0; DWORD got = 0;
+        OVERLAPPED rov; zero(&rov, sizeof(rov));
+        check("read_from_listening_instance", ReadFile(keep, &c1, 1, &got, &rov) && got == 1 && c1 == 'k');
+        CloseHandle(cli); CloseHandle(keep); CloseHandle(ov.hEvent); CloseHandle(kov.hEvent);
+    }
+
     finish("glue_process");
 }

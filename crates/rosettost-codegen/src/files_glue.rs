@@ -1157,9 +1157,11 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_overlapped_result" => {
             "c->rax = rt_win_overlapped_result(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, (uint32_t)c->r9 != 0);"
         }
-        "rt_api_cancel_io" => "c->rax = rt_handle_to_fd(c->rcx) >= 0 ? 1 : (g_last_error = 6, 0);",
+        "rt_api_cancel_io" => {
+            "int _fd = rt_handle_to_fd(c->rcx); if (_fd < 0) { g_last_error = 6; c->rax = 0; } else { if (g_rt_cancel_io_hook) g_rt_cancel_io_hook(_fd, NULL, rt_thread_id()); c->rax = 1; }"
+        }
         "rt_api_cancel_io_ex" => {
-            "if (rt_handle_to_fd(c->rcx) < 0) g_last_error = 6; else g_last_error = 1168; c->rax = 0; /* ERROR_NOT_FOUND: nothing is pending */"
+            "int _fd = rt_handle_to_fd(c->rcx); if (_fd < 0) { g_last_error = 6; c->rax = 0; } else if (g_rt_cancel_io_hook && g_rt_cancel_io_hook(_fd, (const uint8_t*)(uintptr_t)c->rdx, 0)) c->rax = 1; else { g_last_error = 1168; c->rax = 0; } /* ERROR_NOT_FOUND: nothing is pending */"
         }
         "rt_api_read_file_ex" => {
             "uint32_t _got = 0; uint8_t *_ov = (uint8_t*)(uintptr_t)c->r9; c->rax = rt_win_read_file(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, &_got, _ov); uint32_t _e = c->rax ? 0u : g_last_error; if (c->rax || _e == 38u) { pthread_mutex_lock(&g_ko_mu); rt_apc_queue_locked((uint32_t)rt_thread_id(), rd64(c->rsp + 0x20), _e, _got, (uint64_t)(uintptr_t)_ov); pthread_mutex_unlock(&g_ko_mu); c->rax = 1; }"
