@@ -47,9 +47,10 @@ static void rt_cond_wait_until(pthread_cond_t *cv, pthread_mutex_t *mu, uint64_t
    stack (below the caller's frame, like a real call), and return its integer result. */
 static uint64_t rt_guest_call4(CpuState *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
 #if defined(RT_ARCH_X86)
-    (void)c; (void)fn; (void)a0; (void)a1; (void)a2; (void)a3;
-    rt_trap("guest callbacks from system APIs are not supported for x86 guests yet");
-    return 0;
+    /* x86: 32-bit stack arguments; arena pointers the lowering passes become guest addresses. */
+    (void)c;
+    uint32_t args[4] = { rt_x86_to_guest(a0), rt_x86_to_guest(a1), rt_x86_to_guest(a2), rt_x86_to_guest(a3) };
+    return rt_x86_guest_call(rt_x86_to_guest(fn), 4, args);
 #else
     CpuState cb = *c;
 #ifdef RT_ARCH_ARM64
@@ -772,14 +773,26 @@ static uint64_t rt_win_handle_info(uint64_t h, bool set, uint32_t mask, uint32_t
 typedef struct { pthread_mutex_t m; pthread_cond_t cv; uint64_t seq; } RtCondVar;
 
 static RtCondVar *rt_condvar(void *slot) {
+#ifdef RT_ARCH_X86
+    /* CONDITION_VARIABLE is 4 bytes on x86: the guest address of the arena object. */
+    uint32_t g = __atomic_load_n((uint32_t*)slot, __ATOMIC_ACQUIRE);
+    if (g) return (RtCondVar*)rt_x86_host(g);
+#else
     RtCondVar *cv = NULL;
     __atomic_load((RtCondVar**)slot, &cv, __ATOMIC_ACQUIRE);
     if (cv) return cv;
+#endif
     RtCondVar *fresh = (RtCondVar*)calloc(1, sizeof(RtCondVar));
     pthread_mutex_init(&fresh->m, NULL);
     pthread_cond_init(&fresh->cv, NULL);
+#ifdef RT_ARCH_X86
+    uint32_t want = 0;
+    if (__atomic_compare_exchange_n((uint32_t*)slot, &want, rt_x86_va_of(fresh), false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
+    RtCondVar *expected = (RtCondVar*)rt_x86_host(want);
+#else
     RtCondVar *expected = NULL;
     if (__atomic_compare_exchange_n((RtCondVar**)slot, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return fresh;
+#endif
     pthread_mutex_destroy(&fresh->m); pthread_cond_destroy(&fresh->cv); free(fresh);
     return expected;
 }
@@ -1105,7 +1118,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_handle_information" => {
             "c->rax = c->rdx ? rt_win_handle_info(c->rcx, false, 0, 0, (uint32_t*)(uintptr_t)c->rdx) : (g_last_error = 998, 0);"
         }
-        "rt_api_init_condition_variable" => "if (c->rcx) wr64(c->rcx, 0);",
+        "rt_api_init_condition_variable" => {
+            "if (c->rcx) { uint64_t _z = 0; memcpy((void*)(uintptr_t)c->rcx, &_z, RT_PTR_SLOT); }"
+        }
         "rt_api_sleep_condition_variable_cs" => {
             "c->rax = rt_win_sleep_cv((void*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx, 0, (uint32_t)c->r8);"
         }

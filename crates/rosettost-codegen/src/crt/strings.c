@@ -3,11 +3,22 @@
    _UPPER 0x1, _LOWER 0x2, _DIGIT 0x4, _SPACE 0x8, _PUNCT 0x10, _CONTROL 0x20, _BLANK 0x40,
    _HEX 0x80, _ALPHA 0x100 (with _UPPER or _LOWER). Index 0 is EOF, so _pctype = &table[1].
    Bytes 128-255 have no class in the C locale. */
+#ifdef RT_ARCH_X86
+/* In the arena, so x86 guests can read the tables through _pctype and _mbctype. */
+#define g_crt_ctype (g_x86_crt->ctype)
+#define g_crt_mbctype (g_x86_crt->mbctype)
+static uint16_t *g_crt_pctype = NULL;
+static uint16_t *g_crt_pwctype = NULL;
+#else
 static uint16_t g_crt_ctype[257];
 static uint16_t *g_crt_pctype = g_crt_ctype + 1;
 static uint16_t *g_crt_pwctype = g_crt_ctype + 1;
 static uint8_t g_crt_mbctype[257];
+#endif
 static void rt_crt_init_ctype(void) {
+#ifdef RT_ARCH_X86
+    g_crt_pctype = g_crt_pwctype = g_crt_ctype + 1;
+#endif
     for (int ch = 0; ch < 256; ch++) {
         uint16_t m = 0;
         if (ch < 128) {
@@ -34,7 +45,11 @@ static int rt_crt_tolower(int ch) { return (ch >= 'A' && ch <= 'Z') ? ch + 32 : 
 /* Wide classes: the C table for ASCII and the host's Unicode tables above it, since Windows
    classifies all of Unicode in every locale. Case mapping is ASCII-only in the C locale, as in the
    UCRT, and Unicode in a UTF-8 locale. */
+#ifdef RT_ARCH_X86
+#define g_crt_mb_cur_max (g_x86_crt->mb_cur_max) /* 1 in the C locale, 4 in a UTF-8 locale */
+#else
 static int g_crt_mb_cur_max = 1; /* 1 in the C locale, 4 in a UTF-8 locale */
+#endif
 static locale_t g_crt_utf8_loc = (locale_t)0;
 static pthread_once_t g_crt_utf8_loc_once = PTHREAD_ONCE_INIT;
 static void rt_crt_utf8_loc_init(void) {

@@ -4,7 +4,7 @@ pub mod x86;
 
 use rosettost_ir::{
     Feature, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule, audit_pe_graph,
-    is_x86_supported_lowering, lookup_api,
+    lookup_api, lookup_api_for_arch,
 };
 use rosettost_pe::{Architecture, ImportSymbol, PeError, PeFile, RelocationKind};
 use std::collections::{BTreeMap, BTreeSet};
@@ -116,7 +116,8 @@ fn collect_dll_deps(
     let mut candidate_dlls: Vec<(String, String)> = Vec::new();
     let mut seen_local: BTreeSet<String> = BTreeSet::new();
     for imp in &pe.imports {
-        if lookup_api(&imp.dll_lower, &imp.symbol).is_none()
+        if lookup_api_for_arch(expected_arch, &imp.dll_lower, &imp.symbol).is_none()
+            && lookup_api(&imp.dll_lower, &imp.symbol).is_none()
             && seen_local.insert(imp.dll_lower.clone())
         {
             candidate_dlls.push((imp.dll_name.clone(), imp.dll_lower.clone()));
@@ -471,19 +472,20 @@ fn resolve_target_recursive(
     dll_lookup: &BTreeMap<String, (u32, &PeFile)>,
     depth: usize,
 ) -> Option<ResolvedTarget> {
-    if let Some(spec) = lookup_api(dll_lower, symbol) {
-        if arch != Architecture::X86 || is_x86_supported_lowering(spec.lowering_symbol) {
-            return Some(ResolvedTarget::NativeApi(
-                ResolvedImport {
-                    dll: dll_display.to_string(),
-                    symbol: symbol.display(),
-                    lowering_symbol: spec.lowering_symbol.to_string(),
-                    is_stub: false,
-                    macos_equivalent: spec.macos_equivalent.to_string(),
-                },
-                spec.feature,
-            ));
-        }
+    if let Some(spec) = lookup_api_for_arch(arch, dll_lower, symbol) {
+        return Some(ResolvedTarget::NativeApi(
+            ResolvedImport {
+                dll: dll_display.to_string(),
+                symbol: symbol.display(),
+                lowering_symbol: spec.lowering_symbol.to_string(),
+                is_stub: false,
+                macos_equivalent: spec.macos_equivalent.to_string(),
+            },
+            spec.feature,
+        ));
+    }
+    // A lowered API that this architecture can't call yet stays unresolved.
+    if lookup_api(dll_lower, symbol).is_some() {
         return None;
     }
 
