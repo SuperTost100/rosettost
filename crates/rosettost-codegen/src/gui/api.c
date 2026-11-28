@@ -1406,9 +1406,13 @@ static uint64_t rt_load_cursor_icon(uint64_t hinst, uint64_t name, bool wide, bo
             return (cursor ? 0x05000000ULL : 0x06000000ULL) | (uint16_t)name;
     }
     uint16_t *w = rt_arg_wstr(name, wide);
+    uint32_t saved = g_last_error;
+    g_last_error = 0;
     uint64_t h = rt_load_icon_res(hinst, w, w ? 0 : (uint16_t)name, cursor, 0, 0);
     free(w);
-    if (!h) g_last_error = 1813;
+    /* keep the loader's own error; a resource that isn't there is 1813 */
+    if (!h && !g_last_error) g_last_error = 1813;
+    else if (h) g_last_error = saved;
     return h;
 }
 RT_GUI_API(rt_api_load_cursor_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false, true)); }

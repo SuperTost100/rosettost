@@ -373,6 +373,42 @@ static void test_pixels(void) {
     SelectObject(dc, old);
     DeleteObject(bu);
 
+    /* GetPixel sees what the app wrote into a 24-bit DIB section's bits */
+    BITMAPINFO b24;
+    zero(&b24, sizeof b24);
+    b24.bmiHeader.biSize = sizeof b24.bmiHeader;
+    b24.bmiHeader.biWidth = 4;
+    b24.bmiHeader.biHeight = -4;
+    b24.bmiHeader.biPlanes = 1;
+    b24.bmiHeader.biBitCount = 24;
+    BYTE *rgb = NULL;
+    HBITMAP d24 = CreateDIBSection(NULL, &b24, DIB_RGB_COLORS, (void **)&rgb, NULL, 0);
+    SelectObject(dc, d24);
+    PatBlt(dc, 0, 0, 4, 4, WHITENESS);
+    GdiFlush();
+    rgb[0] = 0x30; rgb[1] = 0x20; rgb[2] = 0x10;
+    check_num("get_pixel_24bit_dib_bits", GetPixel(dc, 0, 0) == RGB(0x10, 0x20, 0x30), GetPixel(dc, 0, 0));
+    SelectObject(dc, old);
+    DeleteObject(d24);
+
+    /* GetDIBits keeps the alpha byte of a 32-bit DIB */
+    DWORD *ab = NULL;
+    HBITMAP alpha = make_dib(1, 1, &ab);
+    ab[0] = 0x80102030u;
+    BITMAPINFO bq;
+    zero(&bq, sizeof bq);
+    bq.bmiHeader.biSize = sizeof bq.bmiHeader;
+    bq.bmiHeader.biWidth = 1;
+    bq.bmiHeader.biHeight = 1;
+    bq.bmiHeader.biPlanes = 1;
+    bq.bmiHeader.biBitCount = 32;
+    DWORD got_alpha = 0;
+    HDC sdc = GetDC(NULL);
+    check_num("getdibits_keeps_alpha", GetDIBits(sdc, alpha, 0, 1, &got_alpha, &bq, DIB_RGB_COLORS) == 1 &&
+                                           got_alpha == 0x80102030u, got_alpha);
+    ReleaseDC(NULL, sdc);
+    DeleteObject(alpha);
+
     /* GetDIBits reads a device-dependent bitmap back */
     HDC screen = GetDC(NULL);
     HBITMAP ddb = CreateCompatibleBitmap(screen, 2, 2);

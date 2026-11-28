@@ -1055,7 +1055,7 @@ static inline uint32_t rt_dib_get(const RtDibInfo *d, const uint8_t *bits, int x
     case 24: return ((uint32_t)p[3 * x + 2] << 16) | ((uint32_t)p[3 * x + 1] << 8) | p[3 * x];
     default: {
         uint32_t v; memcpy(&v, p + 4 * x, 4);
-        if (d->comp == 0) return v & 0xFFFFFFu;
+        if (d->comp == 0) return v; /* the high byte is the alpha that AlphaBlend and icons use */
         uint32_t r = (v & d->masks[0]) >> rt_mask_shift(d->masks[0]), g = (v & d->masks[1]) >> rt_mask_shift(d->masks[1]), b = (v & d->masks[2]) >> rt_mask_shift(d->masks[2]);
         int rb = rt_mask_bits(d->masks[0]);
         if (rb > 8) { r >>= (rb - 8); g >>= (rb - 8); b >>= (rb - 8); }
@@ -1090,7 +1090,7 @@ static inline void rt_dib_put(const RtDibInfo *d, uint8_t *bits, int x, int y, u
     }
     case 24: p[3 * x] = (uint8_t)px; p[3 * x + 1] = (uint8_t)(px >> 8); p[3 * x + 2] = (uint8_t)(px >> 16); break;
     default: {
-        uint32_t v = px & 0xFFFFFFu;
+        uint32_t v = px;
         if (d->comp == 3) {
             v = (((px >> 16) & 255) << rt_mask_shift(d->masks[0])) | (((px >> 8) & 255) << rt_mask_shift(d->masks[1])) | ((px & 255) << rt_mask_shift(d->masks[2]));
         }
@@ -1241,6 +1241,9 @@ static uint64_t rt_gdi_create_compatible_dc(uint64_t hdc) {
     return h;
 }
 
+static bool rt_bmp_shadowed(const RtBitmap *b);
+static void rt_bmp_dib_info(const RtBitmap *b, RtDibInfo *di);
+
 /* GetPixel / SetPixel in logical coordinates. */
 static uint32_t rt_gdi_get_pixel(uint64_t hdc, int32_t x, int32_t y) {
     rt_gdi_lock();
@@ -1251,7 +1254,13 @@ static uint32_t rt_gdi_get_pixel(uint64_t hdc, int32_t x, int32_t y) {
     int sc = dc->surf->scale;
     int px = (dx + dc->org_x) * sc, py = (dy + dc->org_y) * sc;
     uint32_t v = 0xFFFFFFFFu;
-    if (px >= 0 && py >= 0 && px < dc->surf->w && py < dc->surf->h) {
+    RtBitmap *shadowed = dc->kind == RT_DC_MEMORY ? rt_bmp_get(dc->st.bitmap) : NULL;
+    if (shadowed && !rt_bmp_shadowed(shadowed)) shadowed = NULL;
+    if (shadowed && px >= 0 && py >= 0 && px < shadowed->w && py < shadowed->h) {
+        /* A DIB section the app may have written: read its bits, not the shadow surface. */
+        RtDibInfo di; rt_bmp_dib_info(shadowed, &di);
+        v = rt_px_to_cr(rt_dib_get(&di, (const uint8_t *)shadowed->bits, px, py) & 0xFFFFFFu);
+    } else if (!shadowed && px >= 0 && py >= 0 && px < dc->surf->w && py < dc->surf->h) {
         if (dc->surf->hwnd) pthread_mutex_lock(&dc->surf->mu);
         v = rt_px_to_cr(rt_surf_row(dc->surf, py)[px] & 0xFFFFFFu);
         if (dc->surf->hwnd) pthread_mutex_unlock(&dc->surf->mu);
@@ -1442,7 +1451,7 @@ static int rt_gdi_get_dibits(uint64_t hdc, uint64_t hbm, uint32_t start, uint32_
         int by = di.top_down ? (int)scan : (b->h - 1 - (int)scan);
         if (by < 0 || by >= b->h) continue;
         const uint32_t *srow = rt_surf_row(b->surf, by * sc);
-        for (int x = 0; x < di.w && x < b->w; x++) rt_dib_put(&dk, bits, x, (int)k, srow[x * sc] & 0xFFFFFFu);
+        for (int x = 0; x < di.w && x < b->w; x++) rt_dib_put(&dk, bits, x, (int)k, srow[x * sc]);
         copied++;
     }
     rt_gdi_unlock();
