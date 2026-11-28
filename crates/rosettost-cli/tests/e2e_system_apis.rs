@@ -168,3 +168,26 @@ fn security_tokens_descriptors_and_hashes() {
     assert_all_checks_passed(&out, "glue_security=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn serial_port_calls_on_a_terminal() {
+    // util-linux `script` gives the fixture a pseudo-terminal, which takes termios like a
+    // serial device does.
+    if !common::require_tool("script") {
+        return;
+    }
+    let tmp = fresh_dir("comm");
+    let Some(bin) = build_fixture(&tmp, "glue_comm_win64", &[]) else {
+        return;
+    };
+    let out = Command::new("script")
+        .arg("-qfec")
+        .arg(&bin)
+        .arg("/dev/null")
+        .current_dir(&tmp)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "glue_comm=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

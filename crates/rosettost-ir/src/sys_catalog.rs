@@ -390,6 +390,20 @@ sys_table! {
     "kernel32": "CreateFileMappingA" => FileMapping, "rt_api_create_file_mapping_a", "file or POSIX shared memory section";
     "kernel32": "OpenFileMappingA" => FileMapping, "rt_api_open_file_mapping_a", "named section (shm_open)";
     "kernel32": "OpenFileMappingW" => FileMapping, "rt_api_open_file_mapping_w", "named section (shm_open)";
+    // --- Serial ports (termios) ---
+    "kernel32": "GetCommState" => FileIo, "rt_api_get_comm_state", "tcgetattr -> DCB";
+    "kernel32": "SetCommState" => FileIo, "rt_api_set_comm_state", "DCB -> tcsetattr";
+    "kernel32": "GetCommTimeouts" => FileIo, "rt_api_get_comm_timeouts", "recorded COMMTIMEOUTS";
+    "kernel32": "SetCommTimeouts" => FileIo, "rt_api_set_comm_timeouts", "VMIN/VTIME";
+    "kernel32": "EscapeCommFunction" => FileIo, "rt_api_escape_comm_function", "TIOCMBIS/TIOCMBIC, break, tcflow";
+    "kernel32": "SetCommBreak" => FileIo, "rt_api_set_comm_break", "TIOCSBRK";
+    "kernel32": "ClearCommBreak" => FileIo, "rt_api_clear_comm_break", "TIOCCBRK";
+    "kernel32": "GetCommModemStatus" => FileIo, "rt_api_get_comm_modem_status", "TIOCMGET";
+    "kernel32": "PurgeComm" => FileIo, "rt_api_purge_comm", "tcflush";
+    "kernel32": "ClearCommError" => FileIo, "rt_api_clear_comm_error", "queue sizes (no line errors)";
+    "kernel32": "SetupComm" => FileIo, "rt_api_setup_comm", "queue sizes are hints";
+    "kernel32": "BuildCommDCBA" => FileIo, "rt_api_build_comm_dcb_a", "MODE string parser";
+    "kernel32": "BuildCommDCBW" => FileIo, "rt_api_build_comm_dcb_w", "MODE string parser";
     // --- System information, versions, environment, time ---
     "kernel32": "GetVersion" => SystemInfo, "rt_api_get_version", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetVersionExA" => SystemInfo, "rt_api_get_version_ex_a", "Windows 10 22H2 (10.0.19045)";
