@@ -264,6 +264,51 @@ fn lifted_haswell_compiler_output_matches_the_real_cpu() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// div/idiv cases the CPU raises #DE for (zero divisor, quotient overflow in 16, 32 and 64
+/// bits) stop with the guest divide-error trap, at -O0 too, where a C division that overflows
+/// would raise a host SIGFPE instead.
+#[test]
+fn divide_errors_trap_as_guest_divide_errors() {
+    for case in 0..5 {
+        for opt in ["0", "2"] {
+            let dir = scratch_dir(&format!("x64sem_div{case}_{opt}"));
+            let src = repo_root().join("tests/fixtures/x64sem_divide_error.c");
+            let define = format!("-DCASE={case}");
+            let Some(exe) = build_win64_with(&src, &dir, &["-O2", &define]) else {
+                eprintln!("skipping: x86_64-w64-mingw32-gcc not installed");
+                return;
+            };
+            let lifted = dir.join("fixture_lifted");
+            let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+                .args(["convert", "--host-binary"])
+                .arg(&exe)
+                .arg("-o")
+                .arg(&lifted)
+                .env("ROSETTOST_OPT_LEVEL", opt)
+                .output()
+                .unwrap();
+            assert!(
+                conv.status.success(),
+                "convert failed: {}",
+                String::from_utf8_lossy(&conv.stderr)
+            );
+            let out = run(&lifted);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "before\n",
+                "case {case} at -O{opt}"
+            );
+            assert!(
+                stderr.contains("guest integer divide error"),
+                "case {case} at -O{opt}: exit {:?}, stderr {stderr}",
+                out.status.code()
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
 /// The lifted CPUID reports exactly the extensions the lifter implements: AVX2, FMA, BMI2,
 /// SHA and friends, and XCR0 with AVX state; no AVX-512.
 #[test]

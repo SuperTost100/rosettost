@@ -200,6 +200,21 @@ struct DecodedFunction {
     implausible: bool,
 }
 
+/// `add byte ptr [rax], al`, the decoding of two zero bytes. Compilers do emit it (a byte
+/// update through a pointer returned in rax), so on its own it proves nothing; as the first
+/// instruction or twice in a row (four zero bytes) it is padding or data.
+fn is_zero_bytes_add(instr: &Instruction) -> bool {
+    instr.mnemonic() == Mnemonic::Add
+        && instr.op0_kind() == OpKind::Memory
+        && instr.memory_base() == Register::RAX
+        && instr.memory_index() == Register::None
+        && instr.memory_displacement64() == 0
+        && instr.memory_segment() == Register::DS
+        && instr.op1_kind() == OpKind::Register
+        && instr.op1_register() == Register::AL
+        && instr.len() == 2
+}
+
 /// Instructions no compiler emits in a user-mode Windows program. Seeing one where a weakly
 /// referenced function should start means the bytes are data (ASCII decodes to ins/outs,
 /// for example: `l` `m` `n` `o` are 0x6c..0x6f).
@@ -209,17 +224,6 @@ fn is_implausible_user_code(instr: &Instruction) -> bool {
         || instr.is_call_far()
         || instr.is_call_far_indirect()
         || instr.is_privileged()
-    {
-        return true;
-    }
-    // `add byte ptr [rax], al` is the decoding of two zero bytes: padding or data.
-    if instr.mnemonic() == Mnemonic::Add
-        && instr.op0_kind() == OpKind::Memory
-        && instr.memory_base() == Register::RAX
-        && instr.memory_index() == Register::None
-        && instr.memory_displacement64() == 0
-        && instr.op1_kind() == OpKind::Register
-        && instr.op1_register() == Register::AL
     {
         return true;
     }
@@ -380,6 +384,7 @@ fn decode_function_pass(
     let mut pending_jumps: Vec<u32> = Vec::new();
     loop {
         while let Some(mut cur_rva) = block_queue.pop_front() {
+            let mut prev_zero_add = false;
             while insns.len() < max_insns {
                 if insns.contains_key(&cur_rva) || outside(cur_rva) || hints.data.contains(&cur_rva)
                 {
@@ -411,9 +416,13 @@ fn decode_function_pass(
                     implausible = true;
                     break;
                 }
-                if is_implausible_user_code(&instr) {
+                let zero_add = is_zero_bytes_add(&instr);
+                if is_implausible_user_code(&instr)
+                    || (zero_add && (cur_rva == fn_rva || prev_zero_add))
+                {
                     implausible = true;
                 }
+                prev_zero_add = zero_add;
                 insns.insert(cur_rva, instr);
 
                 // Detect LEA references to code pointers (including leaf functions without .pdata)
@@ -577,7 +586,9 @@ fn decode_function_pass(
 /// The number of entries of the jump table used by the indirect `jmp` at `jmp_rva`, taken from
 /// the bounds check that guards it: `cmp idx, N` then `ja default` (N + 1 entries) or
 /// `jae default` (N entries), with the table code on the fall-through path, or a mask of the
-/// index (`and idx, 3`: 4 entries).
+/// index (`and idx, 3`: 4 entries). The compare or mask must be on the register that indexes
+/// the table load (or one copied into it), so an unrelated check right before the dispatch is
+/// not taken as the bound.
 fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> Option<usize> {
     let prev_of = |rva: u32| {
         insns
@@ -592,6 +603,27 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
         let (prev_rva, prev) = prev_of(cur)?;
         match prev.flow_control() {
             FlowControl::Next => {
+                // Walking backwards, a write to an index register ends its history, unless it
+                // is a plain copy: then the source register held the index before.
+                let writes = prev.op_count() >= 1
+                    && prev.op0_kind() == OpKind::Register
+                    && !matches!(
+                        prev.mnemonic(),
+                        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Bt
+                    );
+                if writes && prev.mnemonic() != Mnemonic::And {
+                    let dst = prev.op0_register().full_register();
+                    if let Some(pos) = index_regs.iter().position(|r| *r == dst) {
+                        index_regs.remove(pos);
+                        let copy = matches!(
+                            prev.mnemonic(),
+                            Mnemonic::Mov | Mnemonic::Movsxd | Mnemonic::Movzx | Mnemonic::Movsx
+                        ) && prev.op1_kind() == OpKind::Register;
+                        if copy {
+                            index_regs.push(prev.op1_register().full_register());
+                        }
+                    }
+                }
                 if prev.memory_index_scale() >= 4 && prev.memory_index() != Register::None {
                     index_regs.push(prev.memory_index().full_register());
                 }
@@ -614,9 +646,10 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
                 cur = prev_rva;
             }
             FlowControl::ConditionalBranch => {
-                let (_, cmp) = prev_of(prev_rva)?;
+                let (cmp_rva, cmp) = prev_of(prev_rva)?;
                 if cmp.mnemonic() != Mnemonic::Cmp
                     || cmp.op0_kind() != OpKind::Register
+                    || !compares_index(insns, cmp_rva, &cmp, &index_regs)
                     || !matches!(
                         cmp.op1_kind(),
                         OpKind::Immediate8
@@ -648,6 +681,61 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
         }
     }
     None
+}
+
+/// Whether the `cmp` at `cmp_rva` tests the switch index: its register is one of `index_regs`,
+/// or the index was copied from it earlier and neither register changed in between
+/// (`movzx r8d, dl` ... `cmp dl, 3`). The walk back is linear and may cross conditional jumps,
+/// which write no registers.
+fn compares_index(
+    insns: &BTreeMap<u32, Instruction>,
+    cmp_rva: u32,
+    cmp: &Instruction,
+    index_regs: &[Register],
+) -> bool {
+    let reg = cmp.op0_register().full_register();
+    if index_regs.contains(&reg) {
+        return true;
+    }
+    let mut cur = cmp_rva;
+    for _ in 0..16 {
+        let Some((&rva, prev)) = insns
+            .range(..cur)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == cur)
+        else {
+            return false;
+        };
+        if !matches!(
+            prev.flow_control(),
+            FlowControl::Next | FlowControl::ConditionalBranch
+        ) {
+            return false;
+        }
+        if prev.flow_control() == FlowControl::Next
+            && prev.op_count() >= 1
+            && prev.op0_kind() == OpKind::Register
+            && !matches!(
+                prev.mnemonic(),
+                Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Bt
+            )
+        {
+            let dst = prev.op0_register().full_register();
+            let copies_cmp_reg = matches!(
+                prev.mnemonic(),
+                Mnemonic::Mov | Mnemonic::Movsxd | Mnemonic::Movzx | Mnemonic::Movsx
+            ) && prev.op1_kind() == OpKind::Register
+                && prev.op1_register().full_register() == reg;
+            if index_regs.contains(&dst) {
+                return copies_cmp_reg;
+            }
+            if dst == reg {
+                return false;
+            }
+        }
+        cur = rva;
+    }
+    false
 }
 
 /// The switch table the indirect `jmp` at `jmp_rva` reads, found by following its target
@@ -2544,34 +2632,8 @@ fn emit_mul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
 fn emit_div(pe: &PeFile, instr: &Instruction, signed: bool, out: &mut Vec<String>) {
     let bits = op_bit_width(instr, 0);
     let src = read_op(pe, instr, 0);
-    match (signed, bits) {
-        (true, 64) => out.push(format!(
-            "{{ __int128 _n = ((__int128)(int64_t)c->rdx << 64) | (unsigned __int128)c->rax; int64_t _d = (int64_t)({src}); c->rax = (uint64_t)(int64_t)(_n / _d); c->rdx = (uint64_t)(int64_t)(_n % _d); }}"
-        )),
-        (false, 64) => out.push(format!(
-            "{{ unsigned __int128 _n = ((unsigned __int128)c->rdx << 64) | (unsigned __int128)c->rax; uint64_t _d = (uint64_t)({src}); c->rax = (uint64_t)(_n / _d); c->rdx = (uint64_t)(_n % _d); }}"
-        )),
-        (true, 32) => out.push(format!(
-            "{{ int64_t _n = ((int64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; int32_t _d = (int32_t)(uint32_t)({src}); c->rax = (uint32_t)(int32_t)(_n / _d); c->rdx = (uint32_t)(int32_t)(_n % _d); }}"
-        )),
-        (false, 32) => out.push(format!(
-            "{{ uint64_t _n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; uint32_t _d = (uint32_t)({src}); c->rax = (uint32_t)(_n / _d); c->rdx = (uint32_t)(_n % _d); }}"
-        )),
-        // The 8- and 16-bit forms check what the CPU raises #DE for: a zero divisor and a
-        // quotient that does not fit.
-        (true, 16) => out.push(format!(
-            "{{ int32_t _n = (int32_t)(((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax); int32_t _d = (int16_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); int32_t _q = _n / _d; if (_q > 32767 || _q < -32768) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_n % _d); }}"
-        )),
-        (false, 16) => out.push(format!(
-            "{{ uint32_t _n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax; uint32_t _d = (uint16_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); uint32_t _q = _n / _d; if (_q > 0xFFFFu) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_n % _d); }}"
-        )),
-        (true, _) => out.push(format!(
-            "{{ int32_t _n = (int16_t)c->rax; int32_t _d = (int8_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); int32_t _q = _n / _d; if (_q > 127 || _q < -128) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)_q | ((uint64_t)(uint8_t)(_n % _d) << 8); }}"
-        )),
-        (false, _) => out.push(format!(
-            "{{ uint32_t _n = (uint16_t)c->rax; uint32_t _d = (uint8_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); uint32_t _q = _n / _d; if (_q > 0xFFu) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)_q | ((uint64_t)(uint8_t)(_n % _d) << 8); }}"
-        )),
-    }
+    let kind = if signed { "s" } else { "u" };
+    out.push(format!("rt_div{bits}{kind}(c, (uint64_t)({src}));"));
 }
 
 fn op_bit_width(instr: &Instruction, op: u32) -> u32 {

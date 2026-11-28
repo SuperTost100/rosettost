@@ -7,7 +7,12 @@
  *    jump, and `switch_masked` bounds its index with `and`. Reading either table past its
  *    end gives targets 8 bytes before the real cases, where `in al, dx` filler sits.
  *
- * Lifting must find no unsupported instruction in either, and the switches must still work.
+ * 3. `switch_checked` checks a second argument right before its dispatch. That compare is not
+ *    the table's bound, so all four cases must stay reachable.
+ * 4. `byte_bump` is only reached through a function pointer and contains `add [rax], al`, the
+ *    two-zero-byte instruction that also shows up in padding. It must still be lifted.
+ *
+ * Lifting must find no unsupported instruction in any of them, and they must still work.
  * Built by crates/rosettost-cli/tests/e2e_win64.rs.
  */
 #include <windows.h>
@@ -64,6 +69,45 @@ __asm__(".text\n"
         "  mov $70, %eax\n"
         "  ret\n"
 
+        /* rcx: case 0-3, rdx: mode 0 or 1. */
+        ".globl switch_checked\n"
+        "switch_checked:\n"
+        "  cmp $3, %rcx\n"
+        "  ja c_bad\n"
+        "  cmp $1, %rdx\n"
+        "  ja c_bad\n"
+        "  lea t5(%rip), %r9\n"
+        "  movslq (%r9,%rcx,4), %rax\n"
+        "  add %r9, %rax\n"
+        "  jmp *%rax\n"
+        "c_case0:\n"
+        "  mov $20, %eax\n"
+        "  ret\n"
+        "c_case1:\n"
+        "  mov $21, %eax\n"
+        "  ret\n"
+        "c_case2:\n"
+        "  mov $22, %eax\n"
+        "  ret\n"
+        "c_case3:\n"
+        "  mov $23, %eax\n"
+        "  ret\n"
+        "c_bad:\n"
+        "  mov $99, %eax\n"
+        "  ret\n"
+
+        /* rcx points at a byte whose address ends in 0x05: adds 5 to it. */
+        ".globl byte_bump\n"
+        "byte_bump:\n"
+        "  mov %rcx, %rax\n"
+        "  add %al, (%rax)\n"
+        "  ret\n"
+
+        ".data\n"
+        ".balign 256\n"
+        ".globl bump_buf\n"
+        "bump_buf: .byte 0, 0, 0, 0, 0, 10\n"
+
         ".section .rdata,\"dr\"\n"
         ".p2align 2\n"
         "t1: .long u_case0 - t1, u_case1 - t1\n"
@@ -71,11 +115,17 @@ __asm__(".text\n"
         "t3: .long m_case0 - t3, m_case1 - t3\n"
         /* A table nothing uses: m_other0 and m_other1 are only reached by reading past t3. */
         "t4: .long m_other0 - t4, m_other1 - t4\n"
+        "t5: .long c_case0 - t5, c_case1 - t5, c_case2 - t5, c_case3 - t5\n"
         ".text\n");
 
 extern const char text_blob[];
 long long switch_unbounded(long long a, long long b);
 long long switch_masked(long long a);
+long long switch_checked(long long a, long long mode);
+void byte_bump(unsigned char *p);
+extern unsigned char bump_buf[];
+
+void (*volatile g_bump)(unsigned char *) = byte_bump;
 
 const char *volatile g_blob_ptr = text_blob;
 
@@ -98,6 +148,10 @@ void entry(void) {
     /* Both references to the blob must still see the bytes. */
     buf[n++] = g_blob_ptr[0];
     buf[n++] = text_blob[3];
+    buf[n++] = (char)('0' + switch_checked(3, 0) - 20);
+    buf[n++] = (char)('0' + switch_checked(2, 1) - 20);
+    g_bump(&bump_buf[5]);
+    buf[n++] = (char)('0' + bump_buf[5] - 10);
     buf[n++] = '\n';
     put(out, buf, n);
     ExitProcess(0);

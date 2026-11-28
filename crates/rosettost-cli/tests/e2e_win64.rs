@@ -820,8 +820,9 @@ fn rosettost_run_reuses_cached_translation() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// Data that lives in .text and back-to-back switch tables must not be decoded as code:
-/// both used to produce dozens of `in`/`outsd`/`insb` trap sites.
+/// Data that lives in .text and back-to-back switch tables must not be decoded as code (both
+/// used to produce dozens of `in`/`outsd`/`insb` trap sites), while a switch with an unrelated
+/// check before its dispatch and a pointer-only callback containing `add [rax], al` still work.
 #[test]
 fn discovery_skips_data_in_code_and_reads_switch_tables_exactly() {
     let tmp = std::env::temp_dir().join(format!("rosettost_e2e_discovery_{}", std::process::id()));
@@ -861,7 +862,10 @@ fn discovery_skips_data_in_code_and_reads_switch_tables_exactly() {
     );
     let run = Command::new(&native_bin).output().unwrap();
     assert!(run.status.success(), "{run:?}");
-    assert_eq!(String::from_utf8_lossy(&run.stdout), "lmno1 2 3 4 5 lo\n");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "lmno1 2 3 4 5 lo325\n"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
