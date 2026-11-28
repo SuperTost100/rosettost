@@ -30,8 +30,37 @@ Converted apps see the Mac's own file system, with no sandbox and no private dri
 | `GetModuleFileName` | The real path of the executable, as `C:\...` |
 | `GetTempPath` | `$TMPDIR` (or `/tmp`), as `C:\...` |
 | `HKCU\Software\...` | `NSUserDefaults` / plist in `~/Library/Preferences/` |
+| `GetWindowsDirectory` / `GetSystemDirectory` | `/usr` and `/usr/lib`, as `C:\usr` and `C:\usr\lib` (read-only system folders, as on Windows) |
+| `GetUserProfileDirectory` | `$HOME`, as `C:\...` |
+| Named pipes `\\.\pipe\name` | Unix domain sockets in `/tmp/rosettost-pipes-<uid>/` |
+| Named pagefile-backed file mappings | POSIX shared memory objects (`shm_open`), shared with other converted apps |
+| `CreateProcess` | Native Mac programs found on `PATH` (a native `tool` also answers for `tool.exe`); Windows `.exe` files fail with `ERROR_BAD_EXE_FORMAT` |
 
 Mac paths such as `/Users/you/file.txt` work too, because `\` and `/` both separate and a path starting with one is relative to the root of `C:`. Other drive letters and network paths (`\\server\share`) fail with the usual Windows errors.
+
+## The C runtime
+
+Imports from `msvcrt.dll` (and the older `msvcr*.dll`), the UCRT (`ucrtbase.dll` and the `api-ms-win-crt-*-l1-1-0.dll` forwarders) and `vcruntime140.dll` are lowered onto the host C library. The catalog is `crates/rosettost-ir/src/crt_catalog.rs` and the glue is in `crates/rosettost-codegen/src/crt/`. The guest sees Windows types and values:
+
+| Area | What the guest sees |
+|---|---|
+| Types | `wchar_t` is UTF-16, `long` is 32 bits, `time_t` is 64 bits, `struct tm` is nine `int`s, `_stat` and `_finddata` use the Windows layouts |
+| `errno` | Windows numbers (`EAGAIN` is 11, `ENOTEMPTY` is 41) and Windows `strerror` text |
+| Streams | msvcrt's public 48-byte `FILE`, with `stdin`/`stdout`/`stderr` at `&_iob[0..2]`; each one is backed by a host `FILE *` |
+| `printf`/`scanf` | Microsoft size prefixes (`I64`, `I32`, `I`, `h`, `l` as 32 bits, `w`), `%S`/`%C`/`%Z`, `%s` wide in wide functions, `%n` refused unless `_set_printf_count_output` enables it, and each function's own truncation and return rules; msvcrt prints three-digit exponents, `1.#INF00` and 17 significant digits rounded half up, the UCRT follows its option bits |
+| Startup and exit | `argv[0]` is the Windows path of the program, the environment is the CRT's own copy with case-insensitive names, and `exit` runs `atexit`/`_onexit` handlers last registered first |
+| Locale | `"C"` and UTF-8 locales; in `"C"` a byte converts to the character of the same value, as on Windows, and `setlocale` refuses other locales |
+| `setjmp`/`longjmp` | The x64 lifter emits a native `setjmp` in the calling function; `longjmp` into a function that has returned stops the app with a message |
+| Processes | `system` and `_popen` use `/bin/sh -c`; `_spawn*` and `_exec*` run host programs, so a Windows `.exe` fails with `ENOEXEC` |
+
+Text mode does not translate `"\n"` to `"\r\n"` when writing, nor back when reading. A converted app is a Mac app, so it writes Mac text files, and a Windows text file it reads keeps its `"\r"` characters. Wide output to a stream in `_O_U16TEXT` or `ccs=UTF-16LE` mode writes UTF-16LE to files and pipes and UTF-8 to a terminal.
+
+These parts are not done yet:
+
+- C++ exceptions and structured exceptions. The frame handlers (`__CxxFrameHandler3/4`, `__C_specific_handler`) link, because registering them costs nothing, but a `throw` (`_CxxThrowException`) stops the app with a message that names the thrown type.
+- `setjmp` in ARM64 guests and `setjmp` reached through a function pointer stop the app with a message.
+- 32-bit x86 guests use only the 18 C runtime functions that existed before the full CRT lowering.
+- Without an invalid-parameter handler, Windows ends the process on an invalid CRT argument. Here the call returns the documented error instead.
 
 ## Unsupported APIs and binaries
 

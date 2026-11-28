@@ -160,6 +160,26 @@ fn x86_shared_adapters_pop_stdcall_arguments() {
 }
 
 #[test]
+fn x86_virtual_protect_resume_thread_and_overlapped_result() {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
+        return;
+    }
+    let dir = scratch("sysapis");
+    let bin = build_and_convert(&fixture("x86rev_sysapis.c"), &dir, "sysapis", &[], false);
+    let out = run_in(&bin, &dir);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "protect=3111 resume=41 overlapped=5111"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn x86_stdcall_stub_with_unknown_arguments_traps() {
     if !common::require_tool("i686-w64-mingw32-gcc") {
         return;

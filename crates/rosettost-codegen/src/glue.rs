@@ -6,6 +6,7 @@ typedef struct CpuState {
     uint8_t xmm[16][16];
     uint64_t x[31];
     uint64_t sp;
+    uint8_t ymmh[16][16]; /* bits 255:128 of ymm0-ymm15 (x64 AVX) */
 } CpuState;
 
 static inline uint8_t rd8(uint64_t a) { uint8_t v; memcpy(&v, (const void*)(uintptr_t)a, 1); return v; }
@@ -296,8 +297,17 @@ static _Thread_local uint32_t g_last_error = 0;
 static _Thread_local uint8_t g_teb_buf[4096];
 static uint8_t g_peb_buf[1024];
 static uint8_t g_proc_params_buf[1024];
+/* TEB.ThreadLocalStoragePointer for images without a TLS directory: one zeroed block. */
 static _Thread_local uint8_t g_static_tls_slot[4096];
 static _Thread_local uint64_t g_static_tls_ptrs[16];
+/* This thread's static TLS array (one block per module TLS index), set by the loader glue. */
+static _Thread_local uint64_t *g_tls_vector = NULL;
+/* Loader glue (loader_glue.rs), defined further down. */
+static uint64_t *rt_tls_vector_for_thread(void);
+static void rt_loader_thread_attach(uint64_t stack_top);
+static void rt_loader_thread_detach(uint64_t stack_top);
+static void rt_loader_exit_thread(void);
+static void rt_detach_dlls(void);
 /* Undoes process-wide host changes (the terminal mode set by SetConsoleMode) before the process
    ends through a path that skips atexit: ExitProcess, TerminateProcess and fatal signals. */
 static void (*volatile g_rt_exit_hook)(void) = NULL;
@@ -316,6 +326,14 @@ static uint32_t rt_errno_to_win32(int err) {
     case ENAMETOOLONG: return 206;
     case ENOSPC: return 112;
     case EROFS: return 19;
+    case EPIPE: return 109; /* ERROR_BROKEN_PIPE */
+    case ENOTEMPTY: return 145; /* ERROR_DIR_NOT_EMPTY */
+    case EXDEV: return 17;      /* ERROR_NOT_SAME_DEVICE */
+    case ELOOP: return 1921;    /* ERROR_CANT_RESOLVE_FILENAME */
+    case EBUSY: return 170;     /* ERROR_BUSY */
+    case EMFILE: case ENFILE: return 4; /* ERROR_TOO_MANY_OPEN_FILES */
+    case EFBIG: return 223;     /* ERROR_FILE_TOO_LARGE */
+    case ETXTBSY: return 32;    /* ERROR_SHARING_VIOLATION */
     default: return 31;
     }
 }
@@ -332,8 +350,13 @@ uint64_t rt_teb_base(void) {
     uint64_t self = (uint64_t)(uintptr_t)g_teb_buf;
     uint64_t peb = (uint64_t)(uintptr_t)g_peb_buf;
     uint64_t params = (uint64_t)(uintptr_t)g_proc_params_buf;
-    g_static_tls_ptrs[0] = (uint64_t)(uintptr_t)g_static_tls_slot;
-    uint64_t tls_arr = (uint64_t)(uintptr_t)g_static_tls_ptrs;
+    uint64_t *vec = g_tls_vector;
+    if (__builtin_expect(vec == NULL, 0)) vec = rt_tls_vector_for_thread();
+    if (vec == NULL) {
+        g_static_tls_ptrs[0] = (uint64_t)(uintptr_t)g_static_tls_slot;
+        vec = g_static_tls_ptrs;
+    }
+    uint64_t tls_arr = (uint64_t)(uintptr_t)vec;
     memcpy(g_peb_buf + 0x10, &g_image_base, 8);
     memcpy(g_peb_buf + 0x20, &params, 8);
     memcpy(g_teb_buf + 0x30, &self, 8);
@@ -457,13 +480,25 @@ static uint64_t rt_win_get_tz_info(void *buf) {
 static void rt_win_get_system_info(void *buf) {
     if (!buf) return;
     memset(buf, 0, 48);
+#ifdef RT_ARCH_ARM64
+    uint16_t arch = 12; /* PROCESSOR_ARCHITECTURE_ARM64 */
+    uint32_t ptype = 0;
+#else
     uint16_t arch = 9; /* PROCESSOR_ARCHITECTURE_AMD64 */
+    uint32_t ptype = 8664; /* PROCESSOR_AMD_X8664 */
+#endif
     uint32_t page = (uint32_t)sysconf(_SC_PAGESIZE);
     uint32_t ncpu = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t gran = 65536;
+    uint64_t min_addr = 0x10000ULL, max_addr = 0x7FFFFFFEFFFFULL;
+    uint64_t mask = ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1ULL);
     memcpy((uint8_t*)buf + 0, &arch, 2);
     memcpy((uint8_t*)buf + 4, &page, 4);
+    memcpy((uint8_t*)buf + 8, &min_addr, 8);
+    memcpy((uint8_t*)buf + 16, &max_addr, 8);
+    memcpy((uint8_t*)buf + 24, &mask, 8);
     memcpy((uint8_t*)buf + 32, &ncpu, 4);
+    memcpy((uint8_t*)buf + 36, &ptype, 4);
     memcpy((uint8_t*)buf + 40, &gran, 4);
 }
 "#;
@@ -673,6 +708,58 @@ pub const GLUE_FILE_IO_C: &str = r#"
 /* Descriptors whose guest handle was closed but which stay open because closing them would drop
    the locks other handles hold on the same file (see rt_close_fd). Their handles decode to -1. */
 static uint8_t g_fd_retired[RT_MAX_HANDLE_FD / 8];
+/* Descriptors that are Windows pipes (CreatePipe and named pipes): reading one whose writer has
+   closed fails with ERROR_BROKEN_PIPE, as on Windows. Host pipes keep the POSIX end of file. */
+static uint8_t g_fd_win_pipe[4096];
+static void rt_mark_win_pipe(int fd, bool on) {
+    if (fd >= 0 && fd < 4096) __atomic_store_n(&g_fd_win_pipe[fd], (uint8_t)(on ? 1 : 0), __ATOMIC_RELEASE);
+}
+static bool rt_is_win_pipe(int fd) {
+    return fd >= 0 && fd < 4096 && __atomic_load_n(&g_fd_win_pipe[fd], __ATOMIC_ACQUIRE) != 0;
+}
+/* Completes an OVERLAPPED that finished synchronously (signals its event); set by the kernel
+   object glue when it is compiled in. */
+static void (*g_rt_ov_complete_hook)(void *ov) = NULL;
+/* Cancels pending I/O that a family keeps on its own threads (overlapped ConnectNamedPipe): on
+   descriptor `fd`, only the request using `ov` when it is set, only requests issued by thread
+   `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
+   glue when it is compiled in. */
+__attribute__((unused)) static bool (*g_rt_cancel_io_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
+/* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes, with the identity
+   of the open file, so a file renamed away is not confused with a new file at the old name. */
+static char *g_fd_delete_path[4096];
+static dev_t g_fd_delete_dev[4096];
+static ino_t g_fd_delete_ino[4096];
+static pthread_mutex_t g_fd_delete_mu = PTHREAD_MUTEX_INITIALIZER;
+static void rt_set_delete_on_close(int fd, const char *host_path) {
+    if (fd < 0 || fd >= 4096) return;
+    struct stat st;
+    bool known = host_path && fstat(fd, &st) == 0;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    free(g_fd_delete_path[fd]);
+    g_fd_delete_path[fd] = known ? strdup(host_path) : NULL;
+    if (known) { g_fd_delete_dev[fd] = st.st_dev; g_fd_delete_ino[fd] = st.st_ino; }
+    pthread_mutex_unlock(&g_fd_delete_mu);
+}
+/* Delete the file a closing descriptor was marked for, if that path still names it. shortcut:
+   a file renamed after it was marked is left in place; find its current name through
+   F_GETPATH or /proc/self/fd if an app relies on that. */
+static void rt_delete_on_close(int fd) {
+    if (fd < 0 || fd >= 4096) return;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    char *p = g_fd_delete_path[fd];
+    g_fd_delete_path[fd] = NULL;
+    dev_t dev = g_fd_delete_dev[fd];
+    ino_t ino = g_fd_delete_ino[fd];
+    pthread_mutex_unlock(&g_fd_delete_mu);
+    if (!p) return;
+    struct stat st;
+    if (lstat(p, &st) == 0 && st.st_dev == dev && st.st_ino == ino) unlink(p);
+    free(p);
+}
+/* Opens the client end of "\\.\pipe\name"; set by the process glue when it is compiled in. */
+static uint64_t (*g_rt_pipe_open_hook)(const char *path, uint32_t access) = NULL;
+
 static void rt_set_fd_retired(int fd, bool retired) {
     uint8_t bit = (uint8_t)(1u << (fd & 7));
     if (retired) __atomic_fetch_or(&g_fd_retired[fd >> 3], bit, __ATOMIC_RELEASE);
@@ -855,14 +942,23 @@ static bool rt_tty_write(int fd, const char *buf, size_t len) {
 
 /* Dispatch CloseHandle for non-fd typed handles (file mappings and threads). */
 typedef bool (*RtTypedCloser)(uint64_t h);
-static RtTypedCloser g_typed_closers[4];
+#define RT_MAX_TYPED_CLOSERS 8
+static RtTypedCloser g_typed_closers[RT_MAX_TYPED_CLOSERS];
 static int g_typed_closer_count = 0;
+static pthread_mutex_t g_typed_closers_mu = PTHREAD_MUTEX_INITIALIZER;
 static void rt_register_typed_closer(RtTypedCloser fn) {
-    for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i] == fn) return;
-    if (g_typed_closer_count < 4) g_typed_closers[g_typed_closer_count++] = fn;
+    pthread_mutex_lock(&g_typed_closers_mu);
+    bool known = false;
+    for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i] == fn) known = true;
+    if (!known && g_typed_closer_count < RT_MAX_TYPED_CLOSERS) {
+        g_typed_closers[g_typed_closer_count] = fn;
+        __atomic_store_n(&g_typed_closer_count, g_typed_closer_count + 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_typed_closers_mu);
 }
 static bool rt_try_close_typed_handle(uint64_t h) {
-    for (int i = 0; i < g_typed_closer_count; i++) if (g_typed_closers[i](h)) return true;
+    int n = __atomic_load_n(&g_typed_closer_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++) if (g_typed_closers[i](h)) return true;
     return false;
 }
 
@@ -930,8 +1026,29 @@ static const char *rt_device_path(const char *path) {
     return NULL;
 }
 
-static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+/* ENOENT means ERROR_FILE_NOT_FOUND when the folder exists, ERROR_PATH_NOT_FOUND when not. */
+static uint32_t rt_enoent_error(const char *host_path) {
+    char parent[2048];
+    snprintf(parent, sizeof(parent), "%s", host_path);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return 2;
+    if (slash == parent) slash[1] = '\0'; else *slash = '\0';
+    struct stat st;
+    return (stat(parent, &st) == 0 && S_ISDIR(st.st_mode)) ? 2u : 3u;
+}
+
+/* fattr is CreateFile's dwFlagsAndAttributes: FILE_FLAG_BACKUP_SEMANTICS (0x02000000) is needed
+   to open a directory, FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) opens a symbolic link itself,
+   FILE_FLAG_DELETE_ON_CLOSE (0x04000000) deletes the file with its last handle, and
+   FILE_ATTRIBUTE_READONLY (1) creates a read-only file. */
+static uint64_t rt_win_create_file_ex(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition, uint32_t fattr) {
     if (!path) { g_last_error = 87; return RT_INVALID_HANDLE; }
+    if (rt_is_path_sep(path[0]) && rt_is_path_sep(path[1]) && path[2] == '.' && rt_is_path_sep(path[3])
+        && strncasecmp(path + 4, "pipe", 4) == 0 && rt_is_path_sep(path[8])) {
+        if (g_rt_pipe_open_hook) return g_rt_pipe_open_hook(path, access);
+        g_last_error = 2;
+        return RT_INVALID_HANDLE;
+    }
     /* Generic and specific rights both grant data access: GENERIC_READ, GENERIC_ALL or
        FILE_READ_DATA read; GENERIC_WRITE, GENERIC_ALL or FILE_WRITE_DATA write; FILE_APPEND_DATA
        on its own writes at the end of the file. */
@@ -980,28 +1097,49 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
     }
 
     int fd;
-    if (disposition == 2 || disposition == 4) {
+    mode_t create_mode = (fattr & 1u) ? 0444 : 0644;
+    struct stat link_st;
+    bool open_link = (fattr & 0x00200000u) && lstat(mapped, &link_st) == 0 && S_ISLNK(link_st.st_mode);
+    if (open_link) {
+#ifdef __APPLE__
+        fd = open(mapped, O_SYMLINK | O_RDONLY);
+#else
+        fd = open(mapped, O_PATH | O_NOFOLLOW);
+#endif
+    } else if (disposition == 2 || disposition == 4) {
         /* CREATE_ALWAYS and OPEN_ALWAYS: O_EXCL tells atomically whether this call created the
            file, even when another process creates it at the same time. */
         for (;;) {
-            fd = open(mapped, (flags & ~O_TRUNC) | O_EXCL, 0644);
+            fd = open(mapped, (flags & ~O_TRUNC) | O_EXCL, create_mode);
             if (fd >= 0 || errno != EEXIST) { existed = false; break; }
-            fd = open(mapped, flags & ~O_CREAT, 0644);
+            fd = open(mapped, flags & ~O_CREAT, create_mode);
             if (fd >= 0 || errno != ENOENT) { existed = true; break; }
             /* Deleted between the two calls: try creating it again. */
         }
     } else {
-        fd = open(mapped, flags, 0644);
+        fd = open(mapped, flags, create_mode);
+#ifndef __APPLE__
+        /* No data access asked for (attributes only): an unreadable file still opens. */
+        if (fd < 0 && errno == EACCES && !want_read && !writes && !(flags & O_CREAT)) fd = open(mapped, O_PATH);
+#endif
     }
     if (fd < 0) {
         int saved = errno;
         pthread_mutex_unlock(&g_open_files_mu);
-        g_last_error = rt_errno_to_win32(saved);
+        g_last_error = (saved == ENOENT) ? rt_enoent_error(mapped) : rt_errno_to_win32(saved);
         return RT_INVALID_HANDLE;
     }
 
     struct stat post_st;
-    if (fstat(fd, &post_st) == 0) {
+    bool have_st = fstat(fd, &post_st) == 0;
+    if (have_st && !open_link && S_ISDIR(post_st.st_mode) && !(fattr & 0x02000000u)) {
+        close(fd);
+        pthread_mutex_unlock(&g_open_files_mu);
+        g_last_error = 5; /* a directory needs FILE_FLAG_BACKUP_SEMANTICS */
+        return RT_INVALID_HANDLE;
+    }
+    if (fattr & 0x04000000u) rt_set_delete_on_close(fd, mapped);
+    if (have_st) {
         for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
             if (!g_open_files[i].in_use) {
                 g_open_files[i].in_use = true; g_open_files[i].fd = fd;
@@ -1017,10 +1155,27 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
 }
 
-static uint64_t rt_win_create_file_w(const uint16_t *wpath, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+/* Runtime callers open directories as well as files. */
+static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+    return rt_win_create_file_ex(path, access, share_mode, disposition, 0x02000000u);
+}
+
+static uint64_t rt_win_create_file_ex_w(const uint16_t *wpath, uint32_t access, uint32_t share_mode, uint32_t disposition, uint32_t fattr) {
     char utf8[2048];
+    if (!wpath) { g_last_error = 87; return RT_INVALID_HANDLE; }
     if (!rt_utf16_to_utf8(wpath, utf8, sizeof(utf8))) { g_last_error = 206; return RT_INVALID_HANDLE; }
-    return rt_win_create_file_a(utf8, access, share_mode, disposition);
+    return rt_win_create_file_ex(utf8, access, share_mode, disposition, fattr);
+}
+
+static uint64_t rt_win_create_file_w(const uint16_t *wpath, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+    return rt_win_create_file_ex_w(wpath, access, share_mode, disposition, 0x02000000u);
+}
+
+/* An OVERLAPPED operation that completed at once: Internal (status) and InternalHigh (bytes). */
+static void rt_ov_done(void *ov, uint64_t status, uint64_t bytes) {
+    memcpy((uint8_t*)ov + 8, &bytes, 8);
+    memcpy(ov, &status, 8);
+    if (g_rt_ov_complete_hook) g_rt_ov_complete_hook(ov);
 }
 
 static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uint32_t *written, void *ov) {
@@ -1036,7 +1191,8 @@ static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uin
            writes at the end on Windows, whatever the offset. pwrite ignores O_APPEND on Darwin. */
         int fl = fcntl(fd, F_GETFL);
         n = (fl >= 0 && (fl & O_APPEND)) ? write(fd, buf, (size_t)len) : pwrite(fd, buf, (size_t)len, off);
-        if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
+        if (n < 0 && errno == ESPIPE) n = write(fd, buf, (size_t)len); /* pipes and sockets have no offset */
+        if (n >= 0) rt_ov_done(ov, 0, (uint64_t)n);
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_write(fd, (const char*)buf, (size_t)len) ? (ssize_t)len : -1;
     } else {
@@ -1057,12 +1213,22 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
         n = pread(fd, buf, (size_t)len, off);
-        if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
+        bool seekable = true;
+        if (n < 0 && errno == ESPIPE) { seekable = false; n = read(fd, buf, (size_t)len); } /* pipes and sockets have no offset */
+        if (n == 0 && len > 0 && seekable) {
+            /* A read at or past the end through an OVERLAPPED fails with ERROR_HANDLE_EOF. */
+            rt_ov_done(ov, 0xC0000011ULL, 0); /* STATUS_END_OF_FILE */
+            if (got) *got = 0;
+            g_last_error = 38;
+            return 0;
+        }
+        if (n >= 0) rt_ov_done(ov, 0, (uint64_t)n);
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_read_line(fd, (char*)buf, (size_t)len);
     } else {
         n = read(fd, buf, (size_t)len);
     }
+    if (rt_is_win_pipe(fd) && len > 0 && (n == 0 || (n < 0 && errno == ECONNRESET))) { g_last_error = 109; return 0; }
     if (n < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     if (got) *got = (uint32_t)n;
     return 1;
@@ -1079,6 +1245,8 @@ static uint64_t rt_win_close_handle(uint64_t h) {
         if (g_open_files[i].in_use && g_open_files[i].fd == fd) { g_open_files[i].in_use = false; break; }
     }
     pthread_mutex_unlock(&g_open_files_mu);
+    rt_mark_win_pipe(fd, false);
+    rt_delete_on_close(fd);
     if (rt_close_fd(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1102,25 +1270,8 @@ static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
         }
     }
     pthread_mutex_unlock(&g_open_files_mu);
+    rt_mark_win_pipe(nfd, rt_is_win_pipe(fd));
     *dst_out = RT_HANDLE_FD_OFFSET + (uint64_t)nfd;
-    return 1;
-}
-
-static uint64_t rt_win_create_pipe(uint64_t *r_out, uint64_t *w_out) {
-    int fds[2];
-    if (pipe(fds) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
-    if (r_out) *r_out = RT_HANDLE_FD_OFFSET + (uint64_t)fds[0];
-    if (w_out) *w_out = RT_HANDLE_FD_OFFSET + (uint64_t)fds[1];
-    return 1;
-}
-
-static uint64_t rt_win_peek_named_pipe(uint64_t h, void *buf, uint32_t buf_sz, uint32_t *avail_out) {
-    int fd = rt_handle_to_fd(h);
-    if (fd < 0) { g_last_error = 6; return 0; }
-    if (buf && buf_sz > 0) { g_last_error = 50; return 0; } /* ERROR_NOT_SUPPORTED for buffered peek */
-    int avail = 0;
-    if (ioctl(fd, FIONREAD, &avail) != 0) avail = 0;
-    if (avail_out) *avail_out = (uint32_t)avail;
     return 1;
 }
 
@@ -1171,7 +1322,10 @@ static uint64_t rt_win_set_end_of_file(uint64_t h) {
 static uint64_t rt_win_delete_file_a(const char *path) {
     char mapped[2048];
     if (!rt_map_win_path(path, mapped, sizeof(mapped))) return 0;
-    if (unlink(mapped) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    struct stat lst;
+    /* Windows refuses to delete read-only files and directories. */
+    if (lstat(mapped, &lst) == 0 && (S_ISDIR(lst.st_mode) || (S_ISREG(lst.st_mode) && !(lst.st_mode & S_IWUSR)))) { g_last_error = 5; return 0; }
+    if (unlink(mapped) != 0) { g_last_error = (errno == ENOENT) ? rt_enoent_error(mapped) : rt_errno_to_win32(errno); return 0; }
     return 1;
 }
 
@@ -1206,58 +1360,8 @@ static uint64_t rt_win_get_file_type(uint64_t h) {
     if (fd < 0 || fstat(fd, &st) != 0) return 0;
     if (S_ISREG(st.st_mode)) return 1;
     if (S_ISCHR(st.st_mode)) return 2;
-    if (S_ISFIFO(st.st_mode)) return 3;
+    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3; /* FILE_TYPE_PIPE, as Windows reports sockets */
     return 0;
-}
-
-static uint64_t rt_win_get_file_attributes_w(const uint16_t *wpath) {
-    char utf8[2048], mapped[2048];
-    if (!rt_utf16_to_utf8(wpath, utf8, sizeof(utf8))) { g_last_error = 206; return 0xFFFFFFFFULL; }
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return 0xFFFFFFFFULL;
-    struct stat st;
-    if (stat(mapped, &st) != 0) { g_last_error = rt_errno_to_win32(errno); return 0xFFFFFFFFULL; }
-    return S_ISDIR(st.st_mode) ? 0x10ULL : 0x80ULL;
-}
-
-static uint64_t rt_win_get_file_attributes_ex_w(const uint16_t *wpath, void *info) {
-    char utf8[2048], mapped[2048];
-    if (!info || !rt_utf16_to_utf8(wpath, utf8, sizeof(utf8))) return 0;
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return 0;
-    struct stat st;
-    if (stat(mapped, &st) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
-    memset(info, 0, 36);
-    uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-    uint64_t mtime = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
-    uint32_t sz_hi = (uint32_t)((uint64_t)st.st_size >> 32);
-    uint32_t sz_lo = (uint32_t)(uint64_t)st.st_size;
-    memcpy((uint8_t*)info + 0, &attrs, 4);
-    memcpy((uint8_t*)info + 4, &mtime, 8);
-    memcpy((uint8_t*)info + 12, &mtime, 8);
-    memcpy((uint8_t*)info + 20, &mtime, 8);
-    memcpy((uint8_t*)info + 28, &sz_hi, 4);
-    memcpy((uint8_t*)info + 32, &sz_lo, 4);
-    return 1;
-}
-
-static uint64_t rt_win_get_file_info_by_handle(uint64_t h, void *info) {
-    int fd = rt_handle_to_fd(h); struct stat st;
-    if (fd < 0 || !info || fstat(fd, &st) != 0) return 0;
-    memset(info, 0, 52);
-    uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-    uint32_t dev = (uint32_t)st.st_dev;
-    uint32_t sz_hi = (uint32_t)((uint64_t)st.st_size >> 32);
-    uint32_t sz_lo = (uint32_t)(uint64_t)st.st_size;
-    uint32_t nlink = (uint32_t)st.st_nlink;
-    uint32_t ino_hi = (uint32_t)((uint64_t)st.st_ino >> 32);
-    uint32_t ino_lo = (uint32_t)(uint64_t)st.st_ino;
-    memcpy((uint8_t*)info + 0, &attrs, 4);
-    memcpy((uint8_t*)info + 28, &dev, 4);
-    memcpy((uint8_t*)info + 32, &sz_hi, 4);
-    memcpy((uint8_t*)info + 36, &sz_lo, 4);
-    memcpy((uint8_t*)info + 40, &nlink, 4);
-    memcpy((uint8_t*)info + 44, &ino_hi, 4);
-    memcpy((uint8_t*)info + 48, &ino_lo, 4);
-    return 1;
 }
 
 /* Copy a UTF-8 string into a UTF-16 buffer with the Win32 length convention: the length without
@@ -1339,7 +1443,11 @@ static uint64_t rt_win_lock_file_ex(uint64_t h, uint32_t flags, uint32_t len_lo,
     pthread_mutex_unlock(&g_file_locks_mu);
 
     struct flock fl; memset(&fl, 0, sizeof(fl));
-    fl.l_type = excl ? F_WRLCK : F_RDLCK;
+    /* Windows takes exclusive locks through read-only handles too, but a POSIX write lock needs
+       a writable descriptor. A read-only handle takes a read lock: this process's handles still
+       see the exclusive range through g_file_locks, other processes are kept from write locks. */
+    int acc = fcntl(fd, F_GETFL);
+    fl.l_type = (excl && acc >= 0 && (acc & O_ACCMODE) != O_RDONLY) ? F_WRLCK : F_RDLCK;
     rt_set_lock_range(&fl, start, len);
     int rc;
     do rc = fcntl(fd, fail_now ? F_SETLK : F_SETLKW, &fl); while (rc != 0 && errno == EINTR);
@@ -1383,91 +1491,20 @@ static uint64_t rt_win_unlock_file_ex(uint64_t h, uint32_t len_lo, uint32_t len_
     return 1;
 }
 
-typedef struct { DIR *dir; char dir_path[1024]; char pattern[256]; } RtFindHandle;
-
-static bool rt_glob_match(const char *pat, const char *str) {
-    /* Windows wildcard rule: "*.*" matches extensionless files as well. */
-    if (strcmp(pat, "*.*") == 0) return true;
-    while (*pat) {
-        if (*pat == '*') {
-            pat++;
-            if (!*pat) return true;
-            while (*str) { if (rt_glob_match(pat, str)) return true; str++; }
-            return false;
-        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*str)) {
-            if (!*str) return false;
-            pat++; str++;
-        } else return false;
-    }
-    return *str == '\0';
-}
-
-static void rt_fill_find_data_w(const char *dir_path, const char *name, void *data) {
-    memset(data, 0, 592);
-    char full[2048]; snprintf(full, sizeof(full), "%s/%s", dir_path, name);
-    struct stat st;
-    uint32_t attrs = 0x80u;
-    if (stat(full, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) attrs = 0x10u;
-        uint32_t hi = (uint32_t)((uint64_t)st.st_size >> 32);
-        uint32_t lo = (uint32_t)(uint64_t)st.st_size;
-        memcpy((uint8_t*)data + 28, &hi, 4);
-        memcpy((uint8_t*)data + 32, &lo, 4);
-    }
-    memcpy((uint8_t*)data + 0, &attrs, 4);
-    rt_utf8_to_utf16_n(name, -1, (uint16_t*)((uint8_t*)data + 44), 260);
-}
-
-static uint64_t rt_win_find_next_file_w(uint64_t h, void *data) {
-    RtFindHandle *fh = (RtFindHandle*)(uintptr_t)h;
-    if (!fh || !fh->dir) { g_last_error = 6; return 0; }
-    struct dirent *de;
-    while ((de = readdir(fh->dir)) != NULL) {
-        if (rt_glob_match(fh->pattern, de->d_name)) {
-            rt_fill_find_data_w(fh->dir_path, de->d_name, data);
-            return 1;
-        }
-    }
-    g_last_error = 18; /* ERROR_NO_MORE_FILES */
-    return 0;
-}
-
-static uint64_t rt_win_find_first_file_w(const uint16_t *wpat, void *data) {
-    char utf8[2048], mapped[2048];
-    if (!rt_utf16_to_utf8(wpat, utf8, sizeof(utf8))) return RT_INVALID_HANDLE;
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return RT_INVALID_HANDLE;
-    char *slash = strrchr(mapped, '/');
-    RtFindHandle *fh = (RtFindHandle*)calloc(1, sizeof(RtFindHandle));
-    if (!fh) return RT_INVALID_HANDLE;
-    if (slash) {
-        *slash = '\0';
-        snprintf(fh->dir_path, sizeof(fh->dir_path), "%s", mapped[0] ? mapped : "/");
-        snprintf(fh->pattern, sizeof(fh->pattern), "%s", slash + 1);
-    } else {
-        snprintf(fh->dir_path, sizeof(fh->dir_path), ".");
-        snprintf(fh->pattern, sizeof(fh->pattern), "%s", mapped);
-    }
-    fh->dir = opendir(fh->dir_path);
-    if (!fh->dir) { free(fh); g_last_error = 2; return RT_INVALID_HANDLE; }
-    if (!rt_win_find_next_file_w((uint64_t)(uintptr_t)fh, data)) {
-        closedir(fh->dir); free(fh); g_last_error = 2; return RT_INVALID_HANDLE;
-    }
-    return (uint64_t)(uintptr_t)fh;
-}
-
-static uint64_t rt_win_find_close(uint64_t h) {
-    RtFindHandle *fh = (RtFindHandle*)(uintptr_t)h;
-    if (!fh || h == RT_INVALID_HANDLE) return 0;
-    if (fh->dir) closedir(fh->dir);
-    free(fh);
-    return 1;
-}
 "#;
 
 pub const GLUE_FILE_MAPPING_C: &str = r#"
 #define RT_HANDLE_MAP_OFFSET 0x200000ULL
 #define RT_MAX_FILE_MAPS 64
-typedef struct { bool in_use; int fd; uint32_t prot; size_t size; } RtFileMap;
+/* Pagefile-backed mappings (no file) are POSIX shared memory objects, so every view of one
+   mapping sees the same pages. Named ones keep their shm name ("/rt<uid><hash>"), which lets
+   other converted processes open them; unnamed ones are unlinked at once. */
+/* access: the FILE_MAP_* rights of the handle (all of them unless OpenFileMapping asked for less).
+   shortcut: a named mapping's name lives as long as this process has a handle to it; another
+   process keeps its own handles and views, but once this process closes its last handle the name
+   is gone for processes that open it later. Count users in the shared object itself if
+   converted apps need a name to outlive its creator. */
+typedef struct { bool in_use; int fd; uint32_t prot; uint32_t access; size_t size; char name[256]; char shm[40]; } RtFileMap;
 typedef struct { void *addr; size_t len; } RtMapView;
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
@@ -1482,16 +1519,145 @@ static bool rt_close_file_map_handle(uint64_t h) {
         if (g_file_maps[idx].fd >= 0) rt_close_fd(g_file_maps[idx].fd);
         g_file_maps[idx].in_use = false;
         g_file_maps[idx].fd = -1;
+        if (g_file_maps[idx].shm[0]) {
+            bool last = true;
+            for (size_t i = 0; i < RT_MAX_FILE_MAPS; i++)
+                if (g_file_maps[i].in_use && strcmp(g_file_maps[i].shm, g_file_maps[idx].shm) == 0) last = false;
+            if (last) shm_unlink(g_file_maps[idx].shm);
+            g_file_maps[idx].shm[0] = '\0';
+        }
+        g_file_maps[idx].name[0] = '\0';
     }
     pthread_mutex_unlock(&g_maps_mu);
     return ok;
+}
+
+static void rt_map_shm_name(const char *name, char *out, size_t cap) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = name; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ULL; }
+    snprintf(out, cap, "/rt%x-%016llx", (unsigned)getuid() & 0xFFFFu, (unsigned long long)h);
+}
+
+static uint64_t rt_map_add_locked(int fd, uint32_t prot, size_t size, const char *name, const char *shm) {
+    for (size_t i = 0; i < RT_MAX_FILE_MAPS; i++) {
+        if (!g_file_maps[i].in_use) {
+            g_file_maps[i].in_use = true;
+            g_file_maps[i].fd = fd;
+            g_file_maps[i].prot = prot;
+            g_file_maps[i].size = size;
+            g_file_maps[i].access = 0xF001Fu;
+            snprintf(g_file_maps[i].name, sizeof(g_file_maps[i].name), "%s", name ? name : "");
+            snprintf(g_file_maps[i].shm, sizeof(g_file_maps[i].shm), "%s", shm ? shm : "");
+            return RT_HANDLE_MAP_OFFSET + i;
+        }
+    }
+    g_last_error = 8;
+    return 0;
+}
+
+/* A second handle to a named mapping this process already has, or 0. */
+static uint64_t rt_map_find_named_locked(const char *name) {
+    for (size_t i = 0; i < RT_MAX_FILE_MAPS; i++) {
+        if (g_file_maps[i].in_use && g_file_maps[i].name[0] && strcmp(g_file_maps[i].name, name) == 0) {
+            int fd = dup(g_file_maps[i].fd);
+            if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+            uint64_t h = rt_map_add_locked(fd, g_file_maps[i].prot, g_file_maps[i].size, name, g_file_maps[i].shm);
+            if (!h) close(fd);
+            return h;
+        }
+    }
+    return 0;
+}
+
+static const char *rt_map_strip_ns(const char *name) {
+    if (name && (strncmp(name, "Local\\", 6) == 0)) return name + 6;
+    return name;
+}
+
+static uint64_t rt_win_create_file_mapping(uint64_t hfile, uint32_t fl_protect, uint32_t max_hi, uint32_t max_lo);
+static uint64_t rt_win_create_file_mapping_ex(uint64_t hfile, uint32_t fl_protect, uint32_t max_hi, uint32_t max_lo, const char *name) {
+    name = rt_map_strip_ns(name);
+    if (name && !*name) name = NULL;
+    size_t req_size = (size_t)(((uint64_t)max_hi << 32) | max_lo);
+    if (name) {
+        rt_register_typed_closer(rt_close_file_map_handle);
+        pthread_mutex_lock(&g_maps_mu);
+        uint64_t h = rt_map_find_named_locked(name);
+        pthread_mutex_unlock(&g_maps_mu);
+        if (h) { g_last_error = 183; return h; } /* ERROR_ALREADY_EXISTS */
+    }
+    if (hfile != RT_INVALID_HANDLE || !name) {
+        uint64_t h = rt_win_create_file_mapping(hfile, fl_protect, max_hi, max_lo);
+        if (h && name) {
+            pthread_mutex_lock(&g_maps_mu);
+            snprintf(g_file_maps[h - RT_HANDLE_MAP_OFFSET].name, sizeof(g_file_maps[0].name), "%s", name);
+            pthread_mutex_unlock(&g_maps_mu);
+        }
+        if (h) g_last_error = 0;
+        return h;
+    }
+    char shm[40];
+    rt_map_shm_name(name, shm, sizeof(shm));
+    bool existed = false;
+    int fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 && errno == EEXIST) { existed = true; fd = shm_open(shm, O_RDWR, 0600); }
+    if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct stat st;
+    if (existed && fstat(fd, &st) == 0) req_size = (size_t)st.st_size;
+    else if (req_size == 0 || ftruncate(fd, (off_t)req_size) != 0) {
+        close(fd); shm_unlink(shm); g_last_error = req_size == 0 ? 87u : rt_errno_to_win32(errno); return 0;
+    }
+    rt_register_typed_closer(rt_close_file_map_handle);
+    pthread_mutex_lock(&g_maps_mu);
+    uint64_t h = rt_map_add_locked(fd, fl_protect, req_size, name, shm);
+    pthread_mutex_unlock(&g_maps_mu);
+    if (!h) { close(fd); if (!existed) shm_unlink(shm); return 0; }
+    g_last_error = existed ? 183u : 0u;
+    return h;
+}
+
+/* OpenFileMapping: a mapping of this process, or a pagefile-backed one another process made. */
+static uint64_t rt_win_open_file_mapping(uint32_t access, const char *name) {
+    name = rt_map_strip_ns(name);
+    if (!name || !*name) { g_last_error = 87; return 0; }
+    rt_register_typed_closer(rt_close_file_map_handle);
+    pthread_mutex_lock(&g_maps_mu);
+    uint64_t h = rt_map_find_named_locked(name);
+    if (h) g_file_maps[h - RT_HANDLE_MAP_OFFSET].access = access;
+    pthread_mutex_unlock(&g_maps_mu);
+    if (h) return h;
+    char shm[40];
+    rt_map_shm_name(name, shm, sizeof(shm));
+    int fd = shm_open(shm, O_RDWR, 0600);
+    if (fd < 0) { g_last_error = (errno == ENOENT) ? 2u : rt_errno_to_win32(errno); return 0; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct stat st;
+    size_t size = fstat(fd, &st) == 0 ? (size_t)st.st_size : 0;
+    pthread_mutex_lock(&g_maps_mu);
+    h = rt_map_add_locked(fd, 0x04u, size, name, shm);
+    if (h) g_file_maps[h - RT_HANDLE_MAP_OFFSET].access = access;
+    pthread_mutex_unlock(&g_maps_mu);
+    if (!h) close(fd);
+    return h;
 }
 
 static uint64_t rt_win_create_file_mapping(uint64_t hfile, uint32_t fl_protect, uint32_t max_hi, uint32_t max_lo) {
     rt_register_typed_closer(rt_close_file_map_handle);
     int owned_fd = -1;
     size_t req_size = (size_t)(((uint64_t)max_hi << 32) | max_lo);
-    if (hfile != RT_INVALID_HANDLE) {
+    if (hfile == RT_INVALID_HANDLE) {
+        /* An unnamed pagefile-backed section: shared memory unlinked at once. */
+        if (req_size == 0) { g_last_error = 87; return 0; }
+        char shm[40];
+        static uint32_t serial = 0;
+        snprintf(shm, sizeof(shm), "/rta%x-%x-%x", (unsigned)getpid(), __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED), (unsigned)(rt_monotonic_ns() & 0xFFFFFu));
+        owned_fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (owned_fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+        shm_unlink(shm);
+        fcntl(owned_fd, F_SETFD, FD_CLOEXEC);
+        if (ftruncate(owned_fd, (off_t)req_size) != 0) { close(owned_fd); g_last_error = rt_errno_to_win32(errno); return 0; }
+    } else {
         int src_fd = rt_handle_to_fd(hfile);
         if (src_fd < 0) { g_last_error = 6; return 0; }
         owned_fd = dup(src_fd);
@@ -1514,6 +1680,7 @@ static uint64_t rt_win_create_file_mapping(uint64_t hfile, uint32_t fl_protect, 
             g_file_maps[i].in_use = true;
             g_file_maps[i].fd = owned_fd;
             g_file_maps[i].prot = fl_protect;
+            g_file_maps[i].access = 0xF001Fu;
             g_file_maps[i].size = req_size;
             pthread_mutex_unlock(&g_maps_mu);
             return RT_HANDLE_MAP_OFFSET + i;
@@ -1532,9 +1699,18 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     if (!g_file_maps[idx].in_use) { pthread_mutex_unlock(&g_maps_mu); g_last_error = 6; return 0; }
     int fd = g_file_maps[idx].fd;
     size_t map_sz = g_file_maps[idx].size;
+    uint32_t sec_prot = g_file_maps[idx].prot & 0xFFu, granted = g_file_maps[idx].access;
     pthread_mutex_unlock(&g_maps_mu);
 
     uint64_t off = ((uint64_t)off_hi << 32) | off_lo;
+    /* The view needs both the section's protection and the handle's rights. */
+    bool wants_write = (access & 2u) != 0 && (access & 0xF001Fu) != 0x1u;
+    bool section_writable = sec_prot == 0x04u || sec_prot == 0x40u;
+    bool handle_writes = (granted & 2u) != 0, handle_reads = (granted & 6u) != 0;
+    if ((wants_write && (!section_writable || !handle_writes)) || (!wants_write && !handle_reads)) { g_last_error = 5; return 0; }
+    if (off % 0x10000u) { g_last_error = 1132; return 0; } /* ERROR_MAPPED_ALIGNMENT */
+    /* A view may not reach past the section: the pages beyond a shared memory object fault. */
+    if (map_sz && (off > map_sz || (len && len > map_sz - off))) { g_last_error = 5; return 0; }
     if (len == 0) {
         if (map_sz > off) len = map_sz - (size_t)off;
         else if (fd >= 0) { struct stat st; if (fstat(fd, &st) == 0 && (uint64_t)st.st_size > off) len = (size_t)((uint64_t)st.st_size - off); }
@@ -1776,8 +1952,6 @@ static uint64_t rt_win_read_console_w(uint64_t h, uint16_t *wbuf, uint32_t max_c
 
 pub const GLUE_HEAP_C: &str = r#"
 #define RT_MAX_VMAPS 256
-typedef struct { void *addr; size_t len; } RtVmap;
-static RtVmap g_vmaps[RT_MAX_VMAPS];
 static pthread_mutex_t g_vmaps_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Prefix each HeapAlloc block with its 16-byte aligned header so HeapSize is O(1) and exact. */
@@ -1825,46 +1999,178 @@ static uint64_t rt_win_heap_size(void *ptr) {
     return (h->magic == RT_HEAP_MAGIC) ? (uint64_t)h->size : ~0ULL;
 }
 
-/* Memory is always mapped read-write: VirtualProtect is a no-op here, so pages an app reserves or
-   commits with another protection must still be usable once it changes them. */
-static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type) {
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+/* Virtual memory keeps a logical protection for every 4 KiB Windows page: VirtualAlloc regions
+   record theirs (0 = reserved), and pages elsewhere (the image, stacks, mapped views) that
+   VirtualProtect changed are kept in a hash table, the rest being read-write. Each host page then
+   gets the most permissive protection among the Windows pages on it, so a request that covers
+   only part of a 16 KiB Mac page never takes write access from its neighbours.
+   shortcut: on a 16 KiB host page, a 4 KiB page made read-only stays writable while another page
+   on the same host page is writable (reported protections stay exact); use 4 KiB host pages or
+   fault-and-check emulation if an app relies on the trap. Execute rights map to read access:
+   translated code never runs from these pages. */
+#define RT_GPAGE ((uintptr_t)4096u)
+
+static int rt_page_prot(uint32_t protect, bool *ok) {
+    *ok = true;
+    switch (protect & 0xFFu) {
+    case 0x01: return PROT_NONE;                 /* PAGE_NOACCESS */
+    case 0x02: case 0x10: case 0x20: return PROT_READ; /* READONLY, EXECUTE, EXECUTE_READ */
+    case 0x04: case 0x08: case 0x40: case 0x80: return PROT_READ | PROT_WRITE; /* READWRITE, WRITECOPY, EXECUTE_READWRITE/WRITECOPY */
+    default: *ok = false; return PROT_NONE;
+    }
+}
+
+static uintptr_t rt_host_page(void) {
+    uintptr_t p = (uintptr_t)sysconf(_SC_PAGESIZE);
+    return p < RT_GPAGE ? RT_GPAGE : p;
+}
+
+typedef struct { void *addr; size_t len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx; /* pages: per 4 KiB */
+static RtVmapEx g_vregions[RT_MAX_VMAPS];
+
+static RtVmapEx *rt_vregion_locked(uintptr_t a) {
+    for (int i = 0; i < RT_MAX_VMAPS; i++) {
+        uintptr_t b = (uintptr_t)g_vregions[i].addr;
+        if (b && a >= b && a < b + g_vregions[i].len) return &g_vregions[i];
+    }
+    return NULL;
+}
+
+static bool rt_vregion_add_locked(void *p, size_t len, uint32_t protect) {
+    for (int i = 0; i < RT_MAX_VMAPS; i++) {
+        if (!g_vregions[i].addr) {
+            uint32_t *pages = (uint32_t*)calloc(len / RT_GPAGE + 1, sizeof(uint32_t));
+            if (!pages) return false;
+            g_vregions[i].addr = p; g_vregions[i].len = len; g_vregions[i].alloc_protect = protect; g_vregions[i].pages = pages;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Protections VirtualProtect set on pages outside VirtualAlloc regions (open addressing). */
+typedef struct { uintptr_t page; uint32_t prot; } RtProtRec;
+static RtProtRec *g_prot_recs = NULL;
+static size_t g_prot_cap = 0, g_prot_count = 0;
+
+static RtProtRec *rt_prot_find_locked(uintptr_t page, bool insert) {
+    if (insert && (g_prot_count + 1) * 2 > g_prot_cap) {
+        size_t ncap = g_prot_cap ? g_prot_cap * 2 : 1024;
+        RtProtRec *n = (RtProtRec*)calloc(ncap, sizeof(RtProtRec));
+        if (!n) return NULL;
+        for (size_t i = 0; i < g_prot_cap; i++) {
+            if (!g_prot_recs[i].page) continue;
+            size_t j = (g_prot_recs[i].page / RT_GPAGE) & (ncap - 1);
+            while (n[j].page) j = (j + 1) & (ncap - 1);
+            n[j] = g_prot_recs[i];
+        }
+        free(g_prot_recs);
+        g_prot_recs = n; g_prot_cap = ncap;
+    }
+    if (!g_prot_cap) return NULL;
+    size_t j = (page / RT_GPAGE) & (g_prot_cap - 1);
+    while (g_prot_recs[j].page && g_prot_recs[j].page != page) j = (j + 1) & (g_prot_cap - 1);
+    if (g_prot_recs[j].page == page) return &g_prot_recs[j];
+    if (!insert) return NULL;
+    g_prot_recs[j].page = page;
+    g_prot_count++;
+    return &g_prot_recs[j];
+}
+
+/* The logical protection of a 4 KiB page: 0 for reserved region pages. */
+static uint32_t rt_logical_prot_locked(uintptr_t gpage) {
+    RtVmapEx *r = rt_vregion_locked(gpage);
+    if (r) return r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE];
+    RtProtRec *e = rt_prot_find_locked(gpage, false);
+    return e ? e->prot : 0x04u;
+}
+
+static bool rt_set_logical_prot_locked(uintptr_t gpage, uint32_t prot) {
+    RtVmapEx *r = rt_vregion_locked(gpage);
+    if (r) { r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE] = prot; return true; }
+    RtProtRec *e = rt_prot_find_locked(gpage, true);
+    if (!e) { g_last_error = 8; return false; }
+    e->prot = prot;
+    return true;
+}
+
+/* Give every host page that overlaps [lo, hi) the most permissive protection of its pages. */
+static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) {
+    const uintptr_t hp = rt_host_page();
+    for (uintptr_t h = lo & ~(hp - 1); h < hi; h += hp) {
+        int rank = 0;
+        for (uintptr_t g = h; g < h + hp; g += RT_GPAGE) {
+            uint32_t lp = rt_logical_prot_locked(g);
+            bool ok;
+            int p = lp ? rt_page_prot(lp, &ok) : PROT_NONE;
+            int r = p == (PROT_READ | PROT_WRITE) ? 2 : p == PROT_READ ? 1 : 0;
+            if (r > rank) rank = r;
+        }
+        int prot = rank == 2 ? (PROT_READ | PROT_WRITE) : rank == 1 ? PROT_READ : PROT_NONE;
+        if (mprotect((void*)h, hp, prot) != 0) { g_last_error = (errno == ENOMEM) ? 487u : rt_errno_to_win32(errno); return false; }
+    }
+    return true;
+}
+
+/* Commit [lo, hi) (4 KiB aligned) inside a region with the given protection. */
+static bool rt_vcommit_locked(uintptr_t lo, uintptr_t hi, uint32_t protect) {
+    for (uintptr_t a = lo; a < hi; a += RT_GPAGE) rt_set_logical_prot_locked(a, protect & 0xFFu);
+    return rt_apply_host_prot_locked(lo, hi);
+}
+
+static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uint32_t protect) {
+    const uintptr_t hp = rt_host_page();
     const uintptr_t granularity = 0x10000u; /* reservations start on 64 KB boundaries */
     bool reserve = (type & 0x2000u) != 0;   /* MEM_RESERVE */
+    bool commit = (type & 0x1000u) != 0;    /* MEM_COMMIT */
+    bool reset = (type & 0x80000u) != 0;    /* MEM_RESET */
+    bool ok;
+    rt_page_prot(protect, &ok);
+    if (size == 0 || (!reserve && !commit && !reset) || (!ok && !reset)) { g_last_error = 87; return 0; }
+    if (type & 0x20000000u) { g_last_error = 1314; return 0; } /* MEM_LARGE_PAGES needs SeLockMemoryPrivilege */
+    if (!addr && commit) reserve = true; /* committing at no address reserves the region too */
     if (addr) {
         uintptr_t a = (uintptr_t)addr;
-        if (size > UINTPTR_MAX - a - page) { g_last_error = 87; return 0; }
-        uintptr_t lo = a & ~(page - 1);
-        uintptr_t hi = (a + size + page - 1) & ~(page - 1);
-        if (hi == lo) hi = lo + page;
+        if (size > UINTPTR_MAX - a - granularity) { g_last_error = 87; return 0; }
+        uintptr_t lo = a & ~(RT_GPAGE - 1);
+        uintptr_t hi = (a + size + RT_GPAGE - 1) & ~(RT_GPAGE - 1);
         /* Committing or resetting pages inside a region this process reserved keeps them in place. */
         pthread_mutex_lock(&g_vmaps_mu);
-        for (int i = 0; i < RT_MAX_VMAPS; i++) {
-            uintptr_t base = (uintptr_t)g_vmaps[i].addr;
-            if (!g_vmaps[i].addr || lo < base || lo >= base + g_vmaps[i].len) continue;
-            bool fits = hi <= base + g_vmaps[i].len;
+        RtVmapEx *r = rt_vregion_locked(lo);
+        if (r) {
+            bool fits = hi <= (uintptr_t)r->addr + r->len;
+            if (!fits || reserve) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS */
+            if (reset) {
+                uintptr_t rlo = (lo + hp - 1) & ~(hp - 1), rhi = hi & ~(hp - 1);
+                if (rhi > rlo) madvise((void*)rlo, rhi - rlo, MADV_DONTNEED);
+                pthread_mutex_unlock(&g_vmaps_mu);
+                return (uint64_t)lo;
+            }
+            bool done = rt_vcommit_locked(lo, hi, protect);
             pthread_mutex_unlock(&g_vmaps_mu);
-            if (!fits || reserve) { g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS */
-            return (uint64_t)lo;
+            return done ? (uint64_t)lo : 0;
         }
         pthread_mutex_unlock(&g_vmaps_mu);
         if (!reserve) { g_last_error = 487; return 0; } /* committing memory that was never reserved */
         /* A new region at a chosen address: ask for it, and fail if the kernel puts it elsewhere. */
-        lo = a & ~(granularity - 1);
-        size_t len = (size_t)(hi - lo);
-        void *p = mmap((void*)lo, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uintptr_t base = a & ~(granularity - 1);
+        uintptr_t end = (a + size + hp - 1) & ~(hp - 1);
+        size_t len = (size_t)(end - base);
+        void *p = mmap((void*)base, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
-        if ((uintptr_t)p != lo) { munmap(p, len); g_last_error = 487; return 0; }
+        if ((uintptr_t)p != base) { munmap(p, len); g_last_error = 487; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
-        for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
+        bool added = rt_vregion_add_locked(p, len, protect);
+        bool done = added && (!commit || rt_vcommit_locked(lo, hi, protect));
         pthread_mutex_unlock(&g_vmaps_mu);
-        return (uint64_t)lo;
+        if (!added) { munmap(p, len); g_last_error = 8; return 0; }
+        return done ? (uint64_t)base : 0;
     }
-    size_t len = (size + page - 1) & ~(size_t)(page - 1);
-    if (len == 0) len = page;
+    if (!reserve) { g_last_error = 487; return 0; }
+    size_t len = (size + hp - 1) & ~(size_t)(hp - 1);
     if (len > SIZE_MAX - granularity) { g_last_error = 8; return 0ULL; } /* ERROR_NOT_ENOUGH_MEMORY */
     /* Like Windows, start every new region on a 64 KB boundary: map extra and trim both ends. */
-    void *raw = mmap(NULL, len + granularity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *raw = mmap(NULL, len + granularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (raw == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0ULL; }
     uintptr_t start = ((uintptr_t)raw + granularity - 1) & ~(granularity - 1);
     if (start > (uintptr_t)raw) munmap(raw, start - (uintptr_t)raw);
@@ -1872,40 +2178,138 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type) {
     if (tail > 0) munmap((void*)(start + len), tail);
     void *p = (void*)start;
     pthread_mutex_lock(&g_vmaps_mu);
-    for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
+    bool added = rt_vregion_add_locked(p, len, protect);
+    uintptr_t chi = start + ((size + RT_GPAGE - 1) & ~(size_t)(RT_GPAGE - 1));
+    bool done = added && (!commit || rt_vcommit_locked(start, chi, protect));
+    if (added && !done) { RtVmapEx *r = rt_vregion_locked(start); free(r->pages); memset(r, 0, sizeof(*r)); }
     pthread_mutex_unlock(&g_vmaps_mu);
+    if (!added) { munmap(p, len); g_last_error = 8; return 0; }
+    if (!done) { munmap(p, len); return 0; }
     return (uint64_t)(uintptr_t)p;
 }
 
 static uint64_t rt_win_virtual_free(void *addr, size_t size, uint32_t free_type) {
     if (!addr) { g_last_error = 87; return 0; }
-    if (free_type & 0x8000u) {
-        if (size != 0) { g_last_error = 87; return 0; }
-        size_t len = 0;
+    const uintptr_t hp = rt_host_page();
+    if (free_type & 0x8000u) { /* MEM_RELEASE: the whole region, by its base address */
+        if (size != 0 || (free_type & 0x4000u)) { g_last_error = 87; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
-        for (int i = 0; i < RT_MAX_VMAPS; i++) {
-            if (g_vmaps[i].addr == addr) { len = g_vmaps[i].len; g_vmaps[i].addr = NULL; g_vmaps[i].len = 0; break; }
-        }
+        RtVmapEx *r = rt_vregion_locked((uintptr_t)addr);
+        if (!r || r->addr != addr) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
+        size_t len = r->len;
+        free(r->pages);
+        memset(r, 0, sizeof(*r));
         pthread_mutex_unlock(&g_vmaps_mu);
-        if (len == 0) { g_last_error = 87; return 0; }
         return (munmap(addr, len) == 0) ? 1ULL : 0ULL;
     }
-    return 1ULL;
+    if (free_type & 0x4000u) { /* MEM_DECOMMIT: back to reserved, contents gone */
+        pthread_mutex_lock(&g_vmaps_mu);
+        RtVmapEx *r = rt_vregion_locked((uintptr_t)addr);
+        uintptr_t lo = (uintptr_t)addr & ~(RT_GPAGE - 1);
+        uintptr_t hi = size ? (((uintptr_t)addr + size + RT_GPAGE - 1) & ~(RT_GPAGE - 1)) : (r ? (uintptr_t)r->addr + r->len : 0);
+        if (!r || (size == 0 && r->addr != addr) || hi > (uintptr_t)r->addr + r->len) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
+        /* Zero the pages (writable for a moment), then let their host pages drop access. */
+        uintptr_t hlo = lo & ~(hp - 1), hhi = (hi + hp - 1) & ~(hp - 1);
+        if (mprotect((void*)hlo, hhi - hlo, PROT_READ | PROT_WRITE) != 0) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = rt_errno_to_win32(errno); return 0; }
+        memset((void*)lo, 0, hi - lo);
+        for (uintptr_t a = lo; a < hi; a += RT_GPAGE) rt_set_logical_prot_locked(a, 0);
+        bool done = rt_apply_host_prot_locked(hlo, hhi);
+        pthread_mutex_unlock(&g_vmaps_mu);
+        return done ? 1 : 0;
+    }
+    g_last_error = 87;
+    return 0;
 }
 
+/* VirtualProtect: committed pages of a VirtualAlloc region, or any other mapped memory (the
+   image, stacks, mapped views). Reports the old logical protection of the first page. */
+static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect, uint32_t *old) {
+    bool ok;
+    rt_page_prot(protect, &ok);
+    if (!ok || !old || size == 0) { g_last_error = ok ? 998u : 87u; return 0; }
+    uintptr_t lo = (uintptr_t)addr & ~(RT_GPAGE - 1);
+    uintptr_t hi = ((uintptr_t)addr + size + RT_GPAGE - 1) & ~(RT_GPAGE - 1);
+    pthread_mutex_lock(&g_vmaps_mu);
+    RtVmapEx *r = rt_vregion_locked(lo);
+    if (r) {
+        if (hi > (uintptr_t)r->addr + r->len) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
+        for (uintptr_t a = lo; a < hi; a += RT_GPAGE) {
+            if (!r->pages[(a - (uintptr_t)r->addr) / RT_GPAGE]) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* not committed */
+        }
+    } else {
+        for (uintptr_t a = lo; a < hi; a += RT_GPAGE) {
+            if (rt_vregion_locked(a)) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* runs into a region */
+        }
+    }
+    uint32_t first = rt_logical_prot_locked(lo);
+    uint32_t saved[64];
+    size_t n = (hi - lo) / RT_GPAGE;
+    for (size_t i = 0; i < n && i < 64; i++) saved[i] = rt_logical_prot_locked(lo + i * RT_GPAGE);
+    bool done = true;
+    for (uintptr_t a = lo; a < hi && done; a += RT_GPAGE) done = rt_set_logical_prot_locked(a, protect & 0xFFu);
+    if (done) done = rt_apply_host_prot_locked(lo, hi);
+    if (!done && n <= 64) { /* unmapped memory: put the records back */
+        uint32_t err = g_last_error;
+        for (size_t i = 0; i < n; i++) rt_set_logical_prot_locked(lo + i * RT_GPAGE, saved[i]);
+        g_last_error = err;
+    }
+    pthread_mutex_unlock(&g_vmaps_mu);
+    if (!done) return 0;
+    *old = first;
+    return 1;
+}
+
+static bool rt_page_mapped(uintptr_t a) {
+    unsigned char v;
+    uintptr_t hp = rt_host_page();
+    return mincore((void*)(a & ~(hp - 1)), 1, (void*)&v) == 0 || errno != ENOMEM;
+}
+
+/* MEMORY_BASIC_INFORMATION (48 bytes): BaseAddress, AllocationBase, AllocationProtect,
+   RegionSize, State, Protect, Type. Pages are reported in 4 KiB units. */
 static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
-    if (!buf || len < 48) return 0;
+    if (!buf || len < 48) { g_last_error = 24; return 0; }
+    uintptr_t base = (uintptr_t)addr & ~(RT_GPAGE - 1);
+    if (base < 0x10000u || base >= 0x7FFFFFFF0000ULL) { g_last_error = 87; return 0; }
+    uint64_t alloc_base = 0, region = 0;
+    uint32_t alloc_prot = 0, state, prot = 0, type = 0;
+    pthread_mutex_lock(&g_vmaps_mu);
+    RtVmapEx *r = rt_vregion_locked(base);
+    if (r) {
+        uintptr_t rb = (uintptr_t)r->addr, re = rb + r->len;
+        uint32_t first = r->pages[(base - rb) / RT_GPAGE];
+        uintptr_t a = base;
+        while (a < re && r->pages[(a - rb) / RT_GPAGE] == first) a += RT_GPAGE;
+        alloc_base = rb; alloc_prot = r->alloc_protect; region = a - base;
+        state = first ? 0x1000u : 0x2000u; prot = first; type = 0x20000u; /* MEM_PRIVATE */
+    } else {
+        bool in_image = base >= g_image_base && base < g_image_base + g_pe_image_size;
+        bool mapped = in_image || rt_page_mapped(base);
+        uint32_t first = rt_logical_prot_locked(base);
+        uintptr_t end = in_image ? ((g_image_base + g_pe_image_size + RT_GPAGE - 1) & ~(RT_GPAGE - 1)) : UINTPTR_MAX;
+        uintptr_t a = base;
+        int steps = 0;
+        while (a < end && steps++ < 16384 && !rt_vregion_locked(a) && (in_image || rt_page_mapped(a) == mapped)
+               && (!mapped || rt_logical_prot_locked(a) == first)) a += RT_GPAGE;
+        region = a - base;
+        if (mapped) {
+            state = 0x1000u; prot = first; alloc_prot = 0x04u;
+            alloc_base = in_image ? g_image_base : base;
+            type = in_image ? 0x1000000u : 0x20000u; /* MEM_IMAGE : MEM_PRIVATE */
+        } else {
+            state = 0x10000u; /* MEM_FREE */
+        }
+    }
+    pthread_mutex_unlock(&g_vmaps_mu);
     memset(buf, 0, 48);
-    uint64_t base = ((uint64_t)(uintptr_t)addr) & ~0xFFFULL;
-    uint64_t rsz = 0x10000ULL;
-    uint32_t state = 0x1000u, prot = 0x04u, ty = 0x20000u;
-    memcpy((uint8_t*)buf + 0, &base, 8);
-    memcpy((uint8_t*)buf + 8, &base, 8);
-    memcpy((uint8_t*)buf + 16, &prot, 4);
-    memcpy((uint8_t*)buf + 24, &rsz, 8);
+    uint64_t b64 = base;
+    memcpy((uint8_t*)buf + 0, &b64, 8);
+    memcpy((uint8_t*)buf + 8, &alloc_base, 8);
+    memcpy((uint8_t*)buf + 16, &alloc_prot, 4);
+    memcpy((uint8_t*)buf + 24, &region, 8);
     memcpy((uint8_t*)buf + 32, &state, 4);
     memcpy((uint8_t*)buf + 36, &prot, 4);
-    memcpy((uint8_t*)buf + 40, &ty, 4);
+    memcpy((uint8_t*)buf + 40, &type, 4);
     return 48;
 }
 "#;
@@ -1967,19 +2371,16 @@ static void rt_win_get_startup_info_w(void *buf) {
 
 static uint64_t rt_win_get_env_a(const char *name, char *buf, uint32_t size) {
     if (!name) return 0;
+    /* Windows variable names are case-insensitive. */
     const char *v = getenv(name);
+    if (!v && environ) {
+        size_t n = strlen(name);
+        for (char **e = environ; *e && !v; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') v = *e + n + 1;
+    }
     if (!v) { g_last_error = 203; return 0; }
     size_t len = strlen(v);
     if (buf && size > len) { memcpy(buf, v, len + 1); return (uint64_t)len; }
     return (uint64_t)(len + 1);
-}
-
-static uint64_t rt_win_set_env_w(const uint16_t *wname, const uint16_t *wval) {
-    char name[512], val[4096];
-    if (!rt_utf16_to_utf8(wname, name, sizeof(name))) return 0;
-    if (!wval) { unsetenv(name); return 1; }
-    if (!rt_utf16_to_utf8(wval, val, sizeof(val))) return 0;
-    return setenv(name, val, 1) == 0 ? 1ULL : 0ULL;
 }
 
 static uint64_t rt_win_get_env_strings_w(void) {
@@ -2186,39 +2587,6 @@ static uint64_t rt_win_lc_map_string_w(uint32_t flags, const uint16_t *src, int3
     return (uint64_t)n;
 }
 
-static uint64_t rt_win_get_locale_info_w(uint32_t lctype, uint16_t *dst, int32_t dlen) {
-    const char *val = "";
-    switch (lctype & 0xFFFFu) {
-    case 0x000Eu: val = "."; break; /* LOCALE_SDECIMAL */
-    case 0x000Fu: val = ","; break; /* LOCALE_STHOUSAND */
-    case 0x0014u: val = "$"; break;
-    case 0x1004u: val = "65001"; break;
-    default: val = "en-US"; break;
-    }
-    size_t need = rt_utf8_to_utf16_n(val, -1, NULL, 0);
-    if (!dst || dlen == 0) return (uint64_t)need;
-    if ((size_t)dlen < need) return 0;
-    rt_utf8_to_utf16_n(val, -1, dst, (size_t)dlen);
-    return (uint64_t)need;
-}
-
-static uint64_t rt_win_format_message_w(uint32_t flags, uint32_t msg_id, uint16_t *buf, uint32_t cap) {
-    char msg[128]; snprintf(msg, sizeof(msg), "Win32 error %u", msg_id);
-    size_t need = rt_utf8_to_utf16_n(msg, -1, NULL, 0);
-    if (!buf) { g_last_error = 87; return 0; }
-    if (flags & 0x0100u) { /* FORMAT_MESSAGE_ALLOCATE_BUFFER */
-        size_t alloc_chars = need > cap ? need : (size_t)cap;
-        uint16_t *out = (uint16_t*)calloc(alloc_chars + 1, sizeof(uint16_t));
-        if (!out) { g_last_error = 8; return 0; }
-        rt_utf8_to_utf16_n(msg, -1, out, alloc_chars + 1);
-        uint64_t ptr_val = (uint64_t)(uintptr_t)out;
-        memcpy(buf, &ptr_val, 8);
-        return (uint64_t)(need > 0 ? need - 1 : 0);
-    }
-    if (cap < need) { g_last_error = 122; return 0; }
-    rt_utf8_to_utf16_n(msg, -1, buf, cap);
-    return (uint64_t)(need > 0 ? need - 1 : 0);
-}
 "#;
 
 pub const GLUE_GUI_ALERTS_C: &str = r#"
@@ -2306,23 +2674,24 @@ static void rt_win_delete_cs(void *slot) {
     if (cs) { pthread_mutex_destroy(&cs->mu); free(cs); memset(slot, 0, sizeof(cs)); }
 }
 
-static pthread_mutex_t *rt_ensure_srw(void *slot) {
-    pthread_mutex_t *m = NULL; memcpy(&m, slot, sizeof(m));
+/* An SRWLOCK (pointer-sized, SRWLOCK_INIT is 0) holds a lazily created reader/writer lock. */
+static pthread_rwlock_t *rt_ensure_srw(void *slot) {
+    pthread_rwlock_t *m = NULL; memcpy(&m, slot, sizeof(m));
     if (!m) {
         pthread_mutex_lock(&g_srw_init_mu);
         memcpy(&m, slot, sizeof(m));
         if (!m) {
-            m = (pthread_mutex_t*)calloc(1, sizeof(pthread_mutex_t));
-            pthread_mutex_init(m, NULL);
+            m = (pthread_rwlock_t*)calloc(1, sizeof(pthread_rwlock_t));
+            pthread_rwlock_init(m, NULL);
             memcpy(slot, &m, sizeof(m));
         }
         pthread_mutex_unlock(&g_srw_init_mu);
     }
     return m;
 }
-static void rt_win_acquire_srw(void *slot) { if (slot) pthread_mutex_lock(rt_ensure_srw(slot)); }
-static uint64_t rt_win_try_acquire_srw(void *slot) { return (slot && pthread_mutex_trylock(rt_ensure_srw(slot)) == 0) ? 1ULL : 0ULL; }
-static void rt_win_release_srw(void *slot) { if (slot) pthread_mutex_unlock(rt_ensure_srw(slot)); }
+static void rt_win_acquire_srw(void *slot) { if (slot) pthread_rwlock_wrlock(rt_ensure_srw(slot)); }
+static uint64_t rt_win_try_acquire_srw(void *slot) { return (slot && pthread_rwlock_trywrlock(rt_ensure_srw(slot)) == 0) ? 1ULL : 0ULL; }
+static void rt_win_release_srw(void *slot) { if (slot) pthread_rwlock_unlock(rt_ensure_srw(slot)); }
 
 static uint64_t rt_win_push_slist(void *head, void *entry) {
     if (!head || !entry) return 0;
@@ -2347,7 +2716,7 @@ static uint64_t rt_win_flush_slist(void *head) {
 pub const GLUE_THREADING_C: &str = r#"
 #define RT_MAX_TLS 128
 #define RT_HANDLE_THREAD_OFFSET 0x300000ULL
-#define RT_MAX_THREADS 64
+#define RT_MAX_THREADS 256
 
 static bool g_tls_used[RT_MAX_TLS];
 static pthread_key_t g_tls_keys[RT_MAX_TLS];
@@ -2388,8 +2757,15 @@ typedef struct {
     bool in_use;
     bool finished;
     bool handle_closed;
+    bool suspended;          /* CREATE_SUSPENDED until ResumeThread */
+    uint32_t handle_refs;    /* open handles (DuplicateHandle and OpenThread add one) */
+    uint32_t exit_code;
+    int32_t priority;        /* SetThreadPriority value (advisory) */
     uint64_t start_va;
     uint64_t param;
+    uint64_t arg2, arg3;     /* second and third start arguments (thread pool callbacks) */
+    void (*on_exit)(void *); /* runs after the start routine returns */
+    void *on_exit_arg;
     uint32_t win_tid;
     pthread_t tid;
     pthread_mutex_t mu;
@@ -2420,54 +2796,96 @@ static bool rt_close_thread_handle(uint64_t h) {
         pthread_mutex_unlock(&g_threads_mu);
         return false;
     }
-    g_threads[idx].handle_closed = true;
-    rt_maybe_reap_thread_locked(&g_threads[idx]);
+    if (g_threads[idx].handle_refs > 0) g_threads[idx].handle_refs--;
+    if (g_threads[idx].handle_refs == 0) {
+        g_threads[idx].handle_closed = true;
+        rt_maybe_reap_thread_locked(&g_threads[idx]);
+    }
     pthread_mutex_unlock(&g_threads_mu);
+    return true;
+}
+
+/* Blocks until the CreateThread thread behind `h` has finished. False for a handle that is not
+   an open thread handle. The caller keeps `h` open, so the slot is not reaped while it waits. */
+static bool rt_thread_wait_finished(uint64_t h) {
+    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) return false;
+    RtThreadSlot *slot = &g_threads[h - RT_HANDLE_THREAD_OFFSET];
+    pthread_mutex_lock(&g_threads_mu);
+    if (!slot->in_use || slot->handle_closed) { pthread_mutex_unlock(&g_threads_mu); return false; }
+    pthread_mutex_lock(&slot->mu);
+    pthread_mutex_unlock(&g_threads_mu);
+    while (!slot->finished) pthread_cond_wait(&slot->cv, &slot->mu);
+    pthread_mutex_unlock(&slot->mu);
     return true;
 }
 
 /* Mark a CreateThread thread finished and wake its waiters. */
 static void rt_finish_thread(RtThreadSlot *slot) {
+    if (slot->on_exit) slot->on_exit(slot->on_exit_arg);
     pthread_mutex_lock(&g_threads_mu);
     pthread_mutex_lock(&slot->mu);
     slot->finished = true;
     pthread_cond_broadcast(&slot->cv);
+    uint32_t win_tid = slot->win_tid;
     pthread_mutex_unlock(&slot->mu);
     rt_maybe_reap_thread_locked(slot);
     pthread_mutex_unlock(&g_threads_mu);
+    rt_ko_thread_exited(win_tid); /* abandon its mutexes, wake WaitForMultipleObjects callers */
 }
 
-/* ExitThread: release the guest stack and signal waiters like a normal return, then stop. */
+static uint64_t rt_guest_stack_top(void *stack) {
+    return ((uint64_t)(uintptr_t)stack + RT_GUEST_STACK_SIZE - 0x100ULL) & ~0xFULL;
+}
+
+/* ExitThread: DLL_THREAD_DETACH (also on the main thread), release the guest stack and signal
+   waiters like a normal return, then stop. */
 static void rt_win_exit_thread(uint32_t code) {
+    rt_loader_exit_thread();
     if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
     RtThreadSlot *slot = g_cur_thread_slot;
     g_cur_thread_slot = NULL;
-    if (slot) rt_finish_thread(slot);
+    if (slot) { slot->exit_code = code; rt_finish_thread(slot); }
     pthread_exit((void*)(uintptr_t)code);
 }
 
+/* Every guest thread starts here: CreateThread, and any other lowering that starts a thread
+   (_beginthreadex) should go through rt_win_create_thread too. It gives the thread its TLS
+   blocks and sends DLL_THREAD_ATTACH before the start routine, and DLL_THREAD_DETACH after it. */
 static void *rt_thread_trampoline(void *p) {
     RtThreadSlot *slot = (RtThreadSlot*)p;
+    pthread_mutex_lock(&slot->mu);
+    while (slot->suspended) pthread_cond_wait(&slot->cv, &slot->mu);
+    pthread_mutex_unlock(&slot->mu);
     const size_t stack_size = RT_GUEST_STACK_SIZE;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (stack == MAP_FAILED) rt_trap("out of memory allocating a guest thread stack");
     g_cur_thread_id = slot->win_tid;
     g_cur_thread_slot = slot;
     g_cur_guest_stack = stack;
-    CpuState cpu; memset(&cpu, 0, sizeof(cpu));
     fesetround(FE_TONEAREST); /* Windows starts threads with the default MXCSR (rt_mxcsr 0x1F80). */
 #ifdef RT_ARCH_ARM64
-    cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
+    rt_a64_thread_start();
+#endif
+    rt_loader_thread_attach(rt_guest_stack_top(stack));
+    CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+#ifdef RT_ARCH_ARM64
+    cpu.sp = rt_guest_stack_top(stack);
     cpu.x[18] = rt_teb_base();
     cpu.x[0] = slot->param;
-    rt_a64_thread_start();
+    cpu.x[1] = slot->arg2;
+    cpu.x[2] = slot->arg3;
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.x[0];
 #else
-    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
+    cpu.rsp = rt_guest_stack_top(stack);
     cpu.rcx = slot->param;
+    cpu.rdx = slot->arg2;
+    cpu.r8 = slot->arg3;
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.rax;
 #endif
+    slot->exit_code = (uint32_t)ret_val;
+    rt_loader_thread_detach(rt_guest_stack_top(stack));
     munmap(stack, stack_size);
     g_cur_guest_stack = NULL;
     g_cur_thread_slot = NULL;
@@ -2475,7 +2893,10 @@ static void *rt_thread_trampoline(void *p) {
     return (void*)(uintptr_t)ret_val;
 }
 
-static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
+/* CreateThread with the extra start arguments and exit hook the thread pool uses.
+   flags: CREATE_SUSPENDED (4) holds the thread until ResumeThread. */
+static uint64_t rt_win_create_thread_ex(uint64_t start_va, uint64_t param, uint64_t arg2, uint64_t arg3, uint32_t flags,
+                                        void (*on_exit)(void *), void *on_exit_arg, uint32_t *tid_out) {
 #if defined(RT_HANDLE_FD_OFFSET)
     rt_register_typed_closer(rt_close_thread_handle);
 #endif
@@ -2488,8 +2909,14 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
     RtThreadSlot *slot = &g_threads[idx];
     memset(slot, 0, sizeof(*slot));
     slot->in_use = true;
+    slot->handle_refs = 1;
+    slot->suspended = (flags & 4u) != 0;
     slot->start_va = start_va;
     slot->param = param;
+    slot->arg2 = arg2;
+    slot->arg3 = arg3;
+    slot->on_exit = on_exit;
+    slot->on_exit_arg = on_exit_arg;
     slot->win_tid = rt_alloc_thread_id();
     uint32_t win_tid = slot->win_tid;
     pthread_mutex_init(&slot->mu, NULL);
@@ -2499,6 +2926,7 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
         pthread_cond_destroy(&slot->cv);
         slot->in_use = false;
         pthread_mutex_unlock(&g_threads_mu);
+        g_last_error = 8;
         return 0;
     }
     pthread_detach(slot->tid);
@@ -2507,37 +2935,88 @@ static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t
     return RT_HANDLE_THREAD_OFFSET + idx;
 }
 
-static uint64_t rt_win_wait_single(uint64_t h, uint32_t ms) {
-    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) {
-        g_last_error = 6; return 0xFFFFFFFFULL;
-    }
-    size_t idx = (size_t)(h - RT_HANDLE_THREAD_OFFSET);
+static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
+    return rt_win_create_thread_ex(start_va, param, 0, 0, 0, NULL, NULL, tid_out);
+}
+
+/* The slot index a thread handle value encodes, or -1. */
+static int rt_thread_handle_index(uint64_t h) {
+    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) return -1;
+    return (int)(h - RT_HANDLE_THREAD_OFFSET);
+}
+
+/* The slot a thread handle names, with g_threads_mu held, or NULL (lock released). */
+static RtThreadSlot *rt_thread_slot_lock(uint64_t h) {
+    if (h < RT_HANDLE_THREAD_OFFSET || h >= RT_HANDLE_THREAD_OFFSET + RT_MAX_THREADS) return NULL;
     pthread_mutex_lock(&g_threads_mu);
-    RtThreadSlot *slot = &g_threads[idx];
-    if (!slot->in_use || slot->handle_closed) {
-        pthread_mutex_unlock(&g_threads_mu);
-        g_last_error = 6; return 0xFFFFFFFFULL;
-    }
+    RtThreadSlot *slot = &g_threads[h - RT_HANDLE_THREAD_OFFSET];
+    if (!slot->in_use || slot->handle_closed) { pthread_mutex_unlock(&g_threads_mu); return NULL; }
+    return slot;
+}
+
+/* -1: not a thread handle; 0: running; 1: finished (exit code in *code). */
+static int rt_thread_handle_state(uint64_t h, uint32_t *code, uint32_t *tid) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return -1;
     pthread_mutex_lock(&slot->mu);
+    int st = slot->finished ? 1 : 0;
+    if (code) *code = slot->exit_code;
+    if (tid) *tid = slot->win_tid;
+    pthread_mutex_unlock(&slot->mu);
     pthread_mutex_unlock(&g_threads_mu);
-    if (ms == 0xFFFFFFFFu) {
-        while (!slot->finished) pthread_cond_wait(&slot->cv, &slot->mu);
-        pthread_mutex_unlock(&slot->mu);
-        return 0; /* WAIT_OBJECT_0 */
-    }
-    if (!slot->finished && ms > 0) {
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        uint64_t ns = (uint64_t)ts.tv_nsec + (uint64_t)(ms % 1000u) * 1000000ULL;
-        ts.tv_sec += (time_t)(ms / 1000u + ns / 1000000000ULL);
-        ts.tv_nsec = (long)(ns % 1000000000ULL);
-        while (!slot->finished) {
-            if (pthread_cond_timedwait(&slot->cv, &slot->mu, &ts) == ETIMEDOUT) break;
+    return st;
+}
+
+/* A second handle to the same thread. shortcut: every handle to one thread has the same value,
+   counted in handle_refs; give each its own value if an app ever compares them. */
+static bool rt_thread_handle_addref(uint64_t h) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return false;
+    slot->handle_refs++;
+    pthread_mutex_unlock(&g_threads_mu);
+    return true;
+}
+
+/* A new handle to the calling thread when CreateThread started it, else 0. */
+static uint64_t rt_thread_current_handle(void) {
+    RtThreadSlot *cur = g_cur_thread_slot;
+    if (!cur) return 0;
+    uint64_t h = RT_HANDLE_THREAD_OFFSET + (uint64_t)(cur - g_threads);
+    return rt_thread_handle_addref(h) ? h : 0;
+}
+
+static uint64_t rt_thread_open_by_tid(uint32_t tid) {
+    pthread_mutex_lock(&g_threads_mu);
+    for (size_t i = 0; i < RT_MAX_THREADS; i++) {
+        if (g_threads[i].in_use && !g_threads[i].handle_closed && g_threads[i].win_tid == tid) {
+            g_threads[i].handle_refs++;
+            pthread_mutex_unlock(&g_threads_mu);
+            return RT_HANDLE_THREAD_OFFSET + i;
         }
     }
-    bool done = slot->finished;
+    pthread_mutex_unlock(&g_threads_mu);
+    return 0;
+}
+
+/* ResumeThread: the previous suspend count (1 or 0), or -1 for a bad handle. */
+static int64_t rt_thread_resume(uint64_t h) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return -1;
+    pthread_mutex_lock(&slot->mu);
+    int64_t prev = slot->suspended ? 1 : 0;
+    slot->suspended = false;
+    pthread_cond_broadcast(&slot->cv);
     pthread_mutex_unlock(&slot->mu);
-    return done ? 0ULL : 258ULL; /* WAIT_OBJECT_0 : WAIT_TIMEOUT */
+    pthread_mutex_unlock(&g_threads_mu);
+    return prev;
+}
+
+static bool rt_thread_priority(uint64_t h, bool set, int32_t *prio) {
+    RtThreadSlot *slot = rt_thread_slot_lock(h);
+    if (!slot) return false;
+    if (set) slot->priority = *prio; else *prio = slot->priority;
+    pthread_mutex_unlock(&g_threads_mu);
+    return true;
 }
 "#;
 

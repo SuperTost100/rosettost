@@ -59,7 +59,8 @@ fn find_lld_link() -> Option<PathBuf> {
 /// The ARM64 cross toolchain.
 struct Toolchain {
     lld_link: PathBuf,
-    import_lib: PathBuf,
+    /// Import libraries for KERNEL32 and ADVAPI32, linked into every fixture.
+    import_libs: Vec<PathBuf>,
 }
 
 /// Finds the toolchain. A missing one fails the test, unless ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1
@@ -75,18 +76,25 @@ fn toolchain(tmp: &Path, test: &str) -> Option<Toolchain> {
         common::tool_missing("lld-link");
         return None;
     };
-    let import_lib = tmp.join("kernel32_arm64.lib");
-    let lib = Command::new(&lld_link)
-        .arg("/lib")
-        .arg(format!("/def:{}", fixture("a64rev_kernel32.def").display()))
-        .arg("/machine:arm64")
-        .arg(format!("/out:{}", import_lib.display()))
-        .output()
-        .unwrap();
-    assert_ok("lld-link /lib", &lib);
+    let mut import_libs = Vec::new();
+    for (def, name) in [
+        ("a64rev_kernel32.def", "kernel32_arm64.lib"),
+        ("a64isa_advapi32.def", "advapi32_arm64.lib"),
+    ] {
+        let lib_path = tmp.join(name);
+        let lib = Command::new(&lld_link)
+            .arg("/lib")
+            .arg(format!("/def:{}", fixture(def).display()))
+            .arg("/machine:arm64")
+            .arg(format!("/out:{}", lib_path.display()))
+            .output()
+            .unwrap();
+        assert_ok("lld-link /lib", &lib);
+        import_libs.push(lib_path);
+    }
     Some(Toolchain {
         lld_link,
-        import_lib,
+        import_libs,
     })
 }
 
@@ -125,7 +133,7 @@ fn build_arm64_pe(tc: &Toolchain, src: &Path, exe: &Path, extra_cflags: &[&str])
     let link = Command::new(&tc.lld_link)
         .args(["/entry:entry", "/subsystem:console", "/nodefaultlib"])
         .arg(&obj)
-        .arg(&tc.import_lib)
+        .args(&tc.import_libs)
         .arg(format!("/out:{}", exe.display()))
         .output()
         .unwrap();
@@ -210,5 +218,75 @@ fn arm64_instruction_semantics_match_architecture() {
         "output:\n{out}"
     );
     assert!(out.ends_with("all ok\n"), "output:\n{out}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Builds `src`, lifts and runs it, and checks that it printed `checks` "ok" lines, no "BAD"
+/// line, and "all ok" last. Returns the PE for further inspection.
+fn run_self_checking(tc: &Toolchain, tmp: &Path, src: &str, march: &str, checks: usize) -> PathBuf {
+    let exe = tmp.join(Path::new(src).with_extension("exe"));
+    build_arm64_pe(tc, &fixture(src), &exe, &[&format!("-march={march}")]);
+    let run = lift_and_run(&exe);
+    let out = String::from_utf8_lossy(&run.stdout);
+    let bad: Vec<&str> = out.lines().filter(|l| l.contains(" BAD")).collect();
+    assert!(
+        bad.is_empty(),
+        "mismatches:\n{}\nstderr: {}",
+        bad.join("\n"),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_ok(&format!("lifted {src}"), &run);
+    let ok = out
+        .lines()
+        .filter(|l| *l != "all ok" && l.split_whitespace().nth(1) == Some("ok"))
+        .count();
+    assert_eq!(ok, checks, "output:\n{out}");
+    assert!(out.ends_with("all ok\n"), "output:\n{out}");
+    exe
+}
+
+/// Number of checks in `a64isa_crypto.c`.
+const CRYPTO_CHECKS: usize = 33;
+
+#[test]
+fn arm64_crypto_extensions_match_test_vectors() {
+    let tmp = temp_dir("a64isa_crypto");
+    let Some(tc) = toolchain(&tmp, "arm64_crypto_extensions_match_test_vectors") else {
+        return;
+    };
+    run_self_checking(
+        &tc,
+        &tmp,
+        "a64isa_crypto.c",
+        "armv8.2-a+aes+sha2+sha3+crc",
+        CRYPTO_CHECKS,
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Number of checks in `a64isa_system.c`.
+const SYSTEM_CHECKS: usize = 29;
+
+#[test]
+fn arm64_structure_system_and_discovery_cases() {
+    let tmp = temp_dir("a64isa_system");
+    let Some(tc) = toolchain(&tmp, "arm64_structure_system_and_discovery_cases") else {
+        return;
+    };
+    let exe = run_self_checking(&tc, &tmp, "a64isa_system.c", "armv8.4-a", SYSTEM_CHECKS);
+    // The data in .text (switch tables, words after a call that never returns, an ADR-referenced
+    // blob) must not be lifted as code, so nothing is reported as untranslatable.
+    let inspect = Command::new(rosettost_bin())
+        .args(["inspect", "--json"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert_ok("rosettost inspect", &inspect);
+    let report: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(
+        report["unsupported_instructions"]["total_sites"], 0,
+        "{}",
+        report["unsupported_instructions"]
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

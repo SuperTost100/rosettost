@@ -1,8 +1,12 @@
 use rosettost_pe::{
     Architecture, ImportEntry, ImportSymbol, PackerWarning, PeFile, Relocation, Subsystem,
+    TlsDirectory,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod crt_catalog;
+pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
 
 /// Minimal per-feature native macOS glue modules.
 /// Only features actually imported by the input PE are compiled into the output `.app`.
@@ -22,6 +26,16 @@ pub enum Feature {
     SyncPrimitives,
     Threading,
     DynamicLoader,
+    /// Child processes, process handles and named pipes (posix_spawn, waitpid, Unix sockets).
+    Process,
+    /// Winsock 2 (BSD sockets with Windows layouts and constants).
+    Sockets,
+    /// Tokens, SIDs, security descriptors, random numbers and hashes.
+    Security,
+    /// System information, version, resources, environment and time conversions.
+    SystemInfo,
+    /// The Windows C runtime (msvcrt, UCRT, vcruntime): stdio, startup, strings, printf.
+    Crt,
 }
 
 impl Feature {
@@ -73,6 +87,9 @@ pub struct CompatibilityReport {
     pub is_dll: bool,
     pub is_dotnet: bool,
     pub relocs_stripped: bool,
+    /// A module without relocations can't be placed at its preferred base: only an x86 main
+    /// executable whose whole combined image fits at its preferred base is supported.
+    pub relocs_stripped_unsupported: bool,
     pub has_tls: bool,
     pub has_delay_imports: bool,
     pub entry_point_executable: bool,
@@ -92,9 +109,7 @@ impl CompatibilityReport {
             && !self.is_dotnet
             && !self.is_dll
             && self.entry_point_executable
-            && !self.relocs_stripped
-            && !self.has_tls
-            && !self.has_delay_imports
+            && !self.relocs_stripped_unsupported
             && self.unsupported_imports.is_empty()
     }
 }
@@ -132,6 +147,8 @@ pub struct LoadedModule {
     /// Base relocations relative to this module (add `rva_offset` at runtime).
     pub relocations: Vec<Relocation>,
     pub exports: Vec<ModuleExport>,
+    /// Static TLS directory of this module (RVAs relative to the module).
+    pub tls: Option<TlsDirectory>,
 }
 
 /// Complete lifted translation unit emitted by `rosettost-lift` and consumed by `rosettost-codegen`.
@@ -167,6 +184,8 @@ fn normalize_dll(dll_lower: &str) -> &str {
     if dll_lower.starts_with("api-ms-win-crt-")
         || dll_lower == "ucrtbase.dll"
         || dll_lower == "msvcrt.dll"
+        || dll_lower == "crtdll.dll"
+        || (dll_lower.starts_with("msvcr") && dll_lower.ends_with(".dll"))
         || dll_lower.starts_with("vcruntime")
     {
         "crt"
@@ -201,13 +220,20 @@ macro_rules! glue {
     };
 }
 
-pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
-    let ImportSymbol::ByName(name) = symbol else {
-        return None;
-    };
-    let dll = normalize_dll(dll_lower);
+mod sys_catalog;
+pub use sys_catalog::sys_lowering_symbols;
 
-    match (dll, name.as_str()) {
+pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
+    let dll = normalize_dll(dll_lower);
+    let name = match symbol {
+        ImportSymbol::ByName(name) => name.as_str(),
+        ImportSymbol::ByOrdinal(ord) => sys_catalog::ordinal_name(dll, *ord)?,
+    };
+    if let Some(spec) = sys_catalog::lookup(dll, name) {
+        return Some(spec);
+    }
+
+    match (dll, name) {
         // --- Direct inline kernel32 / process / time / SEH / pointers ---
         ("kernel32.dll", "ExitProcess") => {
             direct!(
@@ -216,11 +242,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
                 "rt_api_exit_process"
             )
         }
-        ("kernel32.dll", "TerminateProcess") => direct!(
-            "kernel32!TerminateProcess",
-            "_exit(code) for self handle",
-            "rt_api_terminate_process"
-        ),
         ("kernel32.dll", "Sleep") => direct!("kernel32!Sleep", "nanosleep", "rt_api_sleep"),
         ("kernel32.dll", "GetTickCount") => direct!(
             "kernel32!GetTickCount",
@@ -410,11 +431,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "ioctl TIOCGWINSZ",
             "rt_api_get_console_sbi"
         ),
-        ("kernel32.dll", "GetConsoleOutputCP") => direct!(
-            "kernel32!GetConsoleOutputCP",
-            "CP_UTF8 (65001)",
-            "rt_api_get_utf8_cp"
-        ),
         ("kernel32.dll", "WriteConsoleA") => glue!(
             "kernel32!WriteConsoleA",
             Feature::FileIo,
@@ -464,24 +480,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::FileIo,
             "close(fd)",
             "rt_api_close_handle"
-        ),
-        ("kernel32.dll", "DuplicateHandle") => glue!(
-            "kernel32!DuplicateHandle",
-            Feature::FileIo,
-            "dup(fd)",
-            "rt_api_duplicate_handle"
-        ),
-        ("kernel32.dll", "CreatePipe") => glue!(
-            "kernel32!CreatePipe",
-            Feature::FileIo,
-            "pipe()",
-            "rt_api_create_pipe"
-        ),
-        ("kernel32.dll", "PeekNamedPipe") => glue!(
-            "kernel32!PeekNamedPipe",
-            Feature::FileIo,
-            "ioctl FIONREAD",
-            "rt_api_peek_named_pipe"
         ),
         ("kernel32.dll", "GetFileSize") => glue!(
             "kernel32!GetFileSize",
@@ -555,30 +553,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "fstat -> FILE_TYPE_*",
             "rt_api_get_file_type"
         ),
-        ("kernel32.dll", "GetFileAttributesW") => glue!(
-            "kernel32!GetFileAttributesW",
-            Feature::FileIo,
-            "stat -> FILE_ATTRIBUTE_*",
-            "rt_api_get_file_attributes_w"
-        ),
-        ("kernel32.dll", "GetFileAttributesExW") => glue!(
-            "kernel32!GetFileAttributesExW",
-            Feature::FileIo,
-            "stat -> WIN32_FILE_ATTRIBUTE_DATA",
-            "rt_api_get_file_attributes_ex_w"
-        ),
-        ("kernel32.dll", "SetFileAttributesW") => glue!(
-            "kernel32!SetFileAttributesW",
-            Feature::FileIo,
-            "chmod/return 1",
-            "rt_api_return_one"
-        ),
-        ("kernel32.dll", "GetFileInformationByHandle") => glue!(
-            "kernel32!GetFileInformationByHandle",
-            Feature::FileIo,
-            "fstat -> BY_HANDLE_FILE_INFORMATION",
-            "rt_api_get_file_info_by_handle"
-        ),
         ("kernel32.dll", "GetFullPathNameW") => glue!(
             "kernel32!GetFullPathNameW",
             Feature::FileIo,
@@ -591,11 +565,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "host $TMPDIR as C:\\..., UTF-16",
             "rt_api_get_temp_path_w"
         ),
-        ("kernel32.dll", "GetDriveTypeW") => direct!(
-            "kernel32!GetDriveTypeW",
-            "DRIVE_FIXED (3)",
-            "rt_api_get_drive_type"
-        ),
         ("kernel32.dll", "LockFileEx") => glue!(
             "kernel32!LockFileEx",
             Feature::FileIo,
@@ -607,36 +576,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::FileIo,
             "fcntl F_UNLCK",
             "rt_api_unlock_file_ex"
-        ),
-        ("kernel32.dll", "GetOverlappedResult") => glue!(
-            "kernel32!GetOverlappedResult",
-            Feature::FileIo,
-            "synchronous I/O result",
-            "rt_api_return_one"
-        ),
-        ("kernel32.dll", "FindFirstFileW") => glue!(
-            "kernel32!FindFirstFileW",
-            Feature::FileIo,
-            "opendir/readdir glob",
-            "rt_api_find_first_file_w"
-        ),
-        ("kernel32.dll", "FindFirstFileExW") => glue!(
-            "kernel32!FindFirstFileExW",
-            Feature::FileIo,
-            "opendir/readdir glob",
-            "rt_api_find_first_file_ex_w"
-        ),
-        ("kernel32.dll", "FindNextFileW") => glue!(
-            "kernel32!FindNextFileW",
-            Feature::FileIo,
-            "readdir next match",
-            "rt_api_find_next_file_w"
-        ),
-        ("kernel32.dll", "FindClose") => glue!(
-            "kernel32!FindClose",
-            Feature::FileIo,
-            "closedir",
-            "rt_api_find_close"
         ),
 
         // --- File Mapping ---
@@ -720,12 +659,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "tracked allocation size",
             "rt_api_heap_size"
         ),
-        ("kernel32.dll", "LocalFree") => glue!(
-            "kernel32!LocalFree",
-            Feature::Heap,
-            "free(ptr); return NULL",
-            "rt_api_local_free"
-        ),
         ("kernel32.dll", "VirtualAlloc") => glue!(
             "kernel32!VirtualAlloc",
             Feature::Heap,
@@ -738,10 +671,11 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "munmap",
             "rt_api_virtual_free"
         ),
-        ("kernel32.dll", "VirtualProtect") => direct!(
+        ("kernel32.dll", "VirtualProtect") => glue!(
             "kernel32!VirtualProtect",
-            "mprotect / no-op on translated code",
-            "rt_api_return_one"
+            Feature::Heap,
+            "mprotect with per-page protection records",
+            "rt_api_virtual_protect"
         ),
         ("kernel32.dll", "VirtualQuery") => glue!(
             "kernel32!VirtualQuery",
@@ -774,12 +708,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::ProcessEnv,
             "getenv(name)",
             "rt_api_get_environment_variable_a"
-        ),
-        ("kernel32.dll", "SetEnvironmentVariableW") => glue!(
-            "kernel32!SetEnvironmentVariableW",
-            Feature::ProcessEnv,
-            "setenv/unsetenv",
-            "rt_api_set_environment_variable_w"
         ),
         ("kernel32.dll", "GetEnvironmentStringsW") => glue!(
             "kernel32!GetEnvironmentStringsW",
@@ -840,24 +768,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::ProcessEnv,
             "real executable path as C:\\..., UTF-16",
             "rt_api_get_module_file_name_w"
-        ),
-        ("kernel32.dll", "CreateProcessW") => glue!(
-            "kernel32!CreateProcessW",
-            Feature::ProcessEnv,
-            "posix_spawn / unsupported error",
-            "rt_api_create_process_w"
-        ),
-        ("kernel32.dll", "GetExitCodeProcess") => glue!(
-            "kernel32!GetExitCodeProcess",
-            Feature::ProcessEnv,
-            "process exit status",
-            "rt_api_get_exit_code_process"
-        ),
-        ("kernel32.dll", "FormatMessageW") => glue!(
-            "kernel32!FormatMessageW",
-            Feature::Locale,
-            "strerror -> UTF-16",
-            "rt_api_format_message_w"
         ),
 
         // --- Sync, TLS/FLS & Threading ---
@@ -976,43 +886,16 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "pthread_exit",
             "rt_api_exit_thread"
         ),
-        ("kernel32.dll", "ResumeThread") => glue!(
-            "kernel32!ResumeThread",
-            Feature::Threading,
-            "return 0",
-            "rt_api_return_zero"
-        ),
         ("kernel32.dll", "FreeLibraryAndExitThread") => glue!(
             "kernel32!FreeLibraryAndExitThread",
             Feature::Threading,
             "pthread_exit",
             "rt_api_exit_thread"
         ),
-        ("kernel32.dll", "WaitForSingleObject" | "WaitForSingleObjectEx") => glue!(
-            "kernel32!WaitForSingleObject",
-            Feature::Threading,
-            "pthread_join / WAIT_OBJECT_0",
-            "rt_api_wait_for_single_object"
-        ),
 
         // --- Locale & Codepages ---
-        ("kernel32.dll", "MultiByteToWideChar") => glue!(
-            "kernel32!MultiByteToWideChar",
-            Feature::Locale,
-            "UTF-8/Latin1 -> UTF-16LE",
-            "rt_api_mb_to_wc"
-        ),
-        ("kernel32.dll", "WideCharToMultiByte") => glue!(
-            "kernel32!WideCharToMultiByte",
-            Feature::Locale,
-            "UTF-16LE -> UTF-8",
-            "rt_api_wc_to_mb"
-        ),
         ("kernel32.dll", "GetACP" | "GetOEMCP") => {
             direct!("kernel32!GetACP", "CP_UTF8 (65001)", "rt_api_get_utf8_cp")
-        }
-        ("kernel32.dll", "IsValidCodePage") => {
-            direct!("kernel32!IsValidCodePage", "return 1", "rt_api_return_one")
         }
         ("kernel32.dll", "GetCPInfo") => glue!(
             "kernel32!GetCPInfo",
@@ -1043,12 +926,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "case/sort map UTF-16",
             "rt_api_lc_map_string_w"
         ),
-        ("kernel32.dll", "GetLocaleInfoW") => glue!(
-            "kernel32!GetLocaleInfoW",
-            Feature::Locale,
-            "POSIX C/en-US locale info",
-            "rt_api_get_locale_info_w"
-        ),
         ("kernel32.dll", "IsValidLocale") => {
             direct!("kernel32!IsValidLocale", "return 1", "rt_api_return_one")
         }
@@ -1061,18 +938,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "kernel32!EnumSystemLocalesW",
             "return 1",
             "rt_api_return_one"
-        ),
-        ("kernel32.dll", "GetDateFormatW") => glue!(
-            "kernel32!GetDateFormatW",
-            Feature::Locale,
-            "strftime date UTF-16",
-            "rt_api_get_date_format_w"
-        ),
-        ("kernel32.dll", "GetTimeFormatW") => glue!(
-            "kernel32!GetTimeFormatW",
-            Feature::Locale,
-            "strftime time UTF-16",
-            "rt_api_get_time_format_w"
         ),
 
         // --- Dynamic loader (`LoadLibrary` / `GetProcAddress`) ---
@@ -1571,6 +1436,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("crt", "exit") => direct!("crt!exit", "exit(code)", "rt_api_crt_exit"),
         ("crt", "_exit") => direct!("crt!_exit", "_exit(code)", "rt_api_exit_process"),
         ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
+        ("crt", other) => crt_catalog::lookup_crt(dll_lower, other),
 
         _ => None,
     }
@@ -1625,6 +1491,14 @@ pub fn audit_pe_graph(
         audit_module_imports(dll);
     }
 
+    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
+    // starts _beginthread threads through the CreateThread glue.
+    if required_features.contains(&Feature::Crt) {
+        required_features.insert(Feature::FileIo);
+        required_features.insert(Feature::ProcessEnv);
+        required_features.insert(Feature::Threading);
+    }
+    sys_catalog::add_implied_features(&mut required_features);
     if required_features.contains(&Feature::FileIo)
         || required_features.contains(&Feature::Console)
         || required_features.contains(&Feature::FileMapping)
@@ -1647,6 +1521,13 @@ pub fn audit_pe_graph(
     let any_dotnet = pe.is_dotnet || companion_dlls.iter().any(|(_, d)| d.is_dotnet);
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
+    let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
+        || (pe.relocs_stripped
+            && (pe.architecture != Architecture::X86
+                || u64::from(x86_image_va(
+                    pe.image_base,
+                    combined_image_size(pe, companion_dlls),
+                )) != pe.image_base));
     let any_tls = pe.has_tls || companion_dlls.iter().any(|(_, d)| d.has_tls);
     let any_delay = pe.has_delay_imports || companion_dlls.iter().any(|(_, d)| d.has_delay_imports);
     let total_imports = supported_details.len() + unsupported_imports.len();
@@ -1661,6 +1542,7 @@ pub fn audit_pe_graph(
         is_dll: pe.is_dll,
         is_dotnet: any_dotnet,
         relocs_stripped: any_relocs_stripped,
+        relocs_stripped_unsupported,
         has_tls: any_tls,
         has_delay_imports: any_delay,
         entry_point_executable,
@@ -1672,6 +1554,44 @@ pub fn audit_pe_graph(
         required_features,
         companion_dlls: dll_names,
         warnings,
+    }
+}
+
+/// Alignment of each companion DLL inside the combined image.
+pub const MODULE_ALIGN: u64 = 0x10000;
+
+/// Size of the combined image: the exe at offset 0, then each DLL at the next 64 KiB boundary.
+pub fn combined_image_size(pe: &PeFile, companion_dlls: &[(String, PeFile)]) -> u64 {
+    let mut len = u64::from(pe.size_of_image);
+    for (_, dll) in companion_dlls {
+        len = len.div_ceil(MODULE_ALIGN) * MODULE_ALIGN + u64::from(dll.size_of_image);
+    }
+    len
+}
+
+/// The x86 guest address space (see `X86_HEADER_H` in rosettost-codegen): 2 GiB like a Win32
+/// process, with the main thread's stack and the API sentinels at the top.
+pub const X86_ARENA_SIZE: u64 = 0x8000_0000;
+/// Lowest address the combined x86 image may start at (above the NULL guard and the TEB).
+pub const X86_IMAGE_MIN_VA: u64 = 0x0002_0000;
+/// Highest address the combined x86 image may end at, which leaves the heap at least 256 MiB.
+pub const X86_IMAGE_MAX_END: u64 = 0x6EFE_0000;
+/// Where the x86 image goes when its preferred base doesn't fit.
+pub const X86_DEFAULT_IMAGE_VA: u32 = 0x0040_0000;
+
+/// Guest address of the combined x86 image: the exe's preferred base when the whole image fits
+/// there (as on Windows, so code without relocations still finds its absolute addresses), else
+/// the default base, with relocations applied at startup.
+pub fn x86_image_va(preferred_base: u64, combined_size: u64) -> u32 {
+    let fits = preferred_base >= X86_IMAGE_MIN_VA
+        && preferred_base.is_multiple_of(MODULE_ALIGN)
+        && preferred_base
+            .checked_add(combined_size)
+            .is_some_and(|end| end <= X86_IMAGE_MAX_END);
+    if fits {
+        preferred_base as u32
+    } else {
+        X86_DEFAULT_IMAGE_VA
     }
 }
 
@@ -1720,6 +1640,20 @@ pub fn is_x86_supported_lowering(sym: &str) -> bool {
             | "rt_api_return_zero"
             | "rt_api_return_one"
             | "rt_api_get_utf8_cp"
+            | "rt_api_is_valid_code_page"
+            | "rt_api_get_file_attributes_a"
+            | "rt_api_set_file_attributes_a"
+            | "rt_api_set_file_attributes_w"
+            | "rt_api_remove_directory_a"
+            | "rt_api_remove_directory_w"
+            | "rt_api_get_drive_type_a"
+            | "rt_api_get_drive_type_w"
+            | "rt_api_get_console_cp"
+            | "rt_api_get_console_output_cp"
+            | "rt_api_set_console_cp"
+            | "rt_api_set_console_output_cp"
+            | "rt_api_get_version"
+            | "rt_api_mul_div"
             | "rt_api_get_default_lcid"
             | "rt_api_get_std_handle"
             | "rt_api_set_std_handle"
@@ -1755,6 +1689,9 @@ pub fn is_x86_supported_lowering(sym: &str) -> bool {
             | "rt_api_heap_size"
             | "rt_api_virtual_alloc"
             | "rt_api_virtual_free"
+            | "rt_api_virtual_protect"
+            | "rt_api_get_overlapped_result"
+            | "rt_api_resume_thread"
             | "rt_api_get_command_line_a"
             | "rt_api_get_command_line_w"
             | "rt_api_get_environment_variable_a"
@@ -1832,6 +1769,7 @@ fn audit_import_with_dlls(
                     dll_lower: fwd_dll,
                     symbol: fwd_sym,
                     iat_rva: imp.iat_rva,
+                    delay_load: imp.delay_load,
                 };
                 let mut resolved = audit_import_with_dlls(arch, &fwd_imp, dll_map, depth + 1);
                 resolved.dll = imp.dll_name.clone();
