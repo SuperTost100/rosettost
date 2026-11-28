@@ -189,6 +189,7 @@ fn oleaut32_ordinal_name(ord: u16) -> Option<&'static str> {
         16 => "SafeArrayDestroy",
         26 => "SafeArrayPutElement",
         411 => "SafeArrayCreateVector",
+        200 => "GetErrorInfo",
         _ => return None,
     })
 }
@@ -233,9 +234,16 @@ sys_table! {
     "kernel32": "SignalObjectAndWait" => SyncPrimitives, "rt_api_signal_object_and_wait", "signal one handle, wait on another";
     "kernel32": "SleepEx" => SyncPrimitives, "rt_api_sleep_ex", "alertable sleep (runs queued APCs)";
     "kernel32": "QueueUserAPC" => SyncPrimitives, "rt_api_queue_user_apc", "per-thread APC queue";
+    "kernel32": "CompareObjectHandles" => SyncPrimitives, "rt_api_compare_object_handles", "same kernel object / same open file";
     "kernel32": "DuplicateHandle" => SyncPrimitives, "rt_api_duplicate_handle", "dup(fd) / new handle to the same object";
     "kernel32": "SetHandleInformation" => SyncPrimitives, "rt_api_set_handle_information", "FD_CLOEXEC / handle flags";
     "kernel32": "GetHandleInformation" => SyncPrimitives, "rt_api_get_handle_information", "FD_CLOEXEC / handle flags";
+    // --- I/O completion ports ---
+    "kernel32": "CreateIoCompletionPort" => SyncPrimitives, "rt_api_create_io_completion_port", "packet queue; associated handles queue their overlapped completions";
+    "kernel32": "PostQueuedCompletionStatus" => SyncPrimitives, "rt_api_post_queued_completion_status", "queue a packet";
+    "kernel32": "GetQueuedCompletionStatus" => SyncPrimitives, "rt_api_get_queued_completion_status", "dequeue a packet (timeout)";
+    "kernel32": "GetQueuedCompletionStatusEx" => SyncPrimitives, "rt_api_get_queued_completion_status_ex", "dequeue up to N packets (timeout, alertable)";
+    "kernel32": "SetFileCompletionNotificationModes" => SyncPrimitives, "rt_api_set_file_completion_notification_modes", "skip the packet of a synchronous success";
     // --- Condition variables, SRW locks, one-time init, address waits, interlocked ---
     "kernel32": "InitializeConditionVariable" => SyncPrimitives, "rt_api_init_condition_variable", "lazy pthread_cond_t";
     "kernel32": "SleepConditionVariableCS" => SyncPrimitives, "rt_api_sleep_condition_variable_cs", "condition wait on a critical section";
@@ -305,6 +313,8 @@ sys_table! {
     "kernel32": "FlushInstructionCache" => Process, "rt_api_flush_instruction_cache", "translated code: nothing to flush";
     "kernel32": "GenerateConsoleCtrlEvent" => Process, "rt_api_generate_console_ctrl_event", "SIGINT / SIGQUIT to child process groups";
     "kernel32": "CreatePipe" => Process, "rt_api_create_pipe", "socketpair (peekable pipe)";
+    "ntdll": "NtOpenFile" => Process, "rt_api_nt_open_file", "pipe file system and the other end of an unnamed pipe";
+    "ntdll": "NtCreateNamedPipeFile" => Process, "rt_api_nt_create_named_pipe_file", "unnamed pipe: socketpair";
     "kernel32": "PeekNamedPipe" => Process, "rt_api_peek_named_pipe", "FIONREAD + recv(MSG_PEEK)";
     "kernel32": "CreateNamedPipeA" => Process, "rt_api_create_named_pipe_a", "Unix domain socket server";
     "kernel32": "CreateNamedPipeW" => Process, "rt_api_create_named_pipe_w", "Unix domain socket server";
@@ -402,6 +412,10 @@ sys_table! {
     "kernel32": "GetVolumeInformationA" => FileIo, "rt_api_get_volume_information_a", "statfs of the host root";
     "kernel32": "GetVolumeInformationW" => FileIo, "rt_api_get_volume_information_w", "statfs of the host root";
     "kernel32": "GetLogicalDrives" => FileIo, "rt_api_get_logical_drives", "C: only";
+    "kernel32": "QueryDosDeviceA" => FileIo, "rt_api_query_dos_device_a", "C: as \\Device\\HarddiskVolume1";
+    "kernel32": "QueryDosDeviceW" => FileIo, "rt_api_query_dos_device_w", "C: as \\Device\\HarddiskVolume1";
+    "kernel32": "GetBinaryTypeA" => FileIo, "rt_api_get_binary_type_a", "PE machine, or a native executable as 64-bit";
+    "kernel32": "GetBinaryTypeW" => FileIo, "rt_api_get_binary_type_w", "PE machine, or a native executable as 64-bit";
     "kernel32": "GetLogicalDriveStringsA" => FileIo, "rt_api_get_logical_drive_strings_a", "C:\\ only";
     "kernel32": "GetLogicalDriveStringsW" => FileIo, "rt_api_get_logical_drive_strings_w", "C:\\ only";
     "kernel32": "FindFirstVolumeA" => FileIo, "rt_api_find_first_volume_a", "the one volume (C:)";
@@ -447,6 +461,7 @@ sys_table! {
     "kernel32": "GetVersion" => SystemInfo, "rt_api_get_version", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetVersionExA" => SystemInfo, "rt_api_get_version_ex_a", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetVersionExW" => SystemInfo, "rt_api_get_version_ex_w", "Windows 10 22H2 (10.0.19045)";
+    "ntdll": "RtlGetCurrentPeb" => SystemInfo, "rt_api_rtl_get_current_peb", "the process environment block (TEB+0x60)";
     "ntdll": "RtlGetVersion" => SystemInfo, "rt_api_rtl_get_version", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "VerifyVersionInfoA" => SystemInfo, "rt_api_verify_version_info_a", "compare with 10.0.19045";
     "kernel32": "VerifyVersionInfoW" => SystemInfo, "rt_api_verify_version_info_w", "compare with 10.0.19045";
@@ -476,6 +491,12 @@ sys_table! {
     "kernel32": "SetThreadExecutionState" => SystemInfo, "rt_api_set_thread_execution_state", "NULL: no sleep assertions";
     "kernel32": "RegisterApplicationRestart" => SystemInfo, "rt_api_register_application_restart", "S_OK (no restart manager)";
     "kernel32": "UnregisterApplicationRestart" => SystemInfo, "rt_api_register_application_restart", "S_OK (no restart manager)";
+    "kernel32": "GetSystemTimes" => SystemInfo, "rt_api_get_system_times", "host_statistics / /proc/stat CPU ticks";
+    "kernel32": "RaiseFailFastException" => SystemInfo, "rt_api_raise_fail_fast_exception", "_exit with the exception code, no handlers";
+    "kernel32": "WerSetFlags" => SystemInfo, "rt_api_wer_set_flags", "S_OK (no Windows Error Reporting)";
+    "kernel32": "WerGetFlags" => SystemInfo, "rt_api_wer_get_flags", "the flags WerSetFlags kept";
+    "kernel32": "SetProcessPriorityBoost" => SystemInfo, "rt_api_set_process_priority_boost", "kept (no priority boost on macOS)";
+    "kernel32": "GetProcessPriorityBoost" => SystemInfo, "rt_api_get_process_priority_boost", "the setting SetProcessPriorityBoost kept";
     "kernel32": "GetApplicationRestartSettings" => SystemInfo, "rt_api_get_application_restart_settings", "HRESULT ERROR_NOT_FOUND";
     "kernel32": "GetEnvironmentVariableW" => SystemInfo, "rt_api_get_environment_variable_w", "getenv, names case-insensitive";
     "kernel32": "SetEnvironmentVariableA" => SystemInfo, "rt_api_set_environment_variable_a", "setenv/unsetenv";
@@ -610,6 +631,11 @@ sys_table! {
     "kernel32": "AllocConsole" => Console, "rt_api_alloc_console", "ERROR_ACCESS_DENIED: the terminal is the console";
     "kernel32": "AttachConsole" => Console, "rt_api_attach_console", "ERROR_ACCESS_DENIED: the terminal is the console";
     "kernel32": "CreateConsoleScreenBuffer" => Console, "rt_api_create_console_screen_buffer", "alternate screen";
+    "kernel32": "SetConsoleCursorInfo" => Console, "rt_api_set_console_cursor_info", "DECTCEM show/hide cursor";
+    "kernel32": "GetConsoleCursorInfo" => Console, "rt_api_get_console_cursor_info", "kept cursor size and visibility";
+    "kernel32": "SetConsoleWindowInfo" => Console, "rt_api_set_console_window_info", "the terminal window as it is; ERROR_NOT_SUPPORTED to resize";
+    "kernel32": "WriteConsoleOutputA" => Console, "rt_api_write_console_output_a", "cells written at CUP positions, cursor restored";
+    "kernel32": "WriteConsoleOutputW" => Console, "rt_api_write_console_output_w", "cells written at CUP positions, cursor restored";
     "kernel32": "SetConsoleActiveScreenBuffer" => Console, "rt_api_set_console_active_screen_buffer", "alternate screen escapes";
     "kernel32": "SetConsoleScreenBufferSize" => Console, "rt_api_set_console_screen_buffer_size", "terminal size checks";
     "kernel32": "GetNumberOfConsoleInputEvents" => Console, "rt_api_get_number_of_console_input_events", "key events waiting";
@@ -737,6 +763,7 @@ sys_table! {
     "advapi32": "ConvertStringSidToSidA" => Security, "rt_api_convert_string_sid_to_sid_a", "S-1-... string";
     "advapi32": "ConvertStringSidToSidW" => Security, "rt_api_convert_string_sid_to_sid_w", "S-1-... string";
     "advapi32": "CreateWellKnownSid" => Security, "rt_api_create_well_known_sid", "well-known SIDs";
+    "advapi32": "IsWellKnownSid" => Security, "rt_api_is_well_known_sid", "compare with the well-known SID";
     "advapi32": "InitializeSecurityDescriptor" => Security, "rt_api_initialize_security_descriptor", "absolute SD layout";
     "advapi32": "SetSecurityDescriptorDacl" => Security, "rt_api_set_security_descriptor_dacl", "absolute SD layout";
     "advapi32": "SetSecurityDescriptorOwner" => Security, "rt_api_set_security_descriptor_owner", "absolute SD layout";
@@ -969,6 +996,7 @@ sys_table! {
     "kernel32": "PathAllocCanonicalize" => FileIo, "rt_api_path_alloc_canonicalize", "LocalAlloc'd canonical path";
 
     // --- oleaut32 BSTRs and VARIANTs, ole32 COM basics ---
+    "oleaut32": "GetErrorInfo" => SystemInfo, "rt_api_get_error_info", "S_FALSE: no error object";
     "oleaut32": "SysAllocString" => SystemInfo, "rt_api_sys_alloc_string", "length-prefixed UTF-16 block";
     "oleaut32": "SysAllocStringLen" => SystemInfo, "rt_api_sys_alloc_string_len", "length-prefixed UTF-16 block";
     "oleaut32": "SysAllocStringByteLen" => SystemInfo, "rt_api_sys_alloc_string_byte_len", "length-prefixed byte block";
@@ -1203,5 +1231,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(spec.lowering_symbol, "rt_api_wait_on_address");
+    }
+
+    #[test]
+    fn combase_and_the_com_api_set_fold_into_ole32() {
+        for dll in ["combase.dll", "api-ms-win-core-com-l1-1-0.dll"] {
+            let spec = lookup_api(dll, &ImportSymbol::ByName("CoTaskMemFree".into()))
+                .unwrap_or_else(|| panic!("{dll}"));
+            assert_eq!(spec.lowering_symbol, "rt_api_co_task_mem_free");
+        }
+        // The other core API sets still fold into kernel32.
+        assert!(
+            lookup_api(
+                "api-ms-win-core-handle-l1-1-0.dll",
+                &ImportSymbol::ByName("CompareObjectHandles".into())
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn the_c_language_handler_resolves_from_kernel32_and_ntdll() {
+        // Older MinGW import libraries bind __C_specific_handler to kernel32 (Lua's and Perl's
+        // official x64 builds do); ntdll exports it too.
+        for dll in [
+            "kernel32.dll",
+            "ntdll.dll",
+            "vcruntime140.dll",
+            "msvcrt.dll",
+        ] {
+            let spec = lookup_api(dll, &ImportSymbol::ByName("__C_specific_handler".into()))
+                .unwrap_or_else(|| panic!("{dll}"));
+            assert_eq!(
+                spec.lowering_symbol, "rt_api_crt_c_specific_handler",
+                "{dll}"
+            );
+        }
+    }
+
+    #[test]
+    fn get_error_info_resolves_by_name_and_ordinal() {
+        for sym in [
+            ImportSymbol::ByName("GetErrorInfo".into()),
+            ImportSymbol::ByOrdinal(200),
+        ] {
+            let spec = lookup_api("oleaut32.dll", &sym).unwrap();
+            assert_eq!(spec.lowering_symbol, "rt_api_get_error_info");
+        }
     }
 }

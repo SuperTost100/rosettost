@@ -318,8 +318,35 @@ __attribute__((noinline)) static u64 x87_fstps_bits(void) {
     return f;
 }
 
+/* ---- setc into the low byte of a register inside a carry chain ----
+   Multi-precision code (perl's bignum code) keeps each carry with setc and adds it back. clang
+   18's x86 backend crashed on the lifted form while the lifter wrote the byte by masking the
+   whole register. */
+__attribute__((noinline)) static u64 setc_carry_chain(u64 a, u64 b, u64 *hi) {
+    u64 r, h;
+    __asm__ volatile(
+        "mov %[a], %%r9\n mov %[b], %%rax\n mov %[b], %%r14\n mov %[a], %%r10\n"
+        "add %%rax, %%r9\n"
+        "movzx %%r10b, %%r10d\n setc %%r14b\n add %%rax, %%r9\n movzx %%r14b, %%r14d\n"
+        "setc %%al\n add %%r14, %%r9\n movzx %%al, %%eax\n setc %%r10b\n"
+        "xor %%ecx, %%ecx\n or %%r10d, %%eax\n mov %%r9, %[r]\n mov %%rax, %[h]\n"
+        : [r] "=&r"(r), [h] "=&r"(h)
+        : [a] "r"(a), [b] "r"(b)
+        : "rax", "rcx", "r9", "r10", "r14", "cc");
+    *hi = h;
+    return r;
+}
+
 static void run(void) {
     static const unsigned one_word = 0x12345678;
+    for (int i = 0; i < 3; i++) {
+        static const u64 ca[3] = {0xFFFFFFFFFFFFFFFFull, 0x8000000000000000ull, 0x123456789abcdef0ull};
+        static const u64 cb[3] = {0xFFFFFFFFFFFFFFFFull, 0x8000000000000001ull, 0x0fedcba987654321ull};
+        u64 h;
+        u64 r = setc_carry_chain(ca[i], cb[i], &h);
+        put_hex("setc_carry_chain.lo", r);
+        put_hex("setc_carry_chain.hi", h);
+    }
     put_hex("cmov32_false", cmov32_false());
     put_hex("cmov32_true", cmov32_true());
     put_hex("cmov32_mem_false", cmov32_mem_false(&one_word));

@@ -1,5 +1,5 @@
 //! Loader features real apps depend on: static TLS with TLS callbacks (x64, ARM64 and x86),
-//! delay-loaded imports, and x86 executables without base relocations, which only run at their
+//! delay-loaded imports, and executables without base relocations, which only run at their
 //! preferred base. The fixtures are built with clang for `*-pc-windows-msvc` and lld-link, then
 //! translated with `--host-binary` and run.
 //!
@@ -315,6 +315,81 @@ fn x86_static_tls_callbacks_and_threads() {
         "x86 main-thread ExitThread exited {:?}:\n{stdout}\nstderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&tc.dir);
+}
+
+/// Lua's and Perl's official x64 builds and Go programs have no relocations. Rosettost maps such
+/// an image at its preferred base when the program starts. The base here is above 4 GB, where
+/// macOS has room too (it reserves the low 4 GB of every process).
+#[test]
+fn x64_exe_without_relocations_runs_at_its_preferred_base() {
+    let Some(tc) = toolchain("x64_fixed") else {
+        return;
+    };
+    let k32 = tc.import_lib("loader_kernel32.def", "x64");
+    let obj = tc.compile(
+        "x86_64-pc-windows-msvc",
+        "x64_fixed_base.c",
+        "fixed64.obj",
+        &["FIXED_BASE=0x150000000ull"],
+    );
+    let exe = tc.link(
+        &[
+            "/entry:entry",
+            "/subsystem:console",
+            "/fixed",
+            "/base:0x150000000",
+        ],
+        &[&obj, &k32],
+        "fixed64.exe",
+    );
+    let out = translate_and_run(&exe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && !stdout.contains("FAIL") && stdout.ends_with("x64_fixed_base=ok\n"),
+        "fixed-base x64 exe exited {:?}:\n{stdout}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&tc.dir);
+}
+
+/// Windows doesn't load ARM64 images without relocations, and lld-link refuses to make one, so
+/// the test marks a normal one as relocation-free. Rosettost must refuse it rather than run it
+/// with the functions its data points to undiscovered.
+#[test]
+fn arm64_exe_without_relocations_is_refused() {
+    let Some(tc) = toolchain("arm64_fixed") else {
+        return;
+    };
+    let k32 = tc.import_lib("loader_kernel32.def", "arm64");
+    let obj = tc.compile(
+        "aarch64-pc-windows-msvc",
+        "x64_fixed_base.c",
+        "fixed_a64.obj",
+        &["FIXED_BASE=0x140000000ull"],
+    );
+    let exe = tc.link(
+        &["/entry:entry", "/subsystem:console"],
+        &[&obj, &k32],
+        "fixed_a64.exe",
+    );
+    let mut bytes = fs::read(&exe).unwrap();
+    let pe = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    bytes[pe + 22] |= 1; // IMAGE_FILE_RELOCS_STRIPPED in the COFF characteristics
+    fs::write(&exe, &bytes).unwrap();
+    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(tc.path("fixed_a64.bin"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&conv.stderr);
+    assert!(
+        !conv.status.success() && stderr.contains("ARM64 executable without relocations"),
+        "convert of a relocation-free ARM64 exe: {stderr}"
     );
     let _ = fs::remove_dir_all(&tc.dir);
 }

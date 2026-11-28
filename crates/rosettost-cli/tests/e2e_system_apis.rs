@@ -78,6 +78,24 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
     Some(bin)
 }
 
+/// Runs `cmd` and returns its output, killing it if it runs longer than `secs` seconds.
+fn output_within(cmd: &mut Command, secs: u64) -> Output {
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
+}
+
 fn assert_all_checks_passed(out: &Output, done_marker: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -115,6 +133,19 @@ fn child_processes_pipes_and_named_pipes() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// ninja reads its subprocess pipes through a completion port, and Rust's std makes its pipes
+/// with NtCreateNamedPipeFile and NtOpenFile.
+#[test]
+fn completion_ports_and_nt_pipes_behave_like_windows() {
+    let tmp = fresh_dir("iocp");
+    let Some(bin) = build_fixture(&tmp, "glue_iocp_win64", &["-lntdll"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_iocp=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn file_system_calls_follow_windows_rules() {
     let tmp = fresh_dir("files");
@@ -134,7 +165,16 @@ fn system_information_messages_locale_and_resources() {
     let Some(bin) = build_fixture(&tmp, "glue_sysinfo_win64", &["-lntdll", "-lversion"]) else {
         return;
     };
-    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    // A FIFO with no writer: GetBinaryType must reject it instead of waiting.
+    #[cfg(unix)]
+    {
+        let status = Command::new("mkfifo")
+            .arg(tmp.join("binary_type_fifo"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+    }
+    let out = output_within(Command::new(&bin).current_dir(&tmp), 120);
     assert_all_checks_passed(&out, "glue_sysinfo=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -279,6 +319,110 @@ fn console_program_helpers_behave_like_windows() {
         .output()
         .unwrap();
     assert_all_checks_passed(&out, "glue_console_apps=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Cursor visibility, the window rectangle and WriteConsoleOutput on a real terminal: the fixture
+/// runs under `script` on an 80x24 pseudo-terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn console_cells_and_cursor_on_a_terminal() {
+    if Command::new("script")
+        .arg("--version")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipping: util-linux script not installed");
+        return;
+    }
+    let tmp = fresh_dir("console_cells");
+    let Some(bin) = build_fixture(&tmp, "glue_console_cells_win64", &[]) else {
+        return;
+    };
+    let out = Command::new("script")
+        .arg("-qfec")
+        .arg(format!("stty cols 80 rows 24; {}", bin.display()))
+        .arg("/dev/null")
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains("FAIL") && text.contains("glue_console_cells=ok"),
+        "console cell checks failed:\n{text}"
+    );
+    // Cursor hidden then shown again, and "Hi" written at row 2, column 3 in bright green with
+    // the cursor saved and restored around it.
+    for want in [
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b7\x1b[2;3H\x1b[0;92;40mHi",
+        "\x1b[4;79H\x1b[0;37;40mzz\x1b[0m\x1b8",
+        // Byte 0xC4 in code page 437 is U+2500.
+        "\x1b7\x1b[7;6H\x1b[0;37;40m\u{2500}",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text:?}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn raise_fail_fast_exception_ends_the_process_at_once() {
+    let tmp = fresh_dir("fail_fast");
+    let Some(bin) = build_fixture(&tmp, "glue_fail_fast_win64", &[]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout == "before\n" && stderr.contains("0xE0001234"),
+        "stdout {stdout:?}, stderr {stderr:?}"
+    );
+    #[cfg(unix)]
+    {
+        // The exit status keeps the low byte of the code, as a Unix process can.
+        assert_eq!(out.status.code(), Some(0x34), "{:?}", out.status);
+    }
+
+    // A call outside the program names the address and the caller, and keeps the native stack
+    // that ROSETTOST_TRACE_CRASH asks for.
+    let out = Command::new(&bin)
+        .arg("badcall")
+        .env("ROSETTOST_TRACE_CRASH", "1")
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(125)
+            && stderr.contains("indirect call target 0x1234 outside guest image")
+            && stderr.lines().count() > 2,
+        "exit {:?}, stderr {stderr:?}",
+        out.status.code()
+    );
+
+    // Failing fast gives the terminal back as it was: echo is on again afterwards.
+    #[cfg(target_os = "linux")]
+    if Command::new("script")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let out = Command::new("script")
+            .arg("-qfec")
+            .arg(format!("stty sane; {} tty; stty -a", bin.display()))
+            .arg("/dev/null")
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("0xE0001234") && text.contains(" echo ") && text.contains(" icanon"),
+            "{text}"
+        );
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 

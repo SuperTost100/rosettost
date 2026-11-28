@@ -1071,6 +1071,49 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     if (ev) rt_win_event_op(ev, 0);
     return st;
 }
+
+static uint32_t g_wer_flags = 0, g_priority_boost_off = 0;
+
+/* GetSystemTimes: the time all CPUs spent idle, in the kernel (which on Windows includes the
+   idle time) and in user mode, as FILETIME durations. */
+static uint64_t rt_win_get_system_times(uint64_t *idle, uint64_t *kernel, uint64_t *user) {
+    uint64_t t_user = 0, t_sys = 0, t_idle = 0, hz = 100;
+#ifdef __APPLE__
+    host_cpu_load_info_data_t li;
+    mach_msg_type_number_t cnt = HOST_CPU_LOAD_INFO_COUNT;
+    mach_port_t host = mach_host_self();
+    kern_return_t kr = host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&li, &cnt);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr != KERN_SUCCESS) { g_last_error = 31; return 0; }
+    t_user = (uint64_t)li.cpu_ticks[CPU_STATE_USER] + li.cpu_ticks[CPU_STATE_NICE];
+    t_sys = li.cpu_ticks[CPU_STATE_SYSTEM];
+    t_idle = li.cpu_ticks[CPU_STATE_IDLE];
+#else
+    FILE *f = fopen("/proc/stat", "r");
+    unsigned long long u = 0, n = 0, sy = 0, id = 0, io = 0, irq = 0, sirq = 0;
+    int got = f ? fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &sy, &id, &io, &irq, &sirq) : 0;
+    if (f) fclose(f);
+    if (got < 4) { g_last_error = 31; return 0; }
+    t_user = u + n; t_sys = sy + irq + sirq; t_idle = id + io;
+    long tck = sysconf(_SC_CLK_TCK);
+    if (tck > 0) hz = (uint64_t)tck;
+#endif
+    if (idle) *idle = t_idle * 10000000ULL / hz;
+    if (kernel) *kernel = (t_sys + t_idle) * 10000000ULL / hz;
+    if (user) *user = t_user * 10000000ULL / hz;
+    return 1;
+}
+
+/* RaiseFailFastException: the process ends at once with the exception code, running no
+   exception handlers and no exit routines, as Windows does. */
+static void rt_win_raise_fail_fast(const uint8_t *record) {
+    uint32_t code = 0xC0000602u; /* STATUS_FAIL_FAST_EXCEPTION */
+    if (record) memcpy(&code, record, 4);
+    fprintf(stderr, "[rosettost] fail fast: exception 0x%08X\n", code);
+    fflush(stderr);
+    rt_run_exit_hook(); /* puts the terminal back; no guest exit routine runs */
+    _exit((int)code);
+}
 "##;
 
 pub const GLUE_LOCALE_EXT_C: &str = r##"
@@ -1498,6 +1541,95 @@ static uint64_t rt_win_fill_chars(uint64_t h, uint32_t ch, uint32_t n, uint32_t 
     return 1;
 }
 
+/* Cursor size and visibility: visibility is the DECTCEM escape; the size is only kept. */
+static uint32_t g_cursor_size = 25, g_cursor_visible = 1;
+static uint64_t rt_win_set_cursor_info(uint64_t h, const uint8_t *info) {
+    bool tty; int fd = rt_console_fd(h, &tty);
+    if (fd < 0 || !tty) { g_last_error = 6; return 0; }
+    uint32_t size = 0, vis = 0;
+    if (!info) { g_last_error = 998; return 0; }
+    memcpy(&size, info, 4); memcpy(&vis, info + 4, 4);
+    if (size < 1 || size > 100) { g_last_error = 87; return 0; }
+    g_cursor_size = size; g_cursor_visible = vis != 0;
+    rt_write_all(fd, vis ? "\033[?25h" : "\033[?25l", 6);
+    return 1;
+}
+static uint64_t rt_win_get_cursor_info(uint64_t h, uint8_t *info) {
+    bool tty; int fd = rt_console_fd(h, &tty);
+    if (fd < 0 || !tty) { g_last_error = 6; return 0; }
+    if (!info) { g_last_error = 998; return 0; }
+    memcpy(info, &g_cursor_size, 4); memcpy(info + 4, &g_cursor_visible, 4);
+    return 1;
+}
+
+/* SetConsoleWindowInfo: the window is the terminal's, which a program cannot move or resize, so
+   only a request for the window as it is succeeds. */
+static uint64_t rt_win_set_console_window_info(uint64_t h, bool absolute, const int16_t *rect) {
+    int fd = rt_handle_to_fd(h);
+    struct winsize ws;
+    if (fd < 0 || !isatty(fd) || ioctl(fd, TIOCGWINSZ, &ws) != 0) { g_last_error = 6; return 0; }
+    if (!rect) { g_last_error = 998; return 0; }
+    int16_t l = rect[0], t = rect[1], r = rect[2], b = rect[3];
+    bool same = absolute ? (l == 0 && t == 0 && r == (int16_t)(ws.ws_col - 1) && b == (int16_t)(ws.ws_row - 1))
+                         : (l == 0 && t == 0 && r == 0 && b == 0);
+    if (same) return 1;
+    if ((absolute && (l < 0 || t < 0 || r < l || b < t)) || r >= (int16_t)ws.ws_col || b >= (int16_t)ws.ws_row) { g_last_error = 87; return 0; }
+    g_last_error = 50; /* ERROR_NOT_SUPPORTED */
+    return 0;
+}
+
+/* WriteConsoleOutput: CHAR_INFO cells {char, attributes} from a buffer of `size` cells, starting
+   at `from`, written into the screen rectangle `region` (clipped to the terminal, and updated
+   to what was written). The cursor stays where it was. */
+static uint64_t rt_win_write_console_output(uint64_t h, const uint8_t *cells, uint32_t size, uint32_t from, int16_t *region, bool wide) {
+    int fd = rt_handle_to_fd(h);
+    struct winsize ws;
+    if (fd < 0 || !isatty(fd) || ioctl(fd, TIOCGWINSZ, &ws) != 0) { g_last_error = 6; return 0; }
+    if (!cells || !region) { g_last_error = 998; return 0; }
+    int bw = (int16_t)(size & 0xFFFF), bh = (int16_t)(size >> 16), fx = (int16_t)(from & 0xFFFF), fy = (int16_t)(from >> 16);
+    int l = region[0], t = region[1], r = region[2], b = region[3];
+    if (l < 0) { fx -= l; l = 0; }
+    if (t < 0) { fy -= t; t = 0; }
+    if (r >= ws.ws_col) r = ws.ws_col - 1;
+    if (b >= ws.ws_row) b = ws.ws_row - 1;
+    if (r - l >= bw - fx) r = l + bw - fx - 1;
+    if (b - t >= bh - fy) b = t + bh - fy - 1;
+    if (fx < 0 || fy < 0 || r < l || b < t) { region[2] = (int16_t)(region[0] - 1); region[3] = (int16_t)(region[1] - 1); return 1; }
+    rt_write_all(fd, "\0337", 2);
+    uint16_t cur_attr = 0xFFFF;
+    for (int y = t; y <= b; y++) {
+        char esc[64];
+        snprintf(esc, sizeof(esc), "\033[%d;%dH", y + 1, l + 1);
+        rt_write_all(fd, esc, strlen(esc));
+        for (int x = l; x <= r; x++) {
+            const uint8_t *cell = cells + 4 * ((size_t)(fy + y - t) * (size_t)bw + (size_t)(fx + x - l));
+            uint16_t ch = 0, attr = 0;
+            memcpy(&ch, cell, 2); memcpy(&attr, cell + 2, 2);
+            if (attr != cur_attr) {
+                int fg = ((attr & 1) ? 4 : 0) | ((attr & 2) ? 2 : 0) | ((attr & 4) ? 1 : 0);
+                int bg = ((attr & 0x10) ? 4 : 0) | ((attr & 0x20) ? 2 : 0) | ((attr & 0x40) ? 1 : 0);
+                snprintf(esc, sizeof(esc), "\033[0;%d;%dm", (attr & 8) ? 90 + fg : 30 + fg, (attr & 0x80) ? 100 + bg : 40 + bg);
+                rt_write_all(fd, esc, strlen(esc));
+                cur_attr = attr;
+            }
+            char out[8] = { 0 };
+            /* An ANSI cell is a byte in the console output code page. */
+            uint16_t u = ch;
+            if (!wide) {
+                uint8_t b = (uint8_t)ch;
+                u = rt_cp_kind(g_console_out_cp) == 1 ? rt_sb_to_u(g_console_out_cp, b) : (b < 0x80 ? b : 0xFFFD);
+                if (u == 0xFFFF) u = '?';
+            }
+            uint16_t w1[2] = { u, 0 };
+            if (!w1[0] || !rt_utf16_to_utf8(w1, out, sizeof(out)) || !out[0]) { out[0] = ' '; out[1] = 0; }
+            rt_write_all(fd, out, strlen(out));
+        }
+    }
+    rt_write_all(fd, "\033[0m\0338", 6);
+    region[0] = (int16_t)l; region[1] = (int16_t)t; region[2] = (int16_t)r; region[3] = (int16_t)b;
+    return 1;
+}
+
 /* --- Screen buffers: a second buffer is the terminal's alternate screen --- */
 static int g_alt_buffer_fd = -1;
 static uint64_t rt_win_create_screen_buffer(void) {
@@ -1672,6 +1804,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_version_ex_w" => {
             "c->rax = rt_win_get_version_ex((uint8_t*)(uintptr_t)c->rcx, true);"
         }
+        "rt_api_rtl_get_current_peb" => "rt_teb_base(); c->rax = (uint64_t)(uintptr_t)g_peb_buf;",
         "rt_api_rtl_get_version" => {
             "uint8_t *_i = (uint8_t*)(uintptr_t)c->rcx; uint32_t _sz = _i ? rd32(c->rcx) : 0; if (!_i) c->rax = 0xC000000Du; else { uint32_t _keep = _sz; if (_sz != 276u && _sz != 284u) { _sz = 276u; } memcpy(_i, &_sz, 4); rt_win_get_version_ex(_i, true); memcpy(_i, &_keep, 4); c->rax = 0; }"
         }
@@ -1735,6 +1868,26 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = 0; /* not supported: no sleep assertions */"
         }
         "rt_api_register_application_restart" => "c->rax = 0; /* S_OK */",
+        "rt_api_get_system_times" => {
+            "c->rax = rt_win_get_system_times((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, (uint64_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_raise_fail_fast_exception" => {
+            "rt_win_raise_fail_fast((const uint8_t*)(uintptr_t)c->rcx);"
+        }
+        // Windows Error Reporting does not exist on a Mac: the flags are kept for WerGetFlags.
+        "rt_api_wer_set_flags" => {
+            "__atomic_store_n(&g_wer_flags, (uint32_t)c->rcx, __ATOMIC_RELAXED); c->rax = 0; /* S_OK */"
+        }
+        "rt_api_wer_get_flags" => {
+            "uint32_t *_f = (uint32_t*)(uintptr_t)c->rdx; if (!_f) c->rax = 0x80070057u; /* E_INVALIDARG */ else { *_f = __atomic_load_n(&g_wer_flags, __ATOMIC_RELAXED); c->rax = 0; }"
+        }
+        // The scheduler has no priority boost to turn off; the setting is kept for the getter.
+        "rt_api_set_process_priority_boost" => {
+            "__atomic_store_n(&g_priority_boost_off, (uint32_t)c->rdx != 0, __ATOMIC_RELAXED); c->rax = 1;"
+        }
+        "rt_api_get_process_priority_boost" => {
+            "uint32_t *_d = (uint32_t*)(uintptr_t)c->rdx; if (!_d) { g_last_error = 998; c->rax = 0; } else { *_d = __atomic_load_n(&g_priority_boost_off, __ATOMIC_RELAXED); c->rax = 1; }"
+        }
         "rt_api_get_application_restart_settings" => {
             "c->rax = 0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */"
         }
@@ -2034,6 +2187,21 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "g_last_error = 5; c->rax = 0; /* the process already has its terminal */"
         }
         "rt_api_create_console_screen_buffer" => "c->rax = rt_win_create_screen_buffer();",
+        "rt_api_set_console_cursor_info" => {
+            "c->rax = rt_win_set_cursor_info(c->rcx, (const uint8_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_get_console_cursor_info" => {
+            "c->rax = rt_win_get_cursor_info(c->rcx, (uint8_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_set_console_window_info" => {
+            "c->rax = rt_win_set_console_window_info(c->rcx, (uint32_t)c->rdx != 0, (const int16_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_write_console_output_a" => {
+            "c->rax = rt_win_write_console_output(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, (int16_t*)(uintptr_t)rd64(c->rsp + 0x20), false);"
+        }
+        "rt_api_write_console_output_w" => {
+            "c->rax = rt_win_write_console_output(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, (int16_t*)(uintptr_t)rd64(c->rsp + 0x20), true);"
+        }
         "rt_api_set_console_active_screen_buffer" => "c->rax = rt_win_set_active_buffer(c->rcx);",
         "rt_api_set_console_screen_buffer_size" => {
             "c->rax = rt_win_set_buffer_size(c->rcx, (uint32_t)c->rdx);"
