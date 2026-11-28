@@ -1,0 +1,8 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+__std_type_info_compare
+__std_type_info_name
+__std_exception_copy
+__std_exception_destroy
+memcmp
+memset

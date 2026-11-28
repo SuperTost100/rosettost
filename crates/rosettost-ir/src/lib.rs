@@ -5,6 +5,9 @@ use rosettost_pe::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod crt_catalog;
+pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
+
 /// Minimal per-feature native macOS glue modules.
 /// Only features actually imported by the input PE are compiled into the output `.app`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -23,6 +26,8 @@ pub enum Feature {
     SyncPrimitives,
     Threading,
     DynamicLoader,
+    /// The Windows C runtime (msvcrt, UCRT, vcruntime): stdio, startup, strings, printf.
+    Crt,
 }
 
 impl Feature {
@@ -171,6 +176,8 @@ fn normalize_dll(dll_lower: &str) -> &str {
     if dll_lower.starts_with("api-ms-win-crt-")
         || dll_lower == "ucrtbase.dll"
         || dll_lower == "msvcrt.dll"
+        || dll_lower == "crtdll.dll"
+        || (dll_lower.starts_with("msvcr") && dll_lower.ends_with(".dll"))
         || dll_lower.starts_with("vcruntime")
     {
         "crt"
@@ -1575,6 +1582,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("crt", "exit") => direct!("crt!exit", "exit(code)", "rt_api_crt_exit"),
         ("crt", "_exit") => direct!("crt!_exit", "_exit(code)", "rt_api_exit_process"),
         ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
+        ("crt", other) => crt_catalog::lookup_crt(dll_lower, other),
 
         _ => None,
     }
@@ -1629,6 +1637,13 @@ pub fn audit_pe_graph(
         audit_module_imports(dll);
     }
 
+    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
+    // starts _beginthread threads through the CreateThread glue.
+    if required_features.contains(&Feature::Crt) {
+        required_features.insert(Feature::FileIo);
+        required_features.insert(Feature::ProcessEnv);
+        required_features.insert(Feature::Threading);
+    }
     if required_features.contains(&Feature::FileIo)
         || required_features.contains(&Feature::Console)
         || required_features.contains(&Feature::FileMapping)
