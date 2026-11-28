@@ -409,6 +409,26 @@ static RtWindow *rt_cui_window_locked(uint64_t hwnd) {
     return w;
 }
 
+/* GWLP_HINSTANCE: the module whose code the window procedure is, as the guest sees module
+   handles (a guest address on x86).
+   shortcut: Windows returns the hInstance passed to CreateWindowEx, which the GUI glue doesn't
+   record; the procedure's module is that instance unless a program creates windows for another
+   module. Return the recorded instance once the window table keeps it. */
+static uint64_t rt_cui_instance_of(uint64_t proc) {
+    size_t n = sizeof(g_mod_meta) / sizeof(g_mod_meta[0]);
+#ifdef RT_ARCH_X86
+    uint64_t base = g_x86_img_va;
+#else
+    uint64_t base = g_image_base;
+#endif
+    uint32_t off = 0;
+    if (proc >= base && proc - base < g_pe_image_size) {
+        uint64_t rel = proc - base;
+        for (size_t i = 0; i < n; i++) if (g_mod_meta[i].rva_offset <= rel && g_mod_meta[i].rva_offset >= off) off = g_mod_meta[i].rva_offset;
+    }
+    return base + off;
+}
+
 /* GetWindowLong(Ptr) and SetWindowLong(Ptr). `ptr_sized` is false for the LONG variants, which
    on 64-bit Windows refuse the pointer indexes (GWLP_WNDPROC, GWLP_HINSTANCE, GWLP_HWNDPARENT)
    and return the low 32 bits of the others. A successful set leaves the last error alone. */
@@ -424,7 +444,7 @@ static uint64_t rt_cui_window_long(uint64_t hwnd, int32_t index, bool set, uint6
     bool ok = true;
     switch (index) {
     case -4:  old = w->wndproc_va; if (set) w->wndproc_va = value; break;              /* GWLP_WNDPROC */
-    case -6:  old = g_image_base; break;                                                /* GWLP_HINSTANCE */
+    case -6:  old = rt_cui_instance_of(w->wndproc_va); break;                           /* GWLP_HINSTANCE */
     case -8:  old = w->parent_hwnd; break;                                              /* GWLP_HWNDPARENT */
     case -12: old = w->control_id; if (set) w->control_id = value; break;               /* GWLP_ID */
     case -16: old = w->style; if (set) w->style = (uint32_t)value; break;               /* GWL_STYLE */

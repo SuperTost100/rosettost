@@ -21,6 +21,11 @@ void entry(void) {
     CountFn attaches = plugin ? (CountFn)GetProcAddress(plugin, "plugin_thread_attaches") : NULL;
     check("plugin_loads_by_name", plugin != NULL && answer && attaches);
     check("plugin_runs", answer && answer(20) == 41);
+    typedef HWND (*MakeWindowFn)(HINSTANCE);
+    MakeWindowFn make = plugin ? (MakeWindowFn)GetProcAddress(plugin, "plugin_make_window") : NULL;
+    HWND pw = make ? make(plugin) : NULL;
+    check("window_instance_is_its_module", pw && GetWindowLongPtrA(pw, GWLP_HINSTANCE) == (LONG_PTR)plugin
+          && plugin != GetModuleHandleA(NULL));
     HANDLE t = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     WaitForSingleObject(t, INFINITE);
     CloseHandle(t);

@@ -987,7 +987,7 @@ fn load_dll_links_a_plugin_the_program_loads_by_name() {
             .arg(repo_root().join("tests/fixtures").join(src))
             .arg("-o")
             .arg(out)
-            .args(["-liphlpapi", "-lrpcrt4", "-lkernel32"])
+            .args(["-liphlpapi", "-lrpcrt4", "-luser32", "-lkernel32"])
             .output()
             .unwrap();
         assert!(
@@ -1025,7 +1025,11 @@ fn load_dll_links_a_plugin_the_program_loads_by_name() {
     // Nothing imports plugin.dll, so only --load-dll links it.
     let with = tmp.join("plugin_host_with");
     convert(&["--load-dll".as_ref(), plugin.as_os_str()], &with);
-    let run = Command::new(&with).current_dir(&tmp).output().unwrap();
+    let run = Command::new(&with)
+        .current_dir(&tmp)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(
         run.status.success() && !stdout.contains("FAIL") && stdout.contains("plugin_host=ok"),
@@ -1035,7 +1039,11 @@ fn load_dll_links_a_plugin_the_program_loads_by_name() {
 
     let without = tmp.join("plugin_host_without");
     convert(&[], &without);
-    let run = Command::new(&without).current_dir(&tmp).output().unwrap();
+    let run = Command::new(&without)
+        .current_dir(&tmp)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
     assert!(
         String::from_utf8_lossy(&run.stdout).contains("FAIL plugin_loads_by_name"),
         "{run:?}"
