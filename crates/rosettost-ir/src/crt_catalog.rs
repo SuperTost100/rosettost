@@ -176,6 +176,13 @@ static GROUPS: &[Group] = &[
             alias!("??_V@YAXPEAX@Z", operator_delete),
             alias!("??3@YAXPEAX_K@Z", operator_delete),
             alias!("??_V@YAXPEAX_K@Z", operator_delete),
+            // The x86 spellings of the same operators.
+            alias!("??2@YAPAXI@Z", operator_new),
+            alias!("??_U@YAPAXI@Z", operator_new),
+            alias!("??3@YAXPAX@Z", operator_delete),
+            alias!("??_V@YAXPAX@Z", operator_delete),
+            alias!("??3@YAXPAXI@Z", operator_delete),
+            alias!("??_V@YAXPAXI@Z", operator_delete),
             alias!("_CxxThrowException", cxx_throw),
             alias!("__CxxFrameHandler", cxx_frame_handler),
             alias!("__CxxFrameHandler2", cxx_frame_handler),

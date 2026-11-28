@@ -25,8 +25,8 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "\n#ifdef RT_CRT_GLUE\n    rt_crt_exit(c, (int)(uint32_t)c->rcx);\n#else\n    rt_detach_dlls(); exit((int)(uint32_t)c->rcx);\n#endif"
         }
         "rt_api_sleep" => "rt_win_sleep((uint32_t)c->rcx);",
-        "rt_api_get_tick_count" => "c->rax = (uint32_t)(rt_monotonic_ns() / 1000000ULL);",
-        "rt_api_get_tick_count64" => "c->rax = rt_monotonic_ns() / 1000000ULL;",
+        "rt_api_get_tick_count" => "c->rax = (uint32_t)rt_tick_count_ms();",
+        "rt_api_get_tick_count64" => "c->rax = rt_tick_count_ms();",
         "rt_api_get_current_process_id" => "c->rax = (uint64_t)(uint32_t)getpid();",
         "rt_api_get_current_thread_id" => "c->rax = rt_thread_id();",
         "rt_api_get_current_process" => "c->rax = ~0ULL;",
@@ -35,9 +35,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_set_last_error" => "g_last_error = (uint32_t)c->rcx;",
         "rt_api_return_zero" => "c->rax = 0;",
         "rt_api_return_one" => "c->rax = 1;",
-        "rt_api_is_processor_feature_present" => {
-            "\n#ifdef RT_ARCH_ARM64\n    c->rax = rt_a64_processor_feature((uint32_t)c->rcx);\n#else\n    uint32_t f = (uint32_t)c->rcx; c->rax = (f == 6 || f == 10 || f == 17) ? 1ULL : 0ULL;\n#endif"
-        }
+        "rt_api_is_processor_feature_present" => "c->rax = rt_processor_feature((uint32_t)c->rcx);",
         "rt_api_encode_pointer" => "c->rax = c->rcx;",
         "rt_api_output_debug_a" => "if (c->rcx) fputs((const char*)(uintptr_t)c->rcx, stderr);",
         "rt_api_output_debug_w" => {
