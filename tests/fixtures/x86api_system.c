@@ -139,7 +139,20 @@ static void process_checks(void) {
     CloseHandle(rd);
 }
 
+/* A system DLL loaded at run time: its handle and a function found by name in it. */
+static void module_checks(void) {
+    HMODULE ws = LoadLibraryA("ws2_32.dll");
+    HMODULE again = GetModuleHandleA("WS2_32");
+    FARPROC p = ws ? GetProcAddress(ws, "WSAStartup") : NULL;
+    SetLastError(0);
+    FARPROC none = ws ? GetProcAddress(ws, "NoSuchFunction") : NULL;
+    DWORD err = GetLastError();
+    printf("modules ws=%d same=%d proc=%d none=%d err=%lu free=%d\n", ws != NULL, again == ws, p != NULL, none == NULL, err,
+           ws ? FreeLibrary(ws) : 0);
+}
+
 int main(void) {
+    module_checks();
     file_checks();
     memory_checks();
     text_checks();
