@@ -19,12 +19,16 @@ impl Lifter for Arm64Lifter {
         _app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     ) -> Result<Vec<LiftedFunction>, LiftError> {
-        let mut func_queue: VecDeque<u32> = VecDeque::new();
+        // (function start, weak). Weak starts are only referenced as addresses (DIR64 pointers,
+        // ADR/ADRP+ADD) and may be data placed in `.text`; they are lifted only when their bytes
+        // decode as plausible code, or when real code later calls them directly.
+        let mut func_queue: VecDeque<(u32, bool)> = VecDeque::new();
         let mut known_funcs: BTreeSet<u32> = BTreeSet::new();
+        let mut rejected_weak: BTreeSet<u32> = BTreeSet::new();
 
-        let enqueue = |rva: u32, q: &mut VecDeque<u32>, seen: &mut BTreeSet<u32>| {
+        let enqueue = |rva: u32, q: &mut VecDeque<(u32, bool)>, seen: &mut BTreeSet<u32>| {
             if (rva & 3) == 0 && is_exec_rva(pe, rva) && seen.insert(rva) {
-                q.push_back(rva);
+                q.push_back((rva, false));
             }
         };
 
@@ -50,20 +54,107 @@ impl Lifter for Arm64Lifter {
                 if let Some(target_rva) = va
                     .checked_sub(pe.image_base)
                     .and_then(|d| u32::try_from(d).ok())
+                    && (target_rva & 3) == 0
                     && is_exec_rva(pe, target_rva)
                 {
-                    enqueue(target_rva, &mut func_queue, &mut known_funcs);
+                    func_queue.push_back((target_rva, true));
                 }
             }
         }
 
+        // Strong starts are decoded first. Weak ones wait until no strong start is left, so the
+        // functions known not to return are known by then: decoding a weak candidate stops after
+        // a call to one, instead of running into the data that often follows it.
+        let mut weak_queue: VecDeque<u32> = VecDeque::new();
+        for (rva, weak) in std::mem::take(&mut func_queue) {
+            if weak {
+                weak_queue.push_back(rva);
+            } else {
+                func_queue.push_back((rva, false));
+            }
+        }
         let mut decoded_funcs: BTreeMap<u32, DecodedFunction> = BTreeMap::new();
-        while let Some(fn_rva) = func_queue.pop_front() {
-            let (decoded, callees) = decode_function_arm64(pe, fn_rva, &known_funcs);
-            for callee in callees {
+        let mut noreturn: BTreeSet<u32> = BTreeSet::new();
+        let mut noreturn_stale = true;
+        loop {
+            let fn_rva = if let Some((rva, _)) = func_queue.pop_front() {
+                rva
+            } else if let Some(rva) = weak_queue.pop_front() {
+                if known_funcs.contains(&rva) || rejected_weak.contains(&rva) {
+                    continue;
+                }
+                if noreturn_stale {
+                    // Computed once: functions decoded later are absent from the set, which
+                    // only means decoding continues after calls to them.
+                    noreturn = noreturn_functions(&decoded_funcs);
+                    noreturn_stale = false;
+                }
+                let mut decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn);
+                if decoded.implausible {
+                    // The bad bytes may follow a call to a helper that never returns and is not
+                    // decoded yet (only this candidate calls it). Decode its direct callees,
+                    // see which of them never return, and try once more.
+                    let callees: BTreeMap<u32, DecodedFunction> = decoded
+                        .callees
+                        .iter()
+                        .filter(|t| !decoded_funcs.contains_key(t))
+                        .map(|&t| (t, decode_function_arm64(pe, t, &known_funcs, &noreturn)))
+                        .collect();
+                    let mut with_callees = noreturn.clone();
+                    with_callees.extend(noreturn_functions_assuming(&callees, &noreturn));
+                    if with_callees.len() > noreturn.len() {
+                        decoded = decode_function_arm64(pe, rva, &known_funcs, &with_callees);
+                    }
+                }
+                if decoded.implausible {
+                    rejected_weak.insert(rva);
+                    continue;
+                }
+                known_funcs.insert(rva);
+                for &callee in &decoded.callees {
+                    enqueue(callee, &mut func_queue, &mut known_funcs);
+                }
+                weak_queue.extend(decoded.code_refs.iter().copied());
+                decoded_funcs.insert(rva, decoded);
+                continue;
+            } else {
+                break;
+            };
+            let decoded = decode_function_arm64(pe, fn_rva, &known_funcs, &noreturn);
+            for &callee in &decoded.callees {
                 enqueue(callee, &mut func_queue, &mut known_funcs);
             }
+            weak_queue.extend(decoded.code_refs.iter().copied());
             decoded_funcs.insert(fn_rva, decoded);
+        }
+
+        // Decode again the functions that call one that never returns, so the bytes after such
+        // a call (padding, literal pools, the next function) are not lifted as part of them.
+        let mut settled: BTreeSet<u32> = BTreeSet::new();
+        for _ in 0..4 {
+            let noreturn = noreturn_functions(&decoded_funcs);
+            let redo: Vec<u32> = decoded_funcs
+                .iter()
+                .filter(|(rva, _)| !settled.contains(rva))
+                .filter(|(_, d)| {
+                    d.insns.iter().any(|(&rva, &w)| {
+                        bl_target(rva, w).is_some_and(|t| noreturn.contains(&t))
+                            && d.insns.contains_key(&rva.saturating_add(4))
+                    })
+                })
+                .map(|(&rva, _)| rva)
+                .collect();
+            if redo.is_empty() {
+                break;
+            }
+            for rva in redo {
+                let decoded = decode_function_arm64(pe, rva, &known_funcs, &noreturn);
+                if decoded.insns.len() == decoded_funcs[&rva].insns.len() {
+                    // The code after the call is reached another way too.
+                    settled.insert(rva);
+                }
+                decoded_funcs.insert(rva, decoded);
+            }
         }
 
         // Identify ARM64 IAT import thunks: `ADRP Xn, page; LDR Xn, [Xn, #off]; BR Xn`
@@ -76,6 +167,11 @@ impl Lifter for Arm64Lifter {
             }
         }
 
+        let nonlocal: BTreeMap<u32, NonLocal> = decoded_funcs
+            .iter()
+            .filter_map(|(&rva, d)| Some((rva, classify_nonlocal(rva, &d.insns)?)))
+            .collect();
+
         let mut lifted = Vec::with_capacity(decoded_funcs.len());
         for (&fn_rva, decoded) in &decoded_funcs {
             let ctx = LiftCtx {
@@ -84,6 +180,7 @@ impl Lifter for Arm64Lifter {
                 jump_tables: &decoded.jump_tables,
                 known_funcs: &known_funcs,
                 iat_thunks: &iat_thunks,
+                nonlocal: &nonlocal,
             };
             lifted.push(lift_function_arm64(&ctx, fn_rva));
         }
@@ -146,149 +243,497 @@ fn detect_arm64_iat_thunk(fn_rva: u32, insns: &BTreeMap<u32, u32>) -> Option<u32
     page_rva.checked_add(imm12)
 }
 
+/// Target of a `BL` at `rva`; `None` for any other instruction.
+fn bl_target(rva: u32, w: u32) -> Option<u32> {
+    if (w & 0xFC00_0000) != 0x9400_0000 {
+        return None;
+    }
+    add_signed_rva(rva, sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4)
+}
+
+/// Decoded functions that cannot return to their caller: no `RET`, no `BR`, and every tail
+/// call and every call at the end of the decoded code goes
+/// to another such function (the compiler's `[[noreturn]]` helpers, `_invalid_parameter`
+/// wrappers, throw helpers). Starts from all functions and removes each one with a way out
+/// until nothing changes, so mutually recursive helpers stay in the set.
+fn noreturn_functions(funcs: &BTreeMap<u32, DecodedFunction>) -> BTreeSet<u32> {
+    noreturn_functions_assuming(funcs, &BTreeSet::new())
+}
+
+/// [`noreturn_functions`] for `funcs`, given that the functions in `assumed` (outside `funcs`)
+/// are already known not to return.
+fn noreturn_functions_assuming(
+    funcs: &BTreeMap<u32, DecodedFunction>,
+    assumed: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
+    // Per function: whether it certainly has a way out, and the functions it returns through.
+    let mut deps: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut returns: BTreeSet<u32> = BTreeSet::new();
+    for (&f, d) in funcs {
+        let mut exit = d.insns.len() >= MAX_FUNCTION_INSNS;
+        let mut through: Vec<u32> = Vec::new();
+        let mut tail = |t: u32, exit: &mut bool| {
+            if funcs.contains_key(&t) {
+                through.push(t);
+            } else if assumed.contains(&t) {
+                // never returns: no way out through it
+            } else {
+                *exit = true; // an import thunk or an unresolved target
+            }
+        };
+        for (&rva, &w) in &d.insns {
+            // Any BR counts, even with a recovered jump table: a table may be incomplete, and a
+            // function wrongly taken for one that never returns would cut its callers short.
+            if (w & 0xFFFF_FC1F) == 0xD65F_0000 || (w & 0xFFFF_FC1F) == 0xD61F_0000 {
+                exit = true;
+            }
+            if (w & 0xFC00_0000) == 0x1400_0000 {
+                let off = sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4;
+                if let Some(t) = add_signed_rva(rva, off)
+                    && !d.insns.contains_key(&t)
+                {
+                    tail(t, &mut exit);
+                }
+            }
+            if let Some(t) = conditional_branch_target(rva, w)
+                && !d.insns.contains_key(&t)
+            {
+                tail(t, &mut exit);
+            }
+            if falls_through(w) && !d.insns.contains_key(&rva.saturating_add(4)) {
+                match bl_target(rva, w) {
+                    Some(t) => tail(t, &mut exit),
+                    None => exit = true,
+                }
+            }
+        }
+        if exit {
+            returns.insert(f);
+        } else {
+            deps.insert(f, through);
+        }
+    }
+    loop {
+        let newly: Vec<u32> = deps
+            .iter()
+            .filter(|(_, through)| through.iter().any(|t| returns.contains(t)))
+            .map(|(&f, _)| f)
+            .collect();
+        if newly.is_empty() {
+            break;
+        }
+        for f in newly {
+            deps.remove(&f);
+            returns.insert(f);
+        }
+    }
+    deps.into_keys().collect()
+}
+
 /// Instructions decoded for one function, plus the jump tables recovered at its `BR` sites.
 struct DecodedFunction {
     insns: BTreeMap<u32, u32>,
     /// `BR` instruction RVA -> case targets recovered from its jump table.
     jump_tables: BTreeMap<u32, Vec<u32>>,
+    /// Direct `BL` targets and `B` tail calls: certainly code.
+    callees: Vec<u32>,
+    /// Executable addresses formed with ADR or ADRP+ADD that are not jump table parts: code
+    /// (callbacks, leaf functions) or data placed in `.text`.
+    code_refs: Vec<u32>,
+    /// The function decoded an encoding compilers never emit (see [`is_implausible_word`]).
+    implausible: bool,
 }
 
 /// Cap on instructions decoded per function.
 const MAX_FUNCTION_INSNS: usize = 32_768;
 
+/// Encodings no Windows compiler emits in user-mode code: the reserved group (UDF, including the
+/// all-zero word), the unallocated groups, SME and SVE. Windows does not run SVE or SME code, and
+/// MSVC places jump tables and constants inside `.text`, so a weakly referenced start that
+/// decodes into one of these is data.
+fn is_implausible_word(w: u32) -> bool {
+    matches!((w >> 25) & 0xF, 0b0000..=0b0011) || is_undefined_word(w)
+}
+
+/// Words the architecture leaves undefined, which raise an exception when executed: the
+/// reserved group (UDF and the rest of op0 = 0000 with bit 31 clear), the unallocated groups
+/// op0 = 0001 and 0011, and SIMD structure loads and stores with bit 31 set (0xCCCCCCCC, the
+/// padding MSVC puts after calls that do not return, is one). Lifting one as a trap is exact.
+fn is_undefined_word(w: u32) -> bool {
+    match (w >> 25) & 0xF {
+        0b0000 => (w >> 31) == 0,
+        0b0001 | 0b0011 => true,
+        _ => (w & 0xBE00_0000) == 0x8C00_0000,
+    }
+}
+
+/// Whether execution can continue at the next word after `w`.
+fn falls_through(w: u32) -> bool {
+    let is_b = (w & 0xFC00_0000) == 0x1400_0000;
+    let is_br_or_ret = (w & 0xFFFF_FC1F) == 0xD61F_0000 || (w & 0xFFFF_FC1F) == 0xD65F_0000;
+    let is_brk = (w & 0xFFE0_001F) == 0xD420_0000;
+    !(is_b || is_br_or_ret || is_brk || is_undefined_word(w))
+}
+
+/// The decoded instructions of a function as a control flow graph, to find the value a register
+/// holds where a straight-line run starts. Compilers load a jump table base into a register
+/// once, before a loop around the `switch`, so it is not in the run that ends in `BR`.
+///
+/// Calls do not count as writing x0-x18: with interprocedural register allocation LLVM keeps a
+/// table base in x14 across calls to functions it knows leave x14 alone. Getting a table wrong
+/// cannot change what the program does, because the lifted `BR` still dispatches on the
+/// address it computes at run time; the table only decides which targets get a direct label.
+struct Cfg<'a> {
+    fn_rva: u32,
+    insns: &'a BTreeMap<u32, u32>,
+    preds: BTreeMap<u32, Vec<u32>>,
+}
+
+impl<'a> Cfg<'a> {
+    fn new(
+        fn_rva: u32,
+        insns: &'a BTreeMap<u32, u32>,
+        jump_tables: &BTreeMap<u32, Vec<u32>>,
+    ) -> Self {
+        let mut preds: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&rva, &w) in insns {
+            let mut succ: Vec<u32> = Vec::new();
+            if falls_through(w) {
+                succ.push(rva.saturating_add(4));
+            }
+            if (w & 0xFC00_0000) == 0x1400_0000 {
+                let off = sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4;
+                succ.extend(add_signed_rva(rva, off));
+            }
+            succ.extend(conditional_branch_target(rva, w));
+            if let Some(t) = jump_tables.get(&rva) {
+                succ.extend(t.iter().copied());
+            }
+            for s in succ {
+                if insns.contains_key(&s) {
+                    preds.entry(s).or_default().push(rva);
+                }
+            }
+        }
+        Cfg {
+            fn_rva,
+            insns,
+            preds,
+        }
+    }
+
+    /// The address `reg` holds on entry to the instruction at `rva`, when every path from the
+    /// function entry sets it to the same ADR or ADRP(+ADD) value, with the RVAs of the ADR and
+    /// ADD instructions that form it.
+    fn address_before(&self, rva: u32, reg: u32, depth: u32) -> Option<(u32, BTreeSet<u32>)> {
+        if depth > 4 || reg == 31 {
+            return None;
+        }
+        let mut defs: BTreeSet<u32> = BTreeSet::new();
+        let mut seen: BTreeSet<u32> = BTreeSet::from([rva]);
+        let mut work = vec![rva];
+        while let Some(at) = work.pop() {
+            if at == self.fn_rva {
+                return None; // the register comes from the caller
+            }
+            // Code with no known predecessor is reached through a jump table that is not
+            // recovered yet, often the very one being resolved: its case bodies loop back.
+            let Some(preds) = self.preds.get(&at) else {
+                continue;
+            };
+            for &p in preds {
+                if gpr_writes(self.insns[&p]).contains(&Some(reg)) {
+                    defs.insert(p);
+                } else if seen.insert(p) {
+                    work.push(p);
+                }
+            }
+        }
+        let mut value: Option<u32> = None;
+        let mut insns = BTreeSet::new();
+        for d in defs {
+            let (v, from) = self.eval_def(d, reg, depth)?;
+            if *value.get_or_insert(v) != v {
+                return None;
+            }
+            insns.extend(from);
+        }
+        Some((value?, insns))
+    }
+
+    /// The address the instruction at `rva` writes to `reg`: ADR, ADRP, ADD #imm or MOV.
+    fn eval_def(&self, rva: u32, reg: u32, depth: u32) -> Option<(u32, BTreeSet<u32>)> {
+        let w = self.insns[&rva];
+        if (w & 0x1F) != reg {
+            return None;
+        }
+        if (w & 0x9F00_0000) == 0x1000_0000 {
+            let immlo = u64::from((w >> 29) & 0x3);
+            let immhi = u64::from((w >> 5) & 0x7FFFF);
+            let t = add_signed_rva(rva, sign_extend((immhi << 2) | immlo, 21))?;
+            return Some((t, BTreeSet::from([rva])));
+        }
+        if let Some((_, page)) = decode_adrp_rva(rva, w) {
+            return Some((page, BTreeSet::new()));
+        }
+        if (w & 0xFF80_0000) == 0x9100_0000 {
+            let rn = (w >> 5) & 0x1F;
+            let shift = if (w & 0x0040_0000) != 0 { 12 } else { 0 };
+            let imm = ((w >> 10) & 0xFFF) << shift;
+            let (base, _) = self.address_before(rva, rn, depth + 1)?;
+            return Some((base.checked_add(imm)?, BTreeSet::from([rva])));
+        }
+        if (w & 0xFFE0_FFE0) == 0xAA00_03E0 {
+            return self.address_before(rva, (w >> 16) & 0x1F, depth + 1);
+        }
+        None
+    }
+}
+
+/// A `BR` whose jump table could not be recovered from its own straight-line run, kept to retry
+/// once the rest of the function is decoded.
+struct PendingBr {
+    run: Vec<(u32, u32)>,
+    entry_bound: Option<(u32, u64)>,
+}
+
 fn decode_function_arm64(
     pe: &PeFile,
     fn_rva: u32,
     known_funcs: &BTreeSet<u32>,
-) -> (DecodedFunction, Vec<u32>) {
+    noreturn: &BTreeSet<u32>,
+) -> DecodedFunction {
+    // Jump tables sit in `.text` too, sometimes right after a call that does not return. Decoding
+    // falls through into them before the `BR` that uses them is found, so decode again with the
+    // table bytes excluded whenever that happened.
+    let mut barriers: Vec<(u32, u32)> = Vec::new();
+    loop {
+        let (decoded, tables) = decode_function_pass(pe, fn_rva, known_funcs, noreturn, &barriers);
+        // A range a branch jumps into is code, whatever the table guess said.
+        let branch_targets: BTreeSet<u32> = decoded
+            .insns
+            .iter()
+            .filter_map(|(&rva, &w)| {
+                conditional_branch_target(rva, w).or_else(|| {
+                    ((w & 0xFC00_0000) == 0x1400_0000).then(|| {
+                        add_signed_rva(rva, sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4)
+                    })?
+                })
+            })
+            .collect();
+        let overlapping: Vec<(u32, u32)> = tables
+            .into_iter()
+            .filter(|&(lo, hi)| decoded.insns.range(lo..hi).next().is_some())
+            .filter(|&(lo, hi)| branch_targets.range(lo..hi).next().is_none())
+            .filter(|r| !barriers.contains(r))
+            .collect();
+        if overlapping.is_empty() || barriers.len() > 64 {
+            return decoded;
+        }
+        barriers.extend(overlapping);
+    }
+}
+
+/// One decoding pass; returns the function and the byte ranges of the jump tables it recovered.
+fn decode_function_pass(
+    pe: &PeFile,
+    fn_rva: u32,
+    known_funcs: &BTreeSet<u32>,
+    noreturn: &BTreeSet<u32>,
+    barriers: &[(u32, u32)],
+) -> (DecodedFunction, Vec<(u32, u32)>) {
     let mut insns: BTreeMap<u32, u32> = BTreeMap::new();
     let mut jump_tables: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut table_ranges: Vec<(u32, u32)> = Vec::new();
     let mut queue: VecDeque<u32> = VecDeque::new();
     let mut visited: BTreeSet<u32> = BTreeSet::new();
     let mut callees: Vec<u32> = Vec::new();
-    // Code addresses formed with ADR or ADRP+ADD: (instruction RVA, target). They become callees
-    // once decoding finishes, unless they turned out to form a jump table anchor or base.
+    let mut implausible = false;
+    // Code addresses formed with ADR or ADRP+ADD: (instruction RVA, target). They become code
+    // references once decoding finishes, unless they turned out to form a jump table anchor or
+    // base.
     let mut address_taken: Vec<(u32, u32)> = Vec::new();
     let mut jump_table_addr_insns: BTreeSet<u32> = BTreeSet::new();
     // Run start -> (index register, entry count) proven by the `CMP; B.LS/B.LO` whose taken edge
     // is the only known way into it, for jump tables placed behind such a branch.
     let mut entry_bounds: BTreeMap<u32, (u32, u64)> = BTreeMap::new();
+    let mut pending: BTreeMap<u32, PendingBr> = BTreeMap::new();
+    let in_barrier = |rva: u32| barriers.iter().any(|&(lo, hi)| rva >= lo && rva < hi);
 
     queue.push_back(fn_rva);
     visited.insert(fn_rva);
 
-    while let Some(mut cur) = queue.pop_front() {
-        let entry_bound = entry_bounds.get(&cur).copied();
-        let mut recent_adrp: [Option<u32>; 32] = [None; 32];
-        // The straight-line run decoded so far, for jump table pattern matching at `BR`.
-        let mut run: Vec<(u32, u32)> = Vec::new();
-        while insns.len() < MAX_FUNCTION_INSNS {
-            if insns.contains_key(&cur) {
-                break;
-            }
-            if !is_exec_rva(pe, cur) {
-                break;
-            }
-            let Some(w) = read_word(pe, cur) else {
-                break;
-            };
-            insns.insert(cur, w);
-            run.push((cur, w));
-            let next = cur.saturating_add(4);
+    loop {
+        while let Some(mut cur) = queue.pop_front() {
+            let entry_bound = entry_bounds.get(&cur).copied();
+            let mut recent_adrp: [Option<u32>; 32] = [None; 32];
+            // The straight-line run decoded so far, for jump table pattern matching at `BR`.
+            let mut run: Vec<(u32, u32)> = Vec::new();
+            while insns.len() < MAX_FUNCTION_INSNS {
+                if insns.contains_key(&cur) || in_barrier(cur) || !is_exec_rva(pe, cur) {
+                    break;
+                }
+                let Some(w) = read_word(pe, cur) else {
+                    break;
+                };
+                implausible |= is_implausible_word(w);
+                insns.insert(cur, w);
+                run.push((cur, w));
+                let next = cur.saturating_add(4);
 
-            // Discover address-taken leaf functions formed via ADR or ADRP+ADD.
-            if (w & 0x9F00_0000) == 0x1000_0000 {
-                // ADR Xd, target
-                let immlo = u64::from((w >> 29) & 0x3);
-                let immhi = u64::from((w >> 5) & 0x7FFFF);
-                let imm = sign_extend((immhi << 2) | immlo, 21);
-                if let Some(t) = add_signed_rva(cur, imm)
-                    && (t & 3) == 0
-                    && is_exec_rva(pe, t)
-                {
-                    address_taken.push((cur, t));
-                }
-            } else if let Some((rd, page)) = decode_adrp_rva(cur, w) {
-                recent_adrp[rd as usize] = Some(page);
-            } else if (w & 0xFF80_0000) == 0x9100_0000 {
-                // ADD Xd, Xn, #imm12
-                let rn = ((w >> 5) & 0x1F) as usize;
-                let rd = (w & 0x1F) as usize;
-                let shift12 = (w & 0x0040_0000) != 0;
-                let imm12 = ((w >> 10) & 0xFFF) << (if shift12 { 12 } else { 0 });
-                if let Some(page) = recent_adrp[rn]
-                    && let Some(t) = page.checked_add(imm12)
-                    && (t & 3) == 0
-                    && is_exec_rva(pe, t)
-                {
-                    address_taken.push((cur, t));
-                }
-                if rd < 31 {
-                    recent_adrp[rd] = None;
-                }
-            }
-
-            // B (0x1400_0000) / BL (0x9400_0000)
-            if (w & 0x7C00_0000) == 0x1400_0000 {
-                let is_bl = (w & 0x8000_0000) != 0;
-                let off = sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4;
-                if let Some(t) = add_signed_rva(cur, off)
-                    && is_exec_rva(pe, t)
-                {
-                    if is_bl || (t != fn_rva && known_funcs.contains(&t)) {
-                        callees.push(t);
-                    } else if visited.insert(t) {
-                        queue.push_back(t);
-                    } else {
-                        entry_bounds.remove(&t);
+                // Discover address-taken leaf functions formed via ADR or ADRP+ADD.
+                if (w & 0x9F00_0000) == 0x1000_0000 {
+                    // ADR Xd, target
+                    let immlo = u64::from((w >> 29) & 0x3);
+                    let immhi = u64::from((w >> 5) & 0x7FFFF);
+                    let imm = sign_extend((immhi << 2) | immlo, 21);
+                    if let Some(t) = add_signed_rva(cur, imm)
+                        && (t & 3) == 0
+                        && is_exec_rva(pe, t)
+                    {
+                        address_taken.push((cur, t));
+                    }
+                } else if let Some((rd, page)) = decode_adrp_rva(cur, w) {
+                    recent_adrp[rd as usize] = Some(page);
+                } else if (w & 0xFF80_0000) == 0x9100_0000 {
+                    // ADD Xd, Xn, #imm12
+                    let rn = ((w >> 5) & 0x1F) as usize;
+                    let rd = (w & 0x1F) as usize;
+                    let shift12 = (w & 0x0040_0000) != 0;
+                    let imm12 = ((w >> 10) & 0xFFF) << (if shift12 { 12 } else { 0 });
+                    if let Some(page) = recent_adrp[rn]
+                        && let Some(t) = page.checked_add(imm12)
+                        && (t & 3) == 0
+                        && is_exec_rva(pe, t)
+                    {
+                        address_taken.push((cur, t));
+                    }
+                    if rd < 31 {
+                        recent_adrp[rd] = None;
                     }
                 }
-                if is_bl {
+
+                // B (0x1400_0000) / BL (0x9400_0000)
+                if (w & 0x7C00_0000) == 0x1400_0000 {
+                    let is_bl = (w & 0x8000_0000) != 0;
+                    let off = sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4;
+                    if let Some(t) = add_signed_rva(cur, off)
+                        && is_exec_rva(pe, t)
+                    {
+                        if is_bl || (t != fn_rva && known_funcs.contains(&t)) {
+                            callees.push(t);
+                        } else if visited.insert(t) {
+                            queue.push_back(t);
+                        } else {
+                            entry_bounds.remove(&t);
+                        }
+                    }
+                    if is_bl {
+                        if add_signed_rva(cur, off).is_some_and(|t| noreturn.contains(&t)) {
+                            break;
+                        }
+                        cur = next;
+                        continue;
+                    }
+                    break;
+                }
+                if let Some(t) = conditional_branch_target(cur, w) {
+                    if is_exec_rva(pe, t) {
+                        if visited.insert(t) {
+                            queue.push_back(t);
+                            if let Some(bound) = taken_branch_bound(&run) {
+                                entry_bounds.insert(t, bound);
+                            }
+                        } else {
+                            entry_bounds.remove(&t);
+                        }
+                    }
                     cur = next;
                     continue;
                 }
-                break;
-            }
-            if let Some(t) = conditional_branch_target(cur, w) {
-                if is_exec_rva(pe, t) {
-                    if visited.insert(t) {
-                        queue.push_back(t);
-                        if let Some(bound) = taken_branch_bound(&run) {
-                            entry_bounds.insert(t, bound);
+                // BR Xn: a jump table dispatch when the preceding code matches the pattern.
+                if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
+                    match recover_jump_table_arm64(pe, &run, entry_bound, known_funcs, None) {
+                        Some(table) => {
+                            jump_table_addr_insns.extend(&table.address_insns);
+                            table_ranges.push(table.bytes);
+                            for &t in &table.targets {
+                                if visited.insert(t) {
+                                    queue.push_back(t);
+                                }
+                            }
+                            jump_tables.insert(cur, table.targets);
                         }
-                    } else {
-                        entry_bounds.remove(&t);
+                        None => {
+                            pending.insert(
+                                cur,
+                                PendingBr {
+                                    run: std::mem::take(&mut run),
+                                    entry_bound,
+                                },
+                            );
+                        }
                     }
+                    break;
+                }
+                // RET, BRK, and UDF or unallocated words (the guard or padding compilers put
+                // after calls that do not return)
+                if !falls_through(w) {
+                    break;
                 }
                 cur = next;
-                continue;
             }
-            // BR Xn: a jump table dispatch when the preceding code matches the pattern.
-            if (w & 0xFFFF_FC1F) == 0xD61F_0000 {
-                if let Some(table) = recover_jump_table_arm64(pe, &run, entry_bound) {
-                    jump_table_addr_insns.extend(table.address_insns);
-                    for &t in &table.targets {
-                        if visited.insert(t) {
-                            queue.push_back(t);
-                        }
-                    }
-                    jump_tables.insert(cur, table.targets);
+        }
+
+        // Retry the `BR`s left over with the whole function's control flow, which can follow a
+        // table base back to where it was loaded before a loop.
+        let mut recovered: Vec<(u32, JumpTable)> = Vec::new();
+        {
+            let cfg = Cfg::new(fn_rva, &insns, &jump_tables);
+            for (&br, p) in &pending {
+                if let Some(table) =
+                    recover_jump_table_arm64(pe, &p.run, p.entry_bound, known_funcs, Some(&cfg))
+                {
+                    recovered.push((br, table));
                 }
-                break;
             }
-            // RET (0xD65F_0000) / BRK (0xD420_0000)
-            if (w & 0xFFFF_FC1F) == 0xD65F_0000 || (w & 0xFFE0_001F) == 0xD420_0000 {
-                break;
+        }
+        if recovered.is_empty() {
+            break;
+        }
+        // The case bodies decoded from here on can reuse the base register (x14 = x27 in a
+        // case, then reloaded before the loop goes round), which would make a second look at
+        // the same `BR` ambiguous. The table found now stays: see [`Cfg`] for why a wrong one
+        // is harmless as long as it is not also a decoding barrier, so tables found through the
+        // control flow (whose base may be a stale guess) never become one: they are the
+        // compiler-style tables in `.rdata` anyway.
+        for (br, table) in recovered {
+            pending.remove(&br);
+            jump_table_addr_insns.extend(&table.address_insns);
+            for &t in &table.targets {
+                if visited.insert(t) {
+                    queue.push_back(t);
+                }
             }
-            cur = next;
+            jump_tables.insert(br, table.targets);
         }
     }
-    for (insn_rva, target) in address_taken {
-        if !jump_table_addr_insns.contains(&insn_rva) {
-            callees.push(target);
-        }
-    }
-    (DecodedFunction { insns, jump_tables }, callees)
+
+    let code_refs = address_taken
+        .into_iter()
+        .filter(|(insn_rva, _)| !jump_table_addr_insns.contains(insn_rva))
+        .map(|(_, target)| target)
+        .collect();
+    (
+        DecodedFunction {
+            insns,
+            jump_tables,
+            callees,
+            code_refs,
+            implausible,
+        },
+        table_ranges,
+    )
 }
 
 /// Target RVA of B.cond, CBZ/CBNZ or TBZ/TBNZ; `None` for any other instruction.
@@ -308,13 +753,15 @@ fn conditional_branch_target(rva: u32, w: u32) -> Option<u32> {
 struct JumpTable {
     /// RVAs of the ADR/ADRP+ADD instructions forming the anchor and the table base. They take
     /// addresses of code or data, not of functions.
-    address_insns: [u32; 2],
+    address_insns: BTreeSet<u32>,
     targets: Vec<u32>,
+    /// The table's bytes, `[start, end)`.
+    bytes: (u32, u32),
 }
 
 /// General-purpose registers an instruction writes, for the backwards def search below. It may
 /// over-report (that only makes a jump table pattern fail to match) but never misses a write.
-fn gpr_writes(w: u32) -> [Option<u32>; 3] {
+fn gpr_writes(w: u32) -> [Option<u32>; 4] {
     let rd = w & 0x1F;
     let rn = (w >> 5) & 0x1F;
     let rt2 = (w >> 10) & 0x1F;
@@ -322,45 +769,57 @@ fn gpr_writes(w: u32) -> [Option<u32>; 3] {
     let op0 = (w >> 25) & 0xF;
     match op0 {
         // Data processing (immediate) and data processing (register)
-        0b1000 | 0b1001 | 0b0101 | 0b1101 => [Some(rd), None, None],
+        0b1000 | 0b1001 | 0b0101 | 0b1101 => [Some(rd), None, None, None],
         // SIMD & FP data processing: FMOV/UMOV/FCVTZS and friends write general registers.
-        0b0111 | 0b1111 => [Some(rd), None, None],
+        0b0111 | 0b1111 => [Some(rd), None, None, None],
         // Branches, exception generation and system instructions
         0b1010 | 0b1011 => {
             if (w & 0xFC00_0000) == 0x9400_0000 || (w & 0xFFFF_FC1F) == 0xD63F_0000 {
-                [Some(30), None, None]
+                [Some(30), None, None, None]
             } else if (w & 0xFFD0_0000) == 0xD510_0000 {
                 // MSR/MRS/SYS/SYSL: only the L=1 forms write Rt.
-                [((w & 0x0020_0000) != 0).then_some(rd), None, None]
+                [((w & 0x0020_0000) != 0).then_some(rd), None, None, None]
             } else {
-                [None, None, None]
+                [None, None, None, None]
             }
         }
         // Loads and stores
         _ if (op0 & 0b0101) == 0b0100 => {
             if (w & 0x0400_0000) != 0 {
                 // SIMD & FP loads and stores only write the base on writeback.
-                [Some(rn), None, None]
+                [Some(rn), None, None, None]
             } else if (w & 0x3A00_0000) == 0x2800_0000 && (w & 0x0040_0000) == 0 {
                 // STP/STNP: only the base on writeback.
-                [Some(rn), None, None]
+                [Some(rn), None, None, None]
             } else if (w & 0x3800_0000) == 0x3800_0000
                 && (w & 0x3F20_0C00) != 0x3820_0000
                 && ((w >> 22) & 3) == 0
             {
                 // STR/STRB/STRH (not an LSE atomic): only the base on writeback.
-                [Some(rn), None, None]
+                [Some(rn), None, None, None]
+            } else if (w & 0x3B00_0000) == 0x3900_0000 || (w & 0x3B20_0C00) == 0x3820_0800 {
+                // LDR* (unsigned immediate or register offset) has no writeback, so the base
+                // still holds the table address in `adr x10, tbl; ldrsb x9, [x10, w8, uxtw]`.
+                [Some(rd), None, None, None]
+            } else if (w & 0x3B20_0000) == 0x3800_0000 {
+                // LDUR/LDTR and LDR* pre/post-index: bits 20:12 are the offset, not a register.
+                let writeback = (w >> 10) & 1 != 0;
+                [Some(rd), writeback.then_some(rn), None, None]
+            } else if (w & 0x3F00_0000) == 0x0800_0000 {
+                // Exclusives, acquire/release and CAS: Rt, Rt2 (LDXP), the status register
+                // (STXR) or compared register Rs, and Rs+1 for CASP.
+                [Some(rd), Some(rt2), Some(rs), Some((rs + 1) & 31)]
             } else {
-                // Loads, load pairs, exclusives (status register) and atomics.
+                // Other loads, load pairs and atomics.
                 let second = if (w & 0x3A00_0000) == 0x2800_0000 {
                     rt2
                 } else {
                     rs
                 };
-                [Some(rd), Some(second), Some(rn)]
+                [Some(rd), Some(second), Some(rn), None]
             }
         }
-        _ => [None, None, None],
+        _ => [None, None, None, None],
     }
 }
 
@@ -371,45 +830,99 @@ fn find_def(run: &[(u32, u32)], before: usize, reg: u32) -> Option<usize> {
         .find(|&i| gpr_writes(run[i].1).contains(&Some(reg)))
 }
 
-/// Address an `ADR Xd` or `ADRP Xd` + `ADD Xd, Xd, #lo12` pair puts in `reg`, with the RVA of the
-/// instruction that completes it.
-fn resolve_address_def(run: &[(u32, u32)], before: usize, reg: u32) -> Option<(u32, u32)> {
-    let i = find_def(run, before, reg)?;
+/// Address an `ADR Xd` or `ADRP Xd` + `ADD Xd, Xd, #lo12` pair puts in `reg`, with the RVAs of
+/// the instructions that complete it. A register set before the run started is followed through
+/// `cfg` when one is given.
+fn resolve_address_def(
+    run: &[(u32, u32)],
+    before: usize,
+    reg: u32,
+    cfg: Option<&Cfg>,
+) -> Option<(u32, BTreeSet<u32>)> {
+    let Some(i) = find_def(run, before, reg) else {
+        return cfg?.address_before(run.first()?.0, reg, 0);
+    };
     let (rva, w) = run[i];
     if (w & 0x9F00_0000) == 0x1000_0000 && (w & 0x1F) == reg {
         let immlo = u64::from((w >> 29) & 0x3);
         let immhi = u64::from((w >> 5) & 0x7FFFF);
         return Some((
             add_signed_rva(rva, sign_extend((immhi << 2) | immlo, 21))?,
-            rva,
+            BTreeSet::from([rva]),
         ));
     }
     if (w & 0xFF80_0000) == 0x9100_0000 && (w & 0x1F) == reg {
         let rn = (w >> 5) & 0x1F;
         let shift = if (w & 0x0040_0000) != 0 { 12 } else { 0 };
         let imm = ((w >> 10) & 0xFFF) << shift;
-        let j = find_def(run, i, rn)?;
-        let (adrp_rva, adrp_w) = run[j];
-        let (adrp_rd, page) = decode_adrp_rva(adrp_rva, adrp_w)?;
-        if adrp_rd == rn {
-            return Some((page.checked_add(imm)?, rva));
-        }
+        let page = match find_def(run, i, rn) {
+            Some(j) => {
+                let (adrp_rva, adrp_w) = run[j];
+                let (adrp_rd, page) = decode_adrp_rva(adrp_rva, adrp_w)?;
+                (adrp_rd == rn).then_some(page)?
+            }
+            None => cfg?.address_before(run.first()?.0, rn, 1)?.0,
+        };
+        return Some((page.checked_add(imm)?, BTreeSet::from([rva])));
     }
     None
 }
 
+/// Whether `w` may change NZCV. Over-reports: every call and system instruction counts, and so
+/// does anything unallocated.
+fn may_set_flags(w: u32) -> bool {
+    let s_bit = (w & 0x2000_0000) != 0;
+    match (w >> 25) & 0xF {
+        // Data processing (immediate): ADDS/SUBS, ANDS
+        0b1000 | 0b1001 => {
+            ((w & 0x1F00_0000) == 0x1100_0000 && s_bit)
+                || ((w & 0x1F80_0000) == 0x1200_0000 && (w >> 29) & 3 == 3)
+        }
+        // Data processing (register): ADDS/SUBS, ANDS/BICS, ADCS/SBCS, CCMP/CCMN, SETF, RMIF
+        0b0101 | 0b1101 => {
+            ((w & 0x1F00_0000) == 0x0B00_0000 && s_bit)
+                || ((w & 0x1F00_0000) == 0x0A00_0000 && (w >> 29) & 3 == 3)
+                || ((w & 0x1FE0_0000) == 0x1A00_0000 && s_bit)
+                || (w & 0x1FE0_0000) == 0x1A40_0000
+        }
+        // SIMD and FP: only FCMP/FCMPE and FCCMP/FCCMPE
+        0b0111 | 0b1111 => (w & 0x5F20_FC07) == 0x1E20_2000 || (w & 0x5F20_0C00) == 0x1E20_0400,
+        // B, CBZ/CBNZ, TBZ/TBNZ and B.cond leave NZCV alone
+        0b1010 | 0b1011 => {
+            let is_b = (w & 0xFC00_0000) == 0x1400_0000;
+            let is_cbz_tbz = (w & 0x7C00_0000) == 0x3400_0000;
+            let is_bcond = (w & 0xFF00_0010) == 0x5400_0000;
+            !(is_b || is_cbz_tbz || is_bcond)
+        }
+        op0 if (op0 & 0b0101) == 0b0100 => false,
+        _ => true,
+    }
+}
+
 /// `(register, count)` when `run` ends in `CMP Rn, #imm` + `B.LS`/`B.LO`: on the taken edge `Rn`
-/// is below `count`. Clang emits this when the default case is the likely fall-through.
+/// is below `count`. Clang emits this when the default case is the likely fall-through; GCC may
+/// schedule instructions that leave NZCV and `Rn` alone between the two (`mov x22, x9`).
 fn taken_branch_bound(run: &[(u32, u32)]) -> Option<(u32, u64)> {
-    let [.., (_, cmp), (_, bcond)] = run else {
+    let (&(_, bcond), before) = run.split_last()?;
+    if (bcond & 0xFF00_0010) != 0x5400_0000 {
         return None;
-    };
-    if (bcond & 0xFF00_0010) != 0x5400_0000 || (cmp & 0x7F00_001F) != 0x7100_001F {
+    }
+    let i = before
+        .iter()
+        .rposition(|&(_, w)| (w & 0x7F00_001F) == 0x7100_001F || may_set_flags(w))?;
+    let cmp = before[i].1;
+    if (cmp & 0x7F00_001F) != 0x7100_001F {
+        return None;
+    }
+    let rn = (cmp >> 5) & 0x1F;
+    if before[i + 1..]
+        .iter()
+        .any(|&(_, w)| gpr_writes(w).contains(&Some(rn)))
+    {
         return None;
     }
     let shift = if (cmp & 0x0040_0000) != 0 { 12 } else { 0 };
     let imm = u64::from((cmp >> 10) & 0xFFF) << shift;
-    let rn = (cmp >> 5) & 0x1F;
     match bcond & 0xF {
         9 => Some((rn, imm + 1)), // B.LS
         3 => Some((rn, imm)),     // B.LO
@@ -432,7 +945,9 @@ fn jump_table_bound(
         let w = run[i].1;
         if (w & 0xFF00_0010) == 0x5400_0000 {
             let cond = w & 0xF;
-            if cond == 8 || cond == 2 {
+            // B.HI / B.HS to the default case, or B.GT / B.GE (a negative index is undefined
+            // behaviour in the program, so the signed check bounds it as well).
+            if matches!(cond, 8 | 2 | 12 | 10) {
                 pending_cond = Some(cond);
             }
             continue;
@@ -446,10 +961,34 @@ fn jump_table_bound(
                 return None;
             }
             return match pending_cond {
-                Some(8) => Some(imm + 1), // B.HI default
-                Some(2) => Some(imm),     // B.HS default
+                Some(8 | 12) => Some(imm + 1), // B.HI / B.GT default
+                Some(2 | 10) => Some(imm),     // B.HS / B.GE default
                 _ => None,
             };
+        }
+        // CCMP Rn, #imm5, #nzcv, cond: when cond fails, NZCV = nzcv. If that value takes the
+        // branch to the default, falling through means cond held and Rn passed the check.
+        if (w & 0x7FE0_0C10) == 0x7A40_0800 {
+            let rn = (w >> 5) & 0x1F;
+            let imm = u64::from((w >> 16) & 0x1F);
+            let (n, z, c, v) = ((w >> 3) & 1, (w >> 2) & 1, (w >> 1) & 1, w & 1);
+            if !regs.contains(&rn) && !copied_before(run, i, rn, &regs) {
+                return None;
+            }
+            return match pending_cond {
+                Some(8) if c == 1 && z == 0 => Some(imm + 1),
+                Some(2) if c == 1 => Some(imm),
+                Some(12) if z == 0 && n == v => Some(imm + 1),
+                Some(10) if n == v => Some(imm),
+                _ => None,
+            };
+        }
+        // The index is a bit field: AND with a low mask, UBFX, LSR or UXTB/UXTH. That bounds
+        // it whatever the branches before tested.
+        if let Some(count) = bit_field_bound(w)
+            && regs.contains(&(w & 0x1F))
+        {
+            return (count <= 4096).then_some(count);
         }
         // MOV Rd, Rm (ORR Rd, ZR, Rm): before this point the index lived in Rm.
         if (w & 0x7FE0_FFE0) == 0x2A00_03E0 {
@@ -457,6 +996,10 @@ fn jump_table_bound(
                 regs.insert((w >> 16) & 0x1F);
             }
             continue;
+        }
+        if pending_cond.is_some() && may_set_flags(w) {
+            // The B.HI/B.HS tests flags this instruction set, not a range check.
+            return None;
         }
         if gpr_writes(w).iter().flatten().any(|r| regs.contains(r)) {
             // The index is computed between the range check and the lookup; give up.
@@ -466,6 +1009,27 @@ fn jump_table_bound(
     entry_bound
         .filter(|(reg, _)| pending_cond.is_none() && regs.contains(reg))
         .map(|(_, count)| count)
+}
+
+/// Number of values the result of `w` can take when `w` extracts an unsigned bit field into
+/// Rd: AND (immediate) with a mask of low bits, or UBFM with imms >= immr (UBFX, LSR, UXTB,
+/// UXTH).
+fn bit_field_bound(w: u32) -> Option<u64> {
+    let is_64 = (w & 0x8000_0000) != 0;
+    if (w & 0x7F80_0000) == 0x1200_0000 {
+        // AND (immediate), not ANDS
+        let mask = decode_bitmasks((w >> 22) & 1, (w >> 10) & 0x3F, (w >> 16) & 0x3F, is_64)?;
+        return (mask & mask.wrapping_add(1) == 0).then(|| mask.wrapping_add(1));
+    }
+    if (w & 0x7F80_0000) == 0x5300_0000 {
+        // UBFM
+        let immr = (w >> 16) & 0x3F;
+        let imms = (w >> 10) & 0x3F;
+        if imms >= immr && imms - immr < 63 {
+            return Some(1u64 << (imms - immr + 1));
+        }
+    }
+    None
 }
 
 /// Value of an extended-register operand before its shift (UXTB ... SXTX).
@@ -517,6 +1081,8 @@ fn recover_jump_table_arm64(
     pe: &PeFile,
     run: &[(u32, u32)],
     entry_bound: Option<(u32, u64)>,
+    known_funcs: &BTreeSet<u32>,
+    cfg: Option<&Cfg>,
 ) -> Option<JumpTable> {
     let br_idx = run.len().checked_sub(1)?;
     let target_reg = (run[br_idx].1 >> 5) & 0x1F;
@@ -524,14 +1090,16 @@ fn recover_jump_table_arm64(
     // xT = xAnc + transform(xEnt)
     let add_idx = find_def(run, br_idx, target_reg)?;
     let add_w = run[add_idx].1;
-    // How the ADD turns the loaded entry into a byte offset: an extend option (`None` for the
-    // shifted-register form, where only LSL makes sense) and a left shift.
-    let (extend, amt) = if (add_w & 0xFF20_0000) == 0x8B00_0000 {
+    // How the ADD (or SUB, for tables of backward offsets as in memcmp) turns the loaded entry
+    // into a byte offset: an extend option (`None` for the shifted-register form, where only
+    // LSL makes sense) and a left shift.
+    let is_sub = (add_w & 0x4000_0000) != 0;
+    let (extend, amt) = if (add_w & 0xBF20_0000) == 0x8B00_0000 {
         if (add_w >> 22) & 3 != 0 {
             return None;
         }
         (None, (add_w >> 10) & 0x3F)
-    } else if (add_w & 0xFFE0_0000) == 0x8B20_0000 {
+    } else if (add_w & 0xBFE0_0000) == 0x8B20_0000 {
         (Some((add_w >> 13) & 7), (add_w >> 10) & 7)
     } else {
         return None;
@@ -542,7 +1110,7 @@ fn recover_jump_table_arm64(
     let anchor_reg = (add_w >> 5) & 0x1F;
     let entry_reg = (add_w >> 16) & 0x1F;
 
-    let (anchor, anchor_insn) = resolve_address_def(run, add_idx, anchor_reg)?;
+    let (anchor, anchor_insns) = resolve_address_def(run, add_idx, anchor_reg, cfg)?;
 
     // wEnt = load [xTab, xIdx, ...] (register offset, general-purpose)
     let load_idx = find_def(run, add_idx, entry_reg)?;
@@ -558,17 +1126,34 @@ fn recover_jump_table_arm64(
     }
     let table_reg = (load_w >> 5) & 0x1F;
     let index_reg = (load_w >> 16) & 0x1F;
-    let (table, table_insn) = resolve_address_def(run, load_idx, table_reg)?;
+    let (table, table_insns) = resolve_address_def(run, load_idx, table_reg, cfg)?;
 
-    let count = jump_table_bound(run, load_idx, index_reg, entry_bound)?;
-    if count == 0 || count > 4096 {
-        return None;
-    }
+    // Without a range check (a switch over an enum, or an index the compiler proved small) the
+    // table length is unknown. Read it until an entry leaves the function, which reads every
+    // real entry and maybe a few of the next table's: those still land on instruction
+    // boundaries of this function, so they only add labels. Only done for tables outside
+    // executable sections, so the reading never runs into code.
+    let bound = jump_table_bound(run, load_idx, index_reg, entry_bound);
+    let extent = match bound {
+        Some(count) if count == 0 || count > 4096 => return None,
+        Some(_) => None,
+        None if is_exec_rva(pe, table) => return None,
+        None => {
+            let br = run.last()?.0;
+            Some(function_extent(pe, br).or_else(|| neighbour_extent(known_funcs, br))?)
+        }
+    };
+    let count = bound.unwrap_or(MAX_OPEN_TABLE_ENTRIES) as u32;
     let entry_bytes = 1u32 << size;
     let mut targets = BTreeSet::new();
-    for i in 0..count as u32 {
-        let bytes =
-            pe.read_bytes_at_rva(table.checked_add(i * entry_bytes)?, entry_bytes as usize)?;
+    let mut read = 0u32;
+    while read < count {
+        let Some(bytes) = table
+            .checked_add(read * entry_bytes)
+            .and_then(|a| pe.read_bytes_at_rva(a, entry_bytes as usize))
+        else {
+            break;
+        };
         let raw = bytes
             .iter()
             .rev()
@@ -580,16 +1165,63 @@ fn recover_jump_table_arm64(
             _ => u64::from(sign_extend(raw, bits) as u64 as u32), // LDRS* to W
         };
         let offset = extend.map_or(loaded, |opt| extend_value(opt, loaded)) << amt;
-        let target = u64::from(anchor).wrapping_add(offset);
-        let target = u32::try_from(target).ok()?;
-        if (target & 3) != 0 || !is_exec_rva(pe, target) {
-            return None;
-        }
-        targets.insert(target);
+        let target = if is_sub {
+            u64::from(anchor).wrapping_sub(offset)
+        } else {
+            u64::from(anchor).wrapping_add(offset)
+        };
+        let target = u32::try_from(target).ok();
+        let valid = target.filter(|&t| {
+            (t & 3) == 0 && is_exec_rva(pe, t) && extent.is_none_or(|(lo, hi)| t >= lo && t < hi)
+        });
+        match valid {
+            Some(t) => targets.insert(t),
+            None if extent.is_some() => break,
+            None => return None,
+        };
+        read += 1;
+    }
+    if targets.is_empty() || (extent.is_none() && read < count) {
+        return None;
     }
     Some(JumpTable {
-        address_insns: [anchor_insn, table_insn],
+        address_insns: anchor_insns.into_iter().chain(table_insns).collect(),
+        // An open-ended table is not a decoding barrier: it is not in `.text`.
+        bytes: if extent.is_none() {
+            (table, table.checked_add(count * entry_bytes)?)
+        } else {
+            (table, table)
+        },
         targets: targets.into_iter().collect(),
+    })
+}
+
+/// Cap on the entries read from a jump table whose length is unknown.
+const MAX_OPEN_TABLE_ENTRIES: u64 = 256;
+
+/// The known function starts around `rva`, for code without `.pdata` (MinGW builds often have
+/// it for only a few functions).
+fn neighbour_extent(known_funcs: &BTreeSet<u32>, rva: u32) -> Option<(u32, u32)> {
+    let lo = *known_funcs.range(..=rva).next_back()?;
+    let hi = known_funcs
+        .range(rva.saturating_add(1)..)
+        .next()
+        .copied()
+        .unwrap_or(u32::MAX);
+    Some((lo, hi))
+}
+
+/// `[start, end)` of the `.pdata` function holding `rva`. The end comes from the packed unwind
+/// data, or from the FunctionLength field of the `.xdata` record.
+fn function_extent(pe: &PeFile, rva: u32) -> Option<(u32, u32)> {
+    pe.runtime_functions.iter().find_map(|rf| {
+        let end = if rf.end_rva > rf.begin_rva {
+            rf.end_rva
+        } else {
+            let header = read_word(pe, rf.unwind_rva)?;
+            rf.begin_rva.checked_add((header & 0x3_FFFF) * 4)?
+        };
+        (rva >= rf.begin_rva && rva < end).then_some((rf.begin_rva, end))
     })
 }
 
@@ -600,7 +1232,63 @@ struct LiftCtx<'a> {
     jump_tables: &'a BTreeMap<u32, Vec<u32>>,
     known_funcs: &'a BTreeSet<u32>,
     iat_thunks: &'a BTreeMap<u32, &'a ResolvedImport>,
+    nonlocal: &'a BTreeMap<u32, NonLocal>,
 }
+
+/// A guest function implementing setjmp or longjmp itself (MinGW links its own
+/// `__mingw_setjmp`/`__mingw_longjmp` into the program instead of importing them).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NonLocal {
+    SetJmp,
+    LongJmp,
+}
+
+/// Recognizes a setjmp or longjmp written in AArch64: a leaf of at most 64 straight-line
+/// instructions ending in RET. setjmp stores x29/x30 to the buffer in x0, copies SP out and
+/// returns 0; longjmp loads x29/x30 from the buffer in x0, moves a register into SP and returns
+/// the value it got in x1.
+fn classify_nonlocal(fn_rva: u32, insns: &BTreeMap<u32, u32>) -> Option<NonLocal> {
+    let mut body = Vec::new();
+    let mut rva = fn_rva;
+    loop {
+        let w = *insns.get(&rva)?;
+        body.push(w);
+        if (w & 0xFFFF_FC1F) == 0xD65F_0000 {
+            break;
+        }
+        let is_branch = matches!((w >> 25) & 0xF, 0b1010 | 0b1011)
+            && (w & 0xFFFF_F01F) != 0xD503_201F // hints (PAC, BTI) are fine
+            && (w & 0xFFD0_0000) != 0xD510_0000; // so are MRS/MSR of FPCR/FPSR
+        if is_branch || body.len() > 64 {
+            return None;
+        }
+        rva = rva.checked_add(4)?;
+    }
+    let [.., before_ret, _] = body[..] else {
+        return None;
+    };
+    // STP/LDP X29, X30, [X0, #imm] (signed offset)
+    let pair_fp_lr = |load: bool| {
+        body.iter()
+            .any(|&w| (w & 0xFFC0_7FFF) == (if load { 0xA940_781D } else { 0xA900_781D }))
+    };
+    let sp_to_reg = body.iter().any(|&w| (w & 0xFFFF_FFE0) == 0x9100_03E0); // mov xN, sp
+    let reg_to_sp = body.iter().any(|&w| (w & 0xFFFF_FC1F) == 0x9100_001F); // mov sp, xN
+    let returns_zero = before_ret == 0xD280_0000 || before_ret == 0x2A1F_03E0; // mov x0, #0 / mov w0, wzr
+    // mov x0, x1 / mov w0, w1, or MinGW's `cmp w1, #0; csinc w0, w1, wzr, ne`, which returns
+    // 1 for a value of 0 (any condition and width: CSINC Rd=0, Rn=1, Rm=ZR).
+    let returns_x1 = matches!(before_ret, 0xAA01_03E0 | 0x2A01_03E0)
+        || (before_ret & 0x7FFF_0FFF) == 0x1A9F_0420;
+    if pair_fp_lr(false) && sp_to_reg && returns_zero {
+        Some(NonLocal::SetJmp)
+    } else if pair_fp_lr(true) && reg_to_sp && returns_x1 {
+        Some(NonLocal::LongJmp)
+    } else {
+        None
+    }
+}
+
+const A64_SETJMP_PREPARE: &str = "rt_a64_sj_prepare(";
 
 fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     let rva_offset = ctx.rva_offset;
@@ -617,6 +1305,22 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     for (&rva, &w) in ctx.insns {
         body.push(format!("L_{rva:x}: ;"));
         lift_arm64_word(ctx, rva, w, &mut body);
+        // Decoding stopped after this instruction (at a jump table, the end of the section or
+        // the size cap), so falling through would land on whatever label comes next instead.
+        let next = rva.saturating_add(4);
+        if falls_through(w) && !ctx.insns.contains_key(&next) {
+            body.push(format!(
+                "rt_trap(\"ARM64 code at RVA 0x{rva:x} runs into undecoded bytes at 0x{next:x}\");"
+            ));
+        }
+    }
+    if body.iter().any(|s| s.contains(A64_SETJMP_PREPARE)) {
+        // Where the setjmps in this function register; it unregisters when the function returns.
+        body.insert(
+            0,
+            "RtA64SjFrame _a64sjf __attribute__((cleanup(rt_a64_sj_frame_end))) = { 0 };"
+                .to_string(),
+        );
     }
     let combined = rva_offset.saturating_add(fn_rva);
     LiftedFunction {
@@ -823,6 +1527,13 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
     let rva_offset = ctx.rva_offset;
     let next_rva = rva.saturating_add(4);
 
+    // UDF and unallocated encodings raise an exception on hardware too.
+    if is_undefined_word(w) {
+        out.push(format!(
+            "rt_trap(\"ARM64 undefined instruction 0x{w:08x} at RVA 0x{rva:x}\");"
+        ));
+        return;
+    }
     // SIMD & FP data processing, and SIMD & FP loads/stores (V = 1)
     if (w & 0x0E00_0000) == 0x0E00_0000 {
         fp_simd::lift_data_processing(rva, w, out);
@@ -850,6 +1561,17 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
     // MRS / MSR (register)
     if (w & 0xFFD0_0000) == 0xD510_0000 {
         lift_system_register(rva, w, out);
+        return;
+    }
+    // MSR DIT, #imm
+    if (w & 0xFFFF_F0FF) == 0xD503_405F {
+        let imm = (w >> 8) & 1;
+        out.push(format!("rt_a64_set_dit({}ULL);", u64::from(imm) << 24));
+        return;
+    }
+    // SYS: data and instruction cache maintenance
+    if (w & 0xFFF8_0000) == 0xD508_0000 {
+        lift_sys(rva, w, out);
         return;
     }
     // BRK
@@ -884,8 +1606,21 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         let off = sign_extend(u64::from(w & 0x03FF_FFFF), 26) * 4;
         if let Some(t) = add_signed_rva(rva, off) {
             if is_bl {
+                let combined = rva_offset.saturating_add(t);
                 if let Some(imp) = ctx.iat_thunks.get(&t) {
                     out.push(format!("rt_arm64_call_api(c, {});", imp.lowering_symbol));
+                } else if ctx.nonlocal.get(&t) == Some(&NonLocal::SetJmp) {
+                    // The guest setjmp still fills the guest buffer; the native setjmp in this
+                    // function's frame is where a longjmp to that buffer comes back to.
+                    out.push(format!(
+                        "{{ jmp_buf *_jb = {A64_SETJMP_PREPARE}c->x[0], &_a64sjf); if (_setjmp(*_jb) == 0) {{ c->x[30] = _mod_base + 0x{next_rva:x}ULL; fn_{combined:x}(c); }} }}"
+                    ));
+                } else if ctx.nonlocal.get(&t) == Some(&NonLocal::LongJmp) {
+                    // The guest longjmp restores the guest registers from the buffer; then the
+                    // native stack unwinds to the function whose setjmp filled it.
+                    out.push(format!(
+                        "{{ uint64_t _jbuf = c->x[0]; c->x[30] = _mod_base + 0x{next_rva:x}ULL; fn_{combined:x}(c); rt_a64_sj_jump(_jbuf); }}"
+                    ));
                 } else if ctx.known_funcs.contains(&t) {
                     let combined = rva_offset.saturating_add(t);
                     out.push(format!(
@@ -900,6 +1635,11 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
                 out.push(format!(
                     "rt_arm64_call_api(c, {}); return;",
                     imp.lowering_symbol
+                ));
+            } else if ctx.nonlocal.get(&t) == Some(&NonLocal::LongJmp) {
+                let combined = rva_offset.saturating_add(t);
+                out.push(format!(
+                    "{{ uint64_t _jbuf = c->x[0]; fn_{combined:x}(c); rt_a64_sj_jump(_jbuf); }}"
                 ));
             } else if ctx.known_funcs.contains(&t) {
                 let combined = rva_offset.saturating_add(t);
@@ -1223,6 +1963,21 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             11 => {
                 let bits = if is_64 { 64 } else { 32 };
                 wx(rd, is_64, &format!("rt_arm64_ror({bits}u, {a}, {b})"), out);
+            }
+            // CRC32B/H/W/X and CRC32CB/H/W/X: only the X forms use a 64-bit register.
+            16..=23 if is_64 == ((op2 & 3) == 3) => {
+                let bytes = 1u32 << (op2 & 3);
+                let castagnoli = (op2 >> 2) & 1;
+                wx(
+                    rd,
+                    false,
+                    &format!(
+                        "rt_a64_crc32((uint32_t){}, {}, {bytes}u, {castagnoli})",
+                        rx(rn, false),
+                        rx(rm, true)
+                    ),
+                    out,
+                );
             }
             _ => out.push(format!(
                 "rt_trap(\"ARM64 unsupported dp2 op2={op2} at 0x{rva:x}\");"
@@ -1581,11 +2336,21 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
     ));
 }
 
-/// MRS / MSR for the registers user code touches: NZCV, FPCR and FPSR.
+/// MRS / MSR for the registers user code touches: NZCV, FPCR, FPSR and DIT, the cache geometry
+/// in DCZID_EL0, and the reads Windows answers for EL0 (CurrentEL and the ID registers, with the
+/// values the registry's "CP 40xx" entries report).
 fn lift_system_register(rva: u32, w: u32, out: &mut Vec<String>) {
     const NZCV: u32 = 0x5A10; // S3_3_C4_C2_0
+    const DIT: u32 = 0x5A15; // S3_3_C4_C2_5
     const FPCR: u32 = 0x5A20; // S3_3_C4_C4_0
     const FPSR: u32 = 0x5A21; // S3_3_C4_C4_1
+    const DCZID_EL0: u32 = 0x5807; // S3_3_C0_C0_7
+    const CURRENT_EL: u32 = 0x4212; // S3_0_C4_C2_2
+    const ID_AA64PFR0_EL1: u32 = 0x4020; // S3_0_C0_C4_0
+    const ID_AA64PFR1_EL1: u32 = 0x4021; // S3_0_C0_C4_1
+    const ID_AA64ISAR0_EL1: u32 = 0x4030; // S3_0_C0_C6_0
+    const ID_AA64ISAR1_EL1: u32 = 0x4031; // S3_0_C0_C6_1
+    const ID_AA64ISAR2_EL1: u32 = 0x4032; // S3_0_C0_C6_2
     let is_read = (w & 0x0020_0000) != 0;
     let sysreg = (w >> 5) & 0x7FFF;
     let rt = w & 0x1F;
@@ -1593,10 +2358,42 @@ fn lift_system_register(rva: u32, w: u32, out: &mut Vec<String>) {
     match (sysreg, is_read) {
         (NZCV, true) => wx(rt, true, "rt_a64_get_nzcv(c)", out),
         (NZCV, false) => out.push(format!("rt_a64_set_nzcv(c, {value});")),
+        (DIT, true) => wx(rt, true, "rt_a64_dit", out),
+        (DIT, false) => out.push(format!("rt_a64_set_dit({value});")),
         (FPCR, true) => wx(rt, true, "rt_a64_fpcr", out),
         (FPCR, false) => out.push(format!("rt_a64_set_fpcr({value});")),
         (FPSR, true) => wx(rt, true, "rt_a64_get_fpsr()", out),
         (FPSR, false) => out.push(format!("rt_a64_set_fpsr({value});")),
+        // DC ZVA allowed, blocks of 2^4 words (64 bytes, as on Apple Silicon).
+        (DCZID_EL0, true) => wx(rt, true, "4ULL", out),
+        // User code runs at EL0.
+        (CURRENT_EL, true) => wx(rt, true, "0ULL", out),
+        (ID_AA64PFR0_EL1, true) => wx(rt, true, "RT_A64_ID_AA64PFR0", out),
+        (ID_AA64ISAR0_EL1, true) => wx(rt, true, "RT_A64_ID_AA64ISAR0", out),
+        (ID_AA64ISAR1_EL1, true) => wx(rt, true, "RT_A64_ID_AA64ISAR1", out),
+        (ID_AA64PFR1_EL1 | ID_AA64ISAR2_EL1, true) => wx(rt, true, "0ULL", out),
+        _ => out.push(format!(
+            "rt_trap(\"ARM64 unsupported system register access 0x{w:08x} at RVA 0x{rva:x}\");"
+        )),
+    }
+}
+
+/// SYS instructions EL0 may run: DC ZVA zeroes a 64-byte block (the size DCZID_EL0 reports).
+/// The cache cleans and invalidations have nothing to do, because lifted code never reads
+/// instructions from guest memory.
+fn lift_sys(rva: u32, w: u32, out: &mut Vec<String>) {
+    let op1 = (w >> 16) & 7;
+    let crn = (w >> 12) & 0xF;
+    let crm = (w >> 8) & 0xF;
+    let op2 = (w >> 5) & 7;
+    let rt = w & 0x1F;
+    match (op1, crn, crm, op2) {
+        (3, 7, 4, 1) => out.push(format!(
+            "memset((void *)(uintptr_t)({} & ~63ULL), 0, 64);",
+            rx(rt, true)
+        )),
+        // DC CVAC, CVAU, CVAP, CVADP, CIVAC and IC IVAU
+        (3, 7, 10..=14, 1) | (3, 7, 5, 1) => {}
         _ => out.push(format!(
             "rt_trap(\"ARM64 unsupported system register access 0x{w:08x} at RVA 0x{rva:x}\");"
         )),
@@ -1659,6 +2456,54 @@ fn lift_exclusive(rva: u32, w: u32, out: &mut Vec<String>) {
                 rx(rt2, false)
             ));
             wx(rs, false, "_st", out);
+            out.push("}".to_string());
+        }
+        (0, 1) if size == 3 && is_load => {
+            // LDXP / LDAXP of two X registers: one 128-bit reservation. The two halves are read
+            // separately; a torn read makes the STXP compare-and-swap fail, so the guest's loop
+            // retries, which is what a lost reservation does on hardware.
+            out.push(format!(
+                "{{ uint64_t _ea = {ea}; uint64_t _lo = __atomic_load_n((uint64_t *)(uintptr_t)_ea, __ATOMIC_SEQ_CST), _hi = __atomic_load_n((uint64_t *)(uintptr_t)(_ea + 8ULL), __ATOMIC_SEQ_CST); rt_a64_excl_addr = _ea; rt_a64_excl_val = _lo; rt_a64_excl_val_hi = _hi; rt_a64_excl_size = 16u;"
+            ));
+            wx(rt, true, "_lo", out);
+            wx(rt2, true, "_hi", out);
+            out.push("}".to_string());
+        }
+        (0, 1) if size == 3 => {
+            // STXP / STLXP of two X registers
+            out.push(format!(
+                "{{ uint64_t _ea = {ea}; unsigned __int128 _new = (unsigned __int128){} | ((unsigned __int128){} << 64); uint32_t _st = 1u; if (rt_a64_excl_size == 16u && rt_a64_excl_addr == _ea) {{ unsigned __int128 _exp = (unsigned __int128)rt_a64_excl_val | ((unsigned __int128)rt_a64_excl_val_hi << 64); if (rt_a64_cas128(_ea, &_exp, _new)) _st = 0u; }} rt_a64_excl_size = 0;",
+                rx(rt, true),
+                rx(rt2, true)
+            ));
+            wx(rs, false, "_st", out);
+            out.push("}".to_string());
+        }
+        (0, 1) if size < 2 && rt2 == 31 => {
+            // CASP / CASPA / CASPL / CASPAL: the even/odd pairs Rs:Rs+1 and Rt:Rt+1, the first
+            // register at the lower address. Rs:Rs+1 receives the old value either way.
+            let (s1, t1) = (rs + 1, rt + 1);
+            if size == 0 {
+                out.push(format!(
+                    "{{ uint64_t _exp = (uint64_t)(uint32_t){} | ((uint64_t)(uint32_t){} << 32); uint64_t _new = (uint64_t)(uint32_t){} | ((uint64_t)(uint32_t){} << 32); __atomic_compare_exchange_n((uint64_t *)(uintptr_t)({ea}), &_exp, _new, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);",
+                    rx(rs, false),
+                    rx(s1, false),
+                    rx(rt, false),
+                    rx(t1, false)
+                ));
+                wx(rs, false, "_exp", out);
+                wx(s1, false, "(_exp >> 32)", out);
+            } else {
+                out.push(format!(
+                    "{{ unsigned __int128 _exp = (unsigned __int128){} | ((unsigned __int128){} << 64); unsigned __int128 _new = (unsigned __int128){} | ((unsigned __int128){} << 64); (void)rt_a64_cas128({ea}, &_exp, _new);",
+                    rx(rs, true),
+                    rx(s1, true),
+                    rx(rt, true),
+                    rx(t1, true)
+                ));
+                wx(rs, true, "(uint64_t)_exp", out);
+                wx(s1, true, "(uint64_t)(_exp >> 64)", out);
+            }
             out.push("}".to_string());
         }
         (1, 0) if is_load => {
@@ -1805,12 +2650,14 @@ mod tests {
     fn lift_one(insns: &BTreeMap<u32, u32>, known_funcs: &BTreeSet<u32>, rva: u32) -> String {
         let jump_tables = BTreeMap::new();
         let iat_thunks = BTreeMap::new();
+        let nonlocal = BTreeMap::new();
         let ctx = LiftCtx {
             rva_offset: 0,
             insns,
             jump_tables: &jump_tables,
             known_funcs,
             iat_thunks: &iat_thunks,
+            nonlocal: &nonlocal,
         };
         let mut out = Vec::new();
         lift_arm64_word(&ctx, rva, insns[&rva], &mut out);

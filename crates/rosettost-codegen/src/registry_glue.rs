@@ -144,6 +144,9 @@ static CFStringRef rt_reg_app_id(void) {
 }
 
 static bool rt_reg_store_read(const char *entry_key, uint32_t *type_out, uint8_t **data_out, size_t *len_out) {
+#ifdef RT_ARCH_ARM64
+    if (rt_a64_reg_builtin(entry_key, type_out, data_out, len_out)) return true; /* the CPU description */
+#endif
     CFStringRef app_id = rt_reg_app_id();
     CFStringRef cf_key = CFStringCreateWithCString(kCFAllocatorDefault, entry_key, kCFStringEncodingUTF8);
     if (!app_id || !cf_key) {
@@ -176,6 +179,9 @@ static bool rt_reg_store_read(const char *entry_key, uint32_t *type_out, uint8_t
 }
 
 static bool rt_reg_store_write(const char *entry_key, uint32_t reg_type, const uint8_t *data, size_t len) {
+#ifdef RT_ARCH_ARM64
+    if (rt_a64_reg_builtin(entry_key, NULL, NULL, NULL)) return false; /* read-only: ERROR_ACCESS_DENIED */
+#endif
     CFStringRef app_id = rt_reg_app_id();
     CFStringRef cf_key = CFStringCreateWithCString(kCFAllocatorDefault, entry_key, kCFStringEncodingUTF8);
     if (!app_id || !cf_key) {
@@ -201,6 +207,9 @@ static bool rt_reg_store_write(const char *entry_key, uint32_t reg_type, const u
 }
 
 static bool rt_reg_store_delete(const char *entry_key) {
+#ifdef RT_ARCH_ARM64
+    if (rt_a64_reg_builtin(entry_key, NULL, NULL, NULL)) return false; /* read-only: ERROR_ACCESS_DENIED */
+#endif
     CFStringRef app_id = rt_reg_app_id();
     CFStringRef cf_key = CFStringCreateWithCString(kCFAllocatorDefault, entry_key, kCFStringEncodingUTF8);
     if (!app_id || !cf_key) {
@@ -318,6 +327,9 @@ static bool rt_reg_file_path(const char *entry_key, char *out, size_t cap) {
 }
 
 static bool rt_reg_store_read(const char *entry_key, uint32_t *type_out, uint8_t **data_out, size_t *len_out) {
+#ifdef RT_ARCH_ARM64
+    if (rt_a64_reg_builtin(entry_key, type_out, data_out, len_out)) return true; /* the CPU description */
+#endif
     char path[2048];
     if (!rt_reg_file_path(entry_key, path, sizeof(path))) return false;
     FILE *fp = fopen(path, "rb");
@@ -350,6 +362,9 @@ static bool rt_reg_store_read(const char *entry_key, uint32_t *type_out, uint8_t
 }
 
 static bool rt_reg_store_write(const char *entry_key, uint32_t reg_type, const uint8_t *data, size_t len) {
+#ifdef RT_ARCH_ARM64
+    if (rt_a64_reg_builtin(entry_key, NULL, NULL, NULL)) return false; /* read-only: ERROR_ACCESS_DENIED */
+#endif
     char path[2048];
     if (!rt_reg_file_path(entry_key, path, sizeof(path))) return false;
     FILE *fp = fopen(path, "wb");
@@ -365,6 +380,9 @@ static bool rt_reg_store_write(const char *entry_key, uint32_t reg_type, const u
 }
 
 static bool rt_reg_store_delete(const char *entry_key) {
+#ifdef RT_ARCH_ARM64
+    if (rt_a64_reg_builtin(entry_key, NULL, NULL, NULL)) return false; /* read-only: ERROR_ACCESS_DENIED */
+#endif
     char path[2048];
     if (!rt_reg_file_path(entry_key, path, sizeof(path))) return false;
     g_reg_gen++;

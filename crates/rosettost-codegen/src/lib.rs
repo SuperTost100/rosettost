@@ -147,7 +147,7 @@ fn classify_trap_message(msg: &str) -> Option<String> {
         if let Some(rest) = msg.strip_prefix(prefix) {
             let hex = rest.split_whitespace().next().unwrap_or("");
             let word = u32::from_str_radix(hex, 16).unwrap_or(0);
-            return Some(arm64_encoding_class(word).to_string());
+            return Some(arm64_encoding_class(word));
         }
     }
     if msg.starts_with("ARM64 unsupported dp1") {
@@ -192,17 +192,127 @@ fn x86_mnemonic(instr: &str) -> String {
     }
 }
 
-/// Top-level AArch64 encoding group (bits 28:25), used because ARM64 trap messages carry the
-/// raw instruction word rather than a mnemonic.
-fn arm64_encoding_class(word: u32) -> &'static str {
-    let op0 = (word >> 25) & 0xF;
-    match op0 {
-        0b1000 | 0b1001 => "ARM64 data-processing (immediate)",
-        0b1010 | 0b1011 => "ARM64 branch/exception/system",
-        0b0101 | 0b1101 => "ARM64 data-processing (register)",
-        0b0111 | 0b1111 => "ARM64 SIMD/FP data-processing",
-        0b0100 | 0b0110 | 0b1100 | 0b1110 => "ARM64 load/store",
-        _ => "ARM64 reserved/SME/SVE",
+/// AArch64 encoding group (bits 28:25) and, where the group is large, the encoding class
+/// inside it from the Arm ARM's decode tables, used because ARM64 trap messages carry the raw
+/// instruction word rather than a mnemonic: "ARM64 SIMD/FP data-processing (crypto AES)".
+fn arm64_encoding_class(w: u32) -> String {
+    let op0 = (w >> 25) & 0xF;
+    let (group, detail) = match op0 {
+        0b1000 | 0b1001 => ("data-processing (immediate)", String::new()),
+        0b1010 | 0b1011 => ("branch/exception/system", arm64_system_class(w).into()),
+        0b0101 | 0b1101 => ("data-processing (register)", String::new()),
+        0b0111 | 0b1111 => ("SIMD/FP data-processing", arm64_simd_class(w)),
+        0b0100 | 0b0110 | 0b1100 | 0b1110 => ("load/store", arm64_load_store_class(w).into()),
+        0b0010 => ("reserved/SME/SVE", "SVE".into()),
+        0b0000 if (w >> 31) != 0 => ("reserved/SME/SVE", "SME".into()),
+        0b0000 if (w >> 16) == 0 => ("reserved/SME/SVE", "UDF".into()),
+        _ => ("reserved/SME/SVE", "unallocated".into()),
+    };
+    if detail.is_empty() {
+        format!("ARM64 {group}")
+    } else {
+        format!("ARM64 {group} ({detail})")
+    }
+}
+
+fn arm64_system_class(w: u32) -> &'static str {
+    if (w & 0xFFD0_0000) == 0xD510_0000 {
+        "system register"
+    } else if (w & 0xFFD8_0000) == 0xD508_0000 {
+        "SYS"
+    } else if (w & 0xFFFF_F01F) == 0xD503_201F {
+        "hint"
+    } else if (w & 0xFFF8_F01F) == 0xD500_401F {
+        "PSTATE"
+    } else if (w & 0xFE00_0000) == 0xD600_0000 {
+        "branch to register"
+    } else if (w & 0xFF00_0000) == 0xD400_0000 {
+        "exception"
+    } else {
+        ""
+    }
+}
+
+fn arm64_load_store_class(w: u32) -> &'static str {
+    if (w & 0xBFBF_0000) == 0x0C00_0000 || (w & 0xBFA0_0000) == 0x0C80_0000 {
+        "SIMD multiple structures"
+    } else if (w & 0xBF9F_0000) == 0x0D00_0000 || (w & 0xBF80_0000) == 0x0D80_0000 {
+        "SIMD single structure"
+    } else if (w & 0x3F00_0000) == 0x0800_0000 {
+        "exclusive/ordered/CAS"
+    } else if (w & 0x3F20_0C00) == 0x3820_0000 {
+        "atomic memory operation"
+    } else if (w & 0x3F20_0C00) == 0x1900_0000 {
+        "RCpc unscaled"
+    } else if (w & 0xFF20_0000) == 0xD920_0000 {
+        "memory tags"
+    } else if (w & 0x3A00_0000) == 0x2800_0000 {
+        "pair"
+    } else if (w & 0x3B00_0000) == 0x1800_0000 {
+        "literal"
+    } else {
+        "register"
+    }
+}
+
+fn arm64_simd_class(w: u32) -> String {
+    if (w & 0xFF3E_0C00) == 0x4E28_0800 {
+        return "crypto AES".into();
+    }
+    if (w & 0xFF20_8C00) == 0x5E00_0000 || (w & 0xFF3E_0C00) == 0x5E28_0800 {
+        return "crypto SHA1/SHA256".into();
+    }
+    if (w & 0xFE00_0000) == 0xCE00_0000 {
+        return "crypto SHA512/SHA3/SM3/SM4".into();
+    }
+    if (w & 0x5F00_0000) == 0x1E00_0000 {
+        let half = (w >> 22) & 3 == 3;
+        return if half { "scalar FP16" } else { "scalar FP" }.into();
+    }
+    if (w & 0x5F00_0000) == 0x1F00_0000 {
+        return "scalar FP multiply-add".into();
+    }
+    let scalar = (w & 0xDF00_0000) == 0x5E00_0000 || (w & 0xDF00_0000) == 0x5F00_0000;
+    if !scalar && (w & 0x9F00_0000) != 0x0E00_0000 && (w & 0x9F00_0000) != 0x0F00_0000 {
+        return String::new();
+    }
+    // The vector and scalar encodings share their class fields; the masks ignore bit 28.
+    let x = w & !0x1000_0000;
+    let class = if (x & 0x9FF8_0400) == 0x0F00_0400 {
+        "modified immediate"
+    } else if (x & 0x9F80_0400) == 0x0F00_0400 {
+        "shift by immediate"
+    } else if (x & 0x9F00_0400) == 0x0F00_0000 {
+        "by element"
+    } else if (x & 0x9FE0_8400) == 0x0E00_0400 {
+        "copy"
+    } else if (x & 0x9F60_C400) == 0x0E40_0400 {
+        "FP16 three-same"
+    } else if (x & 0x9F7E_0C00) == 0x0E78_0800 {
+        "FP16 two-register misc"
+    } else if (x & 0x9F20_8400) == 0x0E00_8400 {
+        "three-same extra (dot product, rounding doubling)"
+    } else if (x & 0x9F20_0400) == 0x0E20_0400 {
+        "three-same"
+    } else if (x & 0x9F3E_0C00) == 0x0E30_0800 {
+        "across lanes"
+    } else if (x & 0x9F3E_0C00) == 0x0E20_0800 {
+        "two-register misc"
+    } else if (x & 0x9F20_0C00) == 0x0E20_0000 {
+        "three-different"
+    } else if (x & 0xBF20_8C00) == 0x0E00_0800 {
+        "permute"
+    } else if (x & 0xBFE0_8400) == 0x2E00_0000 {
+        "extract"
+    } else if (x & 0xBFE0_8C00) == 0x0E00_0000 {
+        "table lookup"
+    } else {
+        "other"
+    };
+    match (scalar, class) {
+        (true, "across lanes") => "scalar pairwise".to_string(),
+        (true, _) => format!("scalar {class}"),
+        (false, _) => format!("vector {class}"),
     }
 }
 
@@ -1119,6 +1229,11 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     match (arch, tail) {
         (Architecture::X64, false) => out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect call target RVA 0x%llx (caller ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(ret_va - g_image_base)); _exit(125); }\n"),
         (Architecture::X64, true) => out.push_str("    default: { fprintf(stderr, \"[rosettost trap] unresolved indirect tail jump target RVA 0x%llx (ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125); }\n"),
+        (Architecture::Arm64, _) => writeln!(
+            out,
+            "    default: {{ fprintf(stderr, \"[rosettost trap] ARM64 unresolved indirect {kind} target RVA 0x%llx (x30 RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(c->x[30] - g_image_base)); _exit(125); }}"
+        )
+        .unwrap(),
         _ => writeln!(
             out,
             "    default: rt_trap(\"{label}unresolved indirect {kind} target\");"
@@ -1331,7 +1446,7 @@ mod tests {
             vec![
                 ("vmovdqu".to_string(), 2),
                 ("(unresolved branch target)".to_string(), 1),
-                ("ARM64 SIMD/FP data-processing".to_string(), 1),
+                ("ARM64 SIMD/FP data-processing (scalar FP)".to_string(), 1),
                 ("lock cmpxchg16b".to_string(), 1),
             ]
         );
@@ -1487,7 +1602,31 @@ mod tests {
             ),
             (
                 "unsupported ARM64 SIMD/FP instruction 0x4ea11c20 at 0x1000",
-                "ARM64 SIMD/FP data-processing",
+                "ARM64 SIMD/FP data-processing (vector three-same)",
+            ),
+            (
+                "unsupported ARM64 SIMD/FP instruction 0x4e284820 at RVA 0x1000",
+                "ARM64 SIMD/FP data-processing (crypto AES)",
+            ),
+            (
+                "unsupported ARM64 SIMD/FP instruction 0x6e809400 at RVA 0x1000",
+                "ARM64 SIMD/FP data-processing (vector three-same extra (dot product, rounding doubling))",
+            ),
+            (
+                "unsupported ARM64 SIMD/FP instruction 0x1ee24000 at RVA 0x1000",
+                "ARM64 SIMD/FP data-processing (scalar FP16)",
+            ),
+            (
+                "unsupported ARM64 SIMD/FP instruction 0x0de0e400 at RVA 0x1000",
+                "ARM64 load/store (SIMD single structure)",
+            ),
+            (
+                "unsupported ARM64 instruction 0x04a00000 at RVA 0x1000",
+                "ARM64 reserved/SME/SVE (SVE)",
+            ),
+            (
+                "unsupported ARM64 instruction 0x8007000e at RVA 0x1000",
+                "ARM64 reserved/SME/SVE (SME)",
             ),
             (
                 "ARM64 unsupported dp1 opcode=9 at 0x1000",
