@@ -87,7 +87,12 @@ void entry(void) {
     check("cp1252_default_char", WideCharToMultiByte(1252, 0, snow, 1, mb, 8, "#", &used) == 1 && mb[0] == '#' && used);
     SetLastError(0);
     check_num("utf8_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xC3\x28", 2, w, 4) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION, GetLastError());
-    check("utf8_size", MultiByteToWideChar(CP_UTF8, 0, "h\xC3\xA9", -1, NULL, 0) == 3);
+    SetLastError(0);
+    check_num("utf8_surrogate_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xED\xA0\x80", 3, NULL, 0) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION, GetLastError());
+    check("utf8_overlong_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xE0\x80\xAF", 3, w, 4) == 0);
+    check("utf8_beyond_unicode_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xF4\x90\x80\x80", 4, w, 4) == 0);
+    check("utf8_four_byte_valid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xF0\x9F\x98\x80", 4, w, 4) == 2);
+    check("utf8_size",MultiByteToWideChar(CP_UTF8, 0, "h\xC3\xA9", -1, NULL, 0) == 3);
     check("valid_code_pages", IsValidCodePage(65001) && IsValidCodePage(1252) && !IsValidCodePage(932));
 
     /* Locale and formats (en-US). */
