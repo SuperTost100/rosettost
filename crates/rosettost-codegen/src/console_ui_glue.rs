@@ -69,7 +69,7 @@ static size_t rt_ws_text(const void *s, bool s_wide, bool out_wide, size_t max_u
     if (s_wide) {
         /* UTF-16 into UTF-8 bytes. */
         const uint16_t *w = (const uint16_t *)s;
-        for (size_t i = 0; w[i] && n < max_units; i++) {
+        for (size_t i = 0; n < max_units && w[i]; i++) {
             uint32_t cp = w[i];
             if (cp >= 0xD800 && cp <= 0xDBFF && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
                 cp = 0x10000u + ((cp - 0xD800u) << 10) + (w[i + 1] - 0xDC00u);
@@ -88,7 +88,7 @@ static size_t rt_ws_text(const void *s, bool s_wide, bool out_wide, size_t max_u
     /* ANSI (UTF-8) bytes into UTF-16 units; a byte that starts no valid sequence stands for itself. */
     const uint8_t *b = (const uint8_t *)s;
     size_t i = 0;
-    while (b[i] && n < max_units) {
+    while (n < max_units && b[i]) {
         uint32_t cp = b[i];
         size_t k = 1;
         if (cp >= 0xC2 && cp <= 0xDF && (b[i + 1] & 0xC0) == 0x80) { cp = ((cp & 0x1F) << 6) | (b[i + 1] & 0x3F); k = 2; }
@@ -112,7 +112,8 @@ static size_t rt_ws_text(const void *s, bool s_wide, bool out_wide, size_t max_u
    c C d i u x X s S p and %%; no floating point and no '*'. In the narrow functions %s and %c
    take narrow arguments and %S and %C wide ones, the other way round in the wide functions, and
    h or l/w picks one explicitly. %p prints the pointer as zero-padded upper-case hex. An unknown
-   type prints nothing, as user32 does. Returns the characters written without the terminator. */
+   type prints its letter, as Wine's user32 does. A precision limits the characters a string
+   reads, so %.8s never reads a ninth. Returns the characters written without the terminator. */
 static int rt_wsprintf_core(void *dst, bool wide, const void *fmt, RtWsVa va) {
     /* Narrow output collects bytes in the same buffer. */
     uint16_t buf16[RT_WS_MAX];
@@ -200,7 +201,7 @@ static int rt_wsprintf_core(void *dst, bool wide, const void *fmt, RtWsVa va) {
             if (left && width > body) rt_ws_pad(&o, ' ', width - body);
             break;
         }
-        default: break;
+        default: rt_ws_put(&o, ch); break;
         }
     }
     if (wide) { memcpy(dst, buf16, o.n * 2u); ((uint16_t *)dst)[o.n] = 0; }

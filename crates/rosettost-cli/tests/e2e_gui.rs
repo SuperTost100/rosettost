@@ -76,6 +76,15 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
     Some(bin)
 }
 
+fn set_writable(dir: &Path, writable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        dir,
+        fs::Permissions::from_mode(if writable { 0o755 } else { 0o555 }),
+    )
+    .unwrap();
+}
+
 fn assert_all_checks_passed(out: &Output, done_marker: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -115,5 +124,46 @@ fn windows_dialogs_text_and_pixels_behave_like_win32() {
         return;
     };
     assert_all_checks_passed(&run_headless(&bin), "gui_core=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn shell_ole_and_user32_extras_behave_like_win32() {
+    let tmp = fresh_dir("shell_ole");
+    let Some(bin) = build_fixture(
+        &tmp,
+        "gui_shell_ole_win64",
+        &[
+            "-lole32",
+            "-lshell32",
+            "-lshlwapi",
+            "-lwininet",
+            "-lsensapi",
+            "-lwintrust",
+        ],
+    ) else {
+        return;
+    };
+    let work = tmp.join("work");
+    let trash = tmp.join("trash");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    // A folder the fixture can't change, for a move that has to fail.
+    let ro = work.join("ops").join("ro");
+    fs::create_dir_all(&ro).unwrap();
+    fs::write(ro.join("f.txt"), "f").unwrap();
+    set_writable(&ro, false);
+    let mut run = Command::new(&bin);
+    if !cfg!(target_os = "macos") {
+        run.env("ROSETTOST_TEST_NO_ASSOC", "1");
+    }
+    let out = run
+        .current_dir(&work)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .env("ROSETTOST_TEST_TRASH_DIR", &trash)
+        .output()
+        .unwrap();
+    set_writable(&ro, true);
+    assert_all_checks_passed(&out, "gui_shell_ole=ok");
     let _ = fs::remove_dir_all(&tmp);
 }

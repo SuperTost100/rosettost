@@ -58,9 +58,22 @@ static inline double rt_gui_argf(CpuState *c, int i) {
    pointer, so the guest sees one ordinary stack, and they nest the same way. */
 static _Thread_local CpuState *g_gui_cpu = NULL;
 
+/* ROSETTOST_GUI_TRACE=api also prints every GUI API call with its first four arguments. */
+static bool g_gui_api_trace;
+__attribute__((constructor)) static void rt_gui_api_trace_init(void) {
+    const char *e = getenv("ROSETTOST_GUI_TRACE");
+    g_gui_api_trace = e && strcmp(e, "api") == 0;
+}
+static void rt_gui_api_trace(const char *name, CpuState *c) {
+    fprintf(stderr, "[rosettost api] %s(%llx, %llx, %llx, %llx)\n", name + 7, (unsigned long long)c->rcx, (unsigned long long)c->rdx,
+            (unsigned long long)c->r8, (unsigned long long)c->r9);
+}
 #define RT_GUI_API(name) \
     static void name##_impl(CpuState *c); \
-    void name(CpuState *c) { CpuState *rt_saved_cpu = g_gui_cpu; g_gui_cpu = c; name##_impl(c); g_gui_cpu = rt_saved_cpu; } \
+    void name(CpuState *c) { \
+        if (g_gui_api_trace) rt_gui_api_trace(#name, c); \
+        CpuState *rt_saved_cpu = g_gui_cpu; g_gui_cpu = c; name##_impl(c); g_gui_cpu = rt_saved_cpu; \
+    } \
     static void name##_impl(CpuState *c)
 
 /* ---- native entry points ----

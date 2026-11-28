@@ -1225,7 +1225,11 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
         w->redraw_off = !wp;
         if (wp) rt_wnd_invalidate(w, NULL, true, true);
         return 0;
-    case WM_SHOWWINDOW: return 0;
+    case WM_SHOWWINDOW:
+        /* With a reason in lParam (SW_PARENTCLOSING 1, SW_PARENTOPENING 3, from ShowOwnedPopups)
+           an owned popup hides or shows itself; from ShowWindow (lParam 0) nothing more happens. */
+        if (lp && w->owner && ((w->style & WS_VISIBLE) != 0) != (wp != 0)) rt_wnd_show(w, wp ? 4 : 0); /* SW_SHOWNOACTIVATE */
+        return 0;
     case WM_QUERYENDSESSION: return 1;
     case WM_NOTIFYFORMAT: return w->unicode ? 2 : 1; /* NFR_UNICODE / NFR_ANSI */
     case WM_QUERYUISTATE: return w->ui_state;
@@ -1235,6 +1239,47 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
         return 0;
     }
     case WM_PRINTCLIENT: return 0;
+    case 0x0317u: { /* WM_PRINT: draw the window into the DC in wParam */
+        uint32_t fl = (uint32_t)lp;
+        if ((fl & 0x1u) && !(w->style & WS_VISIBLE)) return 0;                /* PRF_CHECKVISIBLE */
+        if (fl & 0x8u) rt_msg_send(hwnd, WM_ERASEBKGND, wp, 0, true);        /* PRF_ERASEBKGND */
+        if (fl & 0x4u) rt_msg_send(hwnd, WM_PRINTCLIENT, wp, fl, true);      /* PRF_CLIENT */
+        if (fl & 0x10u) {                                                     /* PRF_CHILDREN */
+            /* bottom of the z-order first, each with the DC moved to its client origin */
+            uint64_t kids[256]; RtRect at[256], box[256]; int n = 0;
+            rt_wnd_lock();
+            RtWnd *pw = rt_wnd(hwnd);
+            for (int k = pw ? pw->first_child : -1; k >= 0 && n < 256; k = g_wnds[k].next_sibling) {
+                if (!(g_wnds[k].style & WS_VISIBLE)) continue;
+                kids[n] = g_wnds[k].hwnd; at[n] = g_wnds[k].cr; box[n] = g_wnds[k].wr; n++;
+            }
+            rt_wnd_unlock();
+            for (int k = n - 1; k >= 0; k--) {
+                rt_gdi_lock();
+                RtDC *dc = rt_dc_get(wp);
+                int saved = dc ? rt_gdi_save_dc(dc) : 0;
+                if (dc) {
+                    /* each child draws only inside its own rectangle, in device units */
+                    RtRect r = rt_rect_offset(box[k], dc->st.vp_org_x, dc->st.vp_org_y);
+                    if (dc->st.has_clip) rt_rgn_and_rect(&dc->st.clip, r);
+                    else { rt_rgn_set_rect(&dc->st.clip, r); dc->st.has_clip = true; }
+                    rt_dc_invalidate_clip(dc);
+                    dc->st.vp_org_x += at[k].l; dc->st.vp_org_y += at[k].t;
+                }
+                rt_gdi_unlock();
+                if (!saved) break;
+                rt_msg_send(kids[k], 0x0317u, wp, fl, true);
+                rt_gdi_lock();
+                dc = rt_dc_get(wp);
+                if (dc) rt_gdi_restore_dc(dc, saved);
+                rt_gdi_unlock();
+            }
+        }
+        /* shortcut: PRF_NONCLIENT and PRF_OWNED draw nothing (no frame, scroll bars or owned
+           windows in the copy); draw the non-client area here when an app prints windows that
+           have one. */
+        return 0;
+    }
     case WM_GETFONT: return 0;
     case WM_DROPFILES: return 0;
     case WM_HELP:

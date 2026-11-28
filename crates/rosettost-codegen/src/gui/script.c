@@ -19,6 +19,7 @@
                                 shift+, alt+ or cmd+ in front
      menu <path>                a menu bar item, such as File/Save (& and trailing ... ignored)
      menus                      list the menu bar on stderr (opening each menu, as a user would)
+     windows                    list the current window's child windows on stderr
      shot <file.png>            the current window's client area
      close                      the window's close button
      minimize | restore         the minimize button, and bringing the window back from the Dock
@@ -209,6 +210,15 @@ static void rt_script_list_menu(NSMenu *m, int depth) {
     }
 }
 
+static void rt_script_list_windows(RtWnd *w, int depth) {
+    char *cls = rt_gui_w2a(g_classes[w->cls].name, -1);
+    char *t = rt_gui_w2a(w->text ? w->text : (const uint16_t *)u"", -1);
+    fprintf(stderr, "[rosettost script] %*s%llx %s id=%llu (%d,%d,%d,%d)%s \"%.40s\"\n", depth * 2, "", (unsigned long long)w->hwnd, cls,
+            (unsigned long long)w->id, w->wr.l, w->wr.t, w->wr.r, w->wr.b, (w->style & WS_VISIBLE) ? "" : " hidden", t);
+    free(cls); free(t);
+    for (int c = w->first_child; c >= 0; c = g_wnds[c].next_sibling) rt_script_list_windows(&g_wnds[c], depth + 1);
+}
+
 static void rt_script_shot(const char *path) {
     RtWnd *w = rt_wnd(rt_script_current());
     if (!w || !w->surf) { fprintf(stderr, "[rosettost script] no window to snapshot\n"); return; }
@@ -299,6 +309,8 @@ static void *rt_script_thread(void *arg) {
             rt_script_on_main(^{ rt_script_key_combo(cp); });
         } else if (!strcmp(cmd, "menu")) {
             rt_script_on_main(^{ rt_script_menu(rest); });
+        } else if (!strcmp(cmd, "windows")) {
+            rt_script_on_main(^{ RtWnd *w = rt_wnd(rt_script_current()); if (w) rt_script_list_windows(w, 0); });
         } else if (!strcmp(cmd, "menus")) {
             rt_script_on_main(^{ rt_script_window_menus(); rt_script_list_menu([NSApp mainMenu], 0); });
         } else if (!strcmp(cmd, "shot")) {
