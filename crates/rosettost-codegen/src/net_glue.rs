@@ -1059,7 +1059,26 @@ static int rt_ai_flags_from_win(int32_t f) {
 }
 
 /* addrinfo(W): ai_flags@0 ai_family@4 ai_socktype@8 ai_protocol@12 ai_addrlen@16 (size_t)
-   ai_canonname@24 ai_addr@32 ai_next@40; each node is one allocation with its address and name. */
+   ai_canonname@24 ai_addr@32 ai_next@40; each node is one allocation with its address and name.
+   x86 guests have 4-byte size_t and pointers: ai_addrlen@16 ai_canonname@20 ai_addr@24
+   ai_next@28, the pointers as guest addresses. */
+#ifdef RT_ARCH_X86
+#define RT_AI_HDR 32u
+#define RT_AI_CANON 20u
+#define RT_AI_ADDR 24u
+#define RT_AI_NEXT 28u
+#define RT_AI_PUTP(dst, p) do { uint32_t _g = rt_x86_va_of((const void *)(uintptr_t)(p)); memcpy((dst), &_g, 4); } while (0)
+#define RT_AI_PUTSZ(dst, n) do { uint32_t _n = (uint32_t)(n); memcpy((dst), &_n, 4); } while (0)
+static uint64_t rt_ai_getp(const uint8_t *src) { uint32_t g; memcpy(&g, src, 4); return (uint64_t)(uintptr_t)rt_x86_host(g); }
+#else
+#define RT_AI_HDR 48u
+#define RT_AI_CANON 24u
+#define RT_AI_ADDR 32u
+#define RT_AI_NEXT 40u
+#define RT_AI_PUTP(dst, p) do { uint64_t _p = (uint64_t)(p); memcpy((dst), &_p, 8); } while (0)
+#define RT_AI_PUTSZ(dst, n) do { uint64_t _n = (uint64_t)(n); memcpy((dst), &_n, 8); } while (0)
+static uint64_t rt_ai_getp(const uint8_t *src) { uint64_t p; memcpy(&p, src, 8); return p; }
+#endif
 static uint32_t rt_wsa_getaddrinfo(const char *node, const char *serv, const uint8_t *hints, uint64_t *res, bool wide) {
     if (!res) { g_last_error = 10022; return 10022; }
     *res = 0;
@@ -1076,26 +1095,27 @@ static uint32_t rt_wsa_getaddrinfo(const char *node, const char *serv, const uin
     }
     int e = getaddrinfo(node, serv, hints ? &h : NULL, &out);
     if (e) { uint32_t w = rt_eai_to_wsa(e); g_last_error = w; return w; }
-    uint64_t first = 0, *link = &first;
+    uint64_t first = 0;
+    uint8_t *prev = NULL;
     for (struct addrinfo *a = out; a; a = a->ai_next) {
         if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
         size_t clen = a->ai_canonname ? strlen(a->ai_canonname) + 1 : 0;
-        uint8_t *nd = (uint8_t*)calloc(1, 48 + 32 + clen * (wide ? 2 : 1));
+        uint8_t *nd = (uint8_t*)calloc(1, RT_AI_HDR + 32 + clen * (wide ? 2 : 1));
         if (!nd) break;
         int32_t f = 0, fam = rt_af_to_win(a->ai_family), st = a->ai_socktype, pr = a->ai_protocol;
         memcpy(nd, &f, 4); memcpy(nd + 4, &fam, 4); memcpy(nd + 8, &st, 4); memcpy(nd + 12, &pr, 4);
         int32_t al = 32;
-        rt_sa_to_win(a->ai_addr, nd + 48, &al);
-        uint64_t alen = (uint64_t)al, ap = (uint64_t)(uintptr_t)(nd + 48);
-        memcpy(nd + 16, &alen, 8); memcpy(nd + 32, &ap, 8);
+        rt_sa_to_win(a->ai_addr, nd + RT_AI_HDR, &al);
+        RT_AI_PUTSZ(nd + 16, al);
+        RT_AI_PUTP(nd + RT_AI_ADDR, (uintptr_t)(nd + RT_AI_HDR));
         if (clen) {
-            uint8_t *cn = nd + 80;
+            uint8_t *cn = nd + RT_AI_HDR + 32;
             if (wide) rt_utf8_to_utf16_n(a->ai_canonname, -1, (uint16_t*)(void*)cn, clen);
             else memcpy(cn, a->ai_canonname, clen);
-            uint64_t cp = (uint64_t)(uintptr_t)cn; memcpy(nd + 24, &cp, 8);
+            RT_AI_PUTP(nd + RT_AI_CANON, (uintptr_t)cn);
         }
-        *link = (uint64_t)(uintptr_t)nd;
-        link = (uint64_t*)(void*)(nd + 40);
+        if (prev) RT_AI_PUTP(prev + RT_AI_NEXT, (uintptr_t)nd); else first = (uint64_t)(uintptr_t)nd;
+        prev = nd;
     }
     freeaddrinfo(out);
     if (!first) { g_last_error = 11001; return 11001; }
@@ -1106,7 +1126,7 @@ static uint32_t rt_wsa_getaddrinfo(const char *node, const char *serv, const uin
 
 static void rt_wsa_freeaddrinfo(uint64_t p) {
     while (p) {
-        uint64_t next = 0; memcpy(&next, (const void*)(uintptr_t)(p + 40), 8);
+        uint64_t next = rt_ai_getp((const uint8_t *)(uintptr_t)(p + RT_AI_NEXT));
         free((void*)(uintptr_t)p);
         p = next;
     }
@@ -1138,6 +1158,21 @@ typedef struct {
 static _Thread_local RtHostEnt g_hostent;
 
 static uint64_t rt_hostent_fill(const char *name, const uint8_t (*addrs)[4], int n) {
+#ifdef RT_ARCH_X86
+    /* x86 hostent: h_name@0 h_aliases@4 h_addrtype@8 h_length@10 h_addr_list@12, in a per-thread
+       arena block: the 16-byte struct, the name, the empty alias list, 17 address pointers and
+       the addresses. */
+    static _Thread_local uint32_t buf, cap;
+    uint32_t va = rt_x86_tls_buf(&buf, &cap, 16u + 256u + 4u + 68u + 64u);
+    uint8_t *g = g_x86_mem + va;
+    memset(g, 0, 16u + 256u + 4u + 68u + 64u);
+    uint32_t name_va = va + 16u, alias_va = va + 272u, list_va = va + 276u, addr_va = va + 344u;
+    snprintf((char *)(g + 16), 256, "%s", name);
+    for (int i = 0; i < n && i < 16; i++) { memcpy(g + 344 + 4 * i, addrs[i], 4); wr32_x86(list_va + 4u * (uint32_t)i, addr_va + 4u * (uint32_t)i); }
+    int16_t ty = 2, len = 4;
+    wr32_x86(va, name_va); wr32_x86(va + 4u, alias_va); memcpy(g + 8, &ty, 2); memcpy(g + 10, &len, 2); wr32_x86(va + 12u, list_va);
+    return (uint64_t)(uintptr_t)g;
+#else
     RtHostEnt *h = &g_hostent;
     memset(h, 0, sizeof(*h));
     snprintf(h->name, sizeof(h->name), "%s", name);
@@ -1146,6 +1181,7 @@ static uint64_t rt_hostent_fill(const char *name, const uint8_t (*addrs)[4], int
     int16_t ty = 2, len = 4;
     memcpy(h->ent, &np, 8); memcpy(h->ent + 8, &alp, 8); memcpy(h->ent + 16, &ty, 2); memcpy(h->ent + 18, &len, 2); memcpy(h->ent + 24, &adp, 8);
     return (uint64_t)(uintptr_t)h->ent;
+#endif
 }
 
 static uint64_t rt_wsa_gethostbyname(const char *name) {

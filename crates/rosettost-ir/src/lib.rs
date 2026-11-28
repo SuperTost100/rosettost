@@ -7,6 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod crt_catalog;
 pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
+mod x86_abi;
+pub use x86_abi::{
+    X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
+    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_signature,
+    x86_stdcall_arg_bytes,
+};
 mod seh_catalog;
 pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
 
@@ -182,14 +188,18 @@ pub struct ResolvedImport {
     pub macos_equivalent: String,
 }
 
-fn normalize_dll(dll_lower: &str) -> &str {
-    if dll_lower.starts_with("api-ms-win-crt-")
+/// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime.
+pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
+    dll_lower.starts_with("api-ms-win-crt-")
         || dll_lower == "ucrtbase.dll"
         || dll_lower == "msvcrt.dll"
         || dll_lower == "crtdll.dll"
         || (dll_lower.starts_with("msvcr") && dll_lower.ends_with(".dll"))
         || dll_lower.starts_with("vcruntime")
-    {
+}
+
+fn normalize_dll(dll_lower: &str) -> &str {
+    if is_crt_dll(dll_lower) {
         "crt"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
@@ -678,6 +688,13 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "zeroed STARTUPINFOW",
             "rt_api_get_startup_info_w"
         ),
+        // STARTUPINFOA has the same layout; only its string pointers point at narrow text.
+        ("kernel32.dll", "GetStartupInfoA") => glue!(
+            "kernel32!GetStartupInfoA",
+            Feature::ProcessEnv,
+            "zeroed STARTUPINFOA",
+            "rt_api_get_startup_info_w"
+        ),
         ("kernel32.dll", "GetEnvironmentVariableA") => glue!(
             "kernel32!GetEnvironmentVariableA",
             Feature::ProcessEnv,
@@ -864,8 +881,8 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "FreeLibraryAndExitThread") => glue!(
             "kernel32!FreeLibraryAndExitThread",
             Feature::Threading,
-            "pthread_exit",
-            "rt_api_exit_thread"
+            "pthread_exit with the second argument as the exit code",
+            "rt_api_free_library_and_exit_thread"
         ),
 
         // --- Locale & Codepages ---
@@ -922,7 +939,7 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "builtin kernel32 handle or NULL",
             "rt_api_load_library_a"
         ),
-        ("kernel32.dll", "LoadLibraryW" | "LoadLibraryExW") => glue!(
+        ("kernel32.dll", "LoadLibraryW") => glue!(
             "kernel32!LoadLibraryW",
             Feature::DynamicLoader,
             "builtin kernel32 handle or NULL",
@@ -1621,121 +1638,23 @@ fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
     Some((dll_lower, sym))
 }
 
-/// Returns true when the given Win32/CRT lowering symbol has a verified 32-bit x86 calling-convention adapter.
-pub fn is_x86_supported_lowering(sym: &str) -> bool {
-    eh_x86_noop(sym)
-        || matches!(
-            sym,
-            "rt_api_exit_process"
-                | "rt_api_terminate_process"
-                | "rt_api_sleep"
-                | "rt_api_get_tick_count"
-                | "rt_api_get_tick_count64"
-                | "rt_api_get_current_process_id"
-                | "rt_api_get_current_thread_id"
-                | "rt_api_get_current_process"
-                | "rt_api_get_current_thread"
-                | "rt_api_get_last_error"
-                | "rt_api_set_last_error"
-                | "rt_api_return_zero"
-                | "rt_api_return_one"
-                | "rt_api_get_utf8_cp"
-                | "rt_api_is_valid_code_page"
-                | "rt_api_get_file_attributes_a"
-                | "rt_api_set_file_attributes_a"
-                | "rt_api_set_file_attributes_w"
-                | "rt_api_remove_directory_a"
-                | "rt_api_remove_directory_w"
-                | "rt_api_get_drive_type_a"
-                | "rt_api_get_drive_type_w"
-                | "rt_api_get_console_cp"
-                | "rt_api_get_console_output_cp"
-                | "rt_api_set_console_cp"
-                | "rt_api_set_console_output_cp"
-                | "rt_api_get_version"
-                | "rt_api_mul_div"
-                | "rt_api_get_default_lcid"
-                | "rt_api_get_std_handle"
-                | "rt_api_set_std_handle"
-                | "rt_api_write_file"
-                | "rt_api_read_file"
-                | "rt_api_write_console_w"
-                | "rt_api_read_console_w"
-                | "rt_api_create_file_a"
-                | "rt_api_create_file_w"
-                | "rt_api_close_handle"
-                | "rt_api_delete_file_a"
-                | "rt_api_delete_file_w"
-                | "rt_api_create_directory_a"
-                | "rt_api_create_directory_w"
-                | "rt_api_flush_file_buffers"
-                | "rt_api_get_file_type"
-                | "rt_api_get_file_attributes_w"
-                | "rt_api_get_file_size"
-                | "rt_api_set_file_pointer"
-                | "rt_api_set_end_of_file"
-                | "rt_api_output_debug_a"
-                | "rt_api_output_debug_w"
-                | "rt_api_query_performance_counter"
-                | "rt_api_query_performance_frequency"
-                | "rt_api_get_system_time_as_file_time"
-                | "rt_api_get_system_time"
-                | "rt_api_get_system_info"
-                | "rt_api_get_startup_info_w"
-                | "rt_api_get_process_heap"
-                | "rt_api_heap_alloc"
-                | "rt_api_heap_realloc"
-                | "rt_api_heap_free"
-                | "rt_api_heap_size"
-                | "rt_api_virtual_alloc"
-                | "rt_api_virtual_free"
-                | "rt_api_virtual_protect"
-                | "rt_api_get_overlapped_result"
-                | "rt_api_resume_thread"
-                | "rt_api_get_command_line_a"
-                | "rt_api_get_command_line_w"
-                | "rt_api_get_environment_variable_a"
-                | "rt_api_get_current_directory_a"
-                | "rt_api_get_current_directory_w"
-                | "rt_api_set_current_directory_a"
-                | "rt_api_set_current_directory_w"
-                | "rt_api_get_module_handle_a"
-                | "rt_api_get_module_handle_w"
-                | "rt_api_tls_alloc"
-                | "rt_api_tls_free"
-                | "rt_api_message_box_a"
-                | "rt_api_message_box_w"
-                | "rt_api_reg_create_key_ex_a"
-                | "rt_api_reg_create_key_ex_w"
-                | "rt_api_reg_open_key_ex_a"
-                | "rt_api_reg_open_key_ex_w"
-                | "rt_api_reg_query_value_ex_a"
-                | "rt_api_reg_query_value_ex_w"
-                | "rt_api_reg_set_value_ex_a"
-                | "rt_api_reg_set_value_ex_w"
-                | "rt_api_reg_delete_value_a"
-                | "rt_api_reg_delete_value_w"
-                | "rt_api_reg_delete_key_a"
-                | "rt_api_reg_delete_key_w"
-                | "rt_api_reg_close_key"
-                | "rt_api_crt_malloc"
-                | "rt_api_crt_calloc"
-                | "rt_api_crt_realloc"
-                | "rt_api_crt_free"
-                | "rt_api_crt_memcpy"
-                | "rt_api_crt_memmove"
-                | "rt_api_crt_memset"
-                | "rt_api_crt_memcmp"
-                | "rt_api_crt_strlen"
-                | "rt_api_crt_strcmp"
-                | "rt_api_crt_strncmp"
-                | "rt_api_crt_strcpy"
-                | "rt_api_crt_puts"
-                | "rt_api_crt_putchar"
-                | "rt_api_crt_atoi"
-                | "rt_api_crt_exit"
-                | "rt_api_crt_abort"
-        )
+/// The lowering for an import in a guest of architecture `arch`. x86 guests get the x86
+/// variant of the export when it differs (msvcrt's 32-bit `time_t` functions, x86-only exports)
+/// and only lowerings that have an x86 adapter.
+pub fn lookup_api_for_arch(
+    arch: Architecture,
+    dll_lower: &str,
+    symbol: &ImportSymbol,
+) -> Option<ApiSpec> {
+    let spec = lookup_api(dll_lower, symbol);
+    if arch != Architecture::X86 {
+        return spec;
+    }
+    let name = match symbol {
+        ImportSymbol::ByName(n) => Some(n.as_str()),
+        ImportSymbol::ByOrdinal(_) => None,
+    };
+    x86_abi::lookup_x86_api(spec, dll_lower, name)
 }
 
 fn audit_import_with_dlls(
@@ -1744,9 +1663,7 @@ fn audit_import_with_dlls(
     dll_map: &BTreeMap<String, &PeFile>,
     depth: usize,
 ) -> AuditedImport {
-    if let Some(spec) = lookup_api(&imp.dll_lower, &imp.symbol)
-        && (arch != Architecture::X86 || is_x86_supported_lowering(spec.lowering_symbol))
-    {
+    if let Some(spec) = lookup_api_for_arch(arch, &imp.dll_lower, &imp.symbol) {
         return AuditedImport {
             dll: imp.dll_name.clone(),
             symbol: imp.symbol.display(),

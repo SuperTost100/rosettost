@@ -59,7 +59,8 @@ These parts are not done yet:
 
 - `__CxxFrameHandler4` (`vcruntime140_1.dll`, the default of `/MD` C++ apps built with Visual Studio 2019 and later) is not lowered yet: an exception that reaches a frame using it stops the app with a message. `__CxxFrameHandler3` and the `/MT` copy of `__CxxFrameHandler4` work (see [Exceptions](#exceptions)).
 - `setjmp` in ARM64 guests and `setjmp` reached through a function pointer stop the app with a message.
-- 32-bit x86 guests use only the 18 C runtime functions that existed before the full CRT lowering.
+- x86 guests: positional `printf` arguments (`%1$d`, the `_p` functions) stop the app with a message, and so does a `setjmp` reached through a function pointer.
+- A program that starts itself (busybox's pipes and `$(...)`) fails, because it checks its own file for the `MZ` header and the converted program is a Mac binary.
 - Without an invalid-parameter handler, Windows ends the process on an invalid CRT argument. Here the call returns the documented error instead.
 
 ## Exceptions

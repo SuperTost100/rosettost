@@ -1,10 +1,19 @@
 
 /* ---- time: 64-bit time_t, Windows struct tm (9 ints) and the Windows time zone globals ---- */
+#ifdef RT_ARCH_X86
+/* In the arena, so x86 guests can take their addresses (rt_x86_crt_alloc sets the defaults). */
+#define g_crt_timezone (g_x86_crt->timezone)
+#define g_crt_daylight (g_x86_crt->daylight)
+#define g_crt_dstbias (g_x86_crt->dstbias)
+#define g_crt_tzname_std (g_x86_crt->tzname_std)
+#define g_crt_tzname_dst (g_x86_crt->tzname_dst)
+#else
 static int32_t g_crt_timezone = 0;  /* seconds west of UTC, standard time */
 static int32_t g_crt_daylight = 0;
 static int32_t g_crt_dstbias = -3600;
 static char g_crt_tzname_std[64] = "UTC";
 static char g_crt_tzname_dst[64] = "UTC";
+#endif
 static uint64_t g_crt_tzname[2];
 static uint64_t g_crt_start_ns = 0;
 static _Thread_local int32_t g_crt_tm_buf[9];
