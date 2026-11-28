@@ -633,7 +633,8 @@ fn decode_function_pass(
             // The bounds check gives the entry count when it sits right before the jump. The
             // register feeding the jump gives the table. Without either, every table candidate
             // is tried, each read only up to the next candidate.
-            let count = jump_table_entry_count(&insns, jmp_rva);
+            let count = two_level_table_count(pe, &insns, jmp_rva)
+                .or_else(|| jump_table_entry_count(&insns, jmp_rva));
             // Without unwind data the window also reaches past the jump: a function can run on
             // into blocks far from its entry (code it jumps to that nothing calls, such as the
             // second half of curl's setopt switch), and their switches dispatch near them.
@@ -710,6 +711,28 @@ fn decode_function_pass(
 /// the table load (or one copied into it), so an unrelated check right before the dispatch is
 /// not taken as the bound.
 fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> Option<usize> {
+    entry_count_from(insns, jmp_rva, Vec::new())
+}
+
+/// The entry count of the second table of an MSVC two-level switch: a byte table maps the
+/// bounded index to a case number, and the case number indexes the table of targets.
+///
+/// ```text
+/// cmp    eax, 0x72              ; the byte table has 0x73 entries
+/// ja     default
+/// movzx  eax, byte [r10 + rax + bytes]
+/// mov    ecx, [r10 + rax*4 + targets]
+/// add    rcx, r10
+/// jmp    rcx
+/// ```
+///
+/// The bounds check counts the byte table; the target table has one entry more than the
+/// largest byte in it.
+fn two_level_table_count(
+    pe: &PeFile,
+    insns: &BTreeMap<u32, Instruction>,
+    jmp_rva: u32,
+) -> Option<usize> {
     let prev_of = |rva: u32| {
         insns
             .range(..rva)
@@ -718,7 +741,59 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
             .map(|(r, i)| (*r, *i))
     };
     let mut cur = jmp_rva;
-    let mut index_regs: Vec<Register> = Vec::new();
+    let mut case_reg = None;
+    for _ in 0..8 {
+        let (rva, prev) = prev_of(cur)?;
+        if prev.flow_control() != FlowControl::Next {
+            return None;
+        }
+        match case_reg {
+            None if prev.memory_index_scale() == 4 && prev.memory_index() != Register::None => {
+                case_reg = Some(prev.memory_index().full_register());
+            }
+            Some(reg)
+                if prev.op_count() >= 1
+                    && prev.op0_kind() == OpKind::Register
+                    && prev.op0_register().full_register() == reg =>
+            {
+                // The case number must come straight from a byte table indexed by the bounded
+                // index; any other write means this is not a two-level dispatch.
+                if prev.mnemonic() != Mnemonic::Movzx
+                    || prev.op1_kind() != OpKind::Memory
+                    || prev.memory_size().size() != 1
+                    || prev.memory_index() == Register::None
+                    || prev.memory_index_scale() != 1
+                {
+                    return None;
+                }
+                let bytes_rva = u32::try_from(prev.memory_displacement64()).ok()?;
+                let n = entry_count_from(insns, rva, vec![prev.memory_index().full_register()])?;
+                let off = pe.rva_to_offset(bytes_rva)?;
+                let bytes = pe.raw.get(off..off.checked_add(n)?)?;
+                return bytes.iter().max().map(|&m| usize::from(m) + 1);
+            }
+            _ => {}
+        }
+        cur = rva;
+    }
+    None
+}
+
+/// The bounds check before `start` on the switch index: `index_regs` are the registers known to
+/// hold the index at `start` (more are found from the table loads walking back).
+fn entry_count_from(
+    insns: &BTreeMap<u32, Instruction>,
+    start: u32,
+    mut index_regs: Vec<Register>,
+) -> Option<usize> {
+    let prev_of = |rva: u32| {
+        insns
+            .range(..rva)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == rva)
+            .map(|(r, i)| (*r, *i))
+    };
+    let mut cur = start;
     for _ in 0..16 {
         let (prev_rva, prev) = prev_of(cur)?;
         match prev.flow_control() {
@@ -734,6 +809,14 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
                 if writes && prev.mnemonic() != Mnemonic::And {
                     let dst = prev.op0_register().full_register();
                     if let Some(pos) = index_regs.iter().position(|r| *r == dst) {
+                        // An index zero-extended from a byte register has 256 values: MSVC
+                        // dispatches Python's opcodes this way, with no compare.
+                        if prev.mnemonic() == Mnemonic::Movzx
+                            && prev.op1_kind() == OpKind::Register
+                            && prev.op1_register().size() == 1
+                        {
+                            return Some(256);
+                        }
                         index_regs.remove(pos);
                         let copy = matches!(
                             prev.mnemonic(),
@@ -991,6 +1074,23 @@ fn recover_jump_table(
                 .find(|m| m.len() == n && m.iter().any(|&t| in_fn(t)))
         {
             return split;
+        }
+    } else if known_base {
+        // No bounds check next to the dispatch (MSVC can test the index in another fragment
+        // of the function), but the code that indexes the table names it. Its cases can sit
+        // in the function's other .pdata fragments and its cold section, so read entries while
+        // they point at code; the next table and the int3 padding after the table stop it.
+        let any_code = |rva: u32| is_exec_rva(pe, rva);
+        let mut split: Vec<Vec<u32>> = decoders
+            .iter()
+            .map(|(w, d)| read(*w, *d, &any_code))
+            .collect();
+        if let Some(i) = (0..split.len()).find(|&i| {
+            split[i].len() >= 2
+                && split[i].len() > modes[i].len()
+                && split[i].iter().any(|&t| in_fn(t))
+        }) {
+            return std::mem::take(&mut split[i]);
         }
     }
     let min = count.unwrap_or(2).min(2);
