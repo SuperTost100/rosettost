@@ -38,14 +38,20 @@ pub enum LiftError {
     #[error(".NET managed assemblies are deferred beyond v1")]
     DotNetUnsupported,
     #[error(
-        "the program is packed with {0}: its real code is unpacked into memory when it starts, so it can't be translated ahead of time{hint}",
-        hint = if .0 == "UPX" { ". Unpack it first with `upx -d` and convert the unpacked file" } else { "" }
+        "{what} is packed with {packer}: its real code is unpacked into memory when it starts, so it can't be translated ahead of time{hint}",
+        what = module.as_deref().unwrap_or("the program"),
+        hint = match (packer.as_str(), module) { ("UPX", Some(m)) => format!(". Unpack it first with `upx -d {m}` and convert again"), ("UPX", None) => ". Unpack it first with `upx -d` and convert again".to_string(), _ => String::new() }
     )]
-    Packed(String),
+    Packed {
+        packer: String,
+        /// The packed file's name, when it is known.
+        module: Option<String>,
+    },
     #[error(
-        "Go programs are not supported yet: the Go scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, which translated code can't do"
+        "Go programs are not supported yet{dll}: the Go scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, which translated code can't do",
+        dll = .0.as_ref().map(|d| format!(" ({d} has Go code)")).unwrap_or_default()
     )]
-    GoUnsupported,
+    GoUnsupported(Option<String>),
     #[error("standalone DLL conversion requires a main executable (.exe)")]
     DllUnsupported,
     #[error("PE entry point RVA 0x{0:x} is missing or not inside an executable section")]
@@ -287,10 +293,17 @@ pub fn lift_pe_with_dlls(
         return Err(LiftError::DotNetUnsupported);
     }
     if let Some(packer) = &report.packer {
-        return Err(LiftError::Packed(packer.clone()));
+        return Err(LiftError::Packed {
+            packer: packer.clone(),
+            // The packed DLL, or the executable itself.
+            module: report
+                .packed_module
+                .clone()
+                .or_else(|| main_exe_name.map(str::to_string)),
+        });
     }
     if report.is_go {
-        return Err(LiftError::GoUnsupported);
+        return Err(LiftError::GoUnsupported(report.go_module.clone()));
     }
     if report.is_dll {
         return Err(LiftError::DllUnsupported);

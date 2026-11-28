@@ -34,8 +34,37 @@ const KNOWN_PACKER_SECTIONS: &[(&str, &str)] = &[
     (".mpress2", "MPRESS"),
 ];
 
-/// The marker of the build information section of every Go program.
+/// The marker of the build information record every Go module carries.
 const GO_BUILDINFO_MAGIC: &[u8] = b"\xff Go buildinf:";
+
+/// Whether the file has Go's build information record where the Go linker puts it: inside a
+/// section's data, at an address aligned to 16, followed by the pointer size (4 or 8). The
+/// marker bytes alone, in an overlay or a string, don't count.
+fn has_go_buildinfo(bytes: &[u8], sections: &[Section]) -> bool {
+    sections.iter().any(|s| {
+        let start = s.raw_offset as usize;
+        let end = start.saturating_add(s.raw_size as usize).min(bytes.len());
+        if start >= end {
+            return false;
+        }
+        let data = &bytes[start..end];
+        let mut from = 0;
+        while let Some(i) = data[from..]
+            .windows(GO_BUILDINFO_MAGIC.len())
+            .position(|w| w == GO_BUILDINFO_MAGIC)
+        {
+            let at = from + i;
+            let rva = u64::from(s.virtual_address) + at as u64;
+            if rva.is_multiple_of(16)
+                && matches!(data.get(at + GO_BUILDINFO_MAGIC.len()), Some(4 | 8))
+            {
+                return true;
+            }
+            from = at + 1;
+        }
+        false
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum PeError {
@@ -207,9 +236,10 @@ pub struct PeFile {
     pub relocations: Vec<Relocation>,
     pub runtime_functions: Vec<RuntimeFunction>,
     pub is_dotnet: bool,
-    /// The packer or protector whose section names the file has (`UPX`, `VMProtect`...).
+    /// The packer or protector whose stub the entry point starts (`UPX`, `VMProtect`...): the
+    /// entry point lies in a section with that tool's name.
     pub packer: Option<&'static str>,
-    /// A Go program (it has Go's build information).
+    /// Go code (the module has Go's build information record).
     pub is_go: bool,
     pub warnings: Vec<PackerWarning>,
     iat_index: HashMap<u32, usize>,
@@ -362,9 +392,7 @@ impl PeFile {
 
         let mut warnings = Vec::new();
         let mut packer = None;
-        let is_go = bytes
-            .windows(GO_BUILDINFO_MAGIC.len())
-            .any(|w| w == GO_BUILDINFO_MAGIC);
+        let is_go = has_go_buildinfo(&bytes, &sections);
         if is_go {
             warnings.push(PackerWarning {
                 kind: "go_runtime".to_string(),
@@ -389,13 +417,26 @@ impl PeFile {
         for section in &sections {
             let lower = section.name.to_ascii_lowercase();
             if let Some(&(_, tool)) = KNOWN_PACKER_SECTIONS.iter().find(|(s, _)| *s == lower) {
-                packer.get_or_insert(tool);
+                // A packer's stub is the entry point. A section that only has the name (a
+                // program's own `.adata`, say) is no proof, so it stays a warning.
+                let span = section.virtual_size.max(section.raw_size);
+                let entry_here = entry_point_rva >= section.virtual_address
+                    && entry_point_rva - section.virtual_address < span;
+                let detail = if entry_here {
+                    packer.get_or_insert(tool);
+                    format!(
+                        "section '{}' holds the entry point and has the name {tool} gives its unpacking stub",
+                        section.name
+                    )
+                } else {
+                    format!(
+                        "section '{}' has a name {tool} uses, but the entry point is elsewhere, so the file is treated as unpacked",
+                        section.name
+                    )
+                };
                 warnings.push(PackerWarning {
                     kind: "known_packer_section".to_string(),
-                    detail: format!(
-                        "section '{}' is where {tool} keeps the packed program",
-                        section.name
-                    ),
+                    detail,
                 });
             }
             if section.executable && section.entropy > 7.2 && section.raw_size >= 4096 {

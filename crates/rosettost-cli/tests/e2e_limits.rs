@@ -27,20 +27,27 @@ fn fresh_dir(name: &str) -> PathBuf {
 /// Compiles `tests/fixtures/<fixture>.c` into `dir`. Returns `None` when MinGW is missing and
 /// ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_exe(dir: &Path, fixture: &str) -> Option<PathBuf> {
+    build(dir, fixture, &format!("{fixture}.exe"), &["-e", "entry"])
+}
+
+/// Compiles a fixture with extra gcc arguments into `dir/out`.
+fn build(dir: &Path, fixture: &str, out: &str, args: &[&str]) -> Option<PathBuf> {
     if !common::require_tool("x86_64-w64-mingw32-gcc") {
         return None;
     }
-    let exe = dir.join(format!("{fixture}.exe"));
+    let path = dir.join(out);
     let status = Command::new("x86_64-w64-mingw32-gcc")
-        .args(["-O2", "-nostdlib", "-e", "entry"])
+        .args(["-O2", "-nostdlib"])
+        .args(args)
         .arg(repo_root().join(format!("tests/fixtures/{fixture}.c")))
         .arg("-o")
-        .arg(&exe)
+        .arg(&path)
         .arg("-lkernel32")
+        .current_dir(dir)
         .status()
         .unwrap();
-    assert!(status.success(), "failed to compile {fixture}");
-    Some(exe)
+    assert!(status.success(), "failed to compile {fixture} {args:?}");
+    Some(path)
 }
 
 fn rosettost(args: &[&str], exe: &Path, out: Option<&Path>) -> Output {
@@ -75,13 +82,26 @@ fn code_generated_at_run_time_stops_with_an_explanation() {
     let bin = tmp.join("jit");
     let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
     assert!(conv.status.success(), "convert failed: {}", text(&conv));
-    let run = Command::new(&bin).output().unwrap();
+    // Code in memory from VirtualAlloc, then in a buffer of the program's own data.
+    for args in [&[][..], &["static"][..]] {
+        let run = Command::new(&bin).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.code() == Some(125)
+                && stderr.contains("wrote into executable memory while running"),
+            "{args:?}: exit {:?}, stderr: {stderr}",
+            run.status.code()
+        );
+    }
+    // The explanation goes through the same trap as others, so the backtrace still comes.
+    let run = Command::new(&bin)
+        .env("ROSETTOST_TRACE_CRASH", "1")
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
-        run.status.code() == Some(125)
-            && stderr.contains("wrote into executable memory while running"),
-        "exit {:?}, stderr: {stderr}",
-        run.status.code()
+        stderr.contains("wrote into executable memory") && stderr.lines().count() > 2,
+        "{stderr}"
     );
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -104,9 +124,70 @@ fn packed_programs_are_refused_with_how_to_unpack_them() {
     );
     let msg = text(&conv);
     assert!(
-        !conv.status.success() && msg.contains("packed with UPX") && msg.contains("upx -d"),
+        !conv.status.success()
+            && msg.contains("limit_packed_win64.exe is packed with UPX")
+            && msg.contains("upx -d limit_packed_win64.exe"),
         "{msg}"
     );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// A section with a packer's name proves nothing by itself: ASPack's `.adata` is also an
+/// ordinary section name. With the entry point in `.text` the program converts and runs.
+#[test]
+fn a_packer_section_name_alone_only_warns() {
+    let tmp = fresh_dir("adata");
+    let Some(exe) = build_exe(&tmp, "limit_adata_win64") else {
+        return;
+    };
+    let report = text(&rosettost(&["inspect"], &exe, None));
+    assert!(
+        report.contains("known_packer_section") && report.contains("Status: READY"),
+        "{report}"
+    );
+    let bin = tmp.join("adata");
+    let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
+    assert!(conv.status.success(), "{}", text(&conv));
+    assert_eq!(Command::new(&bin).status().unwrap().code(), Some(7));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// A packed or Go companion DLL blocks the program too, and the message names the DLL.
+#[test]
+fn packed_and_go_dlls_are_named() {
+    let tmp = fresh_dir("dlls");
+    for (define, want) in [
+        ("-DPACKED_DLL", "limitlib.dll is packed with UPX"),
+        ("-DGO_DLL", "limitlib.dll has Go code"),
+    ] {
+        let Some(_) = build(
+            &tmp,
+            "limit_dll_win64",
+            "limitlib.dll",
+            &["-shared", "-e", "dll_entry", define],
+        ) else {
+            return;
+        };
+        let Some(exe) = build(
+            &tmp,
+            "limit_dll_win64",
+            "host.exe",
+            &["-e", "entry", "-DHOST", "limitlib.dll"],
+        ) else {
+            return;
+        };
+        let report = text(&rosettost(&["inspect"], &exe, None));
+        assert!(
+            report.trim_end().ends_with("Status: BLOCKED"),
+            "{define}: {report}"
+        );
+        let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&tmp.join("host")));
+        let msg = text(&conv);
+        assert!(
+            !conv.status.success() && msg.contains(want),
+            "{define}: {msg}"
+        );
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -126,6 +207,19 @@ fn go_programs_are_refused_with_the_reason() {
     assert!(
         !conv.status.success() && msg.contains("Go programs are not supported yet"),
         "{msg}"
+    );
+
+    // The marker bytes outside the program's sections (appended to the file) are no record.
+    let Some(plain) = build_exe(&tmp, "limit_adata_win64") else {
+        return;
+    };
+    let mut bytes = fs::read(&plain).unwrap();
+    bytes.extend_from_slice(b"\xff Go buildinf:\x08\x02");
+    fs::write(&plain, &bytes).unwrap();
+    let report = text(&rosettost(&["inspect"], &plain, None));
+    assert!(
+        !report.contains("go_runtime") && report.contains("Status: READY"),
+        "{report}"
     );
     let _ = fs::remove_dir_all(&tmp);
 }

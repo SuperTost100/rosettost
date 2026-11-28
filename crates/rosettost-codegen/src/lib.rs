@@ -1534,6 +1534,11 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     }
     out.push_str("    RtGuestFn fn = rt_guest_fn_at(rva);\n");
     out.push_str("    if (fn) { fn(c); return; }\n");
+    // Code written at run time into the image's own data (a buffer the program made executable)
+    // gets the same explanation as code in memory it allocated.
+    if !x86 {
+        out.push_str("    rt_foreign_code_check(target);\n");
+    }
     match (arch, tail) {
         (Architecture::X64, false) => out.push_str("    fprintf(stderr, \"[rosettost trap] unresolved indirect call target RVA 0x%llx (caller ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(ret_va - g_image_base)); _exit(125);\n"),
         (Architecture::X64, true) => out.push_str("    fprintf(stderr, \"[rosettost trap] unresolved indirect tail jump target RVA 0x%llx (ret RVA 0x%llx)\\n\", (unsigned long long)rva, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n"),
@@ -1892,7 +1897,9 @@ mod tests {
                 is_dll: false,
                 is_dotnet: false,
                 packer: None,
+                packed_module: None,
                 is_go: false,
+                go_module: None,
                 relocs_stripped: false,
                 relocs_stripped_unsupported: false,
                 has_tls: false,

@@ -105,8 +105,13 @@ pub struct CompatibilityReport {
     pub is_dotnet: bool,
     /// The packer or protector the main executable or a companion DLL is packed with.
     pub packer: Option<String>,
-    /// A Go program, whose runtime switches stacks in a way translated code can't follow yet.
+    /// The companion DLL that is packed, when it isn't the main executable.
+    pub packed_module: Option<String>,
+    /// Go code in the main executable or a companion DLL, whose runtime switches stacks in a
+    /// way translated code can't follow yet.
     pub is_go: bool,
+    /// The companion DLL with Go code, when it isn't the main executable.
+    pub go_module: Option<String>,
     pub relocs_stripped: bool,
     /// A module without relocations can't be placed at its preferred base: only an x86 main
     /// executable whose whole combined image fits at its preferred base is supported.
@@ -1244,10 +1249,23 @@ pub fn audit_pe_graph(
             .is_some_and(|s| s.executable && pe.rva_to_offset(pe.entry_point_rva).is_some());
 
     let any_dotnet = pe.is_dotnet || companion_dlls.iter().any(|(_, d)| d.is_dotnet);
-    let packer = std::iter::once(pe)
-        .chain(companion_dlls.iter().map(|(_, d)| d))
-        .find_map(|m| m.packer)
-        .map(str::to_string);
+    // The main executable is `None`, a companion DLL its file name.
+    let modules = || {
+        std::iter::once((None, pe)).chain(
+            companion_dlls
+                .iter()
+                .map(|(name, d)| (Some(name.as_str()), d)),
+        )
+    };
+    let (packer, packed_module) = modules()
+        .find_map(|(name, m)| {
+            m.packer
+                .map(|p| (Some(p.to_string()), name.map(str::to_string)))
+        })
+        .unwrap_or((None, None));
+    let (is_go, go_module) = modules()
+        .find(|(_, m)| m.is_go)
+        .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
@@ -1271,7 +1289,9 @@ pub fn audit_pe_graph(
         is_dll: pe.is_dll,
         is_dotnet: any_dotnet,
         packer,
-        is_go: pe.is_go,
+        packed_module,
+        is_go,
+        go_module,
         relocs_stripped: any_relocs_stripped,
         relocs_stripped_unsupported,
         has_tls: any_tls,
