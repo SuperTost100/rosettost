@@ -440,6 +440,7 @@ static void rt_cc_register(const uint16_t *name, RtWndProcC fn, RtGuiNativeFn en
 static void rt_cc_register_tree(void);
 static void rt_cc_register_bars(void);
 static void rt_cc_register_tips(void);
+static void rt_cc_register_list(void);
 
 /* All comctl32 classes. Called with the other built-in classes (rt_builtin_classes_init), so
    they exist before any window is created, as they do in a process that links comctl32. */
@@ -447,6 +448,7 @@ static void rt_comctl_register_classes(void) {
     rt_cc_register_tree();
     rt_cc_register_bars();
     rt_cc_register_tips();
+    rt_cc_register_list();
 }
 
 static void rt_cc_ensure_classes(void) { pthread_once(&g_builtin_once, rt_builtin_classes_init); }

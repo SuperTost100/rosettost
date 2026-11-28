@@ -107,3 +107,15 @@ fn comctl32_tooltips_and_tabs() {
     };
     assert_eq!(out.trim(), "gui_comctl_tips=ok", "{out}");
 }
+
+/// The header control and the list view: column and item order after inserts and deletes,
+/// texts in A and W, selection by message, click, ctrl/shift click and keys with the
+/// LVN_ITEMCHANGING/ED fields, header clicks and divider drags, sorting, owner data,
+/// A notifications for an ANSI parent, and the drawn highlight and header face.
+#[test]
+fn comctl32_header_and_list_view() {
+    let Some(out) = convert_and_run("gui_comctl_list_win64.c", "gui_comctl_list") else {
+        return;
+    };
+    assert_eq!(out.trim(), "gui_comctl_list=ok", "{out}");
+}
