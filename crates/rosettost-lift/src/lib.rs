@@ -41,12 +41,10 @@ pub enum LiftError {
     DllUnsupported,
     #[error("PE entry point RVA 0x{0:x} is missing or not inside an executable section")]
     InvalidEntryPoint(u32),
-    #[error("PE has IMAGE_FILE_RELOCS_STRIPPED and cannot be safely mapped at a relocated base")]
+    #[error(
+        "PE has IMAGE_FILE_RELOCS_STRIPPED and can't be placed at its preferred base (only x86 executables whose image fits there are supported)"
+    )]
     RelocsStrippedUnsupported,
-    #[error("PE uses a TLS directory (static TLS / callbacks are not yet supported)")]
-    TlsUnsupported,
-    #[error("PE uses delay-loaded imports (not yet audited or lowered)")]
-    DelayImportsUnsupported,
     #[error("combined multi-module image exceeds maximum size ({0} bytes)")]
     CombinedImageTooLarge(usize),
     #[error(
@@ -233,14 +231,8 @@ pub fn lift_pe_with_dlls(
     if !report.entry_point_executable {
         return Err(LiftError::InvalidEntryPoint(pe.entry_point_rva));
     }
-    if report.relocs_stripped {
+    if report.relocs_stripped_unsupported {
         return Err(LiftError::RelocsStrippedUnsupported);
-    }
-    if report.has_tls {
-        return Err(LiftError::TlsUnsupported);
-    }
-    if report.has_delay_imports {
-        return Err(LiftError::DelayImportsUnsupported);
     }
     for (dll_name, dll) in companion_dlls {
         if dll.architecture != pe.architecture {
@@ -319,6 +311,7 @@ pub fn lift_pe_with_dlls(
         dll_main_rva: None,
         relocations: pe.relocations.clone(),
         exports: collect_module_exports(pe, 0, &dll_lookup),
+        tls: pe.tls.clone(),
     });
 
     // Lift each companion DLL in topological order.
@@ -356,6 +349,7 @@ pub fn lift_pe_with_dlls(
             dll_main_rva,
             relocations: dll.relocations.clone(),
             exports: collect_module_exports(dll, rva_offset, &dll_lookup),
+            tls: dll.tls.clone(),
         });
     }
 
