@@ -18,6 +18,7 @@
 #include <sys/random.h> /* getentropy (macOS declares it only here) */
 #ifdef __APPLE__
 #include <malloc/malloc.h>
+#include <xlocale.h> /* the *_l ctype and wctype functions (glibc declares them in <wctype.h>) */
 #else
 #include <malloc.h>
 #endif

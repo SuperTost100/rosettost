@@ -199,10 +199,9 @@ mod tests {
                     "-Wno-unused-variable",
                     "-Wno-unused-label",
                     "-Wno-unused-but-set-variable",
-                    "-x",
-                    "c",
-                    "-",
                 ])
+                .args(crate::syntax_check_args(&module_with_all_apis(arch)))
+                .arg("-")
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
