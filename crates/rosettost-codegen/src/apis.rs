@@ -9,11 +9,17 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         .unwrap();
         return;
     }
+    if crate::crt_glue::emit_crt_api_fn(out, sym) {
+        return;
+    }
     let body = match sym {
         "rt_api_exit_process" => {
             "rt_detach_dlls(); fflush(NULL); rt_run_exit_hook(); _exit((int)(uint32_t)c->rcx);"
         }
-        "rt_api_crt_exit" => "rt_detach_dlls(); exit((int)(uint32_t)c->rcx);",
+        // With the CRT glue, exit() runs the guest's atexit handlers first, as Windows does.
+        "rt_api_crt_exit" => {
+            "\n#ifdef RT_CRT_GLUE\n    rt_crt_exit(c, (int)(uint32_t)c->rcx);\n#else\n    rt_detach_dlls(); exit((int)(uint32_t)c->rcx);\n#endif"
+        }
         "rt_api_sleep" => "rt_win_sleep((uint32_t)c->rcx);",
         "rt_api_get_tick_count" => "c->rax = (uint32_t)(rt_monotonic_ns() / 1000000ULL);",
         "rt_api_get_tick_count64" => "c->rax = rt_monotonic_ns() / 1000000ULL;",
@@ -475,7 +481,10 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_crt_puts" => "c->rax = (uint64_t)(int64_t)puts((const char*)(uintptr_t)c->rcx);",
         "rt_api_crt_putchar" => "c->rax = (uint64_t)(int64_t)putchar((int)c->rcx);",
         "rt_api_crt_atoi" => "c->rax = (uint64_t)(int64_t)atoi((const char*)(uintptr_t)c->rcx);",
-        "rt_api_crt_abort" => "abort();",
+        // With the CRT glue, abort() calls the guest's SIGABRT handler and exits with code 3.
+        "rt_api_crt_abort" => {
+            "\n#ifdef RT_CRT_GLUE\n    rt_crt_abort(c);\n#else\n    abort();\n#endif"
+        }
         _ => "rt_trap(\"missing lowering implementation\");",
     };
     writeln!(

@@ -1,11 +1,14 @@
 use crate::{LiftError, Lifter};
 use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic, OpKind,
-    Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
 use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+mod bitops;
+mod simd;
+mod x87;
 
 pub struct X64Lifter;
 
@@ -41,13 +44,18 @@ impl Lifter for X64Lifter {
             }
         }
 
-        // Collect all initial function entry points.
-        let mut func_queue: VecDeque<u32> = VecDeque::new();
+        // Collect all initial function entry points. Strong sources (entry point, exports,
+        // .pdata starts and direct call targets) are trusted. Weak sources (absolute pointers
+        // found through DIR64 relocations and RIP-relative LEAs) often point at data that
+        // lives in an executable section: strings and tables in a .text with merged .rdata,
+        // or MinGW's constructor lists. Those are only lifted when their code looks real.
+        // The queue holds `(rva, weak)`.
+        let mut func_queue: VecDeque<(u32, bool)> = VecDeque::new();
         let mut known_funcs: BTreeSet<u32> = BTreeSet::new();
 
-        let enqueue = |rva: u32, q: &mut VecDeque<u32>, seen: &mut BTreeSet<u32>| {
+        let enqueue = |rva: u32, q: &mut VecDeque<(u32, bool)>, seen: &mut BTreeSet<u32>| {
             if is_exec_rva(pe, rva) && seen.insert(rva) {
-                q.push_back(rva);
+                q.push_back((rva, false));
             }
         };
 
@@ -59,10 +67,13 @@ impl Lifter for X64Lifter {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
             }
         }
+        for &cb in pe.tls_callback_rvas() {
+            enqueue(cb, &mut func_queue, &mut known_funcs);
+        }
         for begin_rva in root_pdata_starts {
             enqueue(begin_rva, &mut func_queue, &mut known_funcs);
         }
-        // Discover function pointers stored in .rdata/.data via DIR64 relocations (vtables, CRT init tables).
+        // Function pointers stored in .rdata/.data via DIR64 relocations (vtables, CRT init tables).
         for reloc in &pe.relocations {
             if reloc.kind == rosettost_pe::RelocationKind::Dir64
                 && let Some(bytes) = pe.read_bytes_at_rva(reloc.rva, 8)
@@ -72,22 +83,39 @@ impl Lifter for X64Lifter {
                     && is_exec_rva(pe, target_rva)
                     && !is_strictly_inside_pdata(&pdata_ranges, target_rva)
                 {
-                    enqueue(target_rva, &mut func_queue, &mut known_funcs);
+                    func_queue.push_back((target_rva, true));
                 }
             }
         }
 
-        // First pass: discover all reachable functions and their decoded instructions + local switch targets.
+        // First pass: discover all reachable functions and their decoded instructions + local
+        // switch targets. A weak candidate rejected here is still lifted if real code later
+        // calls it directly, because rejection does not mark it as known.
         let mut decoded_funcs: BTreeMap<u32, (BTreeMap<u32, Instruction>, BTreeSet<u32>)> =
             BTreeMap::new();
-        while let Some(fn_rva) = func_queue.pop_front() {
-            let fn_end = pdata_ranges.get(&fn_rva).copied();
-            let (insns, local_switch_targets, discovered_callees) =
-                decode_function(pe, fn_rva, fn_end, &known_funcs, &pdata_ranges);
-            for callee in discovered_callees {
+        let mut rejected_weak: BTreeSet<u32> = BTreeSet::new();
+        while let Some((fn_rva, weak)) = func_queue.pop_front() {
+            if weak && (known_funcs.contains(&fn_rva) || rejected_weak.contains(&fn_rva)) {
+                continue;
+            }
+            let region = code_region(pe, &pdata_ranges, fn_rva);
+            let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges);
+            if weak {
+                if d.implausible {
+                    rejected_weak.insert(fn_rva);
+                    continue;
+                }
+                known_funcs.insert(fn_rva);
+            }
+            for callee in d.callees {
                 enqueue(callee, &mut func_queue, &mut known_funcs);
             }
-            decoded_funcs.insert(fn_rva, (insns, local_switch_targets));
+            for r in d.code_refs {
+                if !known_funcs.contains(&r) && !rejected_weak.contains(&r) {
+                    func_queue.push_back((r, true));
+                }
+            }
+            decoded_funcs.insert(fn_rva, (d.insns, d.local_switch_targets));
         }
 
         // Identify direct IAT thunk functions (`jmp qword ptr [rip + iat_rva]`) so direct calls
@@ -162,13 +190,179 @@ fn rip_relative_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
     }
 }
 
+/// What decoding one function from its entry point found.
+struct DecodedFunction {
+    insns: BTreeMap<u32, Instruction>,
+    local_switch_targets: BTreeSet<u32>,
+    /// Direct call and tail-call targets: real code.
+    callees: Vec<u32>,
+    /// RIP-relative LEA targets inside executable sections: code or data.
+    code_refs: Vec<u32>,
+    /// The bytes did not decode cleanly, or decoded to instructions compilers never emit in
+    /// user-mode code (port I/O, privileged instructions): almost certainly data.
+    implausible: bool,
+}
+
+/// `add byte ptr [rax], al`, the decoding of two zero bytes. Compilers do emit it (a byte
+/// update through a pointer returned in rax), so on its own it proves nothing; as the first
+/// instruction or twice in a row (four zero bytes) it is padding or data.
+fn is_zero_bytes_add(instr: &Instruction) -> bool {
+    instr.mnemonic() == Mnemonic::Add
+        && instr.op0_kind() == OpKind::Memory
+        && instr.memory_base() == Register::RAX
+        && instr.memory_index() == Register::None
+        && instr.memory_displacement64() == 0
+        && instr.memory_segment() == Register::DS
+        && instr.op1_kind() == OpKind::Register
+        && instr.op1_register() == Register::AL
+        && instr.len() == 2
+}
+
+/// Instructions no compiler emits in a user-mode Windows program. Seeing one where a weakly
+/// referenced function should start means the bytes are data (ASCII decodes to ins/outs,
+/// for example: `l` `m` `n` `o` are 0x6c..0x6f).
+fn is_implausible_user_code(instr: &Instruction) -> bool {
+    if instr.is_jmp_far()
+        || instr.is_jmp_far_indirect()
+        || instr.is_call_far()
+        || instr.is_call_far_indirect()
+        || instr.is_privileged()
+    {
+        return true;
+    }
+    match instr.mnemonic() {
+        Mnemonic::Insb
+        | Mnemonic::Insw
+        | Mnemonic::Insd
+        | Mnemonic::Outsb
+        | Mnemonic::Outsw
+        | Mnemonic::Outsd
+        | Mnemonic::Int1
+        | Mnemonic::Iret
+        | Mnemonic::Iretd
+        | Mnemonic::Iretq
+        | Mnemonic::Retf
+        | Mnemonic::Enter
+        | Mnemonic::Xlatb
+        | Mnemonic::Sldt
+        | Mnemonic::Str
+        | Mnemonic::Sgdt
+        | Mnemonic::Sidt
+        | Mnemonic::Smsw
+        | Mnemonic::Lsl
+        | Mnemonic::Lar
+        | Mnemonic::Verr
+        | Mnemonic::Verw
+        | Mnemonic::Ud0
+        | Mnemonic::Ud1
+        | Mnemonic::Fbld
+        | Mnemonic::Fbstp => true,
+        Mnemonic::Int => !matches!(instr.immediate8(), 0x29 | 0x2c),
+        Mnemonic::Mov => (0..instr.op_count()).any(|op| {
+            instr.op_kind(op) == OpKind::Register && instr.op_register(op).is_segment_register()
+        }),
+        _ => false,
+    }
+}
+
+/// The stretch of code a function's local control flow stays inside.
+#[derive(Clone, Copy)]
+struct CodeRegion {
+    lo: u32,
+    hi: u32,
+    /// `true` for one function's .pdata range, `false` for a gap between .pdata functions
+    /// (which may hold several leaf functions).
+    from_pdata: bool,
+}
+
+impl CodeRegion {
+    fn contains(&self, rva: u32) -> bool {
+        rva >= self.lo && rva < self.hi
+    }
+}
+
+/// Where the function starting at `fn_rva` may branch locally. With .pdata, that is the
+/// .pdata range holding `fn_rva` (its own, or the one it is an entry into: GCC jumps into
+/// the middle of other functions after cross-jumping), or else the gap between the .pdata
+/// functions around it, where only leaf functions live. A branch out of the region is a
+/// tail call, and decoding never runs past its end into another function. Without .pdata
+/// there is no reliable bound.
+fn code_region(pe: &PeFile, pdata_ranges: &BTreeMap<u32, u32>, fn_rva: u32) -> Option<CodeRegion> {
+    if pdata_ranges.is_empty() {
+        return None;
+    }
+    let before = pdata_ranges.range(..=fn_rva).next_back();
+    if let Some((&lo, &hi)) = before
+        && fn_rva < hi
+    {
+        return Some(CodeRegion {
+            lo,
+            hi,
+            from_pdata: true,
+        });
+    }
+    let sec = pe.section_containing_rva(fn_rva)?;
+    let sec_lo = sec.virtual_address;
+    let sec_hi = sec
+        .virtual_address
+        .saturating_add(sec.virtual_size.max(sec.raw_size));
+    let lo = before.map_or(sec_lo, |(_, &end)| end.max(sec_lo));
+    let hi = pdata_ranges
+        .range(fn_rva.saturating_add(1)..)
+        .next()
+        .map_or(sec_hi, |(&begin, _)| begin.min(sec_hi));
+    Some(CodeRegion {
+        lo,
+        hi,
+        from_pdata: false,
+    })
+}
+
 fn decode_function(
     pe: &PeFile,
     fn_rva: u32,
-    fn_end: Option<u32>,
+    region: Option<CodeRegion>,
     known_funcs: &BTreeSet<u32>,
     pdata_ranges: &BTreeMap<u32, u32>,
-) -> (BTreeMap<u32, Instruction>, BTreeSet<u32>, Vec<u32>) {
+) -> DecodedFunction {
+    // A switch table is read only up to the next table the function references, and the
+    // tables it reads are data (MSVC puts them in .text right after the function). Tables
+    // referenced from blocks that only a switch reaches are unknown on the first pass, so
+    // decode again with what the previous pass found.
+    let mut hints = TableHints::default();
+    let mut pass = 0;
+    loop {
+        let (d, found) =
+            decode_function_pass(pe, fn_rva, region, known_funcs, pdata_ranges, &hints);
+        pass += 1;
+        if pass == 3 || (found.stops.is_subset(&hints.stops) && found.data.is_subset(&hints.data)) {
+            return d;
+        }
+        hints.stops.extend(found.stops);
+        hints.data.extend(found.data);
+    }
+}
+
+#[derive(Default)]
+struct TableHints {
+    /// Every address the function's code references as a possible table.
+    stops: BTreeSet<u32>,
+    /// Tables that switch targets were read from.
+    data: BTreeSet<u32>,
+}
+
+fn decode_function_pass(
+    pe: &PeFile,
+    fn_rva: u32,
+    region: Option<CodeRegion>,
+    known_funcs: &BTreeSet<u32>,
+    pdata_ranges: &BTreeMap<u32, u32>,
+    hints: &TableHints,
+) -> (DecodedFunction, TableHints) {
+    let mut used_tables: BTreeSet<u32> = BTreeSet::new();
+    let outside = |rva: u32| region.is_some_and(|r| !r.contains(rva));
+    let mut implausible = false;
+    let mut code_refs: Vec<u32> = Vec::new();
     let mut insns: BTreeMap<u32, Instruction> = BTreeMap::new();
     let mut block_queue: VecDeque<u32> = VecDeque::new();
     let mut visited_blocks: BTreeSet<u32> = BTreeSet::new();
@@ -180,197 +374,495 @@ fn decode_function(
     visited_blocks.insert(fn_rva);
 
     let max_insns = 65_536usize;
-    let bound_end = fn_end.unwrap_or_else(|| fn_rva.saturating_add(0x4000));
+    // Switch targets must stay inside the function. A gap between .pdata functions can be
+    // most of .text when only a few functions have unwind data, so it is no bound there.
+    let (table_lo, table_hi) = match region {
+        Some(r) if r.from_pdata => (r.lo, r.hi),
+        Some(r) => (fn_rva, fn_rva.saturating_add(0x4000).min(r.hi)),
+        None => (fn_rva, fn_rva.saturating_add(0x4000)),
+    };
 
-    while let Some(mut cur_rva) = block_queue.pop_front() {
-        while insns.len() < max_insns {
-            if insns.contains_key(&cur_rva) {
-                break;
-            }
-            let Some(sec) = pe.section_containing_rva(cur_rva) else {
-                break;
-            };
-            if !sec.executable {
-                break;
-            }
-            let Some(off) = pe.rva_to_offset(cur_rva) else {
-                break;
-            };
-            let sec_end_off = (sec.raw_offset as usize)
-                .saturating_add(sec.raw_size as usize)
-                .min(pe.raw.len());
-            if off >= sec_end_off {
-                break;
-            }
-            let slice = &pe.raw[off..sec_end_off];
-            let rip = pe.image_base.saturating_add(u64::from(cur_rva));
-            let mut decoder = Decoder::with_ip(64, slice, rip, DecoderOptions::NONE);
-            if !decoder.can_decode() {
-                break;
-            }
-            let instr = decoder.decode();
-            if instr.is_invalid() || instr.len() == 0 {
-                break;
-            }
-            insns.insert(cur_rva, instr);
-
-            // Detect LEA references to code pointers (including leaf functions without .pdata)
-            // and collect switch-table candidates.
-            if instr.mnemonic() == Mnemonic::Lea
-                && let Some(target_rva) = rip_relative_rva(pe, &instr)
-            {
-                if is_exec_rva(pe, target_rva)
-                    && !is_strictly_inside_pdata(pdata_ranges, target_rva)
-                    && fn_end.is_none_or(|end| target_rva < fn_rva || target_rva >= end)
+    // Indirect jumps are resolved once every block reachable without them is decoded, so the
+    // table reader knows all the tables this function references and can stop at the next one.
+    let mut pending_jumps: Vec<u32> = Vec::new();
+    loop {
+        while let Some(mut cur_rva) = block_queue.pop_front() {
+            let mut prev_zero_add = false;
+            while insns.len() < max_insns {
+                if insns.contains_key(&cur_rva) || outside(cur_rva) || hints.data.contains(&cur_rva)
                 {
-                    callees.push(target_rva);
+                    break;
                 }
-                table_candidates.push(target_rva);
-            }
-            if instr.memory_index_scale() >= 4
-                && instr.memory_displacement64() != 0
-                && let Ok(disp_rva) = u32::try_from(instr.memory_displacement64())
-                && pe.rva_to_offset(disp_rva).is_some()
-            {
-                table_candidates.push(disp_rva);
-            }
+                let Some(sec) = pe.section_containing_rva(cur_rva) else {
+                    break;
+                };
+                if !sec.executable {
+                    break;
+                }
+                let Some(off) = pe.rva_to_offset(cur_rva) else {
+                    break;
+                };
+                let sec_end_off = (sec.raw_offset as usize)
+                    .saturating_add(sec.raw_size as usize)
+                    .min(pe.raw.len());
+                if off >= sec_end_off {
+                    break;
+                }
+                let slice = &pe.raw[off..sec_end_off];
+                let rip = pe.image_base.saturating_add(u64::from(cur_rva));
+                let mut decoder = Decoder::with_ip(64, slice, rip, DecoderOptions::NONE);
+                if !decoder.can_decode() {
+                    break;
+                }
+                let instr = decoder.decode();
+                if instr.is_invalid() || instr.len() == 0 {
+                    implausible = true;
+                    break;
+                }
+                let zero_add = is_zero_bytes_add(&instr);
+                if is_implausible_user_code(&instr)
+                    || (zero_add && (cur_rva == fn_rva || prev_zero_add))
+                {
+                    implausible = true;
+                }
+                prev_zero_add = zero_add;
+                insns.insert(cur_rva, instr);
 
-            let next_rva = cur_rva.saturating_add(instr.len() as u32);
-            match instr.flow_control() {
-                FlowControl::Next => {
-                    cur_rva = next_rva;
-                }
-                FlowControl::Call => {
-                    if instr.op0_kind() == OpKind::NearBranch64
-                        && let Some(target_rva) = va_to_rva(pe, instr.near_branch_target())
-                        && is_exec_rva(pe, target_rva)
+                // Detect LEA references to code pointers (including leaf functions without .pdata)
+                // and collect switch-table candidates.
+                if instr.mnemonic() == Mnemonic::Lea
+                    && let Some(target_rva) = rip_relative_rva(pe, &instr)
+                {
+                    if is_exec_rva(pe, target_rva)
+                        && !is_strictly_inside_pdata(pdata_ranges, target_rva)
+                        && region.is_none_or(|r| !r.from_pdata || !r.contains(target_rva))
                     {
-                        callees.push(target_rva);
+                        code_refs.push(target_rva);
                     }
-                    cur_rva = next_rva;
+                    table_candidates.push(target_rva);
                 }
-                FlowControl::ConditionalBranch => {
-                    if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target())
-                        && is_exec_rva(pe, target_rva)
-                        && visited_blocks.insert(target_rva)
-                    {
-                        block_queue.push_back(target_rva);
-                    }
-                    if visited_blocks.insert(next_rva) {
-                        block_queue.push_back(next_rva);
-                    }
-                    break;
+                if instr.memory_index_scale() >= 4
+                    && instr.memory_displacement64() != 0
+                    && let Ok(disp_rva) = u32::try_from(instr.memory_displacement64())
+                    && pe.rva_to_offset(disp_rva).is_some()
+                {
+                    table_candidates.push(disp_rva);
                 }
-                FlowControl::UnconditionalBranch => {
-                    if instr.op0_kind() == OpKind::NearBranch64
-                        && let Some(target_rva) = va_to_rva(pe, instr.near_branch_target())
-                    {
-                        let is_tail_call = (target_rva != fn_rva
-                            && (pdata_ranges.contains_key(&target_rva)
-                                || known_funcs.contains(&target_rva)))
-                            || fn_end.is_some_and(|end| target_rva < fn_rva || target_rva >= end);
-                        if is_tail_call {
-                            if is_exec_rva(pe, target_rva) {
+
+                let next_rva = cur_rva.saturating_add(instr.len() as u32);
+                match instr.flow_control() {
+                    FlowControl::Next => {
+                        cur_rva = next_rva;
+                    }
+                    FlowControl::Call => {
+                        if instr.op0_kind() == OpKind::NearBranch64
+                            && let Some(target_rva) = va_to_rva(pe, instr.near_branch_target())
+                            && is_exec_rva(pe, target_rva)
+                        {
+                            callees.push(target_rva);
+                        }
+                        cur_rva = next_rva;
+                    }
+                    FlowControl::ConditionalBranch => {
+                        if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target())
+                            && is_exec_rva(pe, target_rva)
+                        {
+                            // A conditional jump out of the region is a conditional tail call,
+                            // for example into a GCC `.cold` partition.
+                            if outside(target_rva) {
                                 callees.push(target_rva);
+                            } else if visited_blocks.insert(target_rva) {
+                                block_queue.push_back(target_rva);
                             }
-                        } else if is_exec_rva(pe, target_rva) && visited_blocks.insert(target_rva) {
-                            block_queue.push_back(target_rva);
                         }
+                        if visited_blocks.insert(next_rva) {
+                            block_queue.push_back(next_rva);
+                        }
+                        break;
                     }
-                    break;
-                }
-                FlowControl::IndirectBranch => {
-                    let is_iat_tail = instr.op0_kind() == OpKind::Memory
-                        && rip_relative_rva(pe, &instr)
-                            .is_some_and(|r| pe.import_by_iat_rva(r).is_some());
-                    if !is_iat_tail {
-                        for &cand_rva in table_candidates.iter().rev() {
-                            for t in recover_jump_table(pe, cand_rva, fn_rva, bound_end) {
-                                local_switch_targets.insert(t);
-                                if visited_blocks.insert(t) {
-                                    block_queue.push_back(t);
+                    FlowControl::UnconditionalBranch => {
+                        if instr.op0_kind() == OpKind::NearBranch64
+                            && let Some(target_rva) = va_to_rva(pe, instr.near_branch_target())
+                        {
+                            let is_tail_call = (target_rva != fn_rva
+                                && (pdata_ranges.contains_key(&target_rva)
+                                    || known_funcs.contains(&target_rva)))
+                                || outside(target_rva);
+                            if is_tail_call {
+                                if is_exec_rva(pe, target_rva) {
+                                    callees.push(target_rva);
                                 }
+                            } else if is_exec_rva(pe, target_rva)
+                                && visited_blocks.insert(target_rva)
+                            {
+                                block_queue.push_back(target_rva);
                             }
                         }
+                        break;
                     }
-                    break;
+                    FlowControl::IndirectBranch => {
+                        // `jmp [mem]` without an index register is a tail call through a
+                        // pointer (an import, a global or a vtable slot), never a switch.
+                        let through_pointer = instr.op0_kind() == OpKind::Memory
+                            && instr.memory_index() == Register::None;
+                        if !through_pointer {
+                            pending_jumps.push(cur_rva);
+                        }
+                        break;
+                    }
+                    FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
+                        break;
+                    }
+                    FlowControl::IndirectCall => {
+                        cur_rva = next_rva;
+                    }
+                    _ => {
+                        cur_rva = next_rva;
+                    }
                 }
-                FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
-                    break;
-                }
-                FlowControl::IndirectCall => {
-                    cur_rva = next_rva;
-                }
-                _ => {
-                    cur_rva = next_rva;
+            }
+        }
+        if pending_jumps.is_empty() {
+            break;
+        }
+        let candidates: BTreeSet<u32> = table_candidates
+            .iter()
+            .chain(&hints.stops)
+            .copied()
+            .collect();
+        for jmp_rva in std::mem::take(&mut pending_jumps) {
+            // The bounds check gives the entry count when it sits right before the jump. The
+            // register feeding the jump gives the table. Without either, every table candidate
+            // is tried, each read only up to the next candidate.
+            let count = jump_table_entry_count(&insns, jmp_rva);
+            let read = |t: u32| {
+                let stop_at = candidates.range(t.saturating_add(1)..).next().copied();
+                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at)
+            };
+            let exact = jump_table_base(pe, &insns, jmp_rva)
+                .map(|t| (t, read(t)))
+                .filter(|(_, t)| !t.is_empty());
+            let mut tables: Vec<(u32, Vec<u32>)> = match exact {
+                Some(t) => vec![t],
+                None => table_candidates
+                    .iter()
+                    .rev()
+                    .map(|&c| (c, read(c)))
+                    .collect(),
+            };
+            if let Some(n) = count
+                && tables.iter().any(|(_, t)| t.len() == n)
+            {
+                tables.retain(|(_, t)| t.len() == n);
+            }
+            used_tables.extend(
+                tables
+                    .iter()
+                    .filter(|(_, t)| !t.is_empty())
+                    .map(|(r, _)| *r),
+            );
+            for t in tables.into_iter().flat_map(|(_, t)| t) {
+                local_switch_targets.insert(t);
+                if visited_blocks.insert(t) {
+                    block_queue.push_back(t);
                 }
             }
         }
     }
 
-    (insns, local_switch_targets, callees)
+    let found = TableHints {
+        stops: table_candidates.into_iter().collect(),
+        data: used_tables,
+    };
+    (
+        DecodedFunction {
+            insns,
+            local_switch_targets,
+            callees,
+            code_refs,
+            implausible,
+        },
+        found,
+    )
 }
 
-fn recover_jump_table(pe: &PeFile, table_rva: u32, fn_rva: u32, fn_end: u32) -> Vec<u32> {
+/// The number of entries of the jump table used by the indirect `jmp` at `jmp_rva`, taken from
+/// the bounds check that guards it: `cmp idx, N` then `ja default` (N + 1 entries) or
+/// `jae default` (N entries), with the table code on the fall-through path, or a mask of the
+/// index (`and idx, 3`: 4 entries). The compare or mask must be on the register that indexes
+/// the table load (or one copied into it), so an unrelated check right before the dispatch is
+/// not taken as the bound.
+fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> Option<usize> {
+    let prev_of = |rva: u32| {
+        insns
+            .range(..rva)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == rva)
+            .map(|(r, i)| (*r, *i))
+    };
+    let mut cur = jmp_rva;
+    let mut index_regs: Vec<Register> = Vec::new();
+    for _ in 0..16 {
+        let (prev_rva, prev) = prev_of(cur)?;
+        match prev.flow_control() {
+            FlowControl::Next => {
+                // Walking backwards, a write to an index register ends its history, unless it
+                // is a plain copy: then the source register held the index before.
+                let writes = prev.op_count() >= 1
+                    && prev.op0_kind() == OpKind::Register
+                    && !matches!(
+                        prev.mnemonic(),
+                        Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Bt
+                    );
+                if writes && prev.mnemonic() != Mnemonic::And {
+                    let dst = prev.op0_register().full_register();
+                    if let Some(pos) = index_regs.iter().position(|r| *r == dst) {
+                        index_regs.remove(pos);
+                        let copy = matches!(
+                            prev.mnemonic(),
+                            Mnemonic::Mov | Mnemonic::Movsxd | Mnemonic::Movzx | Mnemonic::Movsx
+                        ) && prev.op1_kind() == OpKind::Register;
+                        if copy {
+                            index_regs.push(prev.op1_register().full_register());
+                        }
+                    }
+                }
+                if prev.memory_index_scale() >= 4 && prev.memory_index() != Register::None {
+                    index_regs.push(prev.memory_index().full_register());
+                }
+                // `and idx, 2^k - 1` bounds the index without a compare.
+                if prev.mnemonic() == Mnemonic::And
+                    && prev.op0_kind() == OpKind::Register
+                    && index_regs.contains(&prev.op0_register().full_register())
+                    && matches!(
+                        prev.op1_kind(),
+                        OpKind::Immediate8
+                            | OpKind::Immediate8to32
+                            | OpKind::Immediate8to64
+                            | OpKind::Immediate32
+                            | OpKind::Immediate32to64
+                    )
+                {
+                    let n = prev.immediate(1).wrapping_add(1);
+                    return (n.is_power_of_two() && n <= 4096).then_some(n as usize);
+                }
+                cur = prev_rva;
+            }
+            FlowControl::ConditionalBranch => {
+                let (cmp_rva, cmp) = prev_of(prev_rva)?;
+                if cmp.mnemonic() != Mnemonic::Cmp
+                    || cmp.op0_kind() != OpKind::Register
+                    || !compares_index(insns, cmp_rva, &cmp, &index_regs)
+                    || !matches!(
+                        cmp.op1_kind(),
+                        OpKind::Immediate8
+                            | OpKind::Immediate8to16
+                            | OpKind::Immediate8to32
+                            | OpKind::Immediate8to64
+                            | OpKind::Immediate16
+                            | OpKind::Immediate32
+                            | OpKind::Immediate32to64
+                    )
+                {
+                    return None;
+                }
+                let bits = cmp.op0_register().size() * 8;
+                let mask = if bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
+                };
+                let limit = cmp.immediate(1) & mask;
+                let n = match prev.condition_code() {
+                    ConditionCode::a => limit.checked_add(1)?,
+                    ConditionCode::ae => limit,
+                    _ => return None,
+                };
+                return usize::try_from(n).ok().filter(|&n| n > 0 && n <= 4096);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the `cmp` at `cmp_rva` tests the switch index: its register is one of `index_regs`,
+/// or the index was copied from it earlier and neither register changed in between
+/// (`movzx r8d, dl` ... `cmp dl, 3`). The walk back is linear and may cross conditional jumps,
+/// which write no registers.
+fn compares_index(
+    insns: &BTreeMap<u32, Instruction>,
+    cmp_rva: u32,
+    cmp: &Instruction,
+    index_regs: &[Register],
+) -> bool {
+    let reg = cmp.op0_register().full_register();
+    if index_regs.contains(&reg) {
+        return true;
+    }
+    let mut cur = cmp_rva;
+    for _ in 0..16 {
+        let Some((&rva, prev)) = insns
+            .range(..cur)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == cur)
+        else {
+            return false;
+        };
+        if !matches!(
+            prev.flow_control(),
+            FlowControl::Next | FlowControl::ConditionalBranch
+        ) {
+            return false;
+        }
+        if prev.flow_control() == FlowControl::Next
+            && prev.op_count() >= 1
+            && prev.op0_kind() == OpKind::Register
+            && !matches!(
+                prev.mnemonic(),
+                Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Bt
+            )
+        {
+            let dst = prev.op0_register().full_register();
+            let copies_cmp_reg = matches!(
+                prev.mnemonic(),
+                Mnemonic::Mov | Mnemonic::Movsxd | Mnemonic::Movzx | Mnemonic::Movsx
+            ) && prev.op1_kind() == OpKind::Register
+                && prev.op1_register().full_register() == reg;
+            if index_regs.contains(&dst) {
+                return copies_cmp_reg;
+            }
+            if dst == reg {
+                return false;
+            }
+        }
+        cur = rva;
+    }
+    false
+}
+
+/// The switch table the indirect `jmp` at `jmp_rva` reads, found by following its target
+/// register back to the scaled load that produced it:
+/// - Clang/GCC: `lea B, [rip+table]` ... `movsxd R, [B+idx*4]; add R, B; jmp R`
+/// - MSVC: `mov R32, [IMAGEBASE+idx*4+table_rva]; add R, IMAGEBASE; jmp R`
+/// - absolute: `jmp [B+idx*8]` or `mov R, [B+idx*8+disp]; jmp R`
+fn jump_table_base(pe: &PeFile, insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> Option<u32> {
+    let jmp = insns.get(&jmp_rva)?;
+    let table_from_load = |load: &Instruction| -> Option<u32> {
+        if load.memory_index_scale() < 4 || load.memory_index() == Register::None {
+            return None;
+        }
+        let disp = load.memory_displacement64();
+        if disp != 0 {
+            return u32::try_from(disp)
+                .ok()
+                .filter(|&r| pe.rva_to_offset(r).is_some());
+        }
+        let base = load.memory_base().full_register();
+        if base == Register::None {
+            return None;
+        }
+        // The LEA that set the base register: the closest one before the jump, or failing
+        // that (a loop back edge) any in the function.
+        let lea_target = |(_, i): (&u32, &Instruction)| {
+            (i.mnemonic() == Mnemonic::Lea
+                && i.op0_kind() == OpKind::Register
+                && i.op0_register().full_register() == base)
+                .then(|| rip_relative_rva(pe, i))
+                .flatten()
+        };
+        insns
+            .range(..jmp_rva)
+            .rev()
+            .find_map(lea_target)
+            .or_else(|| insns.range(jmp_rva..).find_map(lea_target))
+    };
+    if jmp.op0_kind() == OpKind::Memory {
+        return table_from_load(jmp);
+    }
+    if jmp.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let target = jmp.op0_register().full_register();
+    let mut cur = jmp_rva;
+    for _ in 0..8 {
+        let (&prev_rva, prev) = insns
+            .range(..cur)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == cur)?;
+        if prev.flow_control() != FlowControl::Next {
+            return None;
+        }
+        let writes_target = prev.op_count() >= 1
+            && prev.op0_kind() == OpKind::Register
+            && prev.op0_register().full_register() == target;
+        if writes_target {
+            match prev.mnemonic() {
+                // `add R, B`: R holds the entry, B the base it is relative to.
+                Mnemonic::Add if prev.op1_kind() == OpKind::Register => {}
+                Mnemonic::Mov | Mnemonic::Movsxd if prev.op1_kind() == OpKind::Memory => {
+                    return table_from_load(prev);
+                }
+                _ => return None,
+            }
+        }
+        cur = prev_rva;
+    }
+    None
+}
+
+/// Reads the switch table at `table_rva`. Entries are read until one does not point into the
+/// function, until `count` entries when the bounds check gave the size, and never into the
+/// next table at `stop_at`.
+fn recover_jump_table(
+    pe: &PeFile,
+    table_rva: u32,
+    fn_rva: u32,
+    fn_end: u32,
+    count: Option<usize>,
+    stop_at: Option<u32>,
+) -> Vec<u32> {
     let Some(off) = pe.rva_to_offset(table_rva) else {
         return Vec::new();
     };
     let in_fn = |rva: u32| rva >= fn_rva && rva < fn_end && is_exec_rva(pe, rva);
-
-    // Mode 1: MSVC 32-bit RVA table (`image_base + entry_u32`).
-    let mut msvc = Vec::new();
-    let mut pos = off;
-    while pos + 4 <= pe.raw.len() && msvc.len() < 1024 {
-        let v = u32::from_le_bytes(pe.raw[pos..pos + 4].try_into().unwrap());
-        if in_fn(v) {
-            msvc.push(v);
-            pos += 4;
-        } else {
-            break;
+    let max = count.unwrap_or(1024).min(4096);
+    let max_bytes = stop_at.map_or(usize::MAX, |s| s.saturating_sub(table_rva) as usize);
+    let read = |width: usize, decode: &dyn Fn(&[u8]) -> Option<u32>| {
+        let mut out = Vec::new();
+        let mut pos = off;
+        while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
+            match decode(&pe.raw[pos..pos + width]).filter(|&t| in_fn(t)) {
+                Some(t) => out.push(t),
+                None => break,
+            }
+            pos += width;
         }
+        out
+    };
+    let modes = [
+        // MSVC 32-bit RVA table (`image_base + entry_u32`).
+        read(4, &|b| Some(u32::from_le_bytes(b.try_into().unwrap()))),
+        // GCC/MinGW/Clang table-relative signed 32-bit offsets (`table_rva + entry_i32`).
+        read(4, &|b| {
+            let rel = i32::from_le_bytes(b.try_into().unwrap());
+            (i64::from(table_rva) + i64::from(rel)).try_into().ok()
+        }),
+        // Absolute 64-bit VA table (`entry_u64 - image_base`).
+        read(8, &|b| {
+            va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap()))
+        }),
+    ];
+    if let Some(n) = count
+        && let Some(exact) = modes.iter().find(|m| m.len() == n)
+    {
+        return exact.clone();
     }
-    if msvc.len() >= 2 {
-        return msvc;
-    }
-
-    // Mode 2: GCC/MinGW table-relative signed 32-bit offsets (`table_rva + entry_i32`).
-    let mut gcc = Vec::new();
-    pos = off;
-    while pos + 4 <= pe.raw.len() && gcc.len() < 1024 {
-        let rel = i32::from_le_bytes(pe.raw[pos..pos + 4].try_into().unwrap());
-        let target = (i64::from(table_rva) + i64::from(rel))
-            .try_into()
-            .ok()
-            .filter(|&r| in_fn(r));
-        if let Some(t) = target {
-            gcc.push(t);
-            pos += 4;
-        } else {
-            break;
-        }
-    }
-    if gcc.len() >= 2 {
-        return gcc;
-    }
-
-    // Mode 3: Absolute 64-bit VA table (`entry_u64 - image_base`).
-    let mut abs = Vec::new();
-    pos = off;
-    while pos + 8 <= pe.raw.len() && abs.len() < 1024 {
-        let va = u64::from_le_bytes(pe.raw[pos..pos + 8].try_into().unwrap());
-        let target = va_to_rva(pe, va).filter(|&r| in_fn(r));
-        if let Some(t) = target {
-            abs.push(t);
-            pos += 8;
-        } else {
-            break;
-        }
-    }
-    if abs.len() >= 2 {
-        return abs;
-    }
-
-    Vec::new()
+    let min = count.unwrap_or(2).min(2);
+    modes
+        .into_iter()
+        .find(|m| m.len() >= min)
+        .unwrap_or_default()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -412,6 +904,35 @@ fn lift_function(
             iat_thunks,
             &mut body,
         )?;
+        // Execution continues at the next instruction, but decoding stopped there (the end
+        // of the function's region, usually after a call that does not return). The next
+        // label in the C body belongs to other code, so make the fall-through explicit.
+        let next_rva = rva.saturating_add(instr.len() as u32);
+        let falls_through = matches!(
+            instr.flow_control(),
+            FlowControl::Next
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::ConditionalBranch
+        );
+        if falls_through && !insns.contains_key(&next_rva) {
+            if known_funcs.contains(&next_rva) {
+                let combined = rva_offset.saturating_add(next_rva);
+                body.push(format!("fn_{combined:x}(c); return;"));
+            } else {
+                body.push(format!(
+                    "rt_trap(\"fell off the end of decoded code at 0x{next_rva:x}\");"
+                ));
+            }
+        }
+    }
+
+    if body.iter().any(|s| s.contains(SETJMP_PREPARE)) {
+        // The frame record setjmp registers in; it unregisters when this function returns.
+        body.insert(
+            0,
+            "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
+        );
     }
 
     let combined_rva = rva_offset.saturating_add(fn_rva);
@@ -421,6 +942,18 @@ fn lift_function(
         body_statements: body,
         label_rvas,
     })
+}
+
+const SETJMP_PREPARE: &str = "rt_sj_prepare(";
+
+/// The C statement for a direct call to an imported API. setjmp is emitted in place: the native
+/// setjmp has to run in this lifted function's own frame, so a later longjmp can return into it.
+fn api_call_stmt(lowering_symbol: &str) -> String {
+    if lowering_symbol == rosettost_ir::CRT_SETJMP_SYMBOL {
+        format!("{{ jmp_buf *_jb = {SETJMP_PREPARE}c, &_sjf); if (_setjmp(*_jb)) {{}} }}")
+    } else {
+        format!("{lowering_symbol}(c);")
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -439,12 +972,13 @@ fn lift_instruction(
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
 
-    // Only GPRs, XMM registers and (for the modelled x87 subset) ST(i) have state in CpuState.
-    // Anything else (MMX, segment, control registers) must not silently alias rax.
+    // Only GPRs, XMM/YMM registers and (for the modelled x87 subset) ST(i) have state in
+    // CpuState. Anything else (MMX, AVX-512 zmm and mask registers, segment and control
+    // registers) must not silently alias rax.
     let has_unmodelled_reg = (0..instr.op_count()).any(|op| {
         instr.op_kind(op) == OpKind::Register && {
             let reg = instr.op_register(op);
-            !(reg.is_gpr() || reg.is_xmm() || (reg.is_st() && is_modelled_x87(m)))
+            !(reg.is_gpr() || reg.is_xmm() || reg.is_ymm() || (reg.is_st() && x87::handles(m)))
         }
     });
     if has_unmodelled_reg {
@@ -453,9 +987,23 @@ fn lift_instruction(
         ));
         return Ok(());
     }
+    if bitops::lift_bitops(pe, instr, out)
+        || simd::lift_vector(pe, instr, out)
+        || x87::lift_x87(pe, rva, instr, out)
+    {
+        return Ok(());
+    }
 
     match m {
-        Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop => {}
+        // Without CET shadow stacks (CPUID does not report them) rdssp and incssp are NOPs.
+        Mnemonic::Nop
+        | Mnemonic::Endbr64
+        | Mnemonic::Endbr32
+        | Mnemonic::Fnop
+        | Mnemonic::Rdsspd
+        | Mnemonic::Rdsspq
+        | Mnemonic::Incsspd
+        | Mnemonic::Incsspq => {}
         Mnemonic::Int3 | Mnemonic::Ud2 => {
             out.push(format!(
                 "rt_trap(\"guest trap at RVA 0x{rva:x}: {instr}\");"
@@ -924,7 +1472,7 @@ fn lift_instruction(
                 if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
                     if let Some(imp) = iat_thunks.get(&target_rva) {
                         // Direct call to an IAT thunk -> lower directly to the macOS API call.
-                        out.push(format!("{}(c);", imp.lowering_symbol));
+                        out.push(api_call_stmt(&imp.lowering_symbol));
                     } else if known_funcs.contains(&target_rva) {
                         let combined = rva_offset.saturating_add(target_rva);
                         out.push(format!(
@@ -940,7 +1488,7 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(format!("{}(c);", imp.lowering_symbol));
+                    out.push(api_call_stmt(&imp.lowering_symbol));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
@@ -1080,19 +1628,6 @@ fn lift_instruction(
                 ));
             }
         }
-        Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd => {
-            let op = match m {
-                Mnemonic::Addsd => "+",
-                Mnemonic::Subsd => "-",
-                Mnemonic::Mulsd => "*",
-                _ => "/",
-            };
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f64(pe, instr, 1);
-            out.push(format!(
-                "{{ double _a; memcpy(&_a, c->xmm[{d}], 8); double _r = _a {op} ({rhs}); memcpy(c->xmm[{d}], &_r, 8); }}"
-            ));
-        }
         Mnemonic::Cvtsi2sd => {
             let d = xmm_index(instr.op0_register());
             let bits = op_bit_width(instr, 1);
@@ -1117,16 +1652,14 @@ fn lift_instruction(
                 "{{ double _a; memcpy(&_a, c->xmm[{d}], 8); double _b = ({rhs}); rt_ucomisd(c, _a, _b); }}"
             ));
         }
-        Mnemonic::Cpuid => {
-            // Report basic x86-64 + SSE2 so MSVC/GCC CRT picks standard SSE2 paths (no AVX/AVX2).
-            out.push(
-                "if ((uint32_t)c->rax == 0u) { c->rax = 1; c->rbx = 0x756e6547ULL; c->rdx = 0x49656e69ULL; c->rcx = 0x6c65746eULL; } else if ((uint32_t)c->rax == 1u) { c->rax = 0x000306A9ULL; c->rbx = 0; c->rcx = 0x00000201ULL; c->rdx = 0x078BFBFFULL; } else { c->rax = 0; c->rbx = 0; c->rcx = 0; c->rdx = 0; }"
-                    .to_string(),
-            );
+        // Both report exactly what this lifter implements (see rt_cpuid in x64_simd_glue).
+        Mnemonic::Pushfq => {
+            out.push("{ uint64_t _f = rt_rflags(c); c->rsp -= 8; wr64(c->rsp, _f); }".to_string())
         }
-        Mnemonic::Xgetbv => {
-            out.push("c->rax = 3ULL; c->rdx = 0ULL;".to_string());
-        }
+        Mnemonic::Popfq => out
+            .push("{ uint64_t _f = rd64(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string()),
+        Mnemonic::Cpuid => out.push("rt_cpuid(c);".to_string()),
+        Mnemonic::Xgetbv => out.push("rt_xgetbv(c);".to_string()),
         Mnemonic::Pause
         | Mnemonic::Mfence
         | Mnemonic::Sfence
@@ -1240,49 +1773,6 @@ fn lift_instruction(
                 write_op(pe, instr, 0, "(uint64_t)_w", out);
                 out.push("}".to_string());
             }
-        }
-        Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss => {
-            let op = match m {
-                Mnemonic::Addss => "+",
-                Mnemonic::Subss => "-",
-                Mnemonic::Mulss => "*",
-                _ => "/",
-            };
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f32(pe, instr, 1);
-            out.push(format!(
-                "{{ float _a; memcpy(&_a, c->xmm[{d}], 4); float _r = _a {op} ({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
-            ));
-        }
-        Mnemonic::Sqrtsd => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f64(pe, instr, 1);
-            out.push(format!(
-                "{{ double _r = __builtin_sqrt({rhs}); memcpy(c->xmm[{d}], &_r, 8); }}"
-            ));
-        }
-        Mnemonic::Sqrtss => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f32(pe, instr, 1);
-            out.push(format!(
-                "{{ float _r = __builtin_sqrtf({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
-            ));
-        }
-        Mnemonic::Minsd | Mnemonic::Maxsd => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f64(pe, instr, 1);
-            let cmp = if m == Mnemonic::Minsd { "<" } else { ">" };
-            out.push(format!(
-                "{{ double _a = rt_xmm_f64(c->xmm[{d}]), _b = ({rhs}); double _r = (_a {cmp} _b) ? _a : _b; memcpy(c->xmm[{d}], &_r, 8); }}"
-            ));
-        }
-        Mnemonic::Minss | Mnemonic::Maxss => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f32(pe, instr, 1);
-            let cmp = if m == Mnemonic::Minss { "<" } else { ">" };
-            out.push(format!(
-                "{{ float _a = rt_xmm_f32(c->xmm[{d}]), _b = ({rhs}); float _r = (_a {cmp} _b) ? _a : _b; memcpy(c->xmm[{d}], &_r, 4); }}"
-            ));
         }
         Mnemonic::Ucomiss | Mnemonic::Comiss => {
             let d = xmm_index(instr.op0_register());
@@ -1667,19 +2157,6 @@ fn lift_instruction(
                 lane(1)
             ));
         }
-        Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd => {
-            let op = match m {
-                Mnemonic::Addpd => "+",
-                Mnemonic::Subpd => "-",
-                Mnemonic::Mulpd => "*",
-                _ => "/",
-            };
-            let d = xmm_index(instr.op0_register());
-            let rhs = load_xmm_16(pe, instr, 1);
-            out.push(format!(
-                "{{ uint8_t _b[16]; {rhs} double _x[2], _y[2]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 2; _i++) _x[_i] = _x[_i] {op} _y[_i]; memcpy(c->xmm[{d}], _x, 16); }}"
-            ));
-        }
         Mnemonic::Roundsd | Mnemonic::Roundss => {
             let d = xmm_index(instr.op0_register());
             let imm = instr.immediate8();
@@ -1741,65 +2218,6 @@ fn lift_instruction(
             let src = read_op(pe, instr, 1);
             let lane = instr.immediate8() & 15;
             out.push(format!("c->xmm[{d}][{lane}] = (uint8_t)({src});"));
-        }
-
-        // --- x87 subset (the MSVC CRT fmod fallback: fld, fprem loop, fnstsw, fstp) ---
-        Mnemonic::Fld => {
-            let val = match instr.op0_kind() {
-                OpKind::Register => st_expr(instr.op0_register()),
-                _ => match instr.memory_size() {
-                    MemorySize::Float32 => {
-                        format!("(double)rt_rd_f32({})", mem_addr_expr(pe, instr))
-                    }
-                    MemorySize::Float64 => format!("rt_rd_f64({})", mem_addr_expr(pe, instr)),
-                    _ => {
-                        out.push(format!(
-                            "rt_trap(\"unsupported x87 load at RVA 0x{rva:x}: {instr}\");"
-                        ));
-                        return Ok(());
-                    }
-                },
-            };
-            out.push(format!(
-                "{{ double _v = {val}; rt_x87_top = (rt_x87_top - 1) & 7; rt_x87[rt_x87_top] = _v; }}"
-            ));
-        }
-        Mnemonic::Fstp => {
-            let store = match instr.op0_kind() {
-                OpKind::Register => format!("{} = _v;", st_expr(instr.op0_register())),
-                _ => match instr.memory_size() {
-                    MemorySize::Float32 => format!(
-                        "float _f = rt_x87_to_f32(_v); memcpy((void*)(uintptr_t)({}), &_f, 4);",
-                        mem_addr_expr(pe, instr)
-                    ),
-                    MemorySize::Float64 => format!(
-                        "memcpy((void*)(uintptr_t)({}), &_v, 8);",
-                        mem_addr_expr(pe, instr)
-                    ),
-                    _ => {
-                        out.push(format!(
-                            "rt_trap(\"unsupported x87 store at RVA 0x{rva:x}: {instr}\");"
-                        ));
-                        return Ok(());
-                    }
-                },
-            };
-            out.push(format!(
-                "{{ double _v = rt_x87[rt_x87_top]; {store} rt_x87_top = (rt_x87_top + 1) & 7; }}"
-            ));
-        }
-        Mnemonic::Fprem => out.push("rt_x87_fprem();".to_string()),
-        Mnemonic::Fnstsw => {
-            write_op(
-                pe,
-                instr,
-                0,
-                "(uint64_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11))",
-                out,
-            );
-        }
-        Mnemonic::Fnclex => {
-            out.push("rt_x87_sw &= 0x7F00u;".to_string());
         }
 
         Mnemonic::Int => {
@@ -1908,19 +2326,6 @@ fn emit_bit_test_mem(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
         ));
     }
     out.push("c->cf = (uint8_t)((_v >> _b) & 1u); }".to_string());
-}
-
-fn is_modelled_x87(m: Mnemonic) -> bool {
-    matches!(
-        m,
-        Mnemonic::Fld | Mnemonic::Fstp | Mnemonic::Fprem | Mnemonic::Fnstsw | Mnemonic::Fnclex
-    )
-}
-
-/// The per-thread x87 slot for ST(i).
-fn st_expr(reg: Register) -> String {
-    let i = reg as usize - Register::ST0 as usize;
-    format!("rt_x87[(rt_x87_top + {i}) & 7]")
 }
 
 fn emit_cond_branch(
@@ -2250,21 +2655,8 @@ fn emit_mul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
 fn emit_div(pe: &PeFile, instr: &Instruction, signed: bool, out: &mut Vec<String>) {
     let bits = op_bit_width(instr, 0);
     let src = read_op(pe, instr, 0);
-    match (signed, bits) {
-        (true, 64) => out.push(format!(
-            "{{ __int128 _n = ((__int128)(int64_t)c->rdx << 64) | (unsigned __int128)c->rax; int64_t _d = (int64_t)({src}); c->rax = (uint64_t)(int64_t)(_n / _d); c->rdx = (uint64_t)(int64_t)(_n % _d); }}"
-        )),
-        (false, 64) => out.push(format!(
-            "{{ unsigned __int128 _n = ((unsigned __int128)c->rdx << 64) | (unsigned __int128)c->rax; uint64_t _d = (uint64_t)({src}); c->rax = (uint64_t)(_n / _d); c->rdx = (uint64_t)(_n % _d); }}"
-        )),
-        (true, 32) => out.push(format!(
-            "{{ int64_t _n = ((int64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; int32_t _d = (int32_t)(uint32_t)({src}); c->rax = (uint32_t)(int32_t)(_n / _d); c->rdx = (uint32_t)(int32_t)(_n % _d); }}"
-        )),
-        (false, 32) => out.push(format!(
-            "{{ uint64_t _n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; uint32_t _d = (uint32_t)({src}); c->rax = (uint32_t)(_n / _d); c->rdx = (uint32_t)(_n % _d); }}"
-        )),
-        _ => out.push("rt_trap(\"unsupported 8/16-bit div/idiv\");".to_string()),
-    }
+    let kind = if signed { "s" } else { "u" };
+    out.push(format!("rt_div{bits}{kind}(c, (uint64_t)({src}));"));
 }
 
 fn op_bit_width(instr: &Instruction, op: u32) -> u32 {

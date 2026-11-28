@@ -1,14 +1,19 @@
 use std::fmt::Write as _;
 
 pub const X86_HEADER_H: &str = r#"
-#define RT_X86_ARENA_SIZE   (64u * 1024u * 1024u)
+/* The guest address space: 2 GiB like a Win32 process, reserved up front and backed by lazily
+   zero-filled pages, so only memory the guest touches costs RAM. From the bottom: the NULL
+   guard, the TEB, the image (at RT_X86_IMG_VA, emitted per module), the heap from the next
+   64 KiB boundary after the image up to RT_X86_HEAP_END, the 16 MiB main-thread stack, then the
+   API sentinel addresses. rosettost-ir's X86_* constants describe the same layout. */
+#define RT_X86_ARENA_SIZE   0x80000000u
 #define RT_X86_NULL_GUARD   0x00010000u /* guest addresses below this trap like an unmapped NULL page */
 #define RT_X86_TEB_VA       0x00010000u
-#define RT_X86_IMG_VA       0x00400000u
-#define RT_X86_HEAP_VA      0x02000000u
-#define RT_X86_HEAP_END     0x03800000u
-#define RT_X86_SENTINEL_VA  0x03F00000u
-#define RT_X86_STACK_TOP    0x03FFFF00u
+#define RT_X86_STACK_SIZE   0x01000000u
+#define RT_X86_STACK_TOP    0x7FFDFF00u
+#define RT_X86_HEAP_END     (RT_X86_STACK_TOP + 0x100u - RT_X86_STACK_SIZE)
+#define RT_X86_SENTINEL_VA  0x7FFE0000u
+#define RT_X86_SENTINEL_MAX 0x00010000u
 
 extern uint8_t *g_x86_mem;
 extern uint32_t g_x86_img_va;
@@ -163,17 +168,42 @@ typedef struct {
     uint32_t pad1;
 } RtX86HeapHdr;
 
-static uint32_t g_x86_heap_brk = RT_X86_HEAP_VA;
+/* Start of the heap (set by rt_x86_arena_init) and its break, which only grows. */
+static uint32_t g_x86_heap_va = 0;
+static uint32_t g_x86_heap_brk = 0;
 static pthread_mutex_t g_x86_heap_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Reserves the arena and places the heap after the image. */
+static bool rt_x86_arena_init(void) {
+    int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    void *mem = mmap(NULL, (size_t)RT_X86_ARENA_SIZE, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (mem == MAP_FAILED) { perror("mmap x86 arena"); return false; }
+    g_x86_mem = (uint8_t*)mem;
+    uint64_t img_end = (uint64_t)g_x86_img_va + g_pe_image_size;
+    if (g_x86_img_va < RT_X86_TEB_VA + 0x10000u || img_end + 0x100000u > RT_X86_HEAP_END) {
+        fprintf(stderr, "x86 image does not fit in the guest address space\n");
+        return false;
+    }
+    if (g_api_sentinel_count > RT_X86_SENTINEL_MAX) {
+        fprintf(stderr, "x86 image has too many imports\n");
+        return false;
+    }
+    g_x86_heap_va = (uint32_t)((img_end + 0xFFFFu) & ~(uint64_t)0xFFFFu);
+    g_x86_heap_brk = g_x86_heap_va;
+    return true;
+}
 
 static uint32_t rt_x86_alloc(size_t n, bool zero) {
     if (n == 0) n = 1;
-    const size_t max_payload = (size_t)(RT_X86_HEAP_END - RT_X86_HEAP_VA - 32u);
+    const size_t max_payload = (size_t)(RT_X86_HEAP_END - g_x86_heap_va - 32u);
     if (n > max_payload) return 0;
     size_t aligned = (n + 15u) & ~(size_t)15u;
     if (aligned > max_payload) return 0;
     pthread_mutex_lock(&g_x86_heap_mu);
-    uint32_t cur = RT_X86_HEAP_VA;
+    uint32_t cur = g_x86_heap_va;
     while (cur < g_x86_heap_brk) {
         RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + cur);
         /* Headers sit in guest-writable memory: stop at one whose size leaves the heap. A corrupted
@@ -198,13 +228,15 @@ static uint32_t rt_x86_alloc(size_t n, bool zero) {
     h->in_use = 1;
     g_x86_heap_brk = block + 16u + (uint32_t)aligned;
     uint32_t va = block + 16u;
-    if (zero) memset(g_x86_mem + va, 0, aligned);
+    /* Memory past the old break was never handed out, so it still holds mmap's zero pages:
+       skipping the memset keeps a large VirtualAlloc reservation from using RAM up front. */
+    (void)zero;
     pthread_mutex_unlock(&g_x86_heap_mu);
     return va;
 }
 
 static uint32_t rt_x86_free(uint32_t va) {
-    if (va < RT_X86_HEAP_VA + 16u || va >= g_x86_heap_brk) return 1;
+    if (va < g_x86_heap_va + 16u || va >= g_x86_heap_brk) return 1;
     pthread_mutex_lock(&g_x86_heap_mu);
     RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + va - 16u);
     h->in_use = 0;
@@ -213,7 +245,7 @@ static uint32_t rt_x86_free(uint32_t va) {
 }
 
 static uint32_t rt_x86_size(uint32_t va) {
-    if (va < RT_X86_HEAP_VA + 16u || va >= g_x86_heap_brk) return 0xFFFFFFFFu;
+    if (va < g_x86_heap_va + 16u || va >= g_x86_heap_brk) return 0xFFFFFFFFu;
     RtX86HeapHdr *h = (RtX86HeapHdr*)(g_x86_mem + va - 16u);
     return h->size;
 }

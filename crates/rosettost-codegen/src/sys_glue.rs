@@ -169,6 +169,7 @@ mod tests {
                 is_dll: false,
                 is_dotnet: false,
                 relocs_stripped: false,
+                relocs_stripped_unsupported: false,
                 has_tls: false,
                 has_delay_imports: false,
                 entry_point_executable: true,

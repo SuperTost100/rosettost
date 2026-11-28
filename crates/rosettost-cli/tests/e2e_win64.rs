@@ -655,7 +655,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
         return;
     }
 
-    // All imports are supported, but one lifted AVX2 instruction compiles to rt_trap,
+    // All imports are supported, but one lifted AVX-512 instruction compiles to rt_trap,
     // so the status must not be plain READY.
     let inspect = Command::new(rosettost_bin())
         .arg("inspect")
@@ -665,7 +665,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     assert!(inspect.status.success(), "{inspect:?}");
     let text = String::from_utf8_lossy(&inspect.stdout);
     assert!(
-        text.contains("Unsupported instructions: 1 sites in 1 functions (top: vpermq ×1)"),
+        text.contains("Unsupported instructions: 1 sites in 1 functions (top: vpermb ×1)"),
         "inspect output:\n{text}"
     );
     assert!(
@@ -684,7 +684,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     assert_eq!(report["unsupported_instructions"]["total_sites"], 1);
     assert_eq!(
         report["unsupported_instructions"]["by_mnemonic"][0]["mnemonic"],
-        "vpermq"
+        "vpermb"
     );
 
     // convert warns about the site, and the binary still runs because the path is never taken.
@@ -710,7 +710,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),
-        "avx2_gate=skipped"
+        "avx512_gate=skipped"
     );
 
     let _ = fs::remove_dir_all(&tmp);
@@ -816,6 +816,56 @@ fn rosettost_run_reuses_cached_translation() {
     let (out, err) = run_in(&blocked, &[], None);
     assert!(out.contains("fib(10)=55"), "{out}");
     assert!(err.contains(WARNING), "{err}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Data that lives in .text and back-to-back switch tables must not be decoded as code (both
+/// used to produce dozens of `in`/`outsd`/`insb` trap sites), while a switch with an unrelated
+/// check before its dispatch and a pointer-only callback containing `add [rax], al` still work.
+#[test]
+fn discovery_skips_data_in_code_and_reads_switch_tables_exactly() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_discovery_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let exe = tmp.join("code_discovery_win64.exe");
+    let src = repo_root().join("tests/fixtures/code_discovery_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    let json = Command::new(rosettost_bin())
+        .args(["inspect", "--json"])
+        .arg(&exe)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        report["unsupported_instructions"]["total_sites"], 0,
+        "{}",
+        report["unsupported_instructions"]
+    );
+
+    let native_bin = tmp.join("code_discovery_native");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&native_bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let run = Command::new(&native_bin).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "lmno1 2 3 4 5 lo325\n"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

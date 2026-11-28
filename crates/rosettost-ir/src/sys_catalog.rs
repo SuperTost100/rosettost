@@ -77,6 +77,10 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
     if has(features, Feature::Sockets) || has(features, Feature::Security) {
         features.insert(Feature::SyncPrimitives);
     }
+    // The security glue names the machine through the system information glue.
+    if has(features, Feature::Security) {
+        features.insert(Feature::SystemInfo);
+    }
     if has(features, Feature::SystemInfo) {
         features.insert(Feature::ProcessEnv);
         features.insert(Feature::Heap);

@@ -6,6 +6,7 @@ typedef struct CpuState {
     uint8_t xmm[16][16];
     uint64_t x[31];
     uint64_t sp;
+    uint8_t ymmh[16][16]; /* bits 255:128 of ymm0-ymm15 (x64 AVX) */
 } CpuState;
 
 static inline uint8_t rd8(uint64_t a) { uint8_t v; memcpy(&v, (const void*)(uintptr_t)a, 1); return v; }
@@ -296,8 +297,17 @@ static _Thread_local uint32_t g_last_error = 0;
 static _Thread_local uint8_t g_teb_buf[4096];
 static uint8_t g_peb_buf[1024];
 static uint8_t g_proc_params_buf[1024];
+/* TEB.ThreadLocalStoragePointer for images without a TLS directory: one zeroed block. */
 static _Thread_local uint8_t g_static_tls_slot[4096];
 static _Thread_local uint64_t g_static_tls_ptrs[16];
+/* This thread's static TLS array (one block per module TLS index), set by the loader glue. */
+static _Thread_local uint64_t *g_tls_vector = NULL;
+/* Loader glue (loader_glue.rs), defined further down. */
+static uint64_t *rt_tls_vector_for_thread(void);
+static void rt_loader_thread_attach(uint64_t stack_top);
+static void rt_loader_thread_detach(uint64_t stack_top);
+static void rt_loader_exit_thread(void);
+static void rt_detach_dlls(void);
 /* Undoes process-wide host changes (the terminal mode set by SetConsoleMode) before the process
    ends through a path that skips atexit: ExitProcess, TerminateProcess and fatal signals. */
 static void (*volatile g_rt_exit_hook)(void) = NULL;
@@ -340,8 +350,13 @@ uint64_t rt_teb_base(void) {
     uint64_t self = (uint64_t)(uintptr_t)g_teb_buf;
     uint64_t peb = (uint64_t)(uintptr_t)g_peb_buf;
     uint64_t params = (uint64_t)(uintptr_t)g_proc_params_buf;
-    g_static_tls_ptrs[0] = (uint64_t)(uintptr_t)g_static_tls_slot;
-    uint64_t tls_arr = (uint64_t)(uintptr_t)g_static_tls_ptrs;
+    uint64_t *vec = g_tls_vector;
+    if (__builtin_expect(vec == NULL, 0)) vec = rt_tls_vector_for_thread();
+    if (vec == NULL) {
+        g_static_tls_ptrs[0] = (uint64_t)(uintptr_t)g_static_tls_slot;
+        vec = g_static_tls_ptrs;
+    }
+    uint64_t tls_arr = (uint64_t)(uintptr_t)vec;
     memcpy(g_peb_buf + 0x10, &g_image_base, 8);
     memcpy(g_peb_buf + 0x20, &params, 8);
     memcpy(g_teb_buf + 0x30, &self, 8);
@@ -2804,8 +2819,14 @@ static void rt_finish_thread(RtThreadSlot *slot) {
     rt_ko_thread_exited(win_tid); /* abandon its mutexes, wake WaitForMultipleObjects callers */
 }
 
-/* ExitThread: release the guest stack and signal waiters like a normal return, then stop. */
+static uint64_t rt_guest_stack_top(void *stack) {
+    return ((uint64_t)(uintptr_t)stack + RT_GUEST_STACK_SIZE - 0x100ULL) & ~0xFULL;
+}
+
+/* ExitThread: DLL_THREAD_DETACH (also on the main thread), release the guest stack and signal
+   waiters like a normal return, then stop. */
 static void rt_win_exit_thread(uint32_t code) {
+    rt_loader_exit_thread();
     if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
     RtThreadSlot *slot = g_cur_thread_slot;
     g_cur_thread_slot = NULL;
@@ -2813,6 +2834,9 @@ static void rt_win_exit_thread(uint32_t code) {
     pthread_exit((void*)(uintptr_t)code);
 }
 
+/* Every guest thread starts here: CreateThread, and any other lowering that starts a thread
+   (_beginthreadex) should go through rt_win_create_thread too. It gives the thread its TLS
+   blocks and sends DLL_THREAD_ATTACH before the start routine, and DLL_THREAD_DETACH after it. */
 static void *rt_thread_trampoline(void *p) {
     RtThreadSlot *slot = (RtThreadSlot*)p;
     pthread_mutex_lock(&slot->mu);
@@ -2820,22 +2844,26 @@ static void *rt_thread_trampoline(void *p) {
     pthread_mutex_unlock(&slot->mu);
     const size_t stack_size = RT_GUEST_STACK_SIZE;
     void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (stack == MAP_FAILED) rt_trap("out of memory allocating a guest thread stack");
     g_cur_thread_id = slot->win_tid;
     g_cur_thread_slot = slot;
     g_cur_guest_stack = stack;
-    CpuState cpu; memset(&cpu, 0, sizeof(cpu));
     fesetround(FE_TONEAREST); /* Windows starts threads with the default MXCSR (rt_mxcsr 0x1F80). */
 #ifdef RT_ARCH_ARM64
-    cpu.sp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
+    rt_a64_thread_start();
+#endif
+    rt_loader_thread_attach(rt_guest_stack_top(stack));
+    CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+#ifdef RT_ARCH_ARM64
+    cpu.sp = rt_guest_stack_top(stack);
     cpu.x[18] = rt_teb_base();
     cpu.x[0] = slot->param;
     cpu.x[1] = slot->arg2;
     cpu.x[2] = slot->arg3;
-    rt_a64_thread_start();
     rt_call_indirect(&cpu, slot->start_va, 0ULL);
     uint64_t ret_val = cpu.x[0];
 #else
-    cpu.rsp = ((uint64_t)(uintptr_t)stack + stack_size - 0x100ULL) & ~0xFULL;
+    cpu.rsp = rt_guest_stack_top(stack);
     cpu.rcx = slot->param;
     cpu.rdx = slot->arg2;
     cpu.r8 = slot->arg3;
@@ -2843,6 +2871,7 @@ static void *rt_thread_trampoline(void *p) {
     uint64_t ret_val = cpu.rax;
 #endif
     slot->exit_code = (uint32_t)ret_val;
+    rt_loader_thread_detach(rt_guest_stack_top(stack));
     munmap(stack, stack_size);
     g_cur_guest_stack = NULL;
     g_cur_thread_slot = NULL;
