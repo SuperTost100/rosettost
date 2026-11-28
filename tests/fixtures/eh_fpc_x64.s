@@ -208,6 +208,8 @@ fpc_local_unwind:
         mov rax, rcx
         mov qword ptr [rsp + 0x28], 0
         lea rcx, [rsp + 0x30]
+        mov [rip + g_unwind_buf], rcx
+        mov dword ptr [rcx + 0x30], 0
         mov [rsp + 0x20], rcx
         mov rcx, rax
         xor r9, r9

@@ -285,8 +285,9 @@ static void rt_eh_cxx_terminate(CpuState *c);
 /* Unwinds from the caller of the runtime (registers in c, return address `here`) to
    `end_frame`, calling the termination handlers on the way, then continues at target_ip with
    rax = retval. With end_frame 0 (an exit unwind) it unwinds the whole stack and returns.
-   `scratch` is the caller's CONTEXT; the unwind works in a local one and stores into it only
-   the part Windows writes. */
+   `scratch` is the caller's CONTEXT. The unwind works in a local one, and the handlers get the
+   caller's, into which it stores only the part Windows writes (Free Pascal passes a buffer
+   shorter than a CONTEXT) before each call and from which it takes their changes back. */
 static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint64_t target_ip, RtExcRec *rec,
                             uint64_t retval, RtCtx *scratch, uint64_t history) {
     _Alignas(16) RtCtx local_ctx, new_ctx;
@@ -307,7 +308,8 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
     memset(&d, 0, sizeof(d));
     d.EstablisherFrame = RT_EH_SP(context);
     d.TargetIp = target_ip;
-    d.ContextRecord = RT_P2U(context);
+    RtCtx *handler_ctx = scratch ? scratch : context;
+    d.ContextRecord = RT_P2U(handler_ctx);
     d.HistoryTable = history;
     for (int n = 0; n < 1000000; n++) {
         if (!rt_eh_unwind_frame(RT_UNW_FLAG_UHANDLER, &d, &new_ctx, &k)) break;
@@ -317,7 +319,7 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
                    handler is running, as ntdll's collided-unwind handler does. */
                 rt_eh_copy_dispatch(&d, k->disp);
                 *context = new_ctx = *RT_U2P(RtCtx, d.ContextRecord);
-                d.ContextRecord = RT_P2U(context);
+                d.ContextRecord = RT_P2U(handler_ctx);
                 rt_eh_reunwind(&d, &new_ctx);
                 rec->ExceptionFlags |= RT_EH_COLLIDED_UNWIND;
                 goto unwind_done;
@@ -335,17 +337,19 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
         if (d.LanguageHandler) {
             if (end_frame && d.EstablisherFrame > end_frame) rt_eh_raise_status(c, here, RT_STATUS_INVALID_UNWIND_TARGET, rec);
             if (d.EstablisherFrame == end_frame) rec->ExceptionFlags |= RT_EH_TARGET_UNWIND;
-            RT_EH_SET_NONVOL(&d, context);
-            uint32_t disp = rt_eh_call_handler(c, RT_EH_CALL_UNWIND, rec, RT_U2P(RtCtx, d.ContextRecord), &d, context);
+            if (scratch) rt_eh_store_ctx(scratch, context);
+            RT_EH_SET_NONVOL(&d, handler_ctx);
+            uint32_t disp = rt_eh_call_handler(c, RT_EH_CALL_UNWIND, rec, handler_ctx, &d, context);
             if (disp == RT_EXC_COLLIDED) {
                 *context = new_ctx = *RT_U2P(RtCtx, d.ContextRecord);
-                d.ContextRecord = RT_P2U(context);
+                d.ContextRecord = RT_P2U(handler_ctx);
                 rt_eh_reunwind(&d, &new_ctx);
                 rec->ExceptionFlags |= RT_EH_COLLIDED_UNWIND;
                 goto unwind_done;
             }
             if (disp != RT_EXC_CONTINUE_SEARCH) rt_eh_raise_status(c, here, RT_STATUS_INVALID_DISPOSITION, rec);
             rec->ExceptionFlags &= ~RT_EH_COLLIDED_UNWIND;
+            if (scratch) rt_eh_store_ctx(context, scratch);
         }
         if (end_frame && d.EstablisherFrame == end_frame) {
             RT_EH_RETV(context) = retval;
