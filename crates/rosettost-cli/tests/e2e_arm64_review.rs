@@ -265,7 +265,7 @@ fn arm64_crypto_extensions_match_test_vectors() {
 }
 
 /// Number of checks in `a64isa_system.c`.
-const SYSTEM_CHECKS: usize = 24;
+const SYSTEM_CHECKS: usize = 25;
 
 #[test]
 fn arm64_structure_system_and_discovery_cases() {

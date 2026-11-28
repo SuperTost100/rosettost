@@ -1049,14 +1049,16 @@ fn recover_jump_table_arm64(
     // xT = xAnc + transform(xEnt)
     let add_idx = find_def(run, br_idx, target_reg)?;
     let add_w = run[add_idx].1;
-    // How the ADD turns the loaded entry into a byte offset: an extend option (`None` for the
-    // shifted-register form, where only LSL makes sense) and a left shift.
-    let (extend, amt) = if (add_w & 0xFF20_0000) == 0x8B00_0000 {
+    // How the ADD (or SUB, for tables of backward offsets as in memcmp) turns the loaded entry
+    // into a byte offset: an extend option (`None` for the shifted-register form, where only
+    // LSL makes sense) and a left shift.
+    let is_sub = (add_w & 0x4000_0000) != 0;
+    let (extend, amt) = if (add_w & 0xBF20_0000) == 0x8B00_0000 {
         if (add_w >> 22) & 3 != 0 {
             return None;
         }
         (None, (add_w >> 10) & 0x3F)
-    } else if (add_w & 0xFFE0_0000) == 0x8B20_0000 {
+    } else if (add_w & 0xBFE0_0000) == 0x8B20_0000 {
         (Some((add_w >> 13) & 7), (add_w >> 10) & 7)
     } else {
         return None;
@@ -1122,7 +1124,12 @@ fn recover_jump_table_arm64(
             _ => u64::from(sign_extend(raw, bits) as u64 as u32), // LDRS* to W
         };
         let offset = extend.map_or(loaded, |opt| extend_value(opt, loaded)) << amt;
-        let target = u32::try_from(u64::from(anchor).wrapping_add(offset)).ok();
+        let target = if is_sub {
+            u64::from(anchor).wrapping_sub(offset)
+        } else {
+            u64::from(anchor).wrapping_add(offset)
+        };
+        let target = u32::try_from(target).ok();
         let valid = target.filter(|&t| {
             (t & 3) == 0 && is_exec_rva(pe, t) && extent.is_none_or(|(lo, hi)| t >= lo && t < hi)
         });

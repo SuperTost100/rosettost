@@ -8,7 +8,9 @@
  *   - a switch whose table base is loaded into a callee-saved register before a loop, so it is
  *     not in the straight-line code that ends in BR;
  *   - data placed right after a call to a function that never returns;
- *   - data in .text whose address is taken with ADR.
+ *   - data in .text whose address is taken with ADR;
+ *   - a table of backward offsets subtracted from its own address (MSVC's memcmp);
+ *   - setjmp and longjmp written in the program itself, as MinGW links them.
  *
  * Every line prints "ok" or "BAD"; the test requires no "BAD" lines, and `rosettost inspect`
  * must find no instruction it cannot translate (the data is not code). */
@@ -57,7 +59,7 @@ u64 t_ld4r_post(const u16 *), t_ld2r_clears_upper(const u16 *), t_ld3r_s(const u
 u64 t_dczva(u8 *), t_current_el(void), t_id_isar0(void), t_dit(void);
 u64 t_casp_x(u64 *), t_casp_w(u32 *), t_ldaxp_stlxp(u64 *), t_stxp_after_clrex(u64 *);
 u64 t_switch_sbyte(u64), t_switch_hoisted(const u8 *), t_noreturn_guard(u64), t_adr_data(void);
-u64 t_sj_test(u64 *);
+u64 t_sj_test(u64 *), t_switch_sub(u64);
 
 __asm__(
     ".text\n.p2align 2\n"
@@ -121,6 +123,13 @@ __asm__(
     "9: mov x0, #99\n ret\n"
     "8: .byte (1b - 8b) / 4, (2b - 8b) / 4, (3b - 8b) / 4, (4b - 8b) / 4\n"
     " .word 0x80070057, 0x00000000\n"
+    ".p2align 2\n"
+    /* --- backward offsets subtracted from the table address, as in MSVC's memcmp --- */
+    ".globl t_switch_sub\nt_switch_sub:\n"
+    " cmp x0, #3\n b.gt 9f\n adr x3, 8f\n ldrb w8, [x3, x0]\n sub x3, x3, x8, lsl #2\n br x3\n"
+    "9: mov x0, #99\n ret\n"
+    "1: mov x0, #10\n ret\n2: mov x0, #20\n ret\n3: mov x0, #30\n ret\n4: mov x0, #40\n ret\n"
+    "8: .byte (8b - 1b) / 4, (8b - 2b) / 4, (8b - 3b) / 4, (8b - 4b) / 4\n"
     ".p2align 2\n"
     /* --- switch with its table base hoisted out of the loop into x19 --- */
     ".globl t_switch_hoisted\nt_switch_hoisted:\n"
@@ -218,6 +227,8 @@ void entry(void) {
           10 + 2000 + 400000 + 99000000);
     static const u8 picks[] = {0, 3, 3, 1, 9, 2, 4, 0xff};
     check("switch_hoisted", t_switch_hoisted(picks), 1 + 2000 + 10 + 100 + 4000);
+    check("switch_sub", t_switch_sub(0) + t_switch_sub(2) * 100 + t_switch_sub(3) * 10000 + t_switch_sub(9) * 1000000,
+          10 + 3000 + 400000 + 99000000);
     check("adr_data", t_adr_data(), 0x80070057);
     static u64 jb[24] __attribute__((aligned(16)));
     check("guest_setjmp_longjmp", t_sj_test(jb), 42 + 5);
