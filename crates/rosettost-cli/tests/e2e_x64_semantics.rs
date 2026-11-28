@@ -29,12 +29,17 @@ fn scratch_dir(name: &str) -> PathBuf {
 /// Builds `src` as a Win64 exe. Returns `None` when mingw is missing and
 /// ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_win64(src: &Path, dir: &Path) -> Option<PathBuf> {
+    build_win64_with(src, dir, &["-O2"])
+}
+
+fn build_win64_with(src: &Path, dir: &Path, flags: &[&str]) -> Option<PathBuf> {
     if !common::require_tool("x86_64-w64-mingw32-gcc") {
         return None;
     }
     let exe = dir.join("fixture.exe");
     let status = Command::new("x86_64-w64-mingw32-gcc")
-        .args(["-O2", "-nostdlib", "-e", "entry"])
+        .args(flags)
+        .args(["-nostdlib", "-e", "entry"])
         .arg(src)
         .arg("-o")
         .arg(&exe)
@@ -47,7 +52,11 @@ fn build_win64(src: &Path, dir: &Path) -> Option<PathBuf> {
 
 /// Builds `src` as a Win64 exe and lifts it to a host binary. Returns `None` when mingw is missing.
 fn lift_fixture(src: &Path, dir: &Path) -> Option<PathBuf> {
-    let exe = build_win64(src, dir)?;
+    lift_fixture_with(src, dir, &["-O2"])
+}
+
+fn lift_fixture_with(src: &Path, dir: &Path, flags: &[&str]) -> Option<PathBuf> {
+    let exe = build_win64_with(src, dir, flags)?;
     let lifted = dir.join("fixture_lifted");
     let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
         .args(["convert", "--host-binary"])
@@ -203,6 +212,53 @@ fn lifted_x64_vector_and_bit_instructions_match_the_real_cpu() {
         actual.status.code(),
         String::from_utf8_lossy(&actual.stderr),
         mismatches.join("\n")
+    );
+    assert!(actual.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Loops GCC vectorizes with -O3 -march=haswell (AVX2, FMA, BMI2, gathers), lifted and run,
+/// against the same program built natively.
+#[test]
+fn lifted_haswell_compiler_output_matches_the_real_cpu() {
+    #[cfg(target_arch = "x86_64")]
+    if !(std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("movbe"))
+    {
+        eprintln!("skipping: the native reference run needs a Haswell-class CPU");
+        return;
+    }
+    if !cfg!(target_arch = "x86_64") {
+        eprintln!("skipping: the reference run needs an x86-64 host");
+        return;
+    }
+    let dir = scratch_dir("x64sem_haswell");
+    let src = repo_root().join("tests/fixtures/x64sem_haswell.c");
+    // No FMA contraction, so both compilers compute the same operations.
+    let flags = ["-O3", "-march=haswell", "-ffp-contract=off"];
+    let Some(lifted) = lift_fixture_with(&src, &dir, &flags) else {
+        eprintln!("skipping: x86_64-w64-mingw32-gcc not installed");
+        return;
+    };
+    let native = dir.join("fixture_native");
+    let status = Command::new("gcc")
+        .args(flags)
+        .arg(&src)
+        .arg("-o")
+        .arg(&native)
+        .status()
+        .unwrap();
+    assert!(status.success(), "native build failed");
+    let expected = run(&native);
+    assert!(expected.status.success(), "native reference failed");
+    let actual = run(&lifted);
+    assert_eq!(
+        String::from_utf8_lossy(&actual.stdout),
+        String::from_utf8_lossy(&expected.stdout),
+        "stderr: {}",
+        String::from_utf8_lossy(&actual.stderr)
     );
     assert!(actual.status.success());
     let _ = fs::remove_dir_all(&dir);
