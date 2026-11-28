@@ -973,6 +973,14 @@ sys_table! {
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
     "ole32": "CoTaskMemFree" => SystemInfo, "rt_api_co_task_mem_free", "heap block";
 
+    // --- normaliz IDN ---
+    "normaliz": "IdnToAscii" => Locale, "rt_api_idn_to_ascii", "UTS #46 mapping, NFC and Punycode";
+    "normaliz": "IdnToUnicode" => Locale, "rt_api_idn_to_unicode", "Punycode decoding with UTS #46 checks";
+    "normaliz": "IdnToNameprepUnicode" => Locale, "rt_api_idn_to_nameprep_unicode", "UTS #46 mapping and NFC";
+    "kernel32": "IdnToAscii" => Locale, "rt_api_idn_to_ascii", "UTS #46 mapping, NFC and Punycode";
+    "kernel32": "IdnToUnicode" => Locale, "rt_api_idn_to_unicode", "Punycode decoding with UTS #46 checks";
+    "kernel32": "IdnToNameprepUnicode" => Locale, "rt_api_idn_to_nameprep_unicode", "UTS #46 mapping and NFC";
+
     // --- Loader, shell and the user32 string helpers ---
     "kernel32": "LoadLibraryExA" => DynamicLoader, "rt_api_load_library_ex_a", "statically linked module handle or NULL";
     "kernel32": "LoadLibraryExW" => DynamicLoader, "rt_api_load_library_ex_w", "statically linked module handle or NULL";

@@ -1,7 +1,7 @@
 //! End-to-end tests for the system API lowerings: kernel objects and waits, child processes
-//! and pipes, file system calls, system information, sockets and security. Each test
-//! cross-compiles a `tests/fixtures/glue_*.c` fixture with MinGW, translates it to a host
-//! binary and runs it. Fixtures print `ok <check>` or `FAIL <check>` per check.
+//! and pipes, file system calls, system information, sockets, IDN conversions and security.
+//! Each test cross-compiles a `tests/fixtures/glue_*.c` fixture with MinGW, translates it to a
+//! host binary and runs it. Fixtures print `ok <check>` or `FAIL <check>` per check.
 
 mod common;
 
@@ -169,6 +169,17 @@ fn console_program_helpers_behave_like_windows() {
         .output()
         .unwrap();
     assert_all_checks_passed(&out, "glue_console_apps=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn idn_conversions_behave_like_normaliz() {
+    let tmp = fresh_dir("idn");
+    let Some(bin) = build_fixture(&tmp, "glue_idn_win64", &["-lnormaliz"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_idn=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
 
