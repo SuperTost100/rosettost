@@ -631,10 +631,12 @@ static bool rt_msg_has_text_lp(RtWnd *w, uint32_t msg) { return rt_ctl_string_ms
 #define RT_WM_PRIVATE_FIRST 0x7FFE0000u
 #define RT_WM_PRIVATE_LAST 0x7FFEFFFFu
 static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp); /* cocoa.c */
+static void rt_wnd_update_now(uint64_t hwnd, bool children); /* msg.c */
 
 static uint64_t rt_wnd_deliver(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) return 0;
+    if (msg == 0x7FFE0010u) { rt_wnd_update_now(hwnd, wp != 0); return 0; } /* RT_WM_UPDATE_NOW (msg.c) */
     if (msg >= RT_WM_PRIVATE_FIRST && msg <= RT_WM_PRIVATE_LAST) return rt_platform_private_msg(hwnd, msg, wp, lp);
     uint64_t proc = w->proc;
     bool pu = w->unicode;

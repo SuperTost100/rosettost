@@ -568,11 +568,11 @@ RT_GUI_API(rt_api_get_message_pos) { RtQueue *q = rt_myq(); GRET(RT_MAKELONG(q->
 RT_GUI_API(rt_api_get_message_extra_info) { GRET(rt_myq()->extra_info); }
 RT_GUI_API(rt_api_set_message_extra_info) { RtQueue *q = rt_myq(); uint64_t o = q->extra_info; q->extra_info = GA(0); GRET(o); }
 RT_GUI_API(rt_api_in_send_message) { GRET(rt_myq()->cur_sent != NULL); }
-RT_GUI_API(rt_api_in_send_message_ex) { GRET(rt_myq()->cur_sent ? 1u : 0u); /* ISMEX_SEND */ }
-RT_GUI_API(rt_api_reply_message) { GRET(rt_myq()->cur_sent != NULL); }
+RT_GUI_API(rt_api_in_send_message_ex) { RtQueue *q = rt_myq(); GRET(q->cur_sent ? q->cur_ismex : 0u); /* ISMEX_NOSEND 0 */ }
+RT_GUI_API(rt_api_reply_message) { GRET(rt_reply_message(GA(0))); }
 RT_GUI_API(rt_api_wait_message) { rt_wait_message(); GRET(1); }
 RT_GUI_API(rt_api_get_queue_status) { GRET(rt_queue_status(GU(0))); }
-RT_GUI_API(rt_api_get_input_state) { GRET((rt_queue_status(0x7u) & 0x7u) != 0); }
+RT_GUI_API(rt_api_get_input_state) { GRET(((rt_queue_status(0x7u) >> 16) & 0x7u) != 0); }
 RT_GUI_API(rt_api_register_window_message_a) {
     uint16_t *w = rt_arg_wstr(GA(0), false);
     GRET(w ? rt_global_atom_add(w) : 0);

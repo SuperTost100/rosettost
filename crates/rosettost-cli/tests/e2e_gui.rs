@@ -99,6 +99,16 @@ fn run_headless(bin: &Path) -> Output {
 }
 
 #[test]
+fn message_queues_between_threads_behave_like_win32() {
+    let tmp = fresh_dir("queue");
+    let Some(bin) = build_fixture(&tmp, "gui_queue_win64", &[]) else {
+        return;
+    };
+    assert_all_checks_passed(&run_headless(&bin), "gui_queue=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn windows_dialogs_text_and_pixels_behave_like_win32() {
     let tmp = fresh_dir("core");
     let Some(bin) = build_fixture(&tmp, "gui_core_win64", &["-lws2_32"]) else {

@@ -356,9 +356,9 @@ pub fn lift_pe_with_dlls(
 
     // APIs the modules look up by name at run time (GetProcAddress) get lowerings too, under
     // IAT keys from RUNTIME_IMPORT_BASE that no IAT slot uses.
-    let mut known: BTreeSet<String> = combined_iat_lowerings
+    let mut known: BTreeSet<(String, String)> = combined_iat_lowerings
         .values()
-        .map(|r| r.symbol.clone())
+        .map(|r| (r.dll.to_ascii_lowercase(), r.symbol.clone()))
         .collect();
     let mut next_key = rosettost_ir::RUNTIME_IMPORT_BASE;
     let mut raws: Vec<&[u8]> = vec![&pe.raw];
@@ -368,7 +368,7 @@ pub fn lift_pe_with_dlls(
             if let Some(f) = spec.feature {
                 required_features.insert(f);
             }
-            known.insert(name.clone());
+            known.insert((dll.to_string(), name.clone()));
             combined_iat_lowerings.insert(
                 next_key,
                 ResolvedImport {
