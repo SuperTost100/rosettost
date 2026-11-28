@@ -316,6 +316,9 @@ fn startup_environment_exit_handlers_signals_threads_and_setjmp() {
          set=C:\\bin;C:\\usr\\bin\nchild=/bin:/usr/bin\nrc=0\n"
     );
 
+    let job = run(&bin, &tmp, &["job"], &[], "");
+    assert_eq!(String::from_utf8_lossy(&job.stdout), "in_job=1\n");
+
     // A host SIGINT runs the guest handler on a thread of its own.
     let mut child = Command::new(&bin)
         .arg("ctrl-c")

@@ -2813,7 +2813,8 @@ static char *rt_env_guest_get(const char *name) {
    already has. Returns false (with errno) when the host refuses. */
 static bool rt_env_guest_set(const char *name, const char *val) {
     char real[512];
-    rt_env_host_get(name, real, sizeof(real));
+    /* A new PATH, whatever the guest's spelling ("Path" is common), is PATH for native code. */
+    if (!rt_env_host_get(name, real, sizeof(real)) && rt_env_name_is(name, strlen(name), "PATH")) snprintf(real, sizeof(real), "PATH");
     if (!val) return unsetenv(real) == 0;
     if (!rt_env_name_is(real, strlen(real), "PATH")) return setenv(real, val, 1) == 0;
     char *host = rt_path_list_to_host(val);
@@ -2869,9 +2870,10 @@ static char **rt_env_host_vector(char **guest) {
     for (size_t i = 0; i < n; i++) {
         const char *e = guest[i], *eq = strchr(e, '=');
         if (eq && rt_env_name_is(e, (size_t)(eq - e), "PATH")) {
+            /* Native programs look PATH up case-sensitively, so "Path=" becomes "PATH=". */
             char *host = rt_path_list_to_host(eq + 1);
-            out[i] = host ? (char *)malloc((size_t)(eq - e) + strlen(host) + 2) : NULL;
-            if (out[i]) { memcpy(out[i], e, (size_t)(eq - e) + 1); strcpy(out[i] + (eq - e) + 1, host); }
+            out[i] = host ? (char *)malloc(strlen(host) + 6) : NULL;
+            if (out[i]) { memcpy(out[i], "PATH=", 5); strcpy(out[i] + 5, host); }
             free(host);
         } else {
             out[i] = strdup(e);

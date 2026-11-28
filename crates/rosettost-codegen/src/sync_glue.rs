@@ -110,6 +110,10 @@ static RtKObj g_kobjs[RT_MAX_KOBJS];
 static int32_t g_khandle_obj[RT_MAX_KHANDLES]; /* object index + 1, 0 when free */
 static uint8_t g_khandle_flags[RT_MAX_KHANDLES];
 static uint32_t g_khandle_access[RT_MAX_KHANDLES]; /* granted rights; handles start with all of them */
+/* What a handle to a shared object stands for: a child's process and primary thread handles
+   name the same process object, but only the thread handle can be resumed. */
+#define RT_KH_KIND_PRIMARY_THREAD 1u
+static uint8_t g_khandle_kind[RT_MAX_KHANDLES];
 static pthread_mutex_t g_ko_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ko_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t g_ko_armed_timers = 0;
@@ -140,6 +144,7 @@ static uint64_t rt_ko_add_handle_locked(RtKObj *o) {
         if (g_khandle_obj[i] == 0) {
             g_khandle_obj[i] = (int32_t)(o - g_kobjs) + 1;
             g_khandle_flags[i] = 0;
+            g_khandle_kind[i] = 0;
             g_khandle_access[i] = 0x1FFFFFu;
             o->refs++;
             return RT_HANDLE_KOBJ_OFFSET + 4ULL * i;
@@ -241,8 +246,9 @@ static uint64_t rt_ko_open(uint8_t type, const char *name) {
 }
 
 /* Called (with g_ko_mu held) when the last handle to a job object closes; set by the process
-   glue, which applies JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. */
-static void (*g_rt_job_closed_hook)(RtKObj *o) = NULL;
+   glue, which applies JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Returns true when this process is a
+   member of the job and has to end too. */
+static bool (*g_rt_job_closed_hook)(RtKObj *o) = NULL;
 /* SuspendThread / ResumeThread on the primary thread handle of a child process (which names the
    process object); set by the process glue. Returns -2 for other handles. */
 static int64_t (*g_rt_proc_thread_hook)(uint64_t h, bool suspend) = NULL;
@@ -254,12 +260,14 @@ static bool rt_ko_close(uint64_t h) {
     int32_t o = g_khandle_obj[i];
     if (o <= 0) { pthread_mutex_unlock(&g_ko_mu); return false; }
     g_khandle_obj[i] = 0;
+    bool end_self = false;
     if (g_kobjs[o - 1].type == RT_KO_JOB && g_rt_job_closed_hook) {
         bool more = false;
         for (size_t k = 0; k < RT_MAX_KHANDLES && !more; k++) more = g_khandle_obj[k] == o;
-        if (!more) g_rt_job_closed_hook(&g_kobjs[o - 1]);
+        if (!more) end_self = g_rt_job_closed_hook(&g_kobjs[o - 1]);
     }
     rt_ko_unref_locked(&g_kobjs[o - 1]);
+    if (end_self) { pthread_mutex_unlock(&g_ko_mu); rt_run_exit_hook(); _exit(0); } /* a kill-on-close job ends its members, this process too */
     pthread_mutex_unlock(&g_ko_mu);
     return true;
 }
@@ -770,7 +778,7 @@ static uint64_t rt_win_duplicate_handle_any(uint64_t src_proc, uint64_t src, uin
         pthread_mutex_lock(&g_ko_mu);
         RtKObj *o = rt_ko_get_locked(src);
         if (o) out = rt_ko_add_handle_locked(o);
-        if (out) g_khandle_access[RT_KH_SLOT(out)] = g_khandle_access[RT_KH_SLOT(src)]; /* same access */
+        if (out) { g_khandle_access[RT_KH_SLOT(out)] = g_khandle_access[RT_KH_SLOT(src)]; g_khandle_kind[RT_KH_SLOT(out)] = g_khandle_kind[RT_KH_SLOT(src)]; } /* same access and kind */
         pthread_mutex_unlock(&g_ko_mu);
         if (!o) {
 #ifdef RT_HAVE_THREADS

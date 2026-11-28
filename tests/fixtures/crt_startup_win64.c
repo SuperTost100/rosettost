@@ -91,6 +91,15 @@ int main(int argc, char **argv) {
         printf("rc=%d\n", (int)rc);
         return 0;
     }
+    if (argc == 2 && strcmp(argv[1], "job") == 0) {
+        /* A child started with _spawnlp joins the job its parent is in. */
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        AssignProcessToJobObject(job, GetCurrentProcess());
+        intptr_t h = _spawnlp(_P_NOWAIT, "sh", "sh", "-c", "\"exit 0\"", NULL);
+        BOOL in = FALSE;
+        printf("in_job=%d\n", h != -1 && IsProcessInJob((HANDLE)h, job, &in) && in);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "ctrl-c") == 0) {
         /* A host SIGINT runs the handler on its own thread, as Windows runs Ctrl+C handlers. */
         DWORD main_thread = GetCurrentThreadId();

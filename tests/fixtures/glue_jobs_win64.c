@@ -1,7 +1,9 @@
 /* The guest's PATH and program search, CREATE_SUSPENDED children and job objects. The test runs
    this with PATH=/usr/bin:/bin:tools: (a relative entry and an empty one at the end), so the
    Windows form it must see is fixed. Prints "jobs_self_child=<pid>" before it ends, for the test to
-   check that the kill-on-close job this process joined ended that child. */
+   check that the kill-on-close job this process joined ended that child. With "mode-return" it
+   only joins such a job, starts a child and returns from its entry point (a normal exit); with
+   "mode-close" it closes the last handle to its own kill-on-close job, which ends it. */
 #include "glue_common.h"
 
 typedef LONG (NTAPI *NtProcessFn)(HANDLE);
@@ -44,9 +46,35 @@ static void run_output(char *cmd, void *env, DWORD flags, char *out, DWORD cap) 
 
 static int file_exists(const char *name) { return GetFileAttributesA(name) != INVALID_FILE_ATTRIBUTES; }
 
-void entry(void) {
+static HANDLE join_kill_on_close_job(void) {
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim; zero(&lim, sizeof(lim));
+    lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof(lim));
+    AssignProcessToJobObject(job, GetCurrentProcess());
+    return job;
+}
+
+int entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     static char buf[2048], out[512];
+    if (contains(GetCommandLineA(), "mode-return")) {
+        join_kill_on_close_job();
+        /* Its standard handles are /dev/null, so the test's pipe closes when this process ends. */
+        STARTUPINFOA si; zero(&si, sizeof(si)); si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES;
+        PROCESS_INFORMATION pi;
+        char cmd[] = "/bin/sleep 30";
+        CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        put("jobs_self_child="); put_num(pi.dwProcessId); put("\n");
+        return 0;
+    }
+    if (contains(GetCommandLineA(), "mode-close")) {
+        HANDLE job = join_kill_on_close_job();
+        put("closing\n");
+        CloseHandle(job);
+        put("survived\n");
+        return 3;
+    }
 
     /* --- The environment in Windows form --- */
     const char *want_path = "C:\\usr\\bin;C:\\bin;tools;.";
@@ -84,6 +112,11 @@ void entry(void) {
         run_output(cmd2, block, 0, out, sizeof(out));
         check("env_block_path_reaches_child_in_host_form", seq(out, "/bin:/usr/bin"));
         if (!seq(out, "/bin:/usr/bin")) { put("  got "); put(out); put("\n"); }
+        char mixed[] = "Path=C:\\bin\0\0"; /* the spelling Windows itself uses */
+        char cmd3[] = "/bin/sh -c \"printf '%s' \\\"$PATH\\\"\"";
+        run_output(cmd3, mixed, 0, out, sizeof(out));
+        check("env_block_path_spelling_becomes_PATH", seq(out, "/bin"));
+        if (!seq(out, "/bin")) { put("  got "); put(out); put("\n"); }
     }
 
     /* SetEnvironmentVariable: the guest reads back what it wrote, children get the host form. */
@@ -127,6 +160,8 @@ void entry(void) {
         check("suspended_child_waits", WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT && !file_exists("suspended_ran.txt"));
         DWORD code = 0;
         check("suspended_child_is_active", GetExitCodeProcess(pi.hProcess, &code) && code == STILL_ACTIVE);
+        SetLastError(0);
+        check_num("process_handle_is_not_a_thread", ResumeThread(pi.hProcess) == (DWORD)-1 && GetLastError() == ERROR_INVALID_HANDLE, GetLastError());
         check_num("suspend_adds_one", SuspendThread(pi.hThread) == 1, 0);
         check_num("resume_returns_previous_count", ResumeThread(pi.hThread) == 2, 0);
         check_num("still_suspended_at_one", WaitForSingleObject(pi.hProcess, 200) == WAIT_TIMEOUT && !file_exists("suspended_ran.txt"), 0);
@@ -170,7 +205,6 @@ void entry(void) {
         check("not_in_other_job", IsProcessInJob(pi.hProcess, other, &in) && !in);
         CloseHandle(other);
         check("resume_job_child", ResumeThread(pi.hThread) == 1);
-        DWORD pid = pi.dwProcessId;
         check("cpu_child_exits", finish_child(&pi, 30000) == 0);
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION acc; zero(&acc, sizeof(acc));
         DWORD rl = 0;
@@ -178,7 +212,8 @@ void entry(void) {
         check_num("job_counts_cpu_time", acc.TotalUserTime.QuadPart + acc.TotalKernelTime.QuadPart > 100000, (unsigned long long)acc.TotalUserTime.QuadPart);
         check("job_counts_processes", acc.TotalProcesses == 1 && acc.ActiveProcesses == 0);
         struct { DWORD assigned, listed; ULONG_PTR ids[4]; } list;
-        check("query_process_ids", QueryInformationJobObject(job, JobObjectBasicProcessIdList, &list, sizeof(list), NULL) && list.assigned == 1 && list.listed == 1 && list.ids[0] == pid);
+        /* The job lists its active processes; the ended child is only in the totals. */
+        check("ended_member_leaves_id_list", QueryInformationJobObject(job, JobObjectBasicProcessIdList, &list, sizeof(list), NULL) && list.assigned == 0 && list.listed == 0);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim; zero(&lim, sizeof(lim));
         lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         lim.ProcessMemoryLimit = 1 << 20;
@@ -225,16 +260,31 @@ void entry(void) {
         PROCESS_INFORMATION pi;
         start("/bin/sleep 30", 0, &pi);
         AssignProcessToJobObject(job, pi.hProcess);
+        struct { DWORD assigned, listed; ULONG_PTR ids[4]; } list;
+        check("live_member_in_id_list", QueryInformationJobObject(job, JobObjectBasicProcessIdList, &list, sizeof(list), NULL) && list.assigned == 1 && list.listed == 1 && list.ids[0] == pi.dwProcessId);
+        /* A port associated later hears about the members the job already has. */
+        HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT acp = { (PVOID)(ULONG_PTR)5, port };
+        SetInformationJobObject(job, JobObjectAssociateCompletionPortInformation, &acp, sizeof(acp));
+        DWORD bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED ov = NULL;
+        check("late_port_hears_existing_member", GetQueuedCompletionStatus(port, &bytes, &key, &ov, 1000) && bytes == JOB_OBJECT_MSG_NEW_PROCESS && (DWORD)(ULONG_PTR)ov == pi.dwProcessId);
+        /* Raising the priority needs privileges this process doesn't have. */
+        JOBOBJECT_BASIC_LIMIT_INFORMATION bl; zero(&bl, sizeof(bl));
+        bl.LimitFlags = JOB_OBJECT_LIMIT_PRIORITY_CLASS; bl.PriorityClass = HIGH_PRIORITY_CLASS;
+        SetLastError(0);
+        check_num("high_priority_refused", !SetInformationJobObject(job, JobObjectBasicLimitInformation, &bl, sizeof(bl)) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD, GetLastError());
         check("terminate_job", TerminateJobObject(job, 9));
         check_num("terminate_job_exit_code", finish_child(&pi, 5000) == 9, 0);
         CloseHandle(job);
+        CloseHandle(port);
     }
 
     /* This process joins a kill-on-close job: the children it starts join too and end with it. */
     {
         HANDLE job = CreateJobObjectW(NULL, NULL);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim; zero(&lim, sizeof(lim));
-        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        lim.BasicLimitInformation.ActiveProcessLimit = 2; /* this process and one child */
         SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof(lim));
         check("assign_self", AssignProcessToJobObject(job, GetCurrentProcess()));
         BOOL in = FALSE;
@@ -245,7 +295,14 @@ void entry(void) {
         PROCESS_INFORMATION away;
         SetLastError(0);
         check_num("breakaway_refused", !start("/bin/true", CREATE_BREAKAWAY_FROM_JOB, &away) && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+        DeleteFileA("over_quota_ran.txt");
+        PROCESS_INFORMATION over;
+        SetLastError(0);
+        check_num("full_job_starts_no_child", !start("/bin/sh -c \"echo ran > over_quota_ran.txt\"", 0, &over) && GetLastError() == ERROR_NOT_ENOUGH_QUOTA, GetLastError());
+        Sleep(200);
+        check("over_quota_child_never_ran", !file_exists("over_quota_ran.txt"));
         put("jobs_self_child="); put_num(GetProcessId(pi.hProcess)); put("\n");
     }
     finish("glue_jobs");
+    return 0;
 }
