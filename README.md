@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/icon.svg" width="80" height="80" alt="">
+  <img src="assets/icon.svg" width="96" height="96" alt="Rosettost icon: a Rosetta Stone">
 </p>
 
 <h1 align="center">Rosettost</h1>
