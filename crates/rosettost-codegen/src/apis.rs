@@ -4,6 +4,10 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
     if crate::crt_glue::emit_crt_api_fn(out, sym) {
         return;
     }
+    if let Some(body) = crate::eh_glue::eh_api_body(sym) {
+        writeln!(out, "void {sym}(CpuState *c) {{\n    (void)c;{body}\n}}\n").unwrap();
+        return;
+    }
     let body = match sym {
         "rt_api_exit_process" => {
             "rt_detach_dlls(); fflush(NULL); rt_run_exit_hook(); _exit((int)(uint32_t)c->rcx);"
@@ -30,7 +34,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "uint32_t f = (uint32_t)c->rcx; c->rax = (f == 6 || f == 10 || f == 17) ? 1ULL : 0ULL;"
         }
         "rt_api_encode_pointer" => "c->rax = c->rcx;",
-        "rt_api_raise_exception" => "rt_trap(\"guest called RaiseException\");",
         "rt_api_output_debug_a" => "if (c->rcx) fputs((const char*)(uintptr_t)c->rcx, stderr);",
         "rt_api_output_debug_w" => {
             "char _b[1024]; if (c->rcx && rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _b, sizeof(_b))) fputs(_b, stderr);"

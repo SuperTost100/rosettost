@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod crt_catalog;
 pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
+mod seh_catalog;
+pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
 
 /// Minimal per-feature native macOS glue modules.
 /// Only features actually imported by the input PE are compiled into the output `.app`.
@@ -217,6 +219,9 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         return None;
     };
     let dll = normalize_dll(dll_lower);
+    if let Some(spec) = seh_catalog::lookup(dll, name) {
+        return Some(spec);
+    }
 
     match (dll, name.as_str()) {
         // --- Direct inline kernel32 / process / time / SEH / pointers ---
@@ -296,37 +301,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "identity pointer transform",
             "rt_api_encode_pointer"
         ),
-        ("kernel32.dll", "SetUnhandledExceptionFilter") => direct!(
-            "kernel32!SetUnhandledExceptionFilter",
-            "return previous filter (NULL)",
-            "rt_api_return_zero"
-        ),
-        ("kernel32.dll", "UnhandledExceptionFilter") => direct!(
-            "kernel32!UnhandledExceptionFilter",
-            "return EXCEPTION_CONTINUE_SEARCH",
-            "rt_api_return_zero"
-        ),
-        (
-            "kernel32.dll",
-            "RtlCaptureContext" | "RtlVirtualUnwind" | "RtlUnwind" | "RtlUnwindEx",
-        ) => direct!(
-            "kernel32!RtlUnwind",
-            "no-op SEH unwind stub",
-            "rt_api_return_zero"
-        ),
-        ("kernel32.dll", "RtlLookupFunctionEntry" | "RtlPcToFileHeader") => direct!(
-            "kernel32!RtlLookupFunctionEntry",
-            "return NULL",
-            "rt_api_return_zero"
-        ),
-        ("kernel32.dll", "RaiseException") => direct!(
-            "kernel32!RaiseException",
-            "trap on unhandled guest exception",
-            "rt_api_raise_exception"
-        ),
-        ("kernel32.dll", "DebugBreak") => {
-            direct!("kernel32!DebugBreak", "no-op", "rt_api_return_zero")
-        }
         ("kernel32.dll", "OutputDebugStringA") => direct!(
             "kernel32!OutputDebugStringA",
             "fputs to stderr",
@@ -1769,101 +1743,102 @@ fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
 
 /// Returns true when the given Win32/CRT lowering symbol has a verified 32-bit x86 calling-convention adapter.
 pub fn is_x86_supported_lowering(sym: &str) -> bool {
-    matches!(
-        sym,
-        "rt_api_exit_process"
-            | "rt_api_terminate_process"
-            | "rt_api_sleep"
-            | "rt_api_get_tick_count"
-            | "rt_api_get_tick_count64"
-            | "rt_api_get_current_process_id"
-            | "rt_api_get_current_thread_id"
-            | "rt_api_get_current_process"
-            | "rt_api_get_current_thread"
-            | "rt_api_get_last_error"
-            | "rt_api_set_last_error"
-            | "rt_api_return_zero"
-            | "rt_api_return_one"
-            | "rt_api_get_utf8_cp"
-            | "rt_api_get_default_lcid"
-            | "rt_api_get_std_handle"
-            | "rt_api_set_std_handle"
-            | "rt_api_write_file"
-            | "rt_api_read_file"
-            | "rt_api_write_console_w"
-            | "rt_api_read_console_w"
-            | "rt_api_create_file_a"
-            | "rt_api_create_file_w"
-            | "rt_api_close_handle"
-            | "rt_api_delete_file_a"
-            | "rt_api_delete_file_w"
-            | "rt_api_create_directory_a"
-            | "rt_api_create_directory_w"
-            | "rt_api_flush_file_buffers"
-            | "rt_api_get_file_type"
-            | "rt_api_get_file_attributes_w"
-            | "rt_api_get_file_size"
-            | "rt_api_set_file_pointer"
-            | "rt_api_set_end_of_file"
-            | "rt_api_output_debug_a"
-            | "rt_api_output_debug_w"
-            | "rt_api_query_performance_counter"
-            | "rt_api_query_performance_frequency"
-            | "rt_api_get_system_time_as_file_time"
-            | "rt_api_get_system_time"
-            | "rt_api_get_system_info"
-            | "rt_api_get_startup_info_w"
-            | "rt_api_get_process_heap"
-            | "rt_api_heap_alloc"
-            | "rt_api_heap_realloc"
-            | "rt_api_heap_free"
-            | "rt_api_heap_size"
-            | "rt_api_virtual_alloc"
-            | "rt_api_virtual_free"
-            | "rt_api_get_command_line_a"
-            | "rt_api_get_command_line_w"
-            | "rt_api_get_environment_variable_a"
-            | "rt_api_get_current_directory_a"
-            | "rt_api_get_current_directory_w"
-            | "rt_api_set_current_directory_a"
-            | "rt_api_set_current_directory_w"
-            | "rt_api_get_module_handle_a"
-            | "rt_api_get_module_handle_w"
-            | "rt_api_tls_alloc"
-            | "rt_api_tls_free"
-            | "rt_api_message_box_a"
-            | "rt_api_message_box_w"
-            | "rt_api_reg_create_key_ex_a"
-            | "rt_api_reg_create_key_ex_w"
-            | "rt_api_reg_open_key_ex_a"
-            | "rt_api_reg_open_key_ex_w"
-            | "rt_api_reg_query_value_ex_a"
-            | "rt_api_reg_query_value_ex_w"
-            | "rt_api_reg_set_value_ex_a"
-            | "rt_api_reg_set_value_ex_w"
-            | "rt_api_reg_delete_value_a"
-            | "rt_api_reg_delete_value_w"
-            | "rt_api_reg_delete_key_a"
-            | "rt_api_reg_delete_key_w"
-            | "rt_api_reg_close_key"
-            | "rt_api_crt_malloc"
-            | "rt_api_crt_calloc"
-            | "rt_api_crt_realloc"
-            | "rt_api_crt_free"
-            | "rt_api_crt_memcpy"
-            | "rt_api_crt_memmove"
-            | "rt_api_crt_memset"
-            | "rt_api_crt_memcmp"
-            | "rt_api_crt_strlen"
-            | "rt_api_crt_strcmp"
-            | "rt_api_crt_strncmp"
-            | "rt_api_crt_strcpy"
-            | "rt_api_crt_puts"
-            | "rt_api_crt_putchar"
-            | "rt_api_crt_atoi"
-            | "rt_api_crt_exit"
-            | "rt_api_crt_abort"
-    )
+    eh_x86_noop(sym)
+        || matches!(
+            sym,
+            "rt_api_exit_process"
+                | "rt_api_terminate_process"
+                | "rt_api_sleep"
+                | "rt_api_get_tick_count"
+                | "rt_api_get_tick_count64"
+                | "rt_api_get_current_process_id"
+                | "rt_api_get_current_thread_id"
+                | "rt_api_get_current_process"
+                | "rt_api_get_current_thread"
+                | "rt_api_get_last_error"
+                | "rt_api_set_last_error"
+                | "rt_api_return_zero"
+                | "rt_api_return_one"
+                | "rt_api_get_utf8_cp"
+                | "rt_api_get_default_lcid"
+                | "rt_api_get_std_handle"
+                | "rt_api_set_std_handle"
+                | "rt_api_write_file"
+                | "rt_api_read_file"
+                | "rt_api_write_console_w"
+                | "rt_api_read_console_w"
+                | "rt_api_create_file_a"
+                | "rt_api_create_file_w"
+                | "rt_api_close_handle"
+                | "rt_api_delete_file_a"
+                | "rt_api_delete_file_w"
+                | "rt_api_create_directory_a"
+                | "rt_api_create_directory_w"
+                | "rt_api_flush_file_buffers"
+                | "rt_api_get_file_type"
+                | "rt_api_get_file_attributes_w"
+                | "rt_api_get_file_size"
+                | "rt_api_set_file_pointer"
+                | "rt_api_set_end_of_file"
+                | "rt_api_output_debug_a"
+                | "rt_api_output_debug_w"
+                | "rt_api_query_performance_counter"
+                | "rt_api_query_performance_frequency"
+                | "rt_api_get_system_time_as_file_time"
+                | "rt_api_get_system_time"
+                | "rt_api_get_system_info"
+                | "rt_api_get_startup_info_w"
+                | "rt_api_get_process_heap"
+                | "rt_api_heap_alloc"
+                | "rt_api_heap_realloc"
+                | "rt_api_heap_free"
+                | "rt_api_heap_size"
+                | "rt_api_virtual_alloc"
+                | "rt_api_virtual_free"
+                | "rt_api_get_command_line_a"
+                | "rt_api_get_command_line_w"
+                | "rt_api_get_environment_variable_a"
+                | "rt_api_get_current_directory_a"
+                | "rt_api_get_current_directory_w"
+                | "rt_api_set_current_directory_a"
+                | "rt_api_set_current_directory_w"
+                | "rt_api_get_module_handle_a"
+                | "rt_api_get_module_handle_w"
+                | "rt_api_tls_alloc"
+                | "rt_api_tls_free"
+                | "rt_api_message_box_a"
+                | "rt_api_message_box_w"
+                | "rt_api_reg_create_key_ex_a"
+                | "rt_api_reg_create_key_ex_w"
+                | "rt_api_reg_open_key_ex_a"
+                | "rt_api_reg_open_key_ex_w"
+                | "rt_api_reg_query_value_ex_a"
+                | "rt_api_reg_query_value_ex_w"
+                | "rt_api_reg_set_value_ex_a"
+                | "rt_api_reg_set_value_ex_w"
+                | "rt_api_reg_delete_value_a"
+                | "rt_api_reg_delete_value_w"
+                | "rt_api_reg_delete_key_a"
+                | "rt_api_reg_delete_key_w"
+                | "rt_api_reg_close_key"
+                | "rt_api_crt_malloc"
+                | "rt_api_crt_calloc"
+                | "rt_api_crt_realloc"
+                | "rt_api_crt_free"
+                | "rt_api_crt_memcpy"
+                | "rt_api_crt_memmove"
+                | "rt_api_crt_memset"
+                | "rt_api_crt_memcmp"
+                | "rt_api_crt_strlen"
+                | "rt_api_crt_strcmp"
+                | "rt_api_crt_strncmp"
+                | "rt_api_crt_strcpy"
+                | "rt_api_crt_puts"
+                | "rt_api_crt_putchar"
+                | "rt_api_crt_atoi"
+                | "rt_api_crt_exit"
+                | "rt_api_crt_abort"
+        )
 }
 
 fn audit_import_with_dlls(

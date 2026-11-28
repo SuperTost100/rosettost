@@ -398,6 +398,8 @@ fn bridge_spec(sym: &str) -> Option<(&'static [Arg], u32, u32)> {
         | "rt_api_tls_alloc"
         | "rt_api_return_zero"
         | "rt_api_return_one" => (&[], 0, 0),
+        // The exception lowerings are no-ops returning 0 on x86 (see rosettost_ir::eh_x86_noop).
+        s if rosettost_ir::eh_x86_noop(s) => (&[], 0, 0),
         "rt_api_write_file" | "rt_api_read_file" => {
             (&[Val, Sized(2, 1), Val, Fixed(4), Overlapped], 20, 0)
         }

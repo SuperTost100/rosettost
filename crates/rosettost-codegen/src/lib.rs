@@ -1,6 +1,7 @@
 mod apis;
 mod arm64_glue;
 mod crt_glue;
+mod eh_glue;
 mod glue;
 mod gui_glue;
 mod loader_glue;
@@ -578,6 +579,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     if crt_glue::uses_crt(module) {
         out.push_str(crt_glue::CRT_HEADER_H);
     }
+    if eh_glue::uses_eh(module) {
+        out.push_str(eh_glue::EH_HEADER_H);
+    }
 
     out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);\n");
     out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target);\n");
@@ -863,6 +867,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
             out.push_str(part);
         }
     }
+    if eh_glue::uses_eh(module) {
+        eh_glue::emit_eh_runtime(&mut out, module);
+    }
 
     if module.architecture == Architecture::X86 {
         out.push_str(x86_bridge::X86_RUNTIME_C);
@@ -902,6 +909,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     // Native entry point `main`.
     out.push_str("int main(int argc, char **argv) {\n");
     out.push_str("    rt_install_crash_handler();\n");
+    if eh_glue::uses_eh(module) {
+        out.push_str("    rt_eh_install_fault_handler();\n");
+    }
     if module.required_features.contains(&Feature::ProcessEnv) {
         out.push_str("    rt_init_cmdline(argc, argv);\n");
         if crt_glue::uses_crt(module) {
@@ -1047,7 +1057,17 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     writeln!(out, "        switch ({sentinel_index}) {{").unwrap();
     for (idx, imp) in module.iat_lowerings.values().enumerate() {
         let sym = &imp.lowering_symbol;
+        let eh_ret = rosettost_ir::eh_needs_return_address(sym);
         match arch {
+            // The exception lowerings read the guest return address of their call.
+            Architecture::X64 if eh_ret && tail => writeln!(
+                out,
+                "        case {idx}ULL: rt_eh_ret = rd64(c->rsp - 8); {sym}(c); return;"
+            ),
+            Architecture::X64 if eh_ret => writeln!(
+                out,
+                "        case {idx}ULL: rt_eh_ret = ret_va; {sym}(c); return;"
+            ),
             Architecture::X64 => writeln!(out, "        case {idx}ULL: {sym}(c); return;"),
             Architecture::Arm64 => writeln!(
                 out,

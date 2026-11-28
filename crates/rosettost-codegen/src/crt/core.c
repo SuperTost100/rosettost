@@ -815,6 +815,18 @@ void rt_sj_frame_end(RtSjFrame *frame) {
     rt_sj_drop_entries(frame);
     frame->active = 0;
 }
+/* Frames deeper on the native stack than `limit` are gone: an exception resumed an outer frame. */
+__attribute__((unused)) static void rt_sj_drop_below(const void *limit) {
+    while (g_sj_top && (const void *)g_sj_top < limit) {
+        RtSjFrame *f = g_sj_top;
+        g_sj_top = f->outer;
+        rt_sj_drop_entries(f);
+        f->active = 0;
+    }
+}
+#ifdef RT_ARCH_X64
+void rt_eh_drop_native_below(const void *limit);
+#endif
 static void rt_sj_longjmp(uint64_t buf, int val) {
     RtSjEntry *hit = NULL;
     RtSjFrame *owner = NULL;
@@ -835,6 +847,10 @@ static void rt_sj_longjmp(uint64_t buf, int val) {
         rt_sj_drop_entries(f);
         f->active = 0;
     }
+#ifdef RT_ARCH_X64
+    /* So are the exception resume points of the lifted functions above it. */
+    rt_eh_drop_native_below(owner);
+#endif
     CpuState *c = hit->cpu;
 #ifndef RT_ARCH_ARM64
     c->rbx = hit->gpr[0]; c->rbp = hit->gpr[1]; c->rsi = hit->gpr[2]; c->rdi = hit->gpr[3];

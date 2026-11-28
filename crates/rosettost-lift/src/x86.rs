@@ -1643,6 +1643,8 @@ fn caller_pops_import(imp: &ResolvedImport) -> bool {
     imp.is_stub
         || imp.lowering_symbol.starts_with("rt_api_return_")
         || imp.lowering_symbol.starts_with("rt_api_crt_")
+        // The exception APIs are argument-less no-ops on x86 (rosettost_ir::eh_x86_noop).
+        || rosettost_ir::eh_x86_noop(&imp.lowering_symbol)
         // Shared with APIs that take arguments: HeapCreate and FlsAlloc.
         || imp.lowering_symbol == "rt_api_get_process_heap"
         || imp.lowering_symbol == "rt_api_tls_alloc"
