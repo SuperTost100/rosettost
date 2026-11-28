@@ -344,6 +344,7 @@ typedef struct RtWnd {
     uint64_t context_help;
     int show_cmd;
     bool minimized, maximized;
+    bool message_only;      /* created with HWND_MESSAGE: never shown, not a top-level window */
     RtRect normal_rect;
     bool redraw_off;        /* WM_SETREDRAW FALSE */
     /* dialogs */
@@ -713,6 +714,9 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     RtClass *k = rt_class_find(cls_name, cls_atom, hinst);
     if (!k) { rt_wnd_unlock(); g_last_error = 1407; return 0; } /* ERROR_CANNOT_FIND_WND_CLASS */
     RtWnd *pw = NULL;
+    /* HWND_MESSAGE (-3): a message-only window, which only receives messages */
+    bool msg_only = parent == (uint64_t)-3 || parent == 0xFFFFFFFDu;
+    if (msg_only) { parent = 0; style &= ~WS_CHILD; }
     if (parent && parent != g_desktop_hwnd) {
         pw = rt_wnd(parent);
         if (!pw) { rt_wnd_unlock(); g_last_error = 1400; return 0; } /* ERROR_INVALID_WINDOW_HANDLE */
@@ -749,7 +753,9 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
         if (!(style & WS_POPUP)) w->style |= WS_CLIPSIBLINGS | WS_CAPTION; /* overlapped windows always have a caption */
     }
     if (!(style & WS_CHILD) && !w->hmenu && k->menu_name) w->hmenu = rt_menu_load_for_class(k, hinst);
-    w->caption_h = (style & WS_CHILD) ? 0 : rt_gui_caption_height(w->style, exstyle);
+    w->message_only = msg_only;
+    if (msg_only) w->style &= ~(uint32_t)(WS_CAPTION | WS_CLIPSIBLINGS);
+    w->caption_h = (style & WS_CHILD) || msg_only ? 0 : rt_gui_caption_height(w->style, exstyle);
     /* default positions */
     if (!(style & WS_CHILD)) {
         RtRect work; rt_screen_work_area(&work);
@@ -769,7 +775,7 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     rt_wnd_default_client(w, &w->cr);
     /* A new top-level window goes on top; a new child at the bottom, so siblings stay in
        creation order, which is the tab order of a dialog. */
-    rt_wnd_link(w, (style & WS_CHILD) ? -2 : -1);
+    if (!msg_only) rt_wnd_link(w, (style & WS_CHILD) ? -2 : -1); /* message-only windows aren't in the z-order */
     uint64_t hwnd = w->hwnd;
     rt_wnd_unlock();
 
@@ -797,7 +803,7 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
         rt_msg_send(hwnd, WM_GETMINMAXINFO, 0, (uint64_t)(uintptr_t)mmi, true);
     }
     if (!rt_wnd(hwnd)) return 0;
-    rt_platform_create(rt_wnd(hwnd));
+    if (!msg_only) rt_platform_create(rt_wnd(hwnd));
     /* WM_NCCREATE, WM_NCCALCSIZE, WM_CREATE */
     uint64_t r = rt_msg_send(hwnd, WM_NCCREATE, 0, (uint64_t)(uintptr_t)cs, unicode);
     if (!rt_wnd(hwnd)) return 0;

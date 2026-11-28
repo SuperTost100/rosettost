@@ -1387,3 +1387,24 @@ RT_GUI_API(rt_api_add_font_resource_w) { GRET(0); }
 RT_GUI_API(rt_api_remove_font_resource_ex_w) { GRET(0); }
 RT_GUI_API(rt_api_add_font_mem_resource_ex) { if (GP(3)) memset(GP(3), 0, 4); g_last_error = 87; GRET(0); }
 RT_GUI_API(rt_api_remove_font_mem_resource_ex) { GRET(0); }
+
+/* GetDIBColorTable / SetDIBColorTable(hdc, start, count, RGBQUAD *): the color table of the DIB
+   section selected into a memory DC. Returns the entries copied; 0 when the DC has no DIB with
+   a color table. A changed table shows on the next GDI read of the bitmap. */
+static uint32_t rt_dib_color_table(uint64_t hdc, uint32_t start, uint32_t count, uint8_t *rgb, bool set) {
+    if (!rgb) { g_last_error = 87; return 0; }
+    rt_gdi_lock();
+    RtDC *dc = rt_dc_get(hdc);
+    RtBitmap *b = dc && dc->kind == RT_DC_MEMORY ? rt_bmp_get(dc->st.bitmap) : NULL;
+    uint32_t n = 0;
+    if (b && b->dib && b->bpp <= 8 && start < (uint32_t)b->ncolors) {
+        n = RT_MIN(count, (uint32_t)b->ncolors - start);
+        if (set) memcpy(b->colors + start, rgb, (size_t)n * 4); /* the bits keep their indices */
+        else memcpy(rgb, b->colors + start, (size_t)n * 4);
+    }
+    rt_gdi_unlock();
+    if (!n) g_last_error = 6;
+    return n;
+}
+RT_GUI_API(rt_api_get_dib_color_table) { GRET(rt_dib_color_table(GA(0), GU(1), GU(2), (uint8_t *)GP(3), false)); }
+RT_GUI_API(rt_api_set_dib_color_table) { GRET(rt_dib_color_table(GA(0), GU(1), GU(2), (uint8_t *)GP(3), true)); }

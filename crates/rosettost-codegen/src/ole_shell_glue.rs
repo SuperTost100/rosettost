@@ -166,6 +166,105 @@ static uint32_t rt_variant_copy(CpuState *c, uint64_t dst, uint64_t src) {
     return RT_S_OK;
 }
 
+/* SAFEARRAY: cDims (2), fFeatures (2), cbElements (4), cLocks (4), pvData (a pointer, aligned),
+   then one SAFEARRAYBOUND (cElements, lLbound) per dimension, stored last dimension first.
+   SafeArrayCreateVector puts the descriptor and the data in one block, with the VARTYPE in the
+   4 bytes before the descriptor (FADF_HAVEVARTYPE). */
+#define RT_SA_DATA (RT_OLE_PTRSZ == 8u ? 16u : 12u)
+#define RT_SA_BOUNDS (RT_SA_DATA + RT_OLE_PTRSZ)
+#define RT_DISP_E_BADINDEX 0x8002000Bu
+#define RT_DISP_E_ARRAYISLOCKED 0x8002000Du
+static uint32_t rt_sa_elem_size(uint32_t vt) {
+    switch (vt) {
+    case 16: case 17: return 1;                          /* VT_I1, VT_UI1 */
+    case 2: case 18: case 11: return 2;                  /* VT_I2, VT_UI2, VT_BOOL */
+    case 3: case 19: case 4: case 22: case 23: case 10: return 4; /* I4, UI4, R4, INT, UINT, ERROR */
+    case 5: case 6: case 7: case 20: case 21: return 8;  /* R8, CY, DATE, I8, UI8 */
+    case RT_VT_BSTR: case RT_VT_UNKNOWN: case RT_VT_DISPATCH: return RT_OLE_PTRSZ;
+    case 12: return RT_VARIANT_SIZE;                     /* VT_VARIANT */
+    default: return 0;
+    }
+}
+/* SafeArrayCreateVector(vt, lLbound, cElements) */
+static uint64_t rt_sa_create_vector(uint32_t vt, int32_t lbound, uint32_t count) {
+    uint32_t es = rt_sa_elem_size(vt);
+    if (!es || (uint64_t)es * count > 0x7FFFFFFFu) return 0;
+    uint64_t hdr = 8u + RT_SA_BOUNDS + 8u; /* VARTYPE slot (8 keeps alignment), descriptor, one bound */
+    uint64_t blk = RT_OLE_ALLOC((size_t)(hdr + (uint64_t)es * count));
+    if (!blk) return 0;
+    memset(RT_OLE_HOST(blk, hdr + (uint64_t)es * count), 0, (size_t)(hdr + (uint64_t)es * count));
+    uint64_t sa = blk + 8u;
+    uint16_t feat = 0x2000u | 0x80u; /* FADF_CREATEVECTOR | FADF_HAVEVARTYPE */
+    if (vt == RT_VT_BSTR) feat |= 0x100u;
+    else if (vt == RT_VT_UNKNOWN) feat |= 0x200u;
+    else if (vt == RT_VT_DISPATCH) feat |= 0x400u;
+    else if (vt == 12) feat |= 0x800u;
+    wr32(sa - 4u, vt);
+    RT_OLE_WR16(sa, 1); RT_OLE_WR16(sa + 2u, feat);
+    wr32(sa + 4u, es); wr32(sa + 8u, 0);
+    RT_OLE_WRP(sa + RT_SA_DATA, blk + hdr);
+    wr32(sa + RT_SA_BOUNDS, count); wr32(sa + RT_SA_BOUNDS + 4u, (uint32_t)lbound);
+    return sa;
+}
+/* The address of the element rgIndices names, or 0 when an index is out of range. */
+static uint64_t rt_sa_elem(uint64_t sa, uint64_t idx) {
+    uint32_t dims = RT_OLE_RD16(sa), es = RT_OLE_RD32(sa + 4u);
+    uint64_t off = 0, mult = 1;
+    for (uint32_t i = 0; i < dims; i++) {
+        uint64_t b = sa + RT_SA_BOUNDS + 8u * (uint64_t)(dims - 1u - i);
+        int64_t k = (int64_t)(int32_t)RT_OLE_RD32(idx + 4u * i) - (int64_t)(int32_t)RT_OLE_RD32(b + 4u);
+        uint32_t n = RT_OLE_RD32(b);
+        if (k < 0 || k >= (int64_t)n) return 0;
+        off += (uint64_t)k * mult;
+        mult *= n;
+    }
+    return RT_OLE_RDP(sa + RT_SA_DATA) + off * es;
+}
+/* SafeArrayPutElement(psa, rgIndices, pv): BSTRs are copied, interfaces AddRef'd, VARIANTs
+   copied with VariantCopy, everything else copied by value. */
+static uint32_t rt_sa_put(CpuState *c, uint64_t sa, uint64_t idx, uint64_t pv) {
+    if (!sa || !idx) return RT_OLE_E_INVALIDARG;
+    uint16_t feat = RT_OLE_RD16(sa + 2u);
+    uint64_t e = rt_sa_elem(sa, idx);
+    if (!e) return RT_DISP_E_BADINDEX;
+    if (feat & 0x100u) {
+        uint64_t b = pv ? rt_bstr_alloc(pv, rt_bstr_byte_len(pv)) : 0;
+        if (pv && !b) return RT_OLE_E_OUTOFMEMORY;
+        rt_bstr_free(RT_OLE_RDP(e));
+        RT_OLE_WRP(e, b);
+    } else if (feat & 0x600u) {
+        if (pv) rt_com_call(c, pv, 1);
+        uint64_t old = RT_OLE_RDP(e);
+        if (old) rt_com_call(c, old, 2);
+        RT_OLE_WRP(e, pv);
+    } else if (feat & 0x800u) {
+        if (!pv) return RT_OLE_E_INVALIDARG;
+        return rt_variant_copy(c, e, pv);
+    } else {
+        if (!pv) return RT_OLE_E_INVALIDARG;
+        uint32_t es = RT_OLE_RD32(sa + 4u);
+        memcpy(RT_OLE_HOST(e, es), RT_OLE_HOST(pv, es), es);
+    }
+    return RT_S_OK;
+}
+/* SafeArrayDestroy for the vectors SafeArrayCreateVector makes. */
+static uint32_t rt_sa_destroy(CpuState *c, uint64_t sa) {
+    if (!sa) return RT_S_OK;
+    if (RT_OLE_RD32(sa + 8u)) return RT_DISP_E_ARRAYISLOCKED;
+    uint16_t feat = RT_OLE_RD16(sa + 2u);
+    if (!(feat & 0x2000u)) return RT_OLE_E_INVALIDARG; /* only vectors are created here */
+    uint32_t n = RT_OLE_RD32(sa + RT_SA_BOUNDS), es = RT_OLE_RD32(sa + 4u);
+    uint64_t data = RT_OLE_RDP(sa + RT_SA_DATA);
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t e = data + (uint64_t)i * es;
+        if (feat & 0x100u) rt_bstr_free(RT_OLE_RDP(e));
+        else if (feat & 0x600u) { uint64_t o = RT_OLE_RDP(e); if (o) rt_com_call(c, o, 2); }
+        else if (feat & 0x800u) rt_variant_clear(c, e);
+    }
+    RT_OLE_FREE(sa - 8u);
+    return RT_S_OK;
+}
+
 /* COM apartments: each thread counts its CoInitialize calls and remembers its first concurrency
    model. Threads that never initialized COM join the multithreaded apartment implicitly while
    any thread is in it. */
@@ -433,6 +532,13 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_variant_init" => "if (c->rcx) RT_OLE_WR16(c->rcx, RT_VT_EMPTY);",
         "rt_api_variant_clear" => "c->rax = rt_variant_clear(c, c->rcx);",
         "rt_api_variant_copy" => "c->rax = rt_variant_copy(c, c->rcx, c->rdx);",
+        // SafeArrayCreateVector(vt, lLbound, cElements), SafeArrayPutElement(psa, rgIndices, pv),
+        // SafeArrayDestroy(psa).
+        "rt_api_safe_array_create_vector" => {
+            "c->rax = rt_sa_create_vector((uint32_t)(uint16_t)c->rcx, (int32_t)c->rdx, (uint32_t)c->r8);"
+        }
+        "rt_api_safe_array_put_element" => "c->rax = rt_sa_put(c, c->rcx, c->rdx, c->r8);",
+        "rt_api_safe_array_destroy" => "c->rax = rt_sa_destroy(c, c->rcx);",
         // CoInitialize(pvReserved), CoInitializeEx(pvReserved, dwCoInit), CoUninitialize(),
         // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv at [rsp+0x20]).
         "rt_api_co_initialize" => "c->rax = rt_co_initialize_ex(2u);",

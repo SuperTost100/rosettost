@@ -31,7 +31,12 @@ fn table() -> &'static HashMap<(&'static str, &'static str), Entry> {
             else {
                 continue;
             };
-            let dll_full: &'static str = Box::leak(format!("{dll}.dll").into_boxed_str());
+            // winspool.drv keeps its extension; the others are .dll
+            let dll_full: &'static str = if dll.contains('.') {
+                Box::leak(dll.to_string().into_boxed_str())
+            } else {
+                Box::leak(format!("{dll}.dll").into_boxed_str())
+            };
             let canonical_id: &'static str = Box::leak(format!("{dll}!{name}").into_boxed_str());
             map.insert(
                 (dll_full, name),
@@ -76,6 +81,9 @@ fn macos_equivalent(dll: &str) -> &'static str {
         "imm32.dll" => "NSTextInputClient",
         "uxtheme.dll" | "dwmapi.dll" => "classic (unthemed) drawing",
         "gdiplus.dll" => "CoreGraphics drawing, ImageIO codecs, CoreText glyphs",
+        "winspool.drv" => "no printers: the documented failures",
+        "wininet.dll" => "NSURLSession",
+        "uiautomationcore.dll" => "no UI Automation clients on macOS",
         _ => "Rosettost GUI glue",
     }
 }

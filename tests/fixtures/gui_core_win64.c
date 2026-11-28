@@ -166,6 +166,26 @@ static void test_minimize(void) {
     DestroyWindow(h);
 }
 
+/* A message-only window (parent HWND_MESSAGE) gets messages but is no top-level window. */
+static int g_msgonly_hits;
+static LRESULT CALLBACK msgonly_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_APP + 9) g_msgonly_hits++;
+    return DefWindowProcW(h, m, w, l);
+}
+static BOOL CALLBACK find_top(HWND h, LPARAM l) { if (h == (HWND)l) g_msgonly_hits += 100; return TRUE; }
+static void test_message_only(void) {
+    register_class(L"RtMsgOnly", msgonly_proc);
+    HWND h = CreateWindowExW(0, L"RtMsgOnly", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, GetModuleHandleW(NULL), NULL);
+    check("message_only_create", h != NULL && IsWindow(h) && !IsWindowVisible(h));
+    PostMessageW(h, WM_APP + 9, 0, 0);
+    MSG m;
+    while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    EnumWindows(find_top, (LPARAM)h);
+    check_num("message_only_messages", g_msgonly_hits == 1, (unsigned long long)g_msgonly_hits);
+    DestroyWindow(h);
+    check("message_only_destroy", !IsWindow(h));
+}
+
 static void test_queue(void) {
     register_class(L"RtQueue", queue_proc);
     HWND h = CreateWindowExW(0, L"RtQueue", L"queue", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 20, 20, 200, 100, NULL,
@@ -655,6 +675,7 @@ void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
     test_minimize();
+    test_message_only();
     test_queue();
     test_default_paint();
     test_async_select();
