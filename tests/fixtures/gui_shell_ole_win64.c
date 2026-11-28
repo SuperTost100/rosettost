@@ -67,6 +67,22 @@ static void test_wsprintf(void) {
     big[1500] = 0;
     n = wsprintfW(b, L"%s", big);
     check_num("wsprintf_1024_limit", n == 1023 && b[1023] == 0 && b[1022] == big[1022], (unsigned)n);
+    /* %.8s reads at most 8 characters: the field ends at a page nothing may read */
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD oldp;
+    /* 32 KiB in, a boundary for 4 KiB pages and for the Mac's 16 KiB ones */
+    BOOL guarded = pg && VirtualProtect(pg + 32768, 32768, PAGE_NOACCESS, &oldp);
+    check("guard_page", guarded);
+    if (guarded) {
+        WCHAR *wf = (WCHAR *)(pg + 32768 - 16);
+        char *af = (char *)(pg + 32768 - 8);
+        for (int k = 0; k < 8; k++) { wf[k] = (WCHAR)('A' + k); }
+        wsprintfW(b, L"[%.8s]", wf);
+        check_w("wsprintf_precision_bounds_read", b, L"[ABCDEFGH]");
+        for (int k = 0; k < 8; k++) af[k] = (char)('a' + k);
+        wsprintfA(a, "[%.8s]", af);
+        check("wsprintfa_precision_bounds_read", seq(a, "[abcdefgh]"));
+    }
     n = wsprintfA(a, "%s-%S-%d-%c-%C", "a", L"b", -7, 'z', L'Q');
     check("wsprintfa_mixed", seq(a, "a-b--7-z-Q") && n == 10);
     if (!seq(a, "a-b--7-z-Q")) { put("  got "); put(a); put("\n"); }
@@ -97,6 +113,15 @@ static void test_crack_url(void) {
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 64;
     uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 64;
     ok = InternetCrackUrlW(L"https://Example.org", 0, 0, &uc);
+    {
+        WCHAR p2[64];
+        URL_COMPONENTSW u2;
+        zero(&u2, sizeof u2);
+        u2.dwStructSize = sizeof u2;
+        u2.lpszUrlPath = p2; u2.dwUrlPathLength = 64;
+        BOOL ok2 = InternetCrackUrlW(L"http://h/find?q=abc#top", 0, 0, &u2);
+        check("crackurl_path_keeps_query", ok2 && wseq(p2, L"/find?q=abc#top") && u2.dwUrlPathLength == 15);
+    }
     check("crackurl_default_port", ok && uc.nScheme == INTERNET_SCHEME_HTTPS && uc.nPort == 443 && uc.dwUrlPathLength == 0 && uc.dwExtraInfoLength == 0);
     check_w("crackurl_copied_host", host, L"Example.org");
     check_num("crackurl_copied_host_length", uc.dwHostNameLength == 11, uc.dwHostNameLength);
@@ -160,6 +185,18 @@ static int exists(const WCHAR *name) {
     wcpy(p, g_dir); wcat(p, L"\\"); wcat(p, name);
     return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
 }
+static int content_is(const WCHAR *name, const char *text) {
+    static WCHAR p[MAX_PATH];
+    static char buf[256];
+    wcpy(p, g_dir); wcat(p, L"\\"); wcat(p, name);
+    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    DWORD n = 0;
+    ReadFile(f, buf, sizeof buf - 1, &n, NULL);
+    CloseHandle(f);
+    buf[n] = 0;
+    return seq(buf, text);
+}
 static void in_dir(WCHAR *out, const WCHAR *name) { wcpy(out, g_dir); wcat(out, L"\\"); wcat(out, name); }
 /* A double-NUL list of one path in the scratch folder. */
 static void list1(WCHAR *out, const WCHAR *name) { in_dir(out, name); out[wlen(out) + 1] = 0; }
@@ -215,6 +252,26 @@ static void test_file_operations(void) {
     op.wFunc = FO_COPY; op.pFrom = f; op.pTo = t; op.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_SILENT;
     check("fileop_many_into_new_folder", SHFileOperationW(&op) == 0 && exists(L"made\\a.txt") && exists(L"made\\c.txt"));
     check("fileop_delete_tree", fileop(FO_DELETE, L"sub2", NULL, 0) == 0 && !exists(L"sub2"));
+
+    /* the checks below work in "ops" (the runner makes "ops\\ro" read-only) */
+    { WCHAR p[MAX_PATH]; in_dir(p, L"ops"); CreateDirectoryW(p, NULL); }
+    /* the same file under another spelling is the same file: on a case-insensitive volume
+       nothing is replaced */
+    make_file(L"ops\\case.txt", "hello");
+    if (exists(L"ops\\CASE.TXT"))
+        check_num("fileop_copy_alias_samefile", fileop(FO_COPY, L"ops\\case.txt", L"ops\\CASE.TXT", 0) == 0x71 && content_is(L"ops\\case.txt", "hello"), 0);
+    /* FOF_NORECURSION: a folder with files in it isn't deleted, and a pattern leaves subfolders alone */
+    { WCHAR p[MAX_PATH]; in_dir(p, L"ops\\nr"); CreateDirectoryW(p, NULL); in_dir(p, L"ops\\nr2"); CreateDirectoryW(p, NULL); in_dir(p, L"ops\\nr2\\d"); CreateDirectoryW(p, NULL); }
+    make_file(L"ops\\nr\\x.txt", "x");
+    make_file(L"ops\\nr2\\f.txt", "f");
+    make_file(L"ops\\nr2\\d\\g.txt", "g");
+    check("fileop_norecursion_folder", fileop(FO_DELETE, L"ops\\nr", NULL, FOF_NORECURSION) != 0 && exists(L"ops\\nr\\x.txt"));
+    check("fileop_norecursion_pattern", fileop(FO_DELETE, L"ops\\nr2\\*", NULL, FOF_NORECURSION) == 0 && !exists(L"ops\\nr2\\f.txt") && exists(L"ops\\nr2\\d\\g.txt"));
+    /* a move that fails keeps the file it would have replaced */
+    if (exists(L"ops\\ro\\f.txt")) {
+        make_file(L"ops\\keep.txt", "keep");
+        check("fileop_failed_move_keeps_destination", fileop(FO_MOVE, L"ops\\ro\\f.txt", L"ops\\keep.txt", 0) != 0 && content_is(L"ops\\keep.txt", "keep") && exists(L"ops\\ro\\f.txt"));
+    }
 }
 
 /* ---- the shell namespace ---- */
@@ -252,6 +309,9 @@ static void test_shell_folder(void) {
             HRESULT dh = SHGetDataFromIDListW(folder, child, SHGDFIL_FINDDATA, &fd, sizeof fd);
             if (dh == S_OK && wseq(fd.cFileName, L"one.txt")) one_size = (int)fd.nFileSizeLow;
             else { put("  SHGetDataFromIDListW "); put_num((unsigned long)dh); put(" "); if (dh == S_OK) wput(fd.cFileName); put("\n"); }
+            SHDESCRIPTIONID did;
+            check("shgetdatafromidlist_file_id", SHGetDataFromIDListW(folder, child, SHGDFIL_DESCRIPTIONID, &did, sizeof did) == S_OK &&
+                                                 did.dwDescriptionId == SHDID_FS_FILE);
             /* a folder's ID joined to a child's names the child, as Notepad2 builds them */
             UINT a = 0, b = 0;
             while (((BYTE *)dir_pidl)[a] || ((BYTE *)dir_pidl)[a + 1]) a += *(USHORT *)((BYTE *)dir_pidl + a);
@@ -275,7 +335,7 @@ static void test_shell_folder(void) {
         CoTaskMemFree(child);
     }
     check("enum_skips_hidden", saw_one && !saw_hidden);
-    check_num("enum_counts_visible_items", count == 4, (unsigned)count); /* a.txt, one.txt, sub, made */
+    check_num("enum_counts_visible_items", count == 5, (unsigned)count); /* a.txt, one.txt, sub, made, ops */
     check("getattributesof_folder", sub_is_folder);
     check_num("shgetdatafromidlist_finddata", one_size == 5, (unsigned)one_size);
     check("joined_pidl_names_child", joined_ok);
@@ -474,6 +534,18 @@ static void test_windows(HWND main) {
     ShowOwnedPopups(main, TRUE);
     check("showownedpopups_show", IsWindowVisible(popup) && !IsWindowVisible(hidden) && g_popup_parent_opening == 1);
 
+    /* hiding and destroying many popups doesn't fill up what ShowOwnedPopups remembers */
+    for (int k = 0; k < 300; k++) {
+        HWND t = make_window(L"RtPopup3", popup_proc, WS_POPUP | WS_VISIBLE, main, 700);
+        ShowOwnedPopups(main, FALSE);
+        DestroyWindow(t);
+        ShowOwnedPopups(main, TRUE);
+    }
+    ShowOwnedPopups(main, FALSE);
+    check("showownedpopups_after_many", !IsWindowVisible(popup));
+    ShowOwnedPopups(main, TRUE);
+    check("showownedpopups_after_many_back", IsWindowVisible(popup));
+
     CHANGEFILTERSTRUCT cfs = { sizeof cfs, 99 };
     check("changewindowmessagefilterex", ChangeWindowMessageFilterEx(main, WM_COPYDATA, MSGFLT_ALLOW, &cfs) && cfs.ExtStatus == MSGFLTINFO_NONE);
     cfs.cbSize = 4;
@@ -504,18 +576,23 @@ static void test_windows(HWND main) {
 }
 
 /* ---- OLE drag and drop ---- */
-typedef struct { IDropTarget t; LONG refs; char log[32]; int n; POINTL last; IDataObject *data; } TestTarget;
+typedef struct { IDropTarget t; LONG refs; char log[32]; int n; POINTL last; IDataObject *data; int dead; } TestTarget;
+static HWND g_tt_revoke_main;
 static HRESULT STDMETHODCALLTYPE tt_qi(IDropTarget *t, REFIID iid, void **pp) { (void)iid; *pp = t; ((TestTarget *)t)->refs++; return S_OK; }
 static ULONG STDMETHODCALLTYPE tt_addref(IDropTarget *t) { return ++((TestTarget *)t)->refs; }
 static ULONG STDMETHODCALLTYPE tt_release(IDropTarget *t) { return --((TestTarget *)t)->refs; }
+/* a call after the last Release reaches a "freed" object */
+static void tt_alive(TestTarget *x) { if (x->refs <= 0) x->dead = 1; }
 static void tt_log(TestTarget *t, char c) { if (t->n < 31) { t->log[t->n++] = c; t->log[t->n] = 0; } }
 static HRESULT STDMETHODCALLTYPE tt_enter(IDropTarget *t, IDataObject *d, DWORD k, POINTL p, DWORD *e) {
-    (void)k; TestTarget *x = (TestTarget *)t; tt_log(x, 'E'); x->last = p; x->data = d; *e = DROPEFFECT_COPY; return S_OK;
+    (void)k; TestTarget *x = (TestTarget *)t; tt_alive(x); tt_log(x, 'E'); x->last = p; x->data = d; *e = DROPEFFECT_COPY;
+    if (g_tt_revoke_main) { RevokeDragDrop(g_tt_revoke_main); x->refs--; /* the app drops its own reference too */ }
+    return S_OK;
 }
-static HRESULT STDMETHODCALLTYPE tt_over(IDropTarget *t, DWORD k, POINTL p, DWORD *e) { (void)k; TestTarget *x = (TestTarget *)t; tt_log(x, 'O'); x->last = p; *e = DROPEFFECT_COPY; return S_OK; }
-static HRESULT STDMETHODCALLTYPE tt_leave(IDropTarget *t) { tt_log((TestTarget *)t, 'L'); return S_OK; }
+static HRESULT STDMETHODCALLTYPE tt_over(IDropTarget *t, DWORD k, POINTL p, DWORD *e) { (void)k; TestTarget *x = (TestTarget *)t; tt_alive(x); tt_log(x, 'O'); x->last = p; *e = DROPEFFECT_COPY; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tt_leave(IDropTarget *t) { tt_alive((TestTarget *)t); tt_log((TestTarget *)t, 'L'); return S_OK; }
 static HRESULT STDMETHODCALLTYPE tt_drop(IDropTarget *t, IDataObject *d, DWORD k, POINTL p, DWORD *e) {
-    (void)k; TestTarget *x = (TestTarget *)t; tt_log(x, 'D'); x->last = p; x->data = d; *e = DROPEFFECT_COPY; return S_OK;
+    (void)k; TestTarget *x = (TestTarget *)t; tt_alive(x); tt_log(x, 'D'); x->last = p; x->data = d; *e = DROPEFFECT_COPY; return S_OK;
 }
 static IDropTargetVtbl g_tt_vtbl = { tt_qi, tt_addref, tt_release, tt_enter, tt_over, tt_leave, tt_drop };
 
@@ -587,6 +664,21 @@ static void test_drag_drop(HWND main) {
     hr = DoDragDrop((IDataObject *)&data.u, &src.s, DROPEFFECT_COPY, &eff);
     check("dodragdrop_no_target", hr == DRAGDROP_S_DROP && eff == DROPEFFECT_NONE && tt.n == 0);
 
+    /* a target that revokes itself in DragEnter: DoDragDrop holds its own reference */
+    g_tt_revoke_main = main;
+    tt.n = 0; tt.log[0] = 0;
+    SetCursorPos(pt.x, pt.y);
+    zero(&src, sizeof src);
+    src.s.lpVtbl = &g_ts_vtbl;
+    src.drop_after = 2;
+    src.end = DRAGDROP_S_DROP;
+    hr = DoDragDrop((IDataObject *)&data.u, &src.s, DROPEFFECT_COPY, &eff);
+    g_tt_revoke_main = NULL;
+    /* every call came while DoDragDrop still held the target, and its last Release ends it */
+    check_num("dodragdrop_holds_target", hr == DRAGDROP_S_DROP && !tt.dead && tt.refs == 0, (unsigned)tt.refs);
+    tt.refs = 1;
+    RegisterDragDrop(main, &tt.t); /* again, for the checks below */
+
     check_hr("revokedragdrop", RevokeDragDrop(main), S_OK);
     check_num("revokedragdrop_releases", tt.refs == 1, (unsigned)tt.refs);
     check_hr("revokedragdrop_twice", RevokeDragDrop(main), DRAGDROP_E_NOTREGISTERED);
@@ -606,6 +698,17 @@ static void test_drag_drop(HWND main) {
     sm.pUnkForRelease = &owner.u;
     ReleaseStgMedium(&sm);
     check("releasestgmedium_unk_for_release", owner.refs == 1 && sm.pUnkForRelease == NULL);
+    /* a stream is released even when pUnkForRelease is set */
+    TestUnk stream;
+    stream.u.lpVtbl = &g_tu_vtbl;
+    stream.refs = 1;
+    owner.refs = 2;
+    zero(&sm, sizeof sm);
+    sm.tymed = TYMED_ISTREAM;
+    sm.pstm = (IStream *)&stream.u;
+    sm.pUnkForRelease = &owner.u;
+    ReleaseStgMedium(&sm);
+    check("releasestgmedium_stream_with_owner", stream.refs == 0 && owner.refs == 1);
 
     /* SHAutoComplete needs the AutoComplete COM class, which is not registered */
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD, 0, 0, 100, 20, main, NULL, GetModuleHandleW(NULL), NULL);
@@ -644,6 +747,23 @@ static void test_system(void) {
     wd.dwStateAction = WTD_STATEACTION_VERIFY;
     GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
     check_hr("winverifytrust_unsigned", WinVerifyTrust(NULL, &action, &wd), TRUST_E_NOSIGNATURE);
+    /* a PE file cut off before its data directories isn't a form WinVerifyTrust knows */
+    static BYTE trunc[0xA0];
+    zero(trunc, sizeof trunc);
+    trunc[0] = 'M'; trunc[1] = 'Z'; trunc[0x3C] = 0x40;
+    trunc[0x40] = 'P'; trunc[0x41] = 'E';
+    trunc[0x58] = 0x0B; trunc[0x59] = 0x02; /* PE32+ optional header magic */
+    for (int k = 0x5A; k < 0xA0; k++) trunc[k] = 0xFF; /* garbage where nothing was read */
+    static WCHAR tpath[MAX_PATH];
+    in_dir(tpath, L"trunc.exe");
+    HANDLE tf = CreateFileW(tpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD tw;
+    WriteFile(tf, trunc, sizeof trunc, &tw, NULL);
+    CloseHandle(tf);
+    fi.pcwszFilePath = tpath;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    check_hr("winverifytrust_truncated_pe", WinVerifyTrust(NULL, &action, &wd), TRUST_E_SUBJECT_FORM_UNKNOWN);
+    fi.pcwszFilePath = self;
     GUID other = { 1, 2, 3, { 4, 5, 6, 7, 8, 9, 10, 11 } };
     check_hr("winverifytrust_unknown_action", WinVerifyTrust(NULL, &other, &wd), TRUST_E_PROVIDER_UNKNOWN);
     wd.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -671,6 +791,16 @@ static void test_system(void) {
     sei.lpVerb = NULL;
     sei.lpFile = L"C:\\no\\such\\file.txt";
     check("shellexecuteex_missing_file", !ShellExecuteExW(&sei) && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND));
+    /* explore resolves a relative folder in lpDirectory, not in the current folder */
+    { WCHAR p[MAX_PATH]; in_dir(p, L"here_only"); CreateDirectoryW(p, NULL); in_dir(p, L"lpdir"); CreateDirectoryW(p, NULL); }
+    static WCHAR lpdir[MAX_PATH];
+    in_dir(lpdir, L"lpdir");
+    sei.lpVerb = L"explore";
+    sei.lpFile = L"here_only";
+    sei.lpDirectory = lpdir;
+    check_num("shellexecuteex_explore_in_lpdirectory", !ShellExecuteExW(&sei) && GetLastError() == ERROR_FILE_NOT_FOUND, GetLastError());
+    sei.lpVerb = NULL;
+    sei.lpDirectory = NULL;
     sei.cbSize = 8;
     check("shellexecuteex_bad_size", !ShellExecuteExW(&sei) && GetLastError() == ERROR_ACCESS_DENIED);
 }

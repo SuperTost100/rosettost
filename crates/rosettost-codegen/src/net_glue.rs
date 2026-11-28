@@ -1493,8 +1493,12 @@ static uint64_t rt_internet_crack_url_w(const uint16_t *url, uint32_t url_len, u
         pos = end;
     }
     if (!explicit_port) port = scheme == 3 ? 80 : scheme == 4 ? 443 : scheme == 1 ? 21 : scheme == 2 ? 70 : 0;
+    /* the query and fragment are the extra info when the caller asks for it, else part of the path */
+    uint64_t extra_p; uint32_t extra_n;
+    memcpy(&extra_p, uc + 88, 8); memcpy(&extra_n, uc + 96, 4);
     size_t q = pos;
-    while (q < n && url[q] != '?' && url[q] != '#') q++;
+    if (extra_p || extra_n) while (q < n && url[q] != '?' && url[q] != '#') q++;
+    else q = n;
     if (!rt_inet_part(uc, 8, 16, url, colon, false)) return 0;
     if (!rt_inet_part(uc, 24, 32, host, host_n, decode)) return 0;
     if (!rt_inet_part(uc, 40, 48, user, user_n, decode)) return 0;

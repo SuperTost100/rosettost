@@ -128,33 +128,35 @@ RT_GUI_API(rt_api_revoke_drag_drop) {
 }
 
 /* ReleaseStgMedium(STGMEDIUM *): tymed at 0, the handle or pointer at 8, pUnkForRelease at 16.
-   With pUnkForRelease the owner frees the data (Release); otherwise the medium is freed by its
-   type, as ole32 does: GlobalFree, DeleteObject, DeleteEnhMetaFile, Release of a stream or
-   storage, and DeleteFile then CoTaskMemFree of a TYMED_FILE name. */
+   As ole32 does: a stream or storage is always released and a TYMED_FILE name always freed;
+   the other media (GlobalFree, DeleteObject, DeleteEnhMetaFile, and DeleteFile of the file)
+   are freed only when no pUnkForRelease owns them, which is then released. */
 RT_GUI_API(rt_api_release_stg_medium) {
     uint8_t *m = GP(0);
     if (!m) return;
     uint32_t tymed; uint64_t h, unk;
     memcpy(&tymed, m, 4); memcpy(&h, m + 8, 8); memcpy(&unk, m + 16, 8);
-    if (unk) {
-        rt_com_vcall(unk, 2, 0, 0, 0, 0, 0);
-    } else if (h) {
+    if (h) {
         switch (tymed) {
-        case 1: rt_gui_global_free(h); break;                            /* TYMED_HGLOBAL */
+        case 1: if (!unk) rt_gui_global_free(h); break;                  /* TYMED_HGLOBAL */
         case 2: {                                                        /* TYMED_FILE */
-            char *a = rt_gui_w2a((const uint16_t *)(uintptr_t)h, -1);
-            char host[2048];
-            if (rt_map_win_path(a, host, sizeof(host))) unlink(host);
-            free(a);
+            /* the name is always freed; the file is deleted only when nobody owns it */
+            if (!unk) {
+                char *a = rt_gui_w2a((const uint16_t *)(uintptr_t)h, -1);
+                char host[2048];
+                if (rt_map_win_path(a, host, sizeof(host))) unlink(host);
+                free(a);
+            }
             rt_win_heap_free((void *)(uintptr_t)h);
             break;
         }
-        case 4: case 8: rt_com_vcall(h, 2, 0, 0, 0, 0, 0); break;         /* TYMED_ISTREAM, TYMED_ISTORAGE */
-        case 16: case 64: rt_gdi_delete(h); break;                 /* TYMED_GDI, TYMED_ENHMF */
-        case 32: rt_gui_global_free(h); break;                           /* TYMED_MFPICT: the METAFILEPICT block */
+        case 4: case 8: rt_com_vcall(h, 2, 0, 0, 0, 0, 0); break;         /* TYMED_ISTREAM, TYMED_ISTORAGE: always released */
+        case 16: case 64: if (!unk) rt_gdi_delete(h); break;       /* TYMED_GDI, TYMED_ENHMF */
+        case 32: if (!unk) rt_gui_global_free(h); break;                 /* TYMED_MFPICT: the METAFILEPICT block */
         default: break;
         }
     }
+    if (unk) rt_com_vcall(unk, 2, 0, 0, 0, 0, 0);
     uint32_t none = 0;
     uint64_t z = 0;
     memcpy(m, &none, 4); memcpy(m + 8, &z, 8); memcpy(m + 16, &z, 8);
@@ -355,6 +357,11 @@ static uint32_t rt_ole_target_over(uint64_t t, uint32_t keys, int32_t x, int32_t
     return hr ? 0 : (eff & ok);
 }
 static void rt_ole_target_leave(uint64_t t) { rt_com_vcall(t, 5, 0, 0, 0, 0, 0); }
+/* The drag holds its own reference to the target it talks to, from DragEnter until it leaves
+   or drops: the target may revoke its registration (and the registration's reference) inside
+   one of its own calls. */
+static uint64_t rt_ole_target_hold(uint64_t t) { if (t) rt_com_vcall(t, 1, 0, 0, 0, 0, 0); return t; }
+static void rt_ole_target_unhold(uint64_t t) { if (t) rt_com_vcall(t, 2, 0, 0, 0, 0, 0); }
 static uint32_t rt_ole_target_drop(uint64_t t, uint64_t data, uint32_t keys, int32_t x, int32_t y, uint32_t ok) {
     uint32_t eff = ok;
     uint32_t hr = (uint32_t)rt_com_vcall(t, 6, 4, data, keys, rt_ole_pointl(x, y), (uint64_t)(uintptr_t)&eff);
@@ -407,9 +414,9 @@ RT_GUI_API(rt_api_do_drag_drop) {
         uint64_t hwnd = rt_ole_drop_window_at(x, y, &target);
         if (q == RT_S_OK_HR || q == RT_DRAGDROP_S_DROP) {
             if (hwnd != cur_hwnd || target != cur_target) {
-                if (cur_target) rt_ole_target_leave(cur_target);
+                if (cur_target) { rt_ole_target_leave(cur_target); rt_ole_target_unhold(cur_target); }
                 cur_hwnd = hwnd;
-                cur_target = target;
+                cur_target = rt_ole_target_hold(target);
                 effect = cur_target ? rt_ole_target_enter(cur_target, data, keys, x, y, ok_effects) : 0;
             } else if (cur_target) {
                 effect = rt_ole_target_over(cur_target, keys, x, y, ok_effects);
@@ -427,9 +434,11 @@ RT_GUI_API(rt_api_do_drag_drop) {
         if (q == RT_DRAGDROP_S_DROP) {
             if (cur_target && effect) { effect = rt_ole_target_drop(cur_target, data, keys, x, y, ok_effects); hr = RT_DRAGDROP_S_DROP; }
             else { if (cur_target) rt_ole_target_leave(cur_target); effect = 0; hr = RT_DRAGDROP_S_DROP; }
+            rt_ole_target_unhold(cur_target);
         } else {
             /* DRAGDROP_S_CANCEL, or a failure the source reports */
             if (cur_target) rt_ole_target_leave(cur_target);
+            rt_ole_target_unhold(cur_target);
             effect = 0;
             hr = q == RT_DRAGDROP_S_CANCEL ? RT_DRAGDROP_S_CANCEL : q;
         }
@@ -486,6 +495,7 @@ static uint64_t rt_ole_data_from_pasteboard(NSPasteboard *pb) {
 }
 static void rt_ole_drag_end(void) {
     if (g_ole_drag.data) rt_oledata_unref((RtOleData *)(uintptr_t)g_ole_drag.data);
+    rt_ole_target_unhold(g_ole_drag.target);
     memset(&g_ole_drag, 0, sizeof(g_ole_drag));
 }
 
@@ -510,9 +520,9 @@ static bool rt_ole_appkit_drag(uint64_t top, int kind, NSPoint p, id<NSDraggingI
     if (!g_ole_drag.data) g_ole_drag.data = rt_ole_data_from_pasteboard([info draggingPasteboard]);
     if (!g_ole_drag.data) return false;
     if (hwnd != g_ole_drag.hwnd || target != g_ole_drag.target) {
-        if (g_ole_drag.target) rt_ole_target_leave(g_ole_drag.target);
+        if (g_ole_drag.target) { rt_ole_target_leave(g_ole_drag.target); rt_ole_target_unhold(g_ole_drag.target); }
         g_ole_drag.hwnd = hwnd;
-        g_ole_drag.target = target;
+        g_ole_drag.target = rt_ole_target_hold(target);
         g_ole_drag.effect = target ? rt_ole_target_enter(target, g_ole_drag.data, keys, x, y, ok) : 0;
     } else if (target && kind == 1) {
         g_ole_drag.effect = rt_ole_target_over(target, keys, x, y, ok);
@@ -524,7 +534,6 @@ static bool rt_ole_appkit_drag(uint64_t top, int kind, NSPoint p, id<NSDraggingI
     if (kind == 3) {
         uint32_t e = g_ole_drag.effect ? rt_ole_target_drop(target, g_ole_drag.data, keys & ~0x1u, x, y, ok) : 0;
         if (!g_ole_drag.effect) rt_ole_target_leave(target);
-        g_ole_drag.target = 0;
         rt_ole_drag_end();
         *op = rt_ole_ns_from_effect(e);
         return true;
