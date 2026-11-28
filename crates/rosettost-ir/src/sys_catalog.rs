@@ -462,6 +462,7 @@ sys_table! {
     "kernel32": "GetVersionExA" => SystemInfo, "rt_api_get_version_ex_a", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetVersionExW" => SystemInfo, "rt_api_get_version_ex_w", "Windows 10 22H2 (10.0.19045)";
     "ntdll": "RtlGetCurrentPeb" => SystemInfo, "rt_api_rtl_get_current_peb", "the process environment block (TEB+0x60)";
+    "kernel32": "GetProcessMitigationPolicy" => SystemInfo, "rt_api_get_process_mitigation_policy", "DEP on, dynamic code prohibited, the others off";
     "ntdll": "RtlGetVersion" => SystemInfo, "rt_api_rtl_get_version", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "VerifyVersionInfoA" => SystemInfo, "rt_api_verify_version_info_a", "compare with 10.0.19045";
     "kernel32": "VerifyVersionInfoW" => SystemInfo, "rt_api_verify_version_info_w", "compare with 10.0.19045";

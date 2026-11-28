@@ -43,6 +43,21 @@ static bool rt_ver_cond(int cmp, uint32_t cond) {
     default: return false;
     }
 }
+/* GetProcessMitigationPolicy(process, policy, buffer, length) for this process: DEP (0) is on
+   and permanent, ProcessDynamicCodePolicy (2) has ProhibitDynamicCode (see
+   rt_dynamic_code_blocked), and the other policies are off. Every policy is a DWORD of flags
+   except DEP's 8 bytes and the options mask (5), which is not a policy to query here. */
+static uint64_t rt_get_process_mitigation_policy(uint64_t process, uint32_t policy, uint8_t *buf, uint64_t len) {
+    if (process != ~0ULL) { g_last_error = 5; return 0; } /* shortcut: this process's pseudo handle only */
+    if (policy == 5 || policy > 18) { g_last_error = 87; return 0; }
+    uint64_t need = policy == 0 ? 8u : 4u;
+    if (!buf || len != need) { g_last_error = 87; return 0; }
+    memset(buf, 0, (size_t)need);
+    if (policy == 0) { buf[0] = 1; buf[4] = 1; } /* Enable, Permanent */
+    if (policy == 2) buf[0] = 1;                 /* ProhibitDynamicCode */
+    return 1;
+}
+
 static uint64_t rt_win_verify_version(const uint8_t *info, uint32_t mask, uint64_t cond, bool wide) {
     if (!info || !mask) { g_last_error = 87; return 0; }
     uint32_t base = wide ? 276u : 148u;
@@ -1816,6 +1831,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_ver_set_condition_mask" => {
             "c->rax = rt_ver_set_condition_mask(c->rcx, (uint32_t)c->rdx, (uint8_t)c->r8);"
+        }
+        "rt_api_get_process_mitigation_policy" => {
+            "c->rax = rt_get_process_mitigation_policy(c->rcx, (uint32_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, c->r9);"
         }
         "rt_api_get_product_info" => {
             "if (!rd64(c->rsp + 0x20)) { g_last_error = 87; c->rax = 0; } else { wr32(rd64(c->rsp + 0x20), 0x30u); c->rax = 1; } /* PRODUCT_PROFESSIONAL */"

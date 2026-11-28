@@ -82,19 +82,34 @@ fn code_generated_at_run_time_stops_with_an_explanation() {
     let bin = tmp.join("jit");
     let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
     assert!(conv.status.success(), "convert failed: {}", text(&conv));
-    // Code in memory from VirtualAlloc, then in a buffer of the program's own data.
-    for args in [&[][..], &["static"][..]] {
+    // The dynamic code policy refuses executable memory from VirtualProtect and VirtualAlloc
+    // (exit 3 is ERROR_DYNAMIC_CODE_BLOCKED), with one note on stderr.
+    for args in [&[][..], &["alloc"][..]] {
         let run = Command::new(&bin).args(args).output().unwrap();
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(
-            run.status.code() == Some(125)
-                && stderr.contains("wrote into executable memory while running"),
+            run.status.code() == Some(3)
+                && stderr
+                    .matches("dynamic code policy (ProhibitDynamicCode)")
+                    .count()
+                    == 1,
             "{args:?}: exit {:?}, stderr: {stderr}",
             run.status.code()
         );
     }
+    // Code written into an executable file mapping, which the policy leaves alone, still stops
+    // with the explanation.
+    let run = Command::new(&bin).arg("mapping").output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.code() == Some(125)
+            && stderr.contains("wrote into executable memory while running"),
+        "mapping: exit {:?}, stderr: {stderr}",
+        run.status.code()
+    );
     // The explanation goes through the same trap as others, so the backtrace still comes.
     let run = Command::new(&bin)
+        .arg("mapping")
         .env("ROSETTOST_TRACE_CRASH", "1")
         .output()
         .unwrap();

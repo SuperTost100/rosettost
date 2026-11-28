@@ -972,6 +972,7 @@
     ("rt_api_get_process_affinity_mask", "h,pz,pz>u"),
     ("rt_api_get_process_heap", "*:>h"),
     ("rt_api_get_process_id", "h>u"),
+    ("rt_api_get_process_mitigation_policy", "h,u,b3,u>u"),
     ("rt_api_get_process_times", "h,p8,p8,p8,p8>u"),
     ("rt_api_get_product_info", "u,u,u,u,p4>u"),
     ("rt_api_get_profiles_directory_w", "r1x2,p4>u"),

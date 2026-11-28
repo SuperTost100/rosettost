@@ -101,7 +101,17 @@ Rosettost translates the machine code a program contains when it is converted. C
 
 ### Code generated at run time
 
-JIT compilers (V8 and Node.js, LuaJIT, the .NET and Java runtimes, browser JavaScript engines) write machine code into memory and then run it. When a translated program calls or jumps into memory it made executable with `VirtualAlloc` or `VirtualProtect` (`PAGE_EXECUTE*`), whether it allocated that memory or it is a buffer in the program's own data, it stops with this message and exit code 125:
+JIT compilers (V8 and Node.js, LuaJIT, the .NET and Java runtimes, PCRE2's regex JIT, browser JavaScript engines) write machine code into memory and then run it. That code has no translation, so every translated program runs under Windows' dynamic code policy (`ProcessDynamicCodePolicy` with `ProhibitDynamicCode`), the policy Windows applies to hardened processes such as browser sandboxes:
+
+- `VirtualAlloc`, `VirtualAllocEx` and `VirtualProtect` refuse every `PAGE_EXECUTE*` protection with `ERROR_DYNAMIC_CODE_BLOCKED` (1655), and the memory keeps its old protection.
+- `GetProcessMitigationPolicy(ProcessDynamicCodePolicy)` reports `ProhibitDynamicCode`.
+- The first refusal prints one note on stderr:
+
+  ```text
+  [rosettost] note: the program asked for executable memory, which Windows' dynamic code policy (ProhibitDynamicCode) refuses; Rosettost applies it because code made at run time can't run
+  ```
+
+Programs that check for the policy, or whose JIT reports the failed allocation, fall back to interpreting: PCRE2's `pcre2_jit_compile` fails and its interpreter runs the pattern, as Notepad3 does for its hyperlink, color and occurrence highlighting. A program that executes code it generated anyway, through a file mapping viewed with `FILE_MAP_EXECUTE`, which the policy leaves alone, stops with this message and exit code 125:
 
 ```text
 [rosettost trap] the program called code at 0x... that it wrote into executable memory while running, as a JIT compiler does. Rosettost translates a program's code before it runs, so code made at run time can't run.
