@@ -73,6 +73,27 @@ static __declspec(noinline) int *abs_mov_imm32(void) {
     __asm__ volatile("movl $g_abs_target, %k0" : "=r"(p));
     return (int *)p;
 }
+/* Numbers that happen to fall in the image's range: a multiplier and a mask. */
+static __declspec(noinline) unsigned imul_number(unsigned x) {
+    unsigned r;
+    __asm__ volatile("imull $0x402000, %1, %0" : "=r"(r) : "r"(x));
+    return r;
+}
+static __declspec(noinline) unsigned and_mask(unsigned x) {
+    __asm__ volatile("andl $0x402fff, %0" : "+r"(x));
+    return x;
+}
+/* A 32-bit lea drops the bits above 31, here the 4 GB the index adds. */
+static __declspec(noinline) unsigned long long lea32(unsigned long long idx) {
+    unsigned long long r;
+    __asm__ volatile("leal g_abs_target(,%1,8), %k0" : "=r"(r) : "r"(idx));
+    return r;
+}
+/* A pointer table in .text whose first entry ends in 0xc3, so it also decodes as `ret`. */
+__declspec(align(256)) unsigned char g_bytes[256];
+int text_table_add(int a, int b) { return a + b; }
+__asm__(".section .text,\"xr\"\n\t.p2align 3\n\t.globl g_text_table\ng_text_table:\n\t.quad g_bytes+0xc3\n\t.quad text_table_add\n\t.text\n");
+extern void *const g_text_table[2];
 #endif
 
 void entry(void) {
@@ -92,6 +113,14 @@ void entry(void) {
     check("code_imm64", abs_imm64() == &g_abs_target && *abs_imm64() == 77);
     check("code_push_imm32", abs_push_imm32() == &g_abs_target);
     check("code_mov_imm32", abs_mov_imm32() == &g_abs_target);
+    check("imul_immediate_is_a_number", imul_number(2) == 0x804000u);
+    check("and_immediate_is_a_mask", and_mask(0xffffffffu) == 0x402fffu);
+    if (base == (uintptr_t)FIXED_BASE)
+        check("lea32_cuts_at_preferred_base", lea32(0x20000000ull) == (unsigned)(uintptr_t)&g_abs_target);
+    g_bytes[0xc3] = 0x5a;
+    check("text_pointer_table", (unsigned char *)g_text_table[0] == &g_bytes[0xc3]
+          && *(volatile unsigned char *)g_text_table[0] == 0x5a
+          && ((int (*)(int, int))g_text_table[1])(3, 4) == 7);
 #endif
     put(base == (uintptr_t)FIXED_BASE ? "image at preferred base\n" : "image moved\n");
 #ifdef MISSED_POINTER

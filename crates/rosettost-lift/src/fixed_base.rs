@@ -24,16 +24,19 @@ pub struct MovePlan {
     pub code_sites: usize,
     /// Of those, the ones whose address is a 32-bit immediate, with their text.
     pub imm32_sites: Vec<(u32, String)>,
-    /// Immediates equal to the image base, left as they are, with their text.
-    pub base_constant_sites: Vec<(u32, String)>,
+    /// Immediates in the image's range that stay numbers (see `x64::image_immediate_rva`).
+    pub number_sites: Vec<(u32, String)>,
 }
 
 /// Plans the move of `pe` (an x64 image without relocations) whose virtual image is `image` and
 /// whose lifted functions are `funcs`.
 pub fn plan(pe: &PeFile, image: &[u8], funcs: &[LiftedFunction]) -> MovePlan {
     let mut plan = MovePlan::default();
-    // The bytes of decoded instructions: code sections also hold data (MinGW links its
-    // constructor and destructor lists into .text), and only that data is scanned there.
+    // The bytes of decoded instructions. Code sections also hold data (MinGW links its
+    // constructor and destructor lists into .text), and a table there can decode as code too
+    // (a pointer ending in 0xc3 is a `ret`), so aligned words are patched wherever they are:
+    // translated code never reads its own instruction bytes. Only the list of unaligned
+    // candidates skips decoded instructions, which would otherwise fill it with noise.
     let mut in_code = vec![false; image.len()];
     for f in funcs {
         for &rva in &f.label_rvas {
@@ -67,10 +70,12 @@ pub fn plan(pe: &PeFile, image: &[u8], funcs: &[LiftedFunction]) -> MovePlan {
             if imm32 {
                 plan.imm32_sites.push((rva, instr.to_string()));
             }
-            if (0..instr.op_count())
-                .any(|op| image_immediate_value(&instr, op) == Some(pe.image_base))
-            {
-                plan.base_constant_sites.push((rva, instr.to_string()));
+            if (0..instr.op_count()).any(|op| {
+                image_immediate_rva(pe, &instr, op).is_none()
+                    && image_immediate_value(&instr, op)
+                        .is_some_and(|v| fixed_image_rva(pe, v).is_some())
+            }) {
+                plan.number_sites.push((rva, instr.to_string()));
             }
             if any_imm || image_displacement_rva(pe, &instr).is_some() {
                 plan.code_sites += 1;
@@ -85,13 +90,13 @@ pub fn plan(pe: &PeFile, image: &[u8], funcs: &[LiftedFunction]) -> MovePlan {
         let mut pos = start;
         while pos + 8 <= end {
             let value = u64::from_le_bytes(image[pos..pos + 8].try_into().unwrap());
-            if fixed_image_rva(pe, value).is_some() && !in_code[pos..pos + 8].contains(&true) {
+            if fixed_image_rva(pe, value).is_some() {
                 if pos.is_multiple_of(8) {
                     plan.data_relocations.push(Relocation {
                         rva: pos as u32,
                         kind: RelocationKind::Dir64,
                     });
-                } else {
+                } else if !in_code[pos..pos + 8].contains(&true) {
                     plan.unaligned.push((pos as u32, value));
                 }
             }
@@ -121,11 +126,11 @@ impl MovePlan {
                 ),
             });
         }
-        for (rva, text) in &self.base_constant_sites {
+        for (rva, text) in &self.number_sites {
             w.push(PackerWarning {
-                kind: "moved_image_base_constant".to_string(),
+                kind: "moved_image_number".to_string(),
                 detail: format!(
-                    "RVA 0x{rva:x}: `{text}` has the image base as an immediate; it is left as it is, since it can also be a plain number"
+                    "RVA 0x{rva:x}: `{text}` has an immediate in the image's range; it stays a number, so if it is an address it keeps the old one"
                 ),
             });
         }

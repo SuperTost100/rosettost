@@ -804,6 +804,7 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     }
     if !single_file {
         out.push_str("extern uint64_t g_image_base;\n");
+        out.push_str("extern uint64_t g_image_moved_size;\n");
         out.push_str("extern const size_t g_pe_image_size;\n");
         out.push_str("extern const uint64_t g_pe_preferred_base;\n");
         out.push_str("extern const uint8_t g_pe_image_bytes[];\n");
@@ -1380,25 +1381,46 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
 /// Maps an image that has no relocations at its preferred base when that range is free. When it
 /// isn't (macOS reserves the low 4 GB of every 64-bit process, so an old MinGW build based at
 /// 0x400000 never fits there), the image goes anywhere and the relocations the translator made
-/// for it (rosettost-lift's fixed_base.rs) move it; the old range is recorded so a fault on an
-/// address the translator missed names it. ROSETTOST_TEST_MOVE_IMAGE=1 moves it anyway, so the
-/// tests cover that path on Linux too.
+/// for it (rosettost-lift's fixed_base.rs) move it. That is only safe when nothing can be read
+/// in the old range, so a pointer the translator missed faults (and the fault handler names it)
+/// instead of reading another mapping: the range is in macOS's reserved low 4 GB, or it is free
+/// and gets reserved without access. Otherwise the program stops, as before. Two variables are
+/// for tests: ROSETTOST_TEST_MOVE_IMAGE=1 moves the image anyway, and
+/// ROSETTOST_TEST_OCCUPY_BASE=1 first maps readable memory over the range, as a collision would.
 const RT_MAP_AT_PREFERRED_BASE_C: &str = r#"
 static void *rt_map_at_preferred_base(uint64_t base, size_t size) {
     int flags = MAP_PRIVATE | MAP_ANON;
 #ifdef MAP_FIXED_NOREPLACE
     flags |= MAP_FIXED_NOREPLACE;
 #endif
-    void *p = MAP_FAILED;
+    const char *occupy = getenv("ROSETTOST_TEST_OCCUPY_BASE");
+    if (occupy && *occupy == '1') {
+        void *o = mmap((void*)(uintptr_t)base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (o != MAP_FAILED && (uint64_t)(uintptr_t)o != base) munmap(o, size);
+    }
     const char *force = getenv("ROSETTOST_TEST_MOVE_IMAGE");
     if (!(force && *force == '1')) {
-        p = mmap((void*)(uintptr_t)base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
-        if (p != MAP_FAILED && (uint64_t)(uintptr_t)p != base) { munmap(p, size); p = MAP_FAILED; }
+        void *p = mmap((void*)(uintptr_t)base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+        if (p != MAP_FAILED && (uint64_t)(uintptr_t)p == base) return p;
+        if (p != MAP_FAILED) munmap(p, size);
     }
-    if (p == MAP_FAILED) {
-        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (p != MAP_FAILED) { g_image_moved_from = base; g_image_moved_size = size; }
+    bool guarded = false;
+#ifdef __APPLE__
+    guarded = base + size <= 0x100000000ULL; /* __PAGEZERO */
+#endif
+    if (!guarded) {
+        void *g = mmap((void*)(uintptr_t)base, size, PROT_NONE, flags, -1, 0);
+        if (g != MAP_FAILED && (uint64_t)(uintptr_t)g == base) guarded = true;
+        else if (g != MAP_FAILED) munmap(g, size);
     }
+    if (!guarded) {
+        fprintf(stderr, "[rosettost] this program has no relocations and must load at 0x%llx, but that address range is in use\n",
+                (unsigned long long)base);
+        errno = EADDRINUSE;
+        return MAP_FAILED;
+    }
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p != MAP_FAILED) { g_image_moved_from = base; g_image_moved_size = size; }
     return p;
 }
 "#;

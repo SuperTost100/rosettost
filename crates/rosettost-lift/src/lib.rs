@@ -401,6 +401,8 @@ pub fn lift_pe_with_dlls(
         tls: pe.tls.clone(),
     });
     if let Some(plan) = &move_plan {
+        // The plan says what happens instead of "only runs at its preferred base".
+        report.warnings.retain(|w| w.kind != "relocs_stripped");
         report.warnings.extend(plan.warnings(pe));
     }
 

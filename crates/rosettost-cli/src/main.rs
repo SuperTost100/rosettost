@@ -155,20 +155,18 @@ fn note_moved_image(pe: &PeFile, module: &rosettost_ir::TranslatedModule, name: 
     if !cfg!(target_os = "macos") || pe.image_base >= 1 << 32 {
         return;
     }
-    if !module
+    // The lifter's plan covers the main image only, so its counts are the ones it acted on.
+    let Some(plan) = module
         .report
         .warnings
         .iter()
-        .any(|w| w.kind == "moves_image")
-    {
+        .find(|w| w.kind == "moves_image")
+    else {
         return;
-    }
-    let plan = rosettost_lift::fixed_base::plan(pe, &module.virtual_image, &module.functions);
+    };
     eprintln!(
-        "[rosettost] {name} has no relocations and is based at 0x{:x}, which macOS reserves, so it loads at another address: {} image addresses in its code and {} pointers in its data are patched (`rosettost inspect` lists the sites to check).",
-        pe.image_base,
-        plan.code_sites,
-        plan.data_relocations.len()
+        "[rosettost] {name} {} (`rosettost inspect` lists the sites to check).",
+        plan.detail
     );
 }
 
@@ -200,6 +198,14 @@ fn cmd_inspect(
             LiftOptions { allow_stubs: true },
         )
         .map(|module| {
+            if module
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.kind == "moves_image")
+            {
+                report.warnings.retain(|w| w.kind != "relocs_stripped");
+            }
             report.warnings.extend(
                 module
                     .report

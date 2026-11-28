@@ -386,7 +386,9 @@ fn x64_exe_without_relocations_below_4gb_moves_when_its_base_is_taken() {
     let inspect = rosettost(&["inspect"], &exe);
     let report = String::from_utf8_lossy(&inspect.stdout);
     assert!(
-        report.contains("[moves_image]") && report.matches("[moved_image_imm32]").count() == 2,
+        report.contains("[moves_image]")
+            && !report.contains("[relocs_stripped]")
+            && report.matches("[moved_image_imm32]").count() == 2,
         "inspect doesn't describe the move:\n{report}"
     );
     let out = translate_and_run(&exe);
@@ -419,6 +421,57 @@ fn x64_exe_without_relocations_below_4gb_moves_when_its_base_is_taken() {
         "fixed-base x64 exe moved on purpose exited {:?}:\n{stdout}\nstderr: {}",
         forced.status.code(),
         String::from_utf8_lossy(&forced.stderr)
+    );
+    let _ = fs::remove_dir_all(&tc.dir);
+}
+
+/// When readable memory already holds the preferred range, a pointer the translator missed would
+/// read it instead of faulting, so the image doesn't move and the program stops as before. A Mac
+/// can't map anything below 4 GB, so this case only exists elsewhere.
+#[test]
+fn x64_image_does_not_move_over_readable_memory() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(tc) = toolchain("x64_fixed_occupied") else {
+        return;
+    };
+    let k32 = tc.import_lib("loader_kernel32.def", "x64");
+    let obj = tc.compile(
+        "x86_64-pc-windows-msvc",
+        "x64_fixed_base.c",
+        "fixed64_occupied.obj",
+        &["FIXED_BASE=0x400000ull", "MAY_MOVE", "MISSED_POINTER"],
+    );
+    let exe = tc.link(
+        &[
+            "/entry:entry",
+            "/subsystem:console",
+            "/fixed",
+            "/base:0x400000",
+        ],
+        &[&obj, &k32],
+        "fixed64_occupied.exe",
+    );
+    let bin = exe.with_extension("bin");
+    let conv = rosettost(
+        &["convert", "--host-binary", "-o", bin.to_str().unwrap()],
+        &exe,
+    );
+    assert_ok("rosettost convert", &conv);
+    let out = Command::new(&bin)
+        .current_dir(exe.parent().unwrap())
+        .env("ROSETTOST_TEST_OCCUPY_BASE", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && stderr.contains("must load at 0x400000, but that address range is in use"),
+        "the image ran over readable memory, exit {:?}\nstdout: {}\nstderr: {stderr}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout)
     );
     let _ = fs::remove_dir_all(&tc.dir);
 }

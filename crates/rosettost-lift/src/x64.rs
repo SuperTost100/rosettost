@@ -99,14 +99,21 @@ impl Lifter for X64Lifter {
         }
         // An image linked without relocations has no list of its pointers, so look for them in
         // its data instead: every 8-byte window, at any offset because packed structs hold
-        // unaligned pointers, that holds an address in an executable section. Such a match is
-        // only a weak candidate, which decoding drops when it is not code.
+        // unaligned pointers, that holds an address in an executable section. Code sections
+        // hold pointer tables too (MinGW's constructor list sits in .text), so their aligned
+        // windows count as well. Such a match is only a weak candidate, which decoding drops
+        // when it is not code.
         if pe.relocs_stripped {
-            for s in pe.sections.iter().filter(|s| !s.executable) {
+            for s in &pe.sections {
                 let start = s.raw_offset as usize;
                 let end = start.saturating_add(s.raw_size as usize).min(pe.raw.len());
                 let mut pos = start;
                 while pos + 8 <= end {
+                    if s.executable && !(s.virtual_address as usize + pos - start).is_multiple_of(8)
+                    {
+                        pos += 1;
+                        continue;
+                    }
                     let va = u64::from_le_bytes(pe.raw[pos..pos + 8].try_into().unwrap());
                     if let Some(target_rva) = va_to_rva(pe, va)
                         && is_exec_rva(pe, target_rva)
@@ -1477,12 +1484,14 @@ fn lift_instruction(
         }
         Mnemonic::Lea => {
             let addr = mem_addr_expr(pe, instr);
-            if image_displacement_rva(pe, instr).is_some() {
-                write_reg(
-                    full_register_for_image_address(instr.op0_register()),
-                    &addr,
-                    out,
+            let dest = instr.op0_register();
+            if image_displacement_rva(pe, instr).is_some() && dest.size() == 4 {
+                // A 32-bit lea cuts its result to 32 bits; once the image has moved above 4 GB
+                // that would cut the address, so then it keeps all 64.
+                let val = format!(
+                    "(g_image_moved_size ? (uint64_t)({addr}) : (uint64_t)(uint32_t)({addr}))"
                 );
+                write_reg(dest.full_register(), &val, out);
             } else {
                 write_op(pe, instr, 0, &addr, out);
             }
@@ -3263,9 +3272,14 @@ fn outside_kuser_page(pe: &PeFile, instr: &Instruction) -> bool {
 }
 
 /// The RVA an immediate operand names in an image without relocations (see `fixed_image_rva`).
-/// The base itself doesn't count: as an immediate it is as likely a plain number (0x400000 is
-/// also 4 MiB, and a program may compare its module handle with it), so it stays as it is.
+/// Only an immediate that `mov` or `push` puts somewhere counts as an address. In arithmetic,
+/// comparisons and masks (`imul`, `cmp`, `and`) a value in the image's range is far more often a
+/// number, and so is the base itself anywhere (0x400000 is also 4 MiB, and a program may compare
+/// its module handle with it). Those stay as they are, and `inspect` lists them.
 pub(crate) fn image_immediate_rva(pe: &PeFile, instr: &Instruction, op: u32) -> Option<u32> {
+    if !matches!(instr.mnemonic(), Mnemonic::Mov | Mnemonic::Push) {
+        return None;
+    }
     image_immediate_value(instr, op)
         .and_then(|value| fixed_image_rva(pe, value))
         .filter(|&rva| rva != 0)
