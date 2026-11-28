@@ -1,0 +1,1468 @@
+//! Winsock 2 (ws2_32) on BSD sockets: Windows structure layouts and constants are converted both
+//! ways, SOCKET values are the runtime's descriptor handles (so CloseHandle, ReadFile and
+//! WriteFile also work on them), errors are WSAE* codes in the thread's last error, and
+//! WSAEventSelect is served by one watcher thread with the Windows re-enabling rules.
+
+pub const GLUE_NET_C: &str = r#"
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/uio.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <net/if.h>
+#include <poll.h>
+
+#define RT_SOCKET_ERROR 0xFFFFFFFFu
+#define RT_INVALID_SOCKET (~0ULL)
+#define RT_NET_MAX_FD 4096
+
+static int g_wsa_started = 0;
+__attribute__((constructor)) static void rt_net_glue_init(void) { signal(SIGPIPE, SIG_IGN); }
+
+static uint32_t rt_wsa_errno(int e) {
+    switch (e) {
+    case 0: return 0;
+    case EINTR: return 10004;
+    case EBADF: return 10009;
+    case EACCES: case EPERM: return 10013;
+    case EFAULT: return 10014;
+    case EINVAL: return 10022;
+    case EMFILE: case ENFILE: return 10024;
+    case EAGAIN: return 10035;
+#if EWOULDBLOCK != EAGAIN
+    case EWOULDBLOCK: return 10035;
+#endif
+    case EINPROGRESS: return 10036;
+    case EALREADY: return 10037;
+    case ENOTSOCK: return 10038;
+    case EDESTADDRREQ: return 10039;
+    case EMSGSIZE: return 10040;
+    case EPROTOTYPE: return 10041;
+    case ENOPROTOOPT: return 10042;
+    case EPROTONOSUPPORT: return 10043;
+    case ESOCKTNOSUPPORT: return 10044;
+    case EOPNOTSUPP: return 10045;
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+    case ENOTSUP: return 10045;
+#endif
+    case EPFNOSUPPORT: return 10046;
+    case EAFNOSUPPORT: return 10047;
+    case EADDRINUSE: return 10048;
+    case EADDRNOTAVAIL: return 10049;
+    case ENETDOWN: return 10050;
+    case ENETUNREACH: return 10051;
+    case ENETRESET: return 10052;
+    case ECONNABORTED: return 10053;
+    case ECONNRESET: case EPIPE: return 10054;
+    case ENOBUFS: case ENOMEM: return 10055;
+    case EISCONN: return 10056;
+    case ENOTCONN: return 10057;
+    case ESHUTDOWN: return 10058;
+    case ETIMEDOUT: return 10060;
+    case ECONNREFUSED: return 10061;
+    case ELOOP: return 10062;
+    case ENAMETOOLONG: return 10063;
+    case EHOSTDOWN: return 10064;
+    case EHOSTUNREACH: return 10065;
+    default: return 10022;
+    }
+}
+
+static uint32_t rt_wsa_fail(int e) { g_last_error = rt_wsa_errno(e); return RT_SOCKET_ERROR; }
+
+/* An I/O error: on a blocking socket EAGAIN means SO_RCVTIMEO/SO_SNDTIMEO ran out, which
+   Windows reports as WSAETIMEDOUT. */
+static uint32_t rt_wsa_fail_io(int fd, int e) {
+    if (e == EAGAIN || e == EWOULDBLOCK) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && !(fl & O_NONBLOCK)) { g_last_error = 10060; return RT_SOCKET_ERROR; }
+    }
+    return rt_wsa_fail(e);
+}
+
+/* The descriptor behind a SOCKET, or -1 with WSAENOTSOCK. */
+static int rt_sock_fd(uint64_t s) {
+    int fd = rt_handle_to_fd(s);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISSOCK(st.st_mode)) { g_last_error = 10038; return -1; }
+    return fd;
+}
+
+static int rt_af_from_win(int af) {
+    switch (af) {
+    case 0: return AF_UNSPEC;
+    case 1: return AF_UNIX;
+    case 2: return AF_INET;
+    case 23: return AF_INET6;
+    default: return -1;
+    }
+}
+static int rt_af_to_win(int af) {
+    if (af == AF_INET) return 2;
+    if (af == AF_INET6) return 23;
+    if (af == AF_UNIX) return 1;
+    return 0;
+}
+
+/* --- sockaddr: Windows layouts start with a 16-bit family and have no sa_len --- */
+static socklen_t rt_sa_from_win(const uint8_t *w, int wlen, struct sockaddr_storage *h) {
+    memset(h, 0, sizeof(*h));
+    if (!w || wlen < 2) { g_last_error = 10014; return 0; }
+    uint16_t fam; memcpy(&fam, w, 2);
+    if (fam == 2) {
+        if (wlen < 16) { g_last_error = 10014; return 0; }
+        struct sockaddr_in *s = (struct sockaddr_in*)h;
+        s->sin_family = AF_INET;
+        memcpy(&s->sin_port, w + 2, 2);
+        memcpy(&s->sin_addr, w + 4, 4);
+#ifdef __APPLE__
+        s->sin_len = sizeof(*s);
+#endif
+        return sizeof(*s);
+    }
+    if (fam == 23) {
+        if (wlen < 24) { g_last_error = 10014; return 0; }
+        struct sockaddr_in6 *s = (struct sockaddr_in6*)h;
+        s->sin6_family = AF_INET6;
+        memcpy(&s->sin6_port, w + 2, 2);
+        memcpy(&s->sin6_flowinfo, w + 4, 4);
+        memcpy(&s->sin6_addr, w + 8, 16);
+        if (wlen >= 28) memcpy(&s->sin6_scope_id, w + 24, 4);
+#ifdef __APPLE__
+        s->sin6_len = sizeof(*s);
+#endif
+        return sizeof(*s);
+    }
+    if (fam == 1) {
+        struct sockaddr_un *s = (struct sockaddr_un*)h;
+        s->sun_family = AF_UNIX;
+        size_t n = (size_t)wlen - 2;
+        if (n > 108) n = 108;
+        size_t l = 0;
+        while (l < n && w[2 + l]) l++;
+        if (l >= sizeof(s->sun_path)) { g_last_error = 10063; return 0; }
+        memcpy(s->sun_path, w + 2, l);
+#ifdef __APPLE__
+        s->sun_len = sizeof(*s);
+#endif
+        return sizeof(*s);
+    }
+    if (fam == 0) {
+        h->ss_family = AF_UNSPEC;
+        return sizeof(struct sockaddr);
+    }
+    g_last_error = 10047; /* WSAEAFNOSUPPORT */
+    return 0;
+}
+
+/* Host sockaddr into a Windows buffer of *wlen bytes; *wlen becomes the Windows size. Returns
+   false (WSAEFAULT) when the buffer is too small. */
+static bool rt_sa_to_win(const struct sockaddr *h, uint8_t *w, int32_t *wlen) {
+    uint8_t tmp[112]; memset(tmp, 0, sizeof(tmp));
+    int32_t need;
+    uint16_t fam = (uint16_t)rt_af_to_win(h->sa_family);
+    memcpy(tmp, &fam, 2);
+    if (h->sa_family == AF_INET) {
+        const struct sockaddr_in *s = (const struct sockaddr_in*)h;
+        memcpy(tmp + 2, &s->sin_port, 2); memcpy(tmp + 4, &s->sin_addr, 4);
+        need = 16;
+    } else if (h->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *s = (const struct sockaddr_in6*)h;
+        memcpy(tmp + 2, &s->sin6_port, 2); memcpy(tmp + 4, &s->sin6_flowinfo, 4);
+        memcpy(tmp + 8, &s->sin6_addr, 16); memcpy(tmp + 24, &s->sin6_scope_id, 4);
+        need = 28;
+    } else if (h->sa_family == AF_UNIX) {
+        const struct sockaddr_un *s = (const struct sockaddr_un*)h;
+        size_t l = strnlen(s->sun_path, sizeof(s->sun_path));
+        if (l > 107) l = 107;
+        memcpy(tmp + 2, s->sun_path, l);
+        need = 110;
+    } else {
+        need = 16;
+    }
+    if (!w || !wlen || *wlen < need) { if (wlen) *wlen = need; g_last_error = 10014; return false; }
+    memcpy(w, tmp, (size_t)need);
+    *wlen = need;
+    return true;
+}
+
+static int rt_msg_flags_from_win(uint32_t f, bool *bad) {
+    int h = 0;
+    if (f & 1u) h |= MSG_OOB;
+    if (f & 2u) h |= MSG_PEEK;
+    if (f & 4u) h |= MSG_DONTROUTE;
+    if (f & 8u) h |= MSG_WAITALL;
+    if (bad) *bad = (f & ~0xFu) != 0;
+    return h;
+}
+#ifdef MSG_NOSIGNAL
+#define RT_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define RT_SEND_FLAGS 0
+#endif
+
+/* --- Per-descriptor state: connects in progress and WSAEventSelect registrations --- */
+static uint8_t g_net_connecting[RT_NET_MAX_FD];
+static uint32_t g_net_saved_err[RT_NET_MAX_FD];  /* SO_ERROR of a connect that select saw fail */
+
+typedef struct {
+    bool used, listening, idle, connecting, data_seen, eof_seen;
+    uint32_t gen;
+    uint64_t event;
+    uint32_t mask, armed, pending;
+    int32_t err[10];
+} RtEsEntry;
+static RtEsEntry g_es[RT_NET_MAX_FD];
+static pthread_mutex_t g_es_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_es_pipe[2] = { -1, -1 };
+static bool g_es_thread = false;
+
+static void rt_es_wake(void) { if (g_es_pipe[1] >= 0) { char b = 1; ssize_t n = write(g_es_pipe[1], &b, 1); (void)n; } }
+
+/* Record a network event, clear its arming and signal the event object. Holds g_es_mu. */
+static void rt_es_post_locked(RtEsEntry *e, uint32_t bit, int32_t err) {
+    if (!(e->mask & bit) || !(e->armed & bit)) return;
+    int idx = 0; while (idx < 10 && !((1u << idx) & bit)) idx++;
+    e->pending |= bit;
+    e->armed &= ~bit;
+    if (idx < 10) e->err[idx] = err;
+    rt_win_event_op(e->event, 0);
+}
+
+static void rt_es_rearm(int fd, uint32_t bits) {
+    if (fd < 0 || fd >= RT_NET_MAX_FD || !__atomic_load_n(&g_es[fd].used, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_es_mu);
+    RtEsEntry *e = &g_es[fd];
+    if (e->used) {
+        e->armed |= bits & e->mask;
+        if (bits & 1u) e->data_seen = false;
+        rt_es_wake();
+    }
+    pthread_mutex_unlock(&g_es_mu);
+}
+
+static void rt_es_unregister(int fd) {
+    if (fd < 0 || fd >= RT_NET_MAX_FD) return;
+    pthread_mutex_lock(&g_es_mu);
+    if (g_es[fd].used) { g_es[fd].used = false; g_es[fd].gen++; rt_es_wake(); }
+    pthread_mutex_unlock(&g_es_mu);
+}
+
+/* CloseHandle on a socket: drop its registration, then let the descriptor close as usual. */
+static bool rt_net_close_hook(uint64_t h) {
+    int fd = rt_handle_to_fd(h);
+    if (fd >= 0 && fd < RT_NET_MAX_FD) { rt_es_unregister(fd); g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; }
+    return false;
+}
+
+static void *rt_es_watcher(void *arg) {
+    (void)arg;
+    struct pollfd pf[RT_NET_MAX_FD + 1];
+    int fds[RT_NET_MAX_FD + 1];
+    uint32_t gens[RT_NET_MAX_FD + 1];
+    for (;;) {
+        int n = 1;
+        pf[0].fd = g_es_pipe[0]; pf[0].events = POLLIN; pf[0].revents = 0;
+        pthread_mutex_lock(&g_es_mu);
+        for (int fd = 0; fd < RT_NET_MAX_FD; fd++) {
+            RtEsEntry *e = &g_es[fd];
+            if (!e->used || e->idle) continue;
+            uint32_t want = e->mask & e->armed;
+            short ev = 0;
+            if (e->listening) { if (want & 8u) ev |= POLLIN; }
+            else {
+                if (e->connecting) { if (want & (2u | 16u)) ev |= POLLOUT; }
+                else {
+                    if (!e->eof_seen && ((want & 1u) || ((want & 32u) && !e->data_seen))) ev |= POLLIN;
+                    if (want & 4u) ev |= POLLPRI;
+                    if (want & 2u) ev |= POLLOUT;
+                }
+            }
+            if (!ev) continue;
+            pf[n].fd = fd; pf[n].events = ev; pf[n].revents = 0;
+            fds[n] = fd; gens[n] = e->gen; n++;
+        }
+        pthread_mutex_unlock(&g_es_mu);
+        int r = poll(pf, (nfds_t)n, -1);
+        if (r < 0) { if (errno == EINTR) continue; rt_win_sleep(10); continue; }
+        if (pf[0].revents) { char buf[64]; while (read(g_es_pipe[0], buf, sizeof(buf)) > 0) {} }
+        pthread_mutex_lock(&g_es_mu);
+        for (int i = 1; i < n; i++) {
+            short rv = pf[i].revents;
+            int fd = fds[i];
+            RtEsEntry *e = &g_es[fd];
+            if (!rv || !e->used || e->gen != gens[i]) continue;
+            if (e->listening) { if (rv & POLLIN) rt_es_post_locked(e, 8u, 0); continue; }
+            if (e->connecting) {
+                int so = 0; socklen_t sl = sizeof(so);
+                getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &sl);
+                e->connecting = false;
+                g_net_connecting[fd] = 0;
+                if (so) g_net_saved_err[fd] = rt_wsa_errno(so);
+                rt_es_post_locked(e, 16u, so ? (int32_t)rt_wsa_errno(so) : 0);
+                if (!so) rt_es_post_locked(e, 2u, 0);
+                continue;
+            }
+            if (rv & POLLOUT) rt_es_post_locked(e, 2u, 0);
+            if (rv & POLLPRI) rt_es_post_locked(e, 4u, 0);
+            if (rv & (POLLIN | POLLHUP | POLLERR)) {
+                char b;
+                ssize_t k = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (k > 0) {
+                    if (e->armed & e->mask & 1u) rt_es_post_locked(e, 1u, 0);
+                    else e->data_seen = true;
+                } else if (k == 0) {
+                    e->eof_seen = true;
+                    rt_es_post_locked(e, 32u, 0);
+                } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                    e->eof_seen = true;
+                    rt_es_post_locked(e, 32u, (int32_t)(errno == ECONNRESET ? 10054u : rt_wsa_errno(errno)));
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_es_mu);
+    }
+    return NULL;
+}
+
+static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (fd >= RT_NET_MAX_FD) { g_last_error = 10055; return RT_SOCKET_ERROR; }
+    rt_register_typed_closer(rt_net_close_hook);
+    pthread_mutex_lock(&g_es_mu);
+    if (g_es_pipe[0] < 0) {
+        if (pipe(g_es_pipe) != 0) { pthread_mutex_unlock(&g_es_mu); return rt_wsa_fail(errno); }
+        for (int i = 0; i < 2; i++) { fcntl(g_es_pipe[i], F_SETFL, O_NONBLOCK); fcntl(g_es_pipe[i], F_SETFD, FD_CLOEXEC); }
+    }
+    if (!g_es_thread) {
+        pthread_t t;
+        if (pthread_create(&t, NULL, rt_es_watcher, NULL) != 0) { pthread_mutex_unlock(&g_es_mu); g_last_error = 10055; return RT_SOCKET_ERROR; }
+        pthread_detach(t);
+        g_es_thread = true;
+    }
+    RtEsEntry *e = &g_es[fd];
+    uint32_t gen = e->gen + 1;
+    memset(e, 0, sizeof(*e));
+    e->gen = gen;
+    if (ev && mask) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK); /* WSAEventSelect makes the socket non-blocking */
+        int acc = 0, ty = 0; socklen_t l = sizeof(acc);
+        getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &l);
+        l = sizeof(ty);
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &ty, &l);
+        struct sockaddr_storage peer; socklen_t pl = sizeof(peer);
+        bool connected = getpeername(fd, (struct sockaddr*)&peer, &pl) == 0;
+        e->used = true;
+        e->event = ev;
+        e->mask = mask & 0x3FFu;
+        e->armed = e->mask;
+        e->listening = acc != 0;
+        e->connecting = g_net_connecting[fd] != 0;
+        /* An unconnected stream socket has nothing to report until connect or listen. */
+        e->idle = ty == SOCK_STREAM && !e->listening && !e->connecting && !connected;
+    }
+    rt_es_wake();
+    pthread_mutex_unlock(&g_es_mu);
+    return 0;
+}
+
+static uint32_t rt_wsa_enum_events(uint64_t s, uint64_t ev, uint8_t *out) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (!out) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    memset(out, 0, 44);
+    pthread_mutex_lock(&g_es_mu);
+    if (fd < RT_NET_MAX_FD && g_es[fd].used) {
+        RtEsEntry *e = &g_es[fd];
+        memcpy(out, &e->pending, 4);
+        memcpy(out + 4, e->err, 40);
+        e->pending = 0;
+        memset(e->err, 0, sizeof(e->err));
+    }
+    if (ev) rt_win_event_op(ev, 1);
+    pthread_mutex_unlock(&g_es_mu);
+    return 0;
+}
+
+/* After connect or listen, a registered socket starts reporting. */
+static void rt_es_state(int fd, bool listening, bool connecting) {
+    if (fd < 0 || fd >= RT_NET_MAX_FD) return;
+    pthread_mutex_lock(&g_es_mu);
+    RtEsEntry *e = &g_es[fd];
+    if (e->used) {
+        e->idle = false;
+        e->listening = listening;
+        e->connecting = connecting;
+        e->armed = e->mask;
+        rt_es_wake();
+    }
+    pthread_mutex_unlock(&g_es_mu);
+}
+
+/* --- Startup --- */
+static uint32_t rt_wsa_startup(uint32_t ver, uint8_t *data) {
+    uint8_t major = (uint8_t)(ver & 0xFF), minor = (uint8_t)((ver >> 8) & 0xFF);
+    if (!data) return 10014;
+    memset(data, 0, 408);
+    uint16_t use = (major > 2 || (major == 2 && minor > 2)) ? 0x0202 : (uint16_t)ver;
+    uint16_t high = 0x0202, maxs = 0, maxdg = 0;
+    memcpy(data, &use, 2); memcpy(data + 2, &high, 2); memcpy(data + 4, &maxs, 2); memcpy(data + 6, &maxdg, 2);
+    snprintf((char*)data + 16, 257, "WinSock 2.0");
+    snprintf((char*)data + 273, 129, "Running");
+    if (major < 1 || (major == 1 && minor < 1)) return 10092; /* WSAVERNOTSUPPORTED */
+    __atomic_add_fetch(&g_wsa_started, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static uint32_t rt_wsa_cleanup(void) {
+    if (__atomic_load_n(&g_wsa_started, __ATOMIC_RELAXED) <= 0) { g_last_error = 10093; return RT_SOCKET_ERROR; } /* WSANOTINITIALISED */
+    __atomic_sub_fetch(&g_wsa_started, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+/* --- Sockets --- */
+static uint64_t rt_wsa_socket(int32_t af, int32_t type, int32_t proto) {
+    if (__atomic_load_n(&g_wsa_started, __ATOMIC_RELAXED) <= 0) { g_last_error = 10093; return RT_INVALID_SOCKET; }
+    int haf = rt_af_from_win(af);
+    if (haf < 0) { g_last_error = 10047; return RT_INVALID_SOCKET; }
+    if (type < 1 || type > 5) { g_last_error = 10044; return RT_INVALID_SOCKET; }
+    if (haf == AF_UNSPEC) haf = AF_INET; /* Windows picks IPv4 for AF_UNSPEC with a TCP/UDP protocol */
+    int fd = socket(haf, type, proto);
+    if (fd < 0) { g_last_error = rt_wsa_errno(errno); return RT_INVALID_SOCKET; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (fd < RT_NET_MAX_FD) { g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; }
+    g_last_error = 0;
+    return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
+}
+
+static uint64_t rt_wsa_socket_ex(int32_t af, int32_t type, int32_t proto, uint64_t info, uint32_t group, uint32_t flags) {
+    (void)flags; /* WSA_FLAG_OVERLAPPED sockets still complete every call synchronously */
+    if (info || group) { g_last_error = 10022; return RT_INVALID_SOCKET; }
+    return rt_wsa_socket(af, type, proto);
+}
+
+static uint32_t rt_wsa_closesocket(uint64_t s) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    rt_net_close_hook(s);
+    if (!rt_win_close_handle(s)) { g_last_error = 10038; return RT_SOCKET_ERROR; }
+    return 0;
+}
+
+static uint32_t rt_wsa_bind(uint64_t s, const uint8_t *sa, int32_t len) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    struct sockaddr_storage hs;
+    socklen_t hl = rt_sa_from_win(sa, len, &hs);
+    if (!hl) return RT_SOCKET_ERROR;
+    if (bind(fd, (struct sockaddr*)&hs, hl) != 0) return rt_wsa_fail(errno);
+    return 0;
+}
+
+static uint32_t rt_wsa_listen(uint64_t s, int32_t backlog) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (backlog < 0 || backlog > SOMAXCONN) backlog = SOMAXCONN;
+    if (listen(fd, backlog) != 0) return rt_wsa_fail(errno);
+    rt_es_state(fd, true, false);
+    return 0;
+}
+
+static uint64_t rt_wsa_accept(uint64_t s, uint8_t *addr, int32_t *addrlen) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_INVALID_SOCKET;
+    if (addr && (!addrlen || *addrlen < 16)) { g_last_error = 10014; return RT_INVALID_SOCKET; }
+    struct sockaddr_storage hs; socklen_t hl = sizeof(hs);
+    int nfd;
+    do nfd = accept(fd, (struct sockaddr*)&hs, &hl); while (nfd < 0 && errno == EINTR);
+    rt_es_rearm(fd, 8u);
+    if (nfd < 0) { g_last_error = rt_wsa_errno(errno); return RT_INVALID_SOCKET; }
+    fcntl(nfd, F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(fd, F_GETFL), nfl = fcntl(nfd, F_GETFL);
+    if (fl >= 0 && nfl >= 0) fcntl(nfd, F_SETFL, (fl & O_NONBLOCK) ? (nfl | O_NONBLOCK) : (nfl & ~O_NONBLOCK));
+#ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(nfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    if (nfd < RT_NET_MAX_FD) { g_net_connecting[nfd] = 0; g_net_saved_err[nfd] = 0; }
+    uint64_t ns = RT_HANDLE_FD_OFFSET + (uint64_t)nfd;
+    if (addr && !rt_sa_to_win((struct sockaddr*)&hs, addr, addrlen)) { close(nfd); return RT_INVALID_SOCKET; }
+    /* The accepted socket keeps the listener's WSAEventSelect registration, as on Windows. */
+    uint64_t ev = 0; uint32_t mask = 0;
+    pthread_mutex_lock(&g_es_mu);
+    if (fd < RT_NET_MAX_FD && g_es[fd].used) { ev = g_es[fd].event; mask = g_es[fd].mask; }
+    pthread_mutex_unlock(&g_es_mu);
+    if (ev) rt_wsa_event_select(ns, ev, mask);
+    g_last_error = 0;
+    return ns;
+}
+
+static uint32_t rt_wsa_connect(uint64_t s, const uint8_t *sa, int32_t len) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    struct sockaddr_storage hs;
+    socklen_t hl = rt_sa_from_win(sa, len, &hs);
+    if (!hl) return RT_SOCKET_ERROR;
+    if (fd < RT_NET_MAX_FD) g_net_saved_err[fd] = 0;
+    int r;
+    do r = connect(fd, (struct sockaddr*)&hs, hl); while (r != 0 && errno == EINTR);
+    if (r == 0) { rt_es_state(fd, false, false); return 0; }
+    if (errno == EINPROGRESS) {
+        /* A non-blocking connect reports WSAEWOULDBLOCK; select and FD_CONNECT tell the outcome. */
+        if (fd < RT_NET_MAX_FD) g_net_connecting[fd] = 1;
+        rt_es_state(fd, false, true);
+        g_last_error = 10035;
+        return RT_SOCKET_ERROR;
+    }
+    return rt_wsa_fail(errno);
+}
+
+static uint32_t rt_wsa_send(uint64_t s, const void *buf, int32_t len, uint32_t flags, const uint8_t *to, int32_t tolen) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (len < 0) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    bool bad = false;
+    int hf = rt_msg_flags_from_win(flags, &bad) | RT_SEND_FLAGS;
+    if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
+    struct sockaddr_storage hs; socklen_t hl = 0;
+    if (to) { hl = rt_sa_from_win(to, tolen, &hs); if (!hl) return RT_SOCKET_ERROR; }
+    ssize_t n;
+    do n = to ? sendto(fd, buf, (size_t)len, hf, (struct sockaddr*)&hs, hl) : send(fd, buf, (size_t)len, hf); while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        int e = errno;
+        if (e == EAGAIN || e == EWOULDBLOCK) rt_es_rearm(fd, 2u);
+        return rt_wsa_fail_io(fd, e);
+    }
+    return (uint32_t)n;
+}
+
+static uint32_t rt_wsa_recv(uint64_t s, void *buf, int32_t len, uint32_t flags, uint8_t *from, int32_t *fromlen) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (len < 0 || (from && !fromlen)) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    bool bad = false;
+    int hf = rt_msg_flags_from_win(flags, &bad);
+    if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
+    struct sockaddr_storage hs; socklen_t hl = sizeof(hs);
+    ssize_t n;
+    do n = from ? recvfrom(fd, buf, (size_t)len, hf, (struct sockaddr*)&hs, &hl) : recv(fd, buf, (size_t)len, hf); while (n < 0 && errno == EINTR);
+    int e = errno;
+    rt_es_rearm(fd, (flags & 1u) ? 4u : 1u); /* recv re-enables FD_READ (FD_OOB for MSG_OOB) */
+    if (n < 0) return rt_wsa_fail_io(fd, e);
+    if (from && hl > 0 && !rt_sa_to_win((struct sockaddr*)&hs, from, fromlen)) return RT_SOCKET_ERROR;
+    return (uint32_t)n;
+}
+
+/* WSABUF arrays: { u_long len; char *buf } (16 bytes each). */
+static int rt_wsa_iov(const uint8_t *bufs, uint32_t count, struct iovec *iov) {
+    if (!bufs || count == 0 || count > 1024) { g_last_error = 10022; return -1; }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t l = 0; uint64_t p = 0;
+        memcpy(&l, bufs + 16 * i, 4); memcpy(&p, bufs + 16 * i + 8, 8);
+        iov[i].iov_base = (void*)(uintptr_t)p; iov[i].iov_len = l;
+    }
+    return 0;
+}
+
+static uint32_t rt_wsa_sendmsg(uint64_t s, const uint8_t *bufs, uint32_t count, uint32_t *sent, uint32_t flags, const uint8_t *to, int32_t tolen, uint64_t ov) {
+    if (ov) { g_last_error = 10045; return RT_SOCKET_ERROR; } /* shortcut: overlapped Winsock I/O is not supported yet; complete it synchronously with an event if apps need it */
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    static _Thread_local struct iovec iov[1024];
+    if (rt_wsa_iov(bufs, count, iov) < 0) return RT_SOCKET_ERROR;
+    bool bad = false;
+    int hf = rt_msg_flags_from_win(flags, &bad) | RT_SEND_FLAGS;
+    if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
+    struct sockaddr_storage hs; socklen_t hl = 0;
+    if (to) { hl = rt_sa_from_win(to, tolen, &hs); if (!hl) return RT_SOCKET_ERROR; }
+    struct msghdr m; memset(&m, 0, sizeof(m));
+    m.msg_iov = iov; m.msg_iovlen = (int)count;
+    if (to) { m.msg_name = &hs; m.msg_namelen = hl; }
+    ssize_t n;
+    do n = sendmsg(fd, &m, hf); while (n < 0 && errno == EINTR);
+    if (n < 0) { int e = errno; if (e == EAGAIN || e == EWOULDBLOCK) rt_es_rearm(fd, 2u); return rt_wsa_fail_io(fd, e); }
+    if (sent) *sent = (uint32_t)n;
+    return 0;
+}
+
+static uint32_t rt_wsa_recvmsg(uint64_t s, const uint8_t *bufs, uint32_t count, uint32_t *got, uint32_t *flags, uint8_t *from, int32_t *fromlen, uint64_t ov) {
+    if (ov) { g_last_error = 10045; return RT_SOCKET_ERROR; } /* shortcut: see rt_wsa_sendmsg */
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    static _Thread_local struct iovec iov[1024];
+    if (rt_wsa_iov(bufs, count, iov) < 0) return RT_SOCKET_ERROR;
+    bool bad = false;
+    uint32_t wf = flags ? *flags : 0;
+    int hf = rt_msg_flags_from_win(wf, &bad);
+    if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
+    struct sockaddr_storage hs;
+    struct msghdr m; memset(&m, 0, sizeof(m));
+    m.msg_iov = iov; m.msg_iovlen = (int)count;
+    if (from) { m.msg_name = &hs; m.msg_namelen = sizeof(hs); }
+    ssize_t n;
+    do n = recvmsg(fd, &m, hf); while (n < 0 && errno == EINTR);
+    int e = errno;
+    rt_es_rearm(fd, (wf & 1u) ? 4u : 1u);
+    if (n < 0) return rt_wsa_fail_io(fd, e);
+    if (from && m.msg_namelen > 0 && !rt_sa_to_win((struct sockaddr*)&hs, from, fromlen)) return RT_SOCKET_ERROR;
+    if (got) *got = (uint32_t)n;
+    if (flags) *flags = (m.msg_flags & MSG_TRUNC) ? 0x0100u : 0u; /* MSG_PARTIAL */
+    return 0;
+}
+
+static uint32_t rt_wsa_shutdown(uint64_t s, int32_t how) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    int h = how == 0 ? SHUT_RD : how == 1 ? SHUT_WR : how == 2 ? SHUT_RDWR : -1;
+    if (h < 0) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+    if (shutdown(fd, h) != 0) return rt_wsa_fail(errno);
+    return 0;
+}
+
+static uint32_t rt_wsa_name(uint64_t s, uint8_t *addr, int32_t *len, bool peer) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (!addr || !len) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    struct sockaddr_storage hs; socklen_t hl = sizeof(hs);
+    if ((peer ? getpeername(fd, (struct sockaddr*)&hs, &hl) : getsockname(fd, (struct sockaddr*)&hs, &hl)) != 0) {
+        if (!peer && errno == EINVAL) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+        return rt_wsa_fail(errno);
+    }
+    if (!peer && hs.ss_family == AF_INET) {
+        /* An unbound socket has no name on Windows (WSAEINVAL); POSIX reports 0.0.0.0:0. */
+        const struct sockaddr_in *si = (const struct sockaddr_in*)&hs;
+        if (si->sin_port == 0 && si->sin_addr.s_addr == 0) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+    }
+    return rt_sa_to_win((struct sockaddr*)&hs, addr, len) ? 0 : RT_SOCKET_ERROR;
+}
+
+/* --- Socket options --- */
+enum { RT_OPT_INT, RT_OPT_LINGER, RT_OPT_TIMEO, RT_OPT_DONTLINGER, RT_OPT_ACCEPT, RT_OPT_ERROR, RT_OPT_EXCLUSIVE, RT_OPT_UCHAR, RT_OPT_RAW /* the layouts match */ };
+
+static bool rt_sockopt_map(int32_t wl, int32_t wo, int *lvl, int *opt, int *kind) {
+    *kind = RT_OPT_INT;
+    if (wl == 0xFFFF) {
+        *lvl = SOL_SOCKET;
+        switch ((uint32_t)wo) {
+        case 0x1: *opt = SO_DEBUG; return true;
+        case 0x2: *opt = SO_ACCEPTCONN; return true;
+        case 0x4: *opt = SO_REUSEADDR; return true;
+        case 0x8: *opt = SO_KEEPALIVE; return true;
+        case 0x10: *opt = SO_DONTROUTE; return true;
+        case 0x20: *opt = SO_BROADCAST; return true;
+        case 0x80: *opt = SO_LINGER; *kind = RT_OPT_LINGER; return true;
+        case 0x100: *opt = SO_OOBINLINE; return true;
+        case 0x1001: *opt = SO_SNDBUF; return true;
+        case 0x1002: *opt = SO_RCVBUF; return true;
+        case 0x1003: *opt = SO_SNDLOWAT; return true;
+        case 0x1004: *opt = SO_RCVLOWAT; return true;
+        case 0x1005: *opt = SO_SNDTIMEO; *kind = RT_OPT_TIMEO; return true;
+        case 0x1006: *opt = SO_RCVTIMEO; *kind = RT_OPT_TIMEO; return true;
+        case 0x1007: *opt = SO_ERROR; *kind = RT_OPT_ERROR; return true;
+        case 0x1008: *opt = SO_TYPE; return true;
+        case 0xFFFFFF7Fu: *opt = SO_LINGER; *kind = RT_OPT_DONTLINGER; return true;
+        case 0xFFFFFFFBu: *opt = SO_REUSEADDR; *kind = RT_OPT_EXCLUSIVE; return true;
+        case 0x700B: case 0x7010: *opt = 0; *kind = RT_OPT_ACCEPT; return true; /* UPDATE_ACCEPT/CONNECT_CONTEXT */
+        default: return false;
+        }
+    }
+    if (wl == 6) { /* IPPROTO_TCP */
+        *lvl = IPPROTO_TCP;
+        switch (wo) {
+        case 1: *opt = TCP_NODELAY; return true;
+#ifdef TCP_KEEPIDLE
+        case 3: *opt = TCP_KEEPIDLE; return true;
+#elif defined(TCP_KEEPALIVE)
+        case 3: *opt = TCP_KEEPALIVE; return true;
+#endif
+#ifdef TCP_KEEPCNT
+        case 16: *opt = TCP_KEEPCNT; return true;
+#endif
+#ifdef TCP_KEEPINTVL
+        case 17: *opt = TCP_KEEPINTVL; return true;
+#endif
+        default: return false;
+        }
+    }
+    if (wl == 0) { /* IPPROTO_IP */
+        *lvl = IPPROTO_IP;
+        switch (wo) {
+        case 3: *opt = IP_TOS; return true;
+        case 4: *opt = IP_TTL; return true;
+        case 9: *opt = IP_MULTICAST_IF; *kind = RT_OPT_RAW; return true;
+#ifdef __APPLE__
+        case 10: *opt = IP_MULTICAST_TTL; *kind = RT_OPT_UCHAR; return true;
+        case 11: *opt = IP_MULTICAST_LOOP; *kind = RT_OPT_UCHAR; return true;
+#else
+        case 10: *opt = IP_MULTICAST_TTL; return true;
+        case 11: *opt = IP_MULTICAST_LOOP; return true;
+#endif
+        case 12: *opt = IP_ADD_MEMBERSHIP; *kind = RT_OPT_RAW; return true;
+        case 13: *opt = IP_DROP_MEMBERSHIP; *kind = RT_OPT_RAW; return true;
+        default: return false;
+        }
+    }
+    if (wl == 41) { /* IPPROTO_IPV6 */
+        *lvl = IPPROTO_IPV6;
+        switch (wo) {
+        case 27: *opt = IPV6_V6ONLY; return true;
+        case 4: *opt = IPV6_UNICAST_HOPS; return true;
+        case 9: *opt = IPV6_MULTICAST_IF; return true;
+        case 10: *opt = IPV6_MULTICAST_HOPS; return true;
+        case 11: *opt = IPV6_MULTICAST_LOOP; return true;
+        case 12: *opt = IPV6_JOIN_GROUP; *kind = RT_OPT_RAW; return true;
+        case 13: *opt = IPV6_LEAVE_GROUP; *kind = RT_OPT_RAW; return true;
+        default: return false;
+        }
+    }
+    return false;
+}
+
+/* Windows BOOL and DWORD options take 4 bytes, though one byte is accepted for BOOLs. */
+static int32_t rt_opt_int(const uint8_t *v, int32_t len) {
+    if (len >= 4) { int32_t x; memcpy(&x, v, 4); return x; }
+    return len >= 1 ? (int32_t)v[0] : 0;
+}
+
+static uint32_t rt_wsa_setsockopt(uint64_t s, int32_t wl, int32_t wo, const uint8_t *val, int32_t len) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    int lvl, opt, kind;
+    if (!rt_sockopt_map(wl, wo, &lvl, &opt, &kind)) { g_last_error = 10042; return RT_SOCKET_ERROR; }
+    if (kind == RT_OPT_ACCEPT) return 0;
+    if (!val || len < 1) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    int r;
+    if (kind == RT_OPT_LINGER || kind == RT_OPT_DONTLINGER) {
+        struct linger lg;
+        if (kind == RT_OPT_LINGER) {
+            if (len < 4) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+            uint16_t on, secs; memcpy(&on, val, 2); memcpy(&secs, val + 2, 2);
+            lg.l_onoff = on != 0; lg.l_linger = secs;
+        } else {
+            lg.l_onoff = rt_opt_int(val, len) == 0; lg.l_linger = 0;
+        }
+        r = setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    } else if (kind == RT_OPT_TIMEO) {
+        uint32_t ms = (uint32_t)rt_opt_int(val, len);
+        struct timeval tv = { (time_t)(ms / 1000u), (suseconds_t)((ms % 1000u) * 1000u) };
+        r = setsockopt(fd, lvl, opt, &tv, sizeof(tv));
+    } else if (kind == RT_OPT_EXCLUSIVE) {
+        /* Without SO_REUSEADDR, binds are already exclusive here. */
+        int x = rt_opt_int(val, len) ? 0 : 1;
+        if (x) return 0;
+        r = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &x, sizeof(x));
+    } else if (kind == RT_OPT_UCHAR) {
+        unsigned char x = (unsigned char)rt_opt_int(val, len);
+        r = setsockopt(fd, lvl, opt, &x, sizeof(x));
+    } else if (kind == RT_OPT_RAW) {
+        r = setsockopt(fd, lvl, opt, val, (socklen_t)len); /* struct layouts match */
+    } else if (kind == RT_OPT_ERROR) {
+        g_last_error = 10042; return RT_SOCKET_ERROR;
+    } else {
+        int x = rt_opt_int(val, len);
+        r = setsockopt(fd, lvl, opt, &x, sizeof(x));
+    }
+    if (r != 0) return rt_wsa_fail(errno);
+    return 0;
+}
+
+static uint32_t rt_wsa_getsockopt(uint64_t s, int32_t wl, int32_t wo, uint8_t *val, int32_t *len) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    int lvl, opt, kind;
+    if (!rt_sockopt_map(wl, wo, &lvl, &opt, &kind) || kind == RT_OPT_ACCEPT) { g_last_error = 10042; return RT_SOCKET_ERROR; }
+    if (!val || !len) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    if (kind == RT_OPT_LINGER || kind == RT_OPT_DONTLINGER) {
+        struct linger lg; socklen_t l = sizeof(lg);
+        if (getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) != 0) return rt_wsa_fail(errno);
+        if (kind == RT_OPT_LINGER) {
+            if (*len < 4) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+            uint16_t on = lg.l_onoff ? 1 : 0, secs = (uint16_t)lg.l_linger;
+            memcpy(val, &on, 2); memcpy(val + 2, &secs, 2); *len = 4;
+            return 0;
+        }
+        int32_t x = lg.l_onoff ? 0 : 1;
+        if (*len < 4) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+        memcpy(val, &x, 4); *len = 4;
+        return 0;
+    }
+    int32_t out = 0;
+    if (kind == RT_OPT_TIMEO) {
+        struct timeval tv; socklen_t l = sizeof(tv);
+        if (getsockopt(fd, lvl, opt, &tv, &l) != 0) return rt_wsa_fail(errno);
+        out = (int32_t)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
+    } else if (kind == RT_OPT_ERROR) {
+        if (fd < RT_NET_MAX_FD && g_net_saved_err[fd]) { out = (int32_t)g_net_saved_err[fd]; g_net_saved_err[fd] = 0; }
+        else { int e = 0; socklen_t l = sizeof(e); if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l) != 0) return rt_wsa_fail(errno); out = (int32_t)rt_wsa_errno(e); }
+    } else if (kind == RT_OPT_EXCLUSIVE) {
+        int x = 0; socklen_t l = sizeof(x);
+        getsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &x, &l);
+        out = x ? 0 : 1;
+    } else if (kind == RT_OPT_UCHAR) {
+        unsigned char x = 0; socklen_t l = sizeof(x);
+        if (getsockopt(fd, lvl, opt, &x, &l) != 0) return rt_wsa_fail(errno);
+        out = x;
+    } else if (kind == RT_OPT_RAW) {
+        socklen_t l = (socklen_t)*len;
+        if (getsockopt(fd, lvl, opt, val, &l) != 0) return rt_wsa_fail(errno);
+        *len = (int32_t)l;
+        return 0;
+    } else {
+        int x = 0; socklen_t l = sizeof(x);
+        if (getsockopt(fd, lvl, opt, &x, &l) != 0) return rt_wsa_fail(errno);
+        out = (lvl == SOL_SOCKET && opt == SO_TYPE) ? x : ((lvl == SOL_SOCKET && opt != SO_SNDBUF && opt != SO_RCVBUF && opt != SO_SNDLOWAT && opt != SO_RCVLOWAT) ? (x != 0) : x);
+    }
+    if (*len < 4) {
+        if (*len >= 1) { val[0] = (uint8_t)out; *len = 1; return 0; } /* BOOL options read as one byte */
+        g_last_error = 10014; return RT_SOCKET_ERROR;
+    }
+    memcpy(val, &out, 4); *len = 4;
+    return 0;
+}
+
+static uint32_t rt_wsa_ioctl_simple(uint64_t s, uint32_t cmd, uint32_t *arg) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (!arg) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    if (cmd == 0x8004667Eu) { /* FIONBIO */
+        bool registered = false;
+        pthread_mutex_lock(&g_es_mu);
+        if (fd < RT_NET_MAX_FD) registered = g_es[fd].used;
+        pthread_mutex_unlock(&g_es_mu);
+        if (registered && *arg == 0) { g_last_error = 10022; return RT_SOCKET_ERROR; } /* event-selected sockets stay non-blocking */
+        int fl = fcntl(fd, F_GETFL);
+        if (fl < 0 || fcntl(fd, F_SETFL, *arg ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK)) != 0) return rt_wsa_fail(errno);
+        return 0;
+    }
+    if (cmd == 0x4004667Fu) { /* FIONREAD */
+        int n = 0;
+        if (ioctl(fd, FIONREAD, &n) != 0) return rt_wsa_fail(errno);
+        *arg = (uint32_t)n;
+        return 0;
+    }
+    if (cmd == 0x40047307u) { /* SIOCATMARK: TRUE when no out-of-band data waits */
+        int m = sockatmark(fd);
+        if (m < 0) return rt_wsa_fail(errno);
+        *arg = m ? 0u : 1u;
+        return 0;
+    }
+    g_last_error = 10022;
+    return RT_SOCKET_ERROR;
+}
+
+static uint32_t rt_wsa_ioctl(uint64_t s, uint32_t code, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len, uint32_t *ret) {
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return RT_SOCKET_ERROR;
+    if (ret) *ret = 0;
+    if (code == 0x98000004u) { /* SIO_KEEPALIVE_VALS: { u_long onoff, time_ms, interval_ms } */
+        if (!in || in_len < 12) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+        uint32_t on, t, iv; memcpy(&on, in, 4); memcpy(&t, in + 4, 4); memcpy(&iv, in + 8, 4);
+        int x = on ? 1 : 0;
+        if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &x, sizeof(x)) != 0) return rt_wsa_fail(errno);
+        if (on) {
+            int idle = (int)((t + 999u) / 1000u), intvl = (int)((iv + 999u) / 1000u);
+            if (idle < 1) idle = 1;
+            if (intvl < 1) intvl = 1;
+#ifdef TCP_KEEPIDLE
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
+#endif
+#ifdef TCP_KEEPINTVL
+            setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+#endif
+        }
+        return 0;
+    }
+    if (code == 0x8004667Eu || code == 0x4004667Fu || code == 0x40047307u) {
+        uint32_t v = 0;
+        if (code == 0x8004667Eu) { if (!in || in_len < 4) { g_last_error = 10014; return RT_SOCKET_ERROR; } memcpy(&v, in, 4); }
+        if (rt_wsa_ioctl_simple(s, code, &v) != 0) return RT_SOCKET_ERROR;
+        if (code != 0x8004667Eu) {
+            if (!out || out_len < 4) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+            memcpy(out, &v, 4);
+            if (ret) *ret = 4;
+        }
+        return 0;
+    }
+    /* Extension functions (AcceptEx, ConnectEx), interface lists and the rest. */
+    g_last_error = 10045; /* WSAEOPNOTSUPP */
+    return RT_SOCKET_ERROR;
+}
+
+/* --- select and WSAPoll --- */
+static uint32_t rt_wsa_select(uint8_t *sets[3], const int32_t *tv) {
+    struct pollfd pf[192];
+    uint64_t socks[192];
+    uint8_t in_set[192];
+    int n = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!sets[k]) continue;
+        uint32_t cnt = 0; memcpy(&cnt, sets[k], 4);
+        if (cnt > 64) cnt = 64;
+        for (uint32_t i = 0; i < cnt; i++) {
+            uint64_t s = 0; memcpy(&s, sets[k] + 8 + 8 * i, 8);
+            int fd = rt_sock_fd(s);
+            if (fd < 0) return RT_SOCKET_ERROR;
+            int j = 0;
+            while (j < n && pf[j].fd != fd) j++;
+            if (j == n) { pf[n].fd = fd; pf[n].events = 0; pf[n].revents = 0; socks[n] = s; in_set[n] = 0; n++; }
+            in_set[j] |= (uint8_t)(1u << k);
+            bool connecting = fd < RT_NET_MAX_FD && g_net_connecting[fd];
+            if (k == 0) pf[j].events |= POLLIN;
+            if (k == 1 || (k == 2 && connecting)) pf[j].events |= POLLOUT;
+            if (k == 2) pf[j].events |= POLLPRI;
+        }
+    }
+    if (n == 0) { g_last_error = 10022; return RT_SOCKET_ERROR; } /* WSAEINVAL: nothing to wait for */
+    int ms = -1;
+    if (tv) {
+        int64_t t = (int64_t)tv[0] * 1000 + ((int64_t)tv[1] + 999) / 1000;
+        ms = t < 0 ? 0 : (t > 0x7FFFFFFF ? 0x7FFFFFFF : (int)t);
+    }
+    uint64_t deadline = ms < 0 ? UINT64_MAX : rt_monotonic_ns() + (uint64_t)ms * 1000000ULL;
+    int r;
+    for (;;) {
+        int wait = ms;
+        if (ms >= 0) { uint64_t now = rt_monotonic_ns(); wait = now >= deadline ? 0 : (int)((deadline - now + 999999ULL) / 1000000ULL); }
+        r = poll(pf, (nfds_t)n, wait);
+        if (r >= 0 || errno != EINTR) break;
+    }
+    if (r < 0) return rt_wsa_fail(errno);
+    uint8_t got[192];
+    for (int j = 0; j < n; j++) {
+        got[j] = 0;
+        short rv = pf[j].revents;
+        if (rv & POLLNVAL) { g_last_error = 10038; return RT_SOCKET_ERROR; }
+        int fd = pf[j].fd;
+        bool failed_connect = false;
+        if (fd < RT_NET_MAX_FD && g_net_connecting[fd] && (rv & (POLLOUT | POLLERR | POLLHUP))) {
+            int so = 0; socklen_t sl = sizeof(so);
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &so, &sl);
+            g_net_connecting[fd] = 0;
+            if (so) { g_net_saved_err[fd] = rt_wsa_errno(so); failed_connect = true; }
+        }
+        if (fd < RT_NET_MAX_FD && g_net_saved_err[fd]) failed_connect = true;
+        if ((in_set[j] & 1u) && !failed_connect && (rv & (POLLIN | POLLHUP | POLLERR))) got[j] |= 1u;
+        if ((in_set[j] & 2u) && !failed_connect && !(fd < RT_NET_MAX_FD && g_net_connecting[fd]) && (rv & (POLLOUT | POLLERR))) got[j] |= 2u;
+        /* A failed non-blocking connect is reported in exceptfds, not writefds. */
+        if ((in_set[j] & 4u) && ((rv & POLLPRI) || failed_connect)) got[j] |= 4u;
+    }
+    uint32_t total = 0;
+    for (int k = 0; k < 3; k++) {
+        if (!sets[k]) continue;
+        uint32_t cnt = 0;
+        for (int j = 0; j < n; j++) {
+            if (got[j] & (1u << k)) { memcpy(sets[k] + 8 + 8 * cnt, &socks[j], 8); cnt++; }
+        }
+        memcpy(sets[k], &cnt, 4);
+        total += cnt;
+    }
+    return total;
+}
+
+static uint32_t rt_wsa_fd_isset(uint64_t s, const uint8_t *set) {
+    if (!set) return 0;
+    uint32_t cnt = 0; memcpy(&cnt, set, 4);
+    if (cnt > 64) cnt = 64;
+    for (uint32_t i = 0; i < cnt; i++) { uint64_t v; memcpy(&v, set + 8 + 8 * i, 8); if (v == s) return 1; }
+    return 0;
+}
+
+/* WSAPOLLFD: { SOCKET fd; SHORT events; SHORT revents } (16 bytes). */
+static uint32_t rt_wsa_poll(uint8_t *fds, uint32_t n, int32_t timeout) {
+    if (!fds || n == 0 || n > 1024) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+    static _Thread_local struct pollfd pf[1024];
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t s; int16_t ev;
+        memcpy(&s, fds + 16 * i, 8); memcpy(&ev, fds + 16 * i + 8, 2);
+        int fd = rt_handle_to_fd(s);
+        pf[i].fd = fd; pf[i].revents = 0; pf[i].events = 0;
+        if (ev & 0x0300) pf[i].events |= POLLIN;
+        if (ev & 0x0400) pf[i].events |= POLLPRI;
+        if (ev & 0x0030) pf[i].events |= POLLOUT;
+    }
+    int r;
+    do r = poll(pf, n, timeout < 0 ? -1 : timeout); while (r < 0 && errno == EINTR);
+    if (r < 0) return rt_wsa_fail(errno);
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int16_t ev; memcpy(&ev, fds + 16 * i + 8, 2);
+        int16_t out = 0;
+        short rv = pf[i].revents;
+        if (pf[i].fd < 0) rv = POLLNVAL;
+        if (rv & POLLIN) out |= (int16_t)((ev & 0x0300) ? (ev & 0x0300) : 0x0100);
+        if (rv & POLLPRI) out |= 0x0400;
+        if (rv & POLLOUT) out |= (int16_t)((ev & 0x0030) ? (ev & 0x0030) : 0x0010);
+        if (rv & POLLERR) out |= 0x0001;
+        if (rv & POLLHUP) out |= 0x0002;
+        if (rv & POLLNVAL) out |= 0x0004;
+        memcpy(fds + 16 * i + 10, &out, 2);
+        if (out) count++;
+    }
+    return count;
+}
+
+/* --- Name resolution --- */
+static uint32_t rt_eai_to_wsa(int e) {
+    switch (e) {
+    case 0: return 0;
+    case EAI_AGAIN: return 11002;
+    case EAI_BADFLAGS: return 10022;
+    case EAI_FAIL: return 11003;
+    case EAI_FAMILY: return 10047;
+    case EAI_MEMORY: return 8;
+    case EAI_NONAME: return 11001;
+#if defined(EAI_NODATA) && EAI_NODATA != EAI_NONAME
+    case EAI_NODATA: return 11001;
+#endif
+#if defined(EAI_ADDRFAMILY)
+    case EAI_ADDRFAMILY: return 11001;
+#endif
+    case EAI_SERVICE: return 10109;
+    case EAI_SOCKTYPE: return 10044;
+    case EAI_SYSTEM: return rt_wsa_errno(errno);
+    default: return 11003;
+    }
+}
+
+static int rt_ai_flags_from_win(int32_t f) {
+    int h = 0;
+    if (f & 0x1) h |= AI_PASSIVE;
+    if (f & 0x2) h |= AI_CANONNAME;
+    if (f & 0x4) h |= AI_NUMERICHOST;
+    if (f & 0x8) h |= AI_NUMERICSERV;
+    if (f & 0x100) h |= AI_ALL;
+    if (f & 0x400) h |= AI_ADDRCONFIG;
+    if (f & 0x800) h |= AI_V4MAPPED;
+    return h;
+}
+
+/* addrinfo(W): ai_flags@0 ai_family@4 ai_socktype@8 ai_protocol@12 ai_addrlen@16 (size_t)
+   ai_canonname@24 ai_addr@32 ai_next@40; each node is one allocation with its address and name. */
+static uint32_t rt_wsa_getaddrinfo(const char *node, const char *serv, const uint8_t *hints, uint64_t *res, bool wide) {
+    if (!res) { g_last_error = 10022; return 10022; }
+    *res = 0;
+    if (!node && !serv) { g_last_error = 11001; return 11001; }
+    struct addrinfo h, *out = NULL;
+    memset(&h, 0, sizeof(h));
+    if (hints) {
+        int32_t f, fam, st, pr;
+        memcpy(&f, hints, 4); memcpy(&fam, hints + 4, 4); memcpy(&st, hints + 8, 4); memcpy(&pr, hints + 12, 4);
+        int haf = rt_af_from_win(fam);
+        if (haf < 0 || haf == AF_UNIX) { g_last_error = 10047; return 10047; }
+        h.ai_flags = rt_ai_flags_from_win(f);
+        h.ai_family = haf; h.ai_socktype = st; h.ai_protocol = pr;
+    }
+    int e = getaddrinfo(node, serv, hints ? &h : NULL, &out);
+    if (e) { uint32_t w = rt_eai_to_wsa(e); g_last_error = w; return w; }
+    uint64_t first = 0, *link = &first;
+    for (struct addrinfo *a = out; a; a = a->ai_next) {
+        if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
+        size_t clen = a->ai_canonname ? strlen(a->ai_canonname) + 1 : 0;
+        uint8_t *nd = (uint8_t*)calloc(1, 48 + 32 + clen * (wide ? 2 : 1));
+        if (!nd) break;
+        int32_t f = 0, fam = rt_af_to_win(a->ai_family), st = a->ai_socktype, pr = a->ai_protocol;
+        memcpy(nd, &f, 4); memcpy(nd + 4, &fam, 4); memcpy(nd + 8, &st, 4); memcpy(nd + 12, &pr, 4);
+        int32_t al = 32;
+        rt_sa_to_win(a->ai_addr, nd + 48, &al);
+        uint64_t alen = (uint64_t)al, ap = (uint64_t)(uintptr_t)(nd + 48);
+        memcpy(nd + 16, &alen, 8); memcpy(nd + 32, &ap, 8);
+        if (clen) {
+            uint8_t *cn = nd + 80;
+            if (wide) rt_utf8_to_utf16_n(a->ai_canonname, -1, (uint16_t*)(void*)cn, clen);
+            else memcpy(cn, a->ai_canonname, clen);
+            uint64_t cp = (uint64_t)(uintptr_t)cn; memcpy(nd + 24, &cp, 8);
+        }
+        *link = (uint64_t)(uintptr_t)nd;
+        link = (uint64_t*)(void*)(nd + 40);
+    }
+    freeaddrinfo(out);
+    if (!first) { g_last_error = 11001; return 11001; }
+    *res = first;
+    g_last_error = 0;
+    return 0;
+}
+
+static void rt_wsa_freeaddrinfo(uint64_t p) {
+    while (p) {
+        uint64_t next = 0; memcpy(&next, (const void*)(uintptr_t)(p + 40), 8);
+        free((void*)(uintptr_t)p);
+        p = next;
+    }
+}
+
+static uint32_t rt_wsa_getnameinfo(const uint8_t *sa, int32_t salen, char *host, uint32_t hostlen, char *serv, uint32_t servlen, int32_t flags) {
+    struct sockaddr_storage hs;
+    socklen_t hl = rt_sa_from_win(sa, salen, &hs);
+    if (!hl) { uint32_t e = g_last_error == 10047 ? 10047u : 10014u; g_last_error = e; return e; }
+    int f = 0;
+    if (flags & 0x1) f |= NI_NOFQDN;
+    if (flags & 0x2) f |= NI_NUMERICHOST;
+    if (flags & 0x4) f |= NI_NAMEREQD;
+    if (flags & 0x8) f |= NI_NUMERICSERV;
+    if (flags & 0x10) f |= NI_DGRAM;
+    int e = getnameinfo((struct sockaddr*)&hs, hl, host, host ? hostlen : 0, serv, serv ? servlen : 0, f);
+    if (e) { uint32_t w = (e == EAI_OVERFLOW) ? 10014u : rt_eai_to_wsa(e); g_last_error = w; return w; }
+    return 0;
+}
+
+/* Win64 hostent: h_name@0 h_aliases@8 h_addrtype(short)@16 h_length(short)@18 h_addr_list@24. */
+typedef struct {
+    uint8_t ent[32];
+    char name[256];
+    uint64_t aliases[1];
+    uint64_t addr_ptrs[17];
+    uint8_t addrs[16][4];
+} RtHostEnt;
+static _Thread_local RtHostEnt g_hostent;
+
+static uint64_t rt_hostent_fill(const char *name, const uint8_t (*addrs)[4], int n) {
+    RtHostEnt *h = &g_hostent;
+    memset(h, 0, sizeof(*h));
+    snprintf(h->name, sizeof(h->name), "%s", name);
+    for (int i = 0; i < n && i < 16; i++) { memcpy(h->addrs[i], addrs[i], 4); h->addr_ptrs[i] = (uint64_t)(uintptr_t)h->addrs[i]; }
+    uint64_t np = (uint64_t)(uintptr_t)h->name, alp = (uint64_t)(uintptr_t)h->aliases, adp = (uint64_t)(uintptr_t)h->addr_ptrs;
+    int16_t ty = 2, len = 4;
+    memcpy(h->ent, &np, 8); memcpy(h->ent + 8, &alp, 8); memcpy(h->ent + 16, &ty, 2); memcpy(h->ent + 18, &len, 2); memcpy(h->ent + 24, &adp, 8);
+    return (uint64_t)(uintptr_t)h->ent;
+}
+
+static uint64_t rt_wsa_gethostbyname(const char *name) {
+    char self[256];
+    if (!name || !*name) { if (gethostname(self, sizeof(self)) != 0) { g_last_error = 11001; return 0; } self[255] = 0; name = self; }
+    struct addrinfo h, *out = NULL;
+    memset(&h, 0, sizeof(h));
+    h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
+    int e = getaddrinfo(name, NULL, &h, &out);
+    if (e) { g_last_error = rt_eai_to_wsa(e); return 0; }
+    uint8_t addrs[16][4]; int n = 0;
+    for (struct addrinfo *a = out; a && n < 16; a = a->ai_next) {
+        if (a->ai_family != AF_INET) continue;
+        memcpy(addrs[n++], &((struct sockaddr_in*)a->ai_addr)->sin_addr, 4);
+    }
+    char cname[256];
+    snprintf(cname, sizeof(cname), "%s", (out && out->ai_canonname) ? out->ai_canonname : name);
+    freeaddrinfo(out);
+    if (!n) { g_last_error = 11004; return 0; } /* WSANO_DATA */
+    return rt_hostent_fill(cname, (const uint8_t (*)[4])addrs, n);
+}
+
+static uint64_t rt_wsa_gethostbyaddr(const uint8_t *addr, int32_t len, int32_t type) {
+    if (!addr) { g_last_error = 10014; return 0; }
+    if (type != 2 || len != 4) { g_last_error = 10047; return 0; }
+    struct sockaddr_in si; memset(&si, 0, sizeof(si));
+    si.sin_family = AF_INET; memcpy(&si.sin_addr, addr, 4);
+#ifdef __APPLE__
+    si.sin_len = sizeof(si);
+#endif
+    char host[256];
+    int e = getnameinfo((struct sockaddr*)&si, sizeof(si), host, sizeof(host), NULL, 0, NI_NAMEREQD);
+    if (e) { g_last_error = 11001; return 0; }
+    uint8_t a[1][4]; memcpy(a[0], addr, 4);
+    return rt_hostent_fill(host, (const uint8_t (*)[4])a, 1);
+}
+
+/* Win64 servent: s_name@0 s_aliases@8 s_proto@16 s_port(short)@24; protoent: p_name@0
+   p_aliases@8 p_proto(short)@16. The host functions return static data, so they run locked. */
+static pthread_mutex_t g_netdb_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local struct { uint8_t ent[32]; char name[64]; char proto[16]; uint64_t aliases[1]; } g_servent;
+static _Thread_local struct { uint8_t ent[24]; char name[64]; uint64_t aliases[1]; } g_protoent;
+
+static uint64_t rt_wsa_getserv(const char *name, int32_t port, const char *proto) {
+    pthread_mutex_lock(&g_netdb_mu);
+    struct servent *se = name ? getservbyname(name, proto) : getservbyport(port, proto);
+    if (!se) { pthread_mutex_unlock(&g_netdb_mu); g_last_error = 11004; return 0; }
+    memset(&g_servent, 0, sizeof(g_servent));
+    snprintf(g_servent.name, sizeof(g_servent.name), "%s", se->s_name);
+    snprintf(g_servent.proto, sizeof(g_servent.proto), "%s", se->s_proto ? se->s_proto : "");
+    int16_t p = (int16_t)se->s_port;
+    pthread_mutex_unlock(&g_netdb_mu);
+    uint64_t np = (uint64_t)(uintptr_t)g_servent.name, ap = (uint64_t)(uintptr_t)g_servent.aliases, pp = (uint64_t)(uintptr_t)g_servent.proto;
+    memcpy(g_servent.ent, &np, 8); memcpy(g_servent.ent + 8, &ap, 8); memcpy(g_servent.ent + 16, &pp, 8); memcpy(g_servent.ent + 24, &p, 2);
+    return (uint64_t)(uintptr_t)g_servent.ent;
+}
+
+static uint64_t rt_wsa_getproto(const char *name, int32_t num) {
+    pthread_mutex_lock(&g_netdb_mu);
+    struct protoent *pe = name ? getprotobyname(name) : getprotobynumber(num);
+    if (!pe) { pthread_mutex_unlock(&g_netdb_mu); g_last_error = 11004; return 0; }
+    memset(&g_protoent, 0, sizeof(g_protoent));
+    snprintf(g_protoent.name, sizeof(g_protoent.name), "%s", pe->p_name);
+    int16_t p = (int16_t)pe->p_proto;
+    pthread_mutex_unlock(&g_netdb_mu);
+    uint64_t np = (uint64_t)(uintptr_t)g_protoent.name, ap = (uint64_t)(uintptr_t)g_protoent.aliases;
+    memcpy(g_protoent.ent, &np, 8); memcpy(g_protoent.ent + 8, &ap, 8); memcpy(g_protoent.ent + 16, &p, 2);
+    return (uint64_t)(uintptr_t)g_protoent.ent;
+}
+
+static uint32_t rt_wsa_gethostname(char *buf, int32_t len) {
+    char tmp[256];
+    if (gethostname(tmp, sizeof(tmp)) != 0) return rt_wsa_fail(errno);
+    tmp[255] = 0;
+    if (!buf || len < 0 || (size_t)len < strlen(tmp) + 1) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    memcpy(buf, tmp, strlen(tmp) + 1);
+    return 0;
+}
+
+static _Thread_local char g_ntoa_buf[16];
+static uint64_t rt_wsa_inet_ntoa(uint32_t addr) {
+    const uint8_t *b = (const uint8_t*)&addr;
+    snprintf(g_ntoa_buf, sizeof(g_ntoa_buf), "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+    return (uint64_t)(uintptr_t)g_ntoa_buf;
+}
+
+static uint32_t rt_wsa_inet_pton(int32_t af, const char *src, void *dst) {
+    int haf = rt_af_from_win(af);
+    if (haf != AF_INET && haf != AF_INET6) { g_last_error = 10047; return RT_SOCKET_ERROR; }
+    if (!src || !dst) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    return (uint32_t)inet_pton(haf, src, dst);
+}
+
+static const char *rt_wsa_inet_ntop(int32_t af, const void *src, char *dst, size_t size) {
+    int haf = rt_af_from_win(af);
+    if (haf != AF_INET && haf != AF_INET6) { g_last_error = 10047; return NULL; }
+    if (!src || !dst) { g_last_error = 87; return NULL; }
+    const char *r = inet_ntop(haf, src, dst, (socklen_t)size);
+    if (!r) g_last_error = 87; /* ERROR_INVALID_PARAMETER: buffer too small */
+    return r;
+}
+
+/* WSAAddressToString: "a.b.c.d:port" or "[v6%scope]:port"; the port is left out when 0. */
+static uint32_t rt_wsa_addr_to_str(const uint8_t *sa, uint32_t salen, char *out, size_t cap) {
+    struct sockaddr_storage hs;
+    if (!rt_sa_from_win(sa, (int32_t)salen, &hs)) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+    char a[64];
+    uint16_t port;
+    if (hs.ss_family == AF_INET) {
+        struct sockaddr_in *s = (struct sockaddr_in*)&hs;
+        inet_ntop(AF_INET, &s->sin_addr, a, sizeof(a)); port = ntohs(s->sin_port);
+        if (port) snprintf(out, cap, "%s:%u", a, port); else snprintf(out, cap, "%s", a);
+    } else if (hs.ss_family == AF_INET6) {
+        struct sockaddr_in6 *s = (struct sockaddr_in6*)&hs;
+        inet_ntop(AF_INET6, &s->sin6_addr, a, sizeof(a)); port = ntohs(s->sin6_port);
+        char sc[16] = "";
+        if (s->sin6_scope_id) snprintf(sc, sizeof(sc), "%%%u", (unsigned)s->sin6_scope_id);
+        if (port) snprintf(out, cap, "[%s%s]:%u", a, sc, port); else snprintf(out, cap, "%s%s", a, sc);
+    } else { g_last_error = 10047; return RT_SOCKET_ERROR; }
+    return 0;
+}
+
+static uint32_t rt_wsa_str_to_addr(const char *str, int32_t af, uint8_t *sa, int32_t *len) {
+    if (!str || !sa || !len) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+    char buf[128]; snprintf(buf, sizeof(buf), "%s", str);
+    uint8_t w[28]; memset(w, 0, sizeof(w));
+    unsigned long port = 0;
+    if (af == 2) {
+        char *colon = strchr(buf, ':');
+        if (colon) { *colon = 0; port = strtoul(colon + 1, NULL, 10); }
+        struct in_addr ia;
+        if (inet_pton(AF_INET, buf, &ia) != 1 || port > 65535) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+        uint16_t fam = 2, p = htons((uint16_t)port);
+        memcpy(w, &fam, 2); memcpy(w + 2, &p, 2); memcpy(w + 4, &ia, 4);
+        if (*len < 16) { *len = 16; g_last_error = 10014; return RT_SOCKET_ERROR; }
+        memcpy(sa, w, 16); *len = 16;
+        return 0;
+    }
+    if (af == 23) {
+        char *a = buf;
+        if (buf[0] == '[') {
+            a = buf + 1;
+            char *rb = strchr(a, ']');
+            if (!rb) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+            *rb = 0;
+            if (rb[1] == ':') port = strtoul(rb + 2, NULL, 10);
+        }
+        uint32_t scope = 0;
+        char *pct = strchr(a, '%');
+        if (pct) { *pct = 0; scope = (uint32_t)strtoul(pct + 1, NULL, 10); }
+        struct in6_addr i6;
+        if (inet_pton(AF_INET6, a, &i6) != 1 || port > 65535) { g_last_error = 10022; return RT_SOCKET_ERROR; }
+        uint16_t fam = 23, p = htons((uint16_t)port);
+        memcpy(w, &fam, 2); memcpy(w + 2, &p, 2); memcpy(w + 8, &i6, 16); memcpy(w + 24, &scope, 4);
+        if (*len < 28) { *len = 28; g_last_error = 10014; return RT_SOCKET_ERROR; }
+        memcpy(sa, w, 28); *len = 28;
+        return 0;
+    }
+    g_last_error = 10047;
+    return RT_SOCKET_ERROR;
+}
+"#;
+
+/// Lowering bodies for Winsock.
+pub fn api_body(sym: &str) -> Option<&'static str> {
+    Some(match sym {
+        "rt_api_ws_startup" => {
+            "c->rax = rt_wsa_startup((uint32_t)c->rcx & 0xFFFFu, (uint8_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_ws_cleanup" => "c->rax = rt_wsa_cleanup();",
+        "rt_api_ws_get_last_error" => "c->rax = g_last_error;",
+        "rt_api_ws_set_last_error" => "g_last_error = (uint32_t)c->rcx;",
+        "rt_api_ws_socket" => {
+            "c->rax = rt_wsa_socket((int32_t)c->rcx, (int32_t)c->rdx, (int32_t)c->r8);"
+        }
+        "rt_api_ws_socket_ex" => {
+            "c->rax = rt_wsa_socket_ex((int32_t)c->rcx, (int32_t)c->rdx, (int32_t)c->r8, c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
+        }
+        "rt_api_ws_closesocket" => "c->rax = rt_wsa_closesocket(c->rcx);",
+        "rt_api_ws_bind" => {
+            "c->rax = rt_wsa_bind(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (int32_t)c->r8);"
+        }
+        "rt_api_ws_listen" => "c->rax = rt_wsa_listen(c->rcx, (int32_t)c->rdx);",
+        "rt_api_ws_accept" => {
+            "c->rax = rt_wsa_accept(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (int32_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_ws_connect" => {
+            "c->rax = rt_wsa_connect(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (int32_t)c->r8);"
+        }
+        "rt_api_ws_send" => {
+            "c->rax = rt_wsa_send(c->rcx, (const void*)(uintptr_t)c->rdx, (int32_t)c->r8, (uint32_t)c->r9, NULL, 0);"
+        }
+        "rt_api_ws_sendto" => {
+            "c->rax = rt_wsa_send(c->rcx, (const void*)(uintptr_t)c->rdx, (int32_t)c->r8, (uint32_t)c->r9, (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)rd64(c->rsp + 0x28));"
+        }
+        "rt_api_ws_recv" => {
+            "c->rax = rt_wsa_recv(c->rcx, (void*)(uintptr_t)c->rdx, (int32_t)c->r8, (uint32_t)c->r9, NULL, NULL);"
+        }
+        "rt_api_ws_recvfrom" => {
+            "c->rax = rt_wsa_recv(c->rcx, (void*)(uintptr_t)c->rdx, (int32_t)c->r8, (uint32_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t*)(uintptr_t)rd64(c->rsp + 0x28));"
+        }
+        "rt_api_ws_wsasend" => {
+            "c->rax = rt_wsa_sendmsg(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), NULL, 0, rd64(c->rsp + 0x28));"
+        }
+        "rt_api_ws_wsasendto" => {
+            "c->rax = rt_wsa_sendmsg(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x28), (int32_t)rd64(c->rsp + 0x30), rd64(c->rsp + 0x38));"
+        }
+        "rt_api_ws_wsarecv" => {
+            "c->rax = rt_wsa_recvmsg(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), NULL, NULL, rd64(c->rsp + 0x28));"
+        }
+        "rt_api_ws_wsarecvfrom" => {
+            "c->rax = rt_wsa_recvmsg(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28), (int32_t*)(uintptr_t)rd64(c->rsp + 0x30), rd64(c->rsp + 0x38));"
+        }
+        "rt_api_ws_shutdown" => "c->rax = rt_wsa_shutdown(c->rcx, (int32_t)c->rdx);",
+        "rt_api_ws_getsockname" => {
+            "c->rax = rt_wsa_name(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (int32_t*)(uintptr_t)c->r8, false);"
+        }
+        "rt_api_ws_getpeername" => {
+            "c->rax = rt_wsa_name(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (int32_t*)(uintptr_t)c->r8, true);"
+        }
+        "rt_api_ws_setsockopt" => {
+            "c->rax = rt_wsa_setsockopt(c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (const uint8_t*)(uintptr_t)c->r9, (int32_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_getsockopt" => {
+            "c->rax = rt_wsa_getsockopt(c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (int32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_ioctlsocket" => {
+            "c->rax = rt_wsa_ioctl_simple(c->rcx, (uint32_t)c->rdx, (uint32_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_ws_wsaioctl" => {
+            "c->rax = rt_wsa_ioctl(c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30));"
+        }
+        "rt_api_ws_select" => {
+            "uint8_t *_sets[3] = { (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9 }; c->rax = rt_wsa_select(_sets, (const int32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_fd_isset" => {
+            "c->rax = rt_wsa_fd_isset(c->rcx, (const uint8_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_ws_poll" => {
+            "c->rax = rt_wsa_poll((uint8_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (int32_t)c->r8);"
+        }
+        "rt_api_ws_getaddrinfo" => {
+            "c->rax = rt_wsa_getaddrinfo((const char*)(uintptr_t)c->rcx, (const char*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint64_t*)(uintptr_t)c->r9, false);"
+        }
+        "rt_api_ws_getaddrinfo_w" => {
+            "char _n[1024], _s[256]; if ((c->rcx && !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _n, sizeof(_n))) || (c->rdx && !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rdx, _s, sizeof(_s)))) { g_last_error = 10022; c->rax = 10022; } else c->rax = rt_wsa_getaddrinfo(c->rcx ? _n : NULL, c->rdx ? _s : NULL, (const uint8_t*)(uintptr_t)c->r8, (uint64_t*)(uintptr_t)c->r9, true);"
+        }
+        "rt_api_ws_freeaddrinfo" => "rt_wsa_freeaddrinfo(c->rcx);",
+        "rt_api_ws_getnameinfo" => {
+            "c->rax = rt_wsa_getnameinfo((const uint8_t*)(uintptr_t)c->rcx, (int32_t)c->rdx, (char*)(uintptr_t)c->r8, (uint32_t)c->r9, (char*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), (int32_t)rd64(c->rsp + 0x30));"
+        }
+        "rt_api_ws_getnameinfo_w" => {
+            "char _h[1025], _s[64]; uint16_t *_wh = (uint16_t*)(uintptr_t)c->r8, *_ws = (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20); uint32_t _hl = (uint32_t)c->r9, _sl = (uint32_t)rd64(c->rsp + 0x28); uint32_t _r = rt_wsa_getnameinfo((const uint8_t*)(uintptr_t)c->rcx, (int32_t)c->rdx, _wh ? _h : NULL, _wh ? (uint32_t)sizeof(_h) : 0, _ws ? _s : NULL, _ws ? (uint32_t)sizeof(_s) : 0, (int32_t)rd64(c->rsp + 0x30)); if (!_r && _wh) { if (rt_utf8_to_utf16_n(_h, -1, NULL, 0) > _hl) _r = 10014; else rt_utf8_to_utf16_n(_h, -1, _wh, _hl); } if (!_r && _ws) { if (rt_utf8_to_utf16_n(_s, -1, NULL, 0) > _sl) _r = 10014; else rt_utf8_to_utf16_n(_s, -1, _ws, _sl); } if (_r) g_last_error = _r; c->rax = _r;"
+        }
+        "rt_api_ws_gethostbyname" => {
+            "c->rax = rt_wsa_gethostbyname((const char*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_ws_gethostbyaddr" => {
+            "c->rax = rt_wsa_gethostbyaddr((const uint8_t*)(uintptr_t)c->rcx, (int32_t)c->rdx, (int32_t)c->r8);"
+        }
+        "rt_api_ws_gethostname" => {
+            "c->rax = rt_wsa_gethostname((char*)(uintptr_t)c->rcx, (int32_t)c->rdx);"
+        }
+        "rt_api_ws_getservbyname" => {
+            "c->rax = c->rcx ? rt_wsa_getserv((const char*)(uintptr_t)c->rcx, 0, (const char*)(uintptr_t)c->rdx) : (g_last_error = 10014, 0);"
+        }
+        "rt_api_ws_getservbyport" => {
+            "c->rax = rt_wsa_getserv(NULL, (int32_t)(uint16_t)c->rcx, (const char*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_ws_getprotobyname" => {
+            "c->rax = c->rcx ? rt_wsa_getproto((const char*)(uintptr_t)c->rcx, 0) : (g_last_error = 10014, 0);"
+        }
+        "rt_api_ws_getprotobynumber" => "c->rax = rt_wsa_getproto(NULL, (int32_t)c->rcx);",
+        "rt_api_ws_inet_addr" => {
+            "c->rax = c->rcx ? (uint32_t)inet_addr((const char*)(uintptr_t)c->rcx) : 0xFFFFFFFFu;"
+        }
+        "rt_api_ws_inet_ntoa" => "c->rax = rt_wsa_inet_ntoa((uint32_t)c->rcx);",
+        "rt_api_ws_inet_pton" => {
+            "c->rax = rt_wsa_inet_pton((int32_t)c->rcx, (const char*)(uintptr_t)c->rdx, (void*)(uintptr_t)c->r8);"
+        }
+        "rt_api_ws_inet_pton_w" => {
+            "char _a[128]; c->rax = (c->rdx && rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rdx, _a, sizeof(_a))) ? rt_wsa_inet_pton((int32_t)c->rcx, _a, (void*)(uintptr_t)c->r8) : 0;"
+        }
+        "rt_api_ws_inet_ntop" => {
+            "c->rax = (uint64_t)(uintptr_t)rt_wsa_inet_ntop((int32_t)c->rcx, (const void*)(uintptr_t)c->rdx, (char*)(uintptr_t)c->r8, (size_t)c->r9);"
+        }
+        "rt_api_ws_inet_ntop_w" => {
+            "char _a[64]; uint16_t *_w = (uint16_t*)(uintptr_t)c->r8; c->rax = 0; if (rt_wsa_inet_ntop((int32_t)c->rcx, (const void*)(uintptr_t)c->rdx, _a, sizeof(_a)) && _w) { if (rt_utf8_to_utf16_n(_a, -1, NULL, 0) > (size_t)c->r9) g_last_error = 87; else { rt_utf8_to_utf16_n(_a, -1, _w, (size_t)c->r9); c->rax = (uint64_t)(uintptr_t)_w; } }"
+        }
+        "rt_api_ws_htons" | "rt_api_ws_ntohs" => {
+            "c->rax = (uint16_t)(((c->rcx & 0xFF) << 8) | ((c->rcx >> 8) & 0xFF));"
+        }
+        "rt_api_ws_htonl" | "rt_api_ws_ntohl" => "c->rax = __builtin_bswap32((uint32_t)c->rcx);",
+        "rt_api_ws_address_to_string_a" => {
+            "char _o[128]; uint32_t *_len = (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20); if (!_len) { g_last_error = 10014; c->rax = 0xFFFFFFFFu; } else if (rt_wsa_addr_to_str((const uint8_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, _o, sizeof(_o)) != 0) c->rax = 0xFFFFFFFFu; else { uint32_t _n = (uint32_t)strlen(_o) + 1; if (!c->r9 || *_len < _n) { *_len = _n; g_last_error = 10014; c->rax = 0xFFFFFFFFu; } else { memcpy((void*)(uintptr_t)c->r9, _o, _n); *_len = _n; c->rax = 0; } }"
+        }
+        "rt_api_ws_address_to_string_w" => {
+            "char _o[128]; uint32_t *_len = (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20); if (!_len) { g_last_error = 10014; c->rax = 0xFFFFFFFFu; } else if (rt_wsa_addr_to_str((const uint8_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, _o, sizeof(_o)) != 0) c->rax = 0xFFFFFFFFu; else { uint32_t _n = (uint32_t)rt_utf8_to_utf16_n(_o, -1, NULL, 0); if (!c->r9 || *_len < _n) { *_len = _n; g_last_error = 10014; c->rax = 0xFFFFFFFFu; } else { rt_utf8_to_utf16_n(_o, -1, (uint16_t*)(uintptr_t)c->r9, *_len); *_len = _n; c->rax = 0; } }"
+        }
+        "rt_api_ws_string_to_address_a" => {
+            "c->rax = c->r8 ? (g_last_error = 10022, 0xFFFFFFFFu) : rt_wsa_str_to_addr((const char*)(uintptr_t)c->rcx, (int32_t)c->rdx, (uint8_t*)(uintptr_t)c->r9, (int32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_string_to_address_w" => {
+            "char _s[128]; if (c->r8 || !c->rcx || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _s, sizeof(_s))) { g_last_error = 10022; c->rax = 0xFFFFFFFFu; } else c->rax = rt_wsa_str_to_addr(_s, (int32_t)c->rdx, (uint8_t*)(uintptr_t)c->r9, (int32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_event_select" => {
+            "c->rax = rt_wsa_event_select(c->rcx, c->rdx, (uint32_t)c->r8);"
+        }
+        "rt_api_ws_enum_network_events" => {
+            "c->rax = rt_wsa_enum_events(c->rcx, c->rdx, (uint8_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_ws_create_event" => {
+            "c->rax = rt_win_create_event(NULL, true, false); if (!c->rax) g_last_error = 8;"
+        }
+        "rt_api_ws_close_event" => "c->rax = rt_win_close_handle(c->rcx) ? 1 : 0;",
+        "rt_api_ws_set_event" => "c->rax = rt_win_event_op(c->rcx, 0);",
+        "rt_api_ws_reset_event" => "c->rax = rt_win_event_op(c->rcx, 1);",
+        "rt_api_ws_wait_for_multiple_events" => {
+            "uint32_t _n = (uint32_t)c->rcx; if (_n == 0 || _n > 64 || !c->rdx) { g_last_error = 87; c->rax = 0xFFFFFFFFu; } else c->rax = rt_ko_wait(c, _n, (const uint64_t*)(uintptr_t)c->rdx, (uint32_t)c->r8 != 0, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20) != 0);"
+        }
+        // Winsock 1.1 GUI notifications, blocking hooks and socket duplication have no honest
+        // equivalent here: they fail with WSAEOPNOTSUPP, as Winsock 2 does for removed calls.
+        "rt_api_ws_unsupported_int" => "g_last_error = 10045; c->rax = 0xFFFFFFFFu;",
+        "rt_api_ws_unsupported_ptr" => "g_last_error = 10045; c->rax = 0;",
+        "rt_api_ws_is_blocking" => "c->rax = 0;",
+        "rt_api_if_nametoindex" => {
+            "c->rax = c->rcx ? (uint32_t)if_nametoindex((const char*)(uintptr_t)c->rcx) : 0;"
+        }
+        "rt_api_if_indextoname" => {
+            "char _n[IF_NAMESIZE + 1]; c->rax = 0; if (c->rdx && if_indextoname((unsigned)(uint32_t)c->rcx, _n)) { memcpy((void*)(uintptr_t)c->rdx, _n, strlen(_n) + 1); c->rax = c->rdx; } else g_last_error = 87;"
+        }
+        _ => return None,
+    })
+}

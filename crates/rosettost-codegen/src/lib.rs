@@ -3,6 +3,7 @@ mod arm64_glue;
 mod files_glue;
 mod glue;
 mod gui_glue;
+mod net_glue;
 mod process_glue;
 mod registry_glue;
 mod sync_glue;

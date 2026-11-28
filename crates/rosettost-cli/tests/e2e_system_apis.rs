@@ -109,3 +109,14 @@ fn file_system_calls_follow_windows_rules() {
     assert_all_checks_passed(&out, "glue_files=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn sockets_behave_like_winsock() {
+    let tmp = fresh_dir("net");
+    let Some(bin) = build_fixture(&tmp, "glue_net_win64", &["-lws2_32", "-liphlpapi"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_net=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
