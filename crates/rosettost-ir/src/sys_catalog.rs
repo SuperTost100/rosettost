@@ -1070,6 +1070,21 @@ sys_table! {
     "netapi32": "NetGetDCName" => Security, "rt_api_net_get_dc_name", "NERR_DCNotFound: no domain";
     "netapi32": "NetUserGetInfo" => Security, "rt_api_net_user_get_info", "the current user from getpwuid";
     "netapi32": "NetApiBufferFree" => Security, "rt_api_net_api_buffer_free", "free the result block";
+    "kernel32": "DisableThreadLibraryCalls" => Direct, "rt_api_disable_thread_library_calls", "no DLL_THREAD_* for that DllMain";
+    "iphlpapi": "GetIfTable2" => Sockets, "rt_api_get_if_table2", "if_nameindex + getifaddrs as MIB_IF_ROW2";
+    "iphlpapi": "GetIfTable2Ex" => Sockets, "rt_api_get_if_table2_ex", "if_nameindex + getifaddrs as MIB_IF_ROW2";
+    "iphlpapi": "FreeMibTable" => Sockets, "rt_api_free_mib_table", "free the table block";
+    "iphlpapi": "ConvertInterfaceLuidToNameW" => Sockets, "rt_api_convert_interface_luid_to_name_w", "host interface name";
+    "iphlpapi": "ConvertInterfaceLuidToNameA" => Sockets, "rt_api_convert_interface_luid_to_name_a", "host interface name";
+    "iphlpapi": "ConvertInterfaceNameToLuidW" => Sockets, "rt_api_convert_interface_name_to_luid_w", "host interface by name";
+    "iphlpapi": "ConvertInterfaceIndexToLuid" => Sockets, "rt_api_convert_interface_index_to_luid", "host interface by index";
+    "iphlpapi": "ConvertInterfaceLuidToIndex" => Sockets, "rt_api_convert_interface_luid_to_index", "host interface index";
+    "rpcrt4": "UuidToStringW" => Security, "rt_api_uuid_to_string_w", "lower-case UUID string";
+    "rpcrt4": "UuidToStringA" => Security, "rt_api_uuid_to_string_a", "lower-case UUID string";
+    "rpcrt4": "UuidFromStringW" => Security, "rt_api_uuid_from_string_w", "parse the 36-character form";
+    "rpcrt4": "UuidFromStringA" => Security, "rt_api_uuid_from_string_a", "parse the 36-character form";
+    "rpcrt4": "UuidCreate" => Security, "rt_api_uuid_create", "random version 4 UUID";
+    "rpcrt4": "RpcStringFreeW" | "RpcStringFreeA" => Security, "rt_api_rpc_string_free", "free and clear the string";
 }
 
 #[cfg(test)]

@@ -820,6 +820,81 @@ fn switch_tables_with_cases_outside_the_function_keep_every_case() {
 }
 
 #[test]
+fn load_dll_links_a_plugin_the_program_loads_by_name() {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_plugin_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let plugin = tmp.join("plugin.dll");
+    let host = tmp.join("plugin_host.exe");
+    let build = |args: &[&str], src: &str, out: &Path| {
+        let o = Command::new("x86_64-w64-mingw32-gcc")
+            .args(args)
+            .arg("-I")
+            .arg(repo_root().join("tests/fixtures"))
+            .arg(repo_root().join("tests/fixtures").join(src))
+            .arg("-o")
+            .arg(out)
+            .args(["-liphlpapi", "-lrpcrt4", "-lkernel32"])
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "{src}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    build(
+        &["-O2", "-shared", "-nostdlib", "-e", "DllMain"],
+        "plugin_dll_win64.c",
+        &plugin,
+    );
+    build(
+        &["-O2", "-nostdlib", "-e", "entry"],
+        "plugin_host_win64.c",
+        &host,
+    );
+
+    let convert = |extra: &[&std::ffi::OsStr], out: &Path| {
+        let conv = Command::new(rosettost_bin())
+            .args(["convert", "--host-binary"])
+            .args(extra)
+            .arg(&host)
+            .arg("-o")
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(
+            conv.status.success(),
+            "convert failed: {}",
+            String::from_utf8_lossy(&conv.stderr)
+        );
+    };
+    // Nothing imports plugin.dll, so only --load-dll links it.
+    let with = tmp.join("plugin_host_with");
+    convert(&["--load-dll".as_ref(), plugin.as_os_str()], &with);
+    let run = Command::new(&with).current_dir(&tmp).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && !stdout.contains("FAIL") && stdout.contains("plugin_host=ok"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let without = tmp.join("plugin_host_without");
+    convert(&[], &without);
+    let run = Command::new(&without).current_dir(&tmp).output().unwrap();
+    assert!(
+        String::from_utf8_lossy(&run.stdout).contains("FAIL plugin_loads_by_name"),
+        "{run:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn far_branches_through_memory_trap_instead_of_breaking_the_build() {
     let tmp = std::env::temp_dir().join(format!("rosettost_e2e_far_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);

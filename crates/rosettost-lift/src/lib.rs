@@ -169,6 +169,52 @@ fn collect_dll_deps(
     Ok(())
 }
 
+/// Adds DLLs the program loads by name at run time (`LoadLibrary` of a plugin or a Python
+/// extension module), after their own companion DLLs, to the list `discover_companion_dlls`
+/// returned. Every module is linked in at conversion time, so such a DLL has to be named up
+/// front. A DLL already in the list is skipped.
+pub fn add_runtime_dlls(
+    main_pe: &PeFile,
+    main_exe_name: Option<&str>,
+    search_dirs: &[PathBuf],
+    dlls: &mut Vec<(String, PeFile)>,
+    extra: &[PathBuf],
+) -> Result<(), LiftError> {
+    let mut visited: BTreeSet<String> = dlls.iter().map(|(n, _)| n.clone()).collect();
+    if let Some(exe_name) = main_exe_name {
+        visited.insert(exe_name.to_ascii_lowercase());
+    }
+    for path in extra {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        let bytes = fs::read(path).map_err(|source| LiftError::DllIo {
+            path: path.clone(),
+            source,
+        })?;
+        let dll_pe = PeFile::parse(bytes)?;
+        if dll_pe.architecture != main_pe.architecture {
+            return Err(LiftError::DllArchitectureMismatch {
+                dll: name,
+                found: dll_pe.architecture.display_name(),
+                expected: main_pe.architecture.display_name(),
+            });
+        }
+        // Its imports may name DLLs next to it as well as next to the program.
+        let mut dirs = search_dirs.to_vec();
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs.push(parent.to_path_buf());
+        }
+        collect_dll_deps(&dll_pe, main_pe.architecture, &dirs, &mut visited, dlls)?;
+        dlls.push((name, dll_pe));
+    }
+    Ok(())
+}
+
 fn find_file_case_insensitive(search_dirs: &[PathBuf], target_lower: &str) -> Option<PathBuf> {
     for dir in search_dirs {
         let Ok(entries) = fs::read_dir(dir) else {

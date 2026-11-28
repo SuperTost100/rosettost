@@ -4,9 +4,9 @@
 //! `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, console_ui_glue, files_glue, idn_glue, ldap_glue, net_glue, netapi_glue,
-    ole_shell_glue, process_glue, registry_glue, security_glue, shlwapi_glue, sync_glue,
-    sysinfo_glue,
+    comm_glue, console_ui_glue, files_glue, idn_glue, iphlp_rpc_glue, ldap_glue, net_glue,
+    netapi_glue, ole_shell_glue, process_glue, registry_glue, security_glue, shlwapi_glue,
+    sync_glue, sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -69,6 +69,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::Sockets) {
         out.push_str(net_glue::GLUE_NET_C);
         out.push_str(ldap_glue::GLUE_LDAP_C);
+        out.push_str(iphlp_rpc_glue::GLUE_IPHLP_C);
     }
     if f.contains(&Feature::Security) {
         if f.contains(&Feature::DynamicLoader) {
@@ -76,6 +77,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         }
         out.push_str(security_glue::GLUE_SECURITY_C);
         out.push_str(netapi_glue::GLUE_NETAPI_C);
+        out.push_str(iphlp_rpc_glue::GLUE_RPC_UUID_C);
     }
     if f.contains(&Feature::Registry) {
         if needs_kobj(f) {
@@ -104,6 +106,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| ole_shell_glue::api_body(sym))
         .or_else(|| console_ui_glue::api_body(sym))
         .or_else(|| netapi_glue::api_body(sym))
+        .or_else(|| iphlp_rpc_glue::api_body(sym))
         .or_else(|| idn_glue::api_body(sym))
 }
 

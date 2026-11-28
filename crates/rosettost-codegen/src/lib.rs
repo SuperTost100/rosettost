@@ -8,6 +8,7 @@ mod files_glue;
 mod glue;
 mod gui_glue;
 mod idn_glue;
+mod iphlp_rpc_glue;
 mod ldap_glue;
 mod loader_glue;
 mod net_glue;
@@ -1017,6 +1018,11 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str(glue::GLUE_DYNAMIC_LOADER_C);
     }
     if crt_glue::uses_crt(module) {
+        // With the process glue, _spawn* start children through it and return kernel32
+        // process handles, as msvcrt does.
+        if f.contains(&Feature::Process) {
+            out.push_str(process_glue::PROC_SPAWN_DECLS_C);
+        }
         for part in crt_glue::CRT_GLUE_C {
             out.push_str(part);
         }
