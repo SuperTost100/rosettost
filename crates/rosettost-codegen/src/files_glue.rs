@@ -772,6 +772,19 @@ static uint64_t rt_win_temp_file_name(const char *dir, const char *prefix, uint3
 
 /* SearchPath: a path searches only itself; a bare name searches the program's folder, the current
    directory and PATH. ext is appended when the name has no extension. */
+/* SetSearchPathMode(flags): BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE (1) or ..._DISABLE_...
+   (0x10000), with BASE_SEARCH_PATH_PERMANENT (0x8000) to lock the choice. Safe search moves the
+   current folder after the system folders, which SearchPath has none of here, so the mode is
+   checked and remembered but changes no lookup. */
+static int g_search_mode_permanent = 0;
+static uint64_t rt_set_search_path_mode(uint32_t flags) {
+    uint32_t mode = flags & ~0x8000u;
+    if (mode != 0x1u && mode != 0x10000u) { g_last_error = 87; return 0; }
+    if (__atomic_load_n(&g_search_mode_permanent, __ATOMIC_SEQ_CST)) { g_last_error = 5; return 0; }
+    if (flags & 0x8000u) __atomic_store_n(&g_search_mode_permanent, 1, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
 static uint64_t rt_win_search_path(const char *path, const char *file, const char *ext, uint32_t cap, void *buf, uint64_t *file_part, bool wide) {
     if (!file || !*file) { g_last_error = 87; return 0; }
     const char *base = file;
@@ -1088,6 +1101,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_search_path_a" => {
             "c->rax = rt_win_search_path((const char*)(uintptr_t)c->rcx, (const char*)(uintptr_t)c->rdx, (const char*)(uintptr_t)c->r8, (uint32_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint64_t*)(uintptr_t)rd64(c->rsp + 0x28), false);"
         }
+        "rt_api_set_search_path_mode" => "c->rax = rt_set_search_path_mode((uint32_t)c->rcx);",
         "rt_api_search_path_w" => {
             "RT_W2U(_path, c->rcx, 0); RT_W2U(_file, c->rdx, 0); RT_W2U(_ext, c->r8, 0); c->rax = rt_win_search_path(_path, _file, _ext, (uint32_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint64_t*)(uintptr_t)rd64(c->rsp + 0x28), true);"
         }

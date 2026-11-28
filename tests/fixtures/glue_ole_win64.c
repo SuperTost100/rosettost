@@ -21,6 +21,29 @@ static IUnknown g_obj = { &g_vtbl };
 
 static DWORD prefix(BSTR b) { return ((const DWORD *)b)[-1]; }
 
+/* MFC's startup: LoadTypeLib on the program's own path fails without a type library reader,
+   leaving the pointer NULL, and CoRegisterMessageFilter swaps the thread's filter, handing the
+   caller the previous one. */
+typedef struct { const void *vtbl; LONG refs; } FilterObj;
+static HRESULT STDMETHODCALLTYPE filter_qi(FilterObj *o, REFIID iid, void **out) { (void)o; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG STDMETHODCALLTYPE filter_addref(FilterObj *o) { return (ULONG)++o->refs; }
+static ULONG STDMETHODCALLTYPE filter_release(FilterObj *o) { return (ULONG)--o->refs; }
+static const void *const g_filter_vtbl[3] = { (const void *)filter_qi, (const void *)filter_addref, (const void *)filter_release };
+static void typelib_and_filter_checks(void) {
+    ITypeLib *tl = (ITypeLib *)1;
+    check_num("load_type_lib_fails", LoadTypeLib(L"C:\\nowhere\\x.tlb", &tl) == TYPE_E_CANTLOADLIBRARY && tl == NULL, 0);
+    tl = (ITypeLib *)1;
+    check("load_type_lib_ex_fails", LoadTypeLibEx(L"x.tlb", REGKIND_NONE, &tl) == TYPE_E_CANTLOADLIBRARY && tl == NULL);
+    check("load_type_lib_null_out", LoadTypeLib(L"x.tlb", NULL) == E_INVALIDARG);
+    FilterObj f = { g_filter_vtbl, 1 };
+    LPMESSAGEFILTER old = (LPMESSAGEFILTER)1;
+    check("register_filter", CoRegisterMessageFilter((LPMESSAGEFILTER)&f, &old) == S_OK && old == NULL && f.refs == 2);
+    old = NULL;
+    check("revoke_filter_returns_it", CoRegisterMessageFilter(NULL, &old) == S_OK && old == (LPMESSAGEFILTER)&f && f.refs == 2);
+    if (old) old->lpVtbl->Release(old);
+    check("filter_released", f.refs == 1);
+}
+
 static void bstr_checks(void) {
     BSTR b = SysAllocString(L"Hello");
     check("alloc_text", b && wseq(b, L"Hello") && b[5] == 0);
@@ -215,6 +238,7 @@ static void char_checks(void) {
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     bstr_checks();
+    typelib_and_filter_checks();
     variant_checks();
     com_checks();
     loader_checks();

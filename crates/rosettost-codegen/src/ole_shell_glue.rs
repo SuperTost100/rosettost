@@ -310,6 +310,19 @@ static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cc
     return 39;
 }
 
+/* CoRegisterMessageFilter(new, &old): the calling thread's message filter. The new one is held,
+   and the old one goes to the caller, or is released when it doesn't ask for it. No call ever
+   waits on another apartment here, so the filter is never consulted. */
+static _Thread_local uint64_t g_msg_filter = 0;
+static uint32_t rt_co_register_message_filter(CpuState *c, uint64_t filter, uint64_t old_out) {
+    if (filter) rt_com_call(c, filter, 1);
+    uint64_t old = g_msg_filter;
+    g_msg_filter = filter;
+    if (old_out) RT_OLE_WRP(old_out, old);
+    else if (old) rt_com_call(c, old, 2);
+    return RT_S_OK;
+}
+
 /* CoCreateGuid: a random (version 4, RFC 4122 variant) GUID from the system's random source. */
 static uint32_t rt_co_create_guid(uint8_t *g) {
     if (!g) return RT_OLE_E_INVALIDARG;
@@ -611,6 +624,17 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
         // BSTRs. SysAllocString(psz), SysAllocStringLen(str, cch), SysAllocStringByteLen(psz, cb).
         // No COM object sets error information, so there is never any to return.
+        // shortcut: there is no type library reader, so every type library fails to load as one
+        // that isn't there would; MFC and ATL apps check the result.
+        "rt_api_load_type_lib" => {
+            "if (!c->rdx) c->rax = RT_OLE_E_INVALIDARG; else { RT_OLE_WRP(c->rdx, 0); c->rax = 0x80029C4Au; } /* TYPE_E_CANTLOADLIBRARY */"
+        }
+        "rt_api_load_type_lib_ex" => {
+            "if (!c->r8) c->rax = RT_OLE_E_INVALIDARG; else { RT_OLE_WRP(c->r8, 0); c->rax = 0x80029C4Au; }"
+        }
+        "rt_api_co_register_message_filter" => {
+            "c->rax = rt_co_register_message_filter(c, c->rcx, c->rdx);"
+        }
         "rt_api_get_error_info" => {
             "uint64_t *_pp = (uint64_t*)(uintptr_t)c->rdx; if ((uint32_t)c->rcx != 0 || !_pp) c->rax = 0x80070057u; /* E_INVALIDARG */ else { *_pp = 0; c->rax = 1; /* S_FALSE */ }"
         }

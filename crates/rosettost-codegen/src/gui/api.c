@@ -585,10 +585,16 @@ static bool rt_gui_window_server(void) {
 #endif
 }
 #define RT_HWINSTA 0x7F000C04u
+#define RT_HDESK 0x7F000C08u /* the desktop "Default" in WinSta0, every thread's */
 RT_GUI_API(rt_api_get_process_window_station) { GRET(RT_HWINSTA); }
+RT_GUI_API(rt_api_get_thread_desktop) {
+    if (!GU(0)) { g_last_error = 87; GRET(0); return; }
+    GRET(RT_HDESK);
+}
 /* GetUserObjectInformation(hObj, nIndex, pvInfo, nLength, lpnLengthNeeded) */
 static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_t len, uint8_t *needed, bool wide) {
-    if ((uint32_t)h != RT_HWINSTA || (h >> 32)) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
+    bool desk = (uint32_t)h == RT_HDESK;
+    if (((uint32_t)h != RT_HWINSTA && !desk) || (h >> 32)) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
     uint8_t buf[64];
     uint32_t n;
     const char *text = NULL;
@@ -598,8 +604,8 @@ static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_
         memcpy(buf, f, 12); n = 12;
         break;
     }
-    case 2: text = "WinSta0"; break;       /* UOI_NAME */
-    case 3: text = "WindowStation"; break; /* UOI_TYPE */
+    case 2: text = desk ? "Default" : "WinSta0"; break;       /* UOI_NAME */
+    case 3: text = desk ? "Desktop" : "WindowStation"; break; /* UOI_TYPE */
     case 4: n = 0; break;                  /* UOI_USER_SID: no user is tied to it */
     default: g_last_error = 87; return 0;
     }

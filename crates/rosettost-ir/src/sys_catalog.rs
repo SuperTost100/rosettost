@@ -190,6 +190,8 @@ fn oleaut32_ordinal_name(ord: u16) -> Option<&'static str> {
         26 => "SafeArrayPutElement",
         411 => "SafeArrayCreateVector",
         200 => "GetErrorInfo",
+        161 => "LoadTypeLib",
+        183 => "LoadTypeLibEx",
         _ => return None,
     })
 }
@@ -380,6 +382,7 @@ sys_table! {
     "kernel32": "GetTempFileNameW" => FileIo, "rt_api_get_temp_file_name_w", "O_EXCL create of <prefix><hex>.TMP";
     "kernel32": "SearchPathA" => FileIo, "rt_api_search_path_a", "program folder, cwd, PATH";
     "kernel32": "SearchPathW" => FileIo, "rt_api_search_path_w", "program folder, cwd, PATH";
+    "kernel32": "SetSearchPathMode" => FileIo, "rt_api_set_search_path_mode", "safe search mode, until made permanent";
     "kernel32": "NeedCurrentDirectoryForExePathA" => FileIo, "rt_api_need_current_dir_for_exe_path", "NoDefaultCurrentDirectoryInExePath";
     "kernel32": "NeedCurrentDirectoryForExePathW" => FileIo, "rt_api_need_current_dir_for_exe_path", "NoDefaultCurrentDirectoryInExePath";
     "kernel32": "MoveFileA" => FileIo, "rt_api_move_file_a", "rename (copy across volumes)";
@@ -997,6 +1000,9 @@ sys_table! {
 
     // --- oleaut32 BSTRs and VARIANTs, ole32 COM basics ---
     "oleaut32": "GetErrorInfo" => SystemInfo, "rt_api_get_error_info", "S_FALSE: no error object";
+    "oleaut32": "LoadTypeLib" => SystemInfo, "rt_api_load_type_lib", "TYPE_E_CANTLOADLIBRARY: no type library reader";
+    "oleaut32": "LoadTypeLibEx" => SystemInfo, "rt_api_load_type_lib_ex", "TYPE_E_CANTLOADLIBRARY: no type library reader";
+    "ole32": "CoRegisterMessageFilter" => SystemInfo, "rt_api_co_register_message_filter", "per-thread filter, swapped";
     "oleaut32": "SysAllocString" => SystemInfo, "rt_api_sys_alloc_string", "length-prefixed UTF-16 block";
     "oleaut32": "SysAllocStringLen" => SystemInfo, "rt_api_sys_alloc_string_len", "length-prefixed UTF-16 block";
     "oleaut32": "SysAllocStringByteLen" => SystemInfo, "rt_api_sys_alloc_string_byte_len", "length-prefixed byte block";

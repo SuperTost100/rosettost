@@ -511,6 +511,17 @@ static HWND make_window(const WCHAR *cls, WNDPROC proc, DWORD style, HWND owner,
     return CreateWindowExW(0, cls, L"w", style, x, 100, 300, 200, owner, NULL, GetModuleHandleW(NULL), NULL);
 }
 
+/* The thread's desktop, "Default" in WinSta0, as MFC asks for it at startup. */
+static void test_thread_desktop(void) {
+    HDESK d = GetThreadDesktop(GetCurrentThreadId());
+    static WCHAR name[64], type[64];
+    DWORD need = 0;
+    check("thread_desktop", d != NULL && GetUserObjectInformationW(d, UOI_NAME, name, sizeof name, &need) && wseq(name, L"Default") &&
+                                GetUserObjectInformationW(d, UOI_TYPE, type, sizeof type, &need) && wseq(type, L"Desktop"));
+    SetLastError(0);
+    check_num("thread_desktop_bad_thread", GetThreadDesktop(0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+}
+
 static void test_windows(HWND main) {
     HMENU bar = CreateMenu();
     AppendMenuW(bar, MF_STRING, 1, L"&File");
@@ -820,6 +831,7 @@ void entry(void) {
         if (wstarts(p, L"--child")) ExitProcess(7);
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     GetCurrentDirectoryW(MAX_PATH, g_dir);
+    test_thread_desktop();
     test_wsprintf();
     test_crack_url();
     test_guids();

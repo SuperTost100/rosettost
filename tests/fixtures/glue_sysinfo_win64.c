@@ -24,6 +24,13 @@ void entry(void) {
     check("version_ex", GetVersionExW((OSVERSIONINFOW *)&vi) && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0 && vi.dwBuildNumber == 19045 && vi.wProductType == VER_NT_WORKSTATION);
     DWORD v = GetVersion();
     check_num("get_version", (v & 0xFF) == 10 && ((v >> 16) & 0xFFFF) == 19045, v);
+    /* SetSearchPathMode: safe search on or off, until a mode is made permanent */
+    SetLastError(0);
+    check_num("search_path_mode_invalid", !SetSearchPathMode(0) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    check("search_path_mode_safe", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE) && SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE));
+    check("search_path_mode_permanent", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
+    SetLastError(0);
+    check_num("search_path_mode_locked", !SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE) && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
     RTL_OSVERSIONINFOW rv; zero(&rv, sizeof(rv)); rv.dwOSVersionInfoSize = sizeof(rv);
     check("rtl_get_version", RtlGetVersion(&rv) == 0 && rv.dwMajorVersion == 10 && rv.dwBuildNumber == 19045);
     OSVERSIONINFOEXW want; zero(&want, sizeof(want)); want.dwOSVersionInfoSize = sizeof(want);
