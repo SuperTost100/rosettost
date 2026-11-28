@@ -4,7 +4,9 @@
    Parts end at the right edges SB_SETPARTS gives (-1: the window's right edge), with a
    2-pixel gap between them; text is split at tabs into left, centered and right pieces.
    Unless CCS_NORESIZE, the bar keeps itself at the bottom (or top, CCS_TOP) of its parent,
-   full width, whenever it gets WM_SIZE, as apps expect. */
+   full width, whenever it gets WM_SIZE, as apps expect.
+   shortcut: SB_SETICON icons are kept but not drawn, and SB_SETTIPTEXT tips are kept but
+   not shown; draw them once icons have pixels (resources.c) and the bar owns a tooltip. */
 #define RT_SBT_OWNERDRAW 0x1000u
 #define RT_SBT_NOBORDERS 0x100u
 #define RT_SBT_POPOUT 0x200u

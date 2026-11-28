@@ -8,6 +8,9 @@
 
    Item handles are table indexes above RT_TV_HBASE, so stale or foreign handles are
    rejected instead of dereferenced.
+   shortcut: every row is one item height (TVIF_INTEGRAL is stored, not laid out), there is
+   no horizontal scrolling, and TVS_SINGLEEXPAND does not fold the other branches; add them
+   when an app's tree depends on them.
 
    Layout (as classic comctl32): every level is `indent` pixels wide; with TVS_LINESATROOT
    root items get a level for their lines and buttons; then the state image, the image and
@@ -1335,7 +1338,10 @@ static uint64_t rt_tv_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         rt_cc_set64(ht, 16, rt_tv_h(it));
         return rt_tv_h(it);
     }
-    case 0x1112u: g_last_error = 120; return 0; /* TVM_CREATEDRAGIMAGE: shortcut, no drag images; build one from the item's row when an app needs it */
+    case 0x1112u: /* TVM_CREATEDRAGIMAGE
+        shortcut: no drag images (fails with ERROR_CALL_NOT_IMPLEMENTED), build one from the item's row when an app drags tree items */
+        g_last_error = 120;
+        return 0;
     case 0x1113u: case 0x1115u: { /* TVM_SORTCHILDREN, TVM_SORTCHILDRENCB */
         uint64_t hp = msg == 0x1113u ? lp : (lp ? rt_cc_u64((const void *)(uintptr_t)lp, 0) : 0);
         uint64_t cb = (msg == 0x1115u && lp) ? rt_cc_u64((const void *)(uintptr_t)lp, 8) : 0;
