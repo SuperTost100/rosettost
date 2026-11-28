@@ -1,0 +1,174 @@
+/* Security and crypto: tokens for the current user, SIDs, security descriptors and SDDL,
+   privileges, random numbers, CryptoAPI and bcrypt hashes (known test vectors), profile
+   folders, IsTextUnicode, ImageNtHeader, vectored handler registration and SSPI failures. */
+#include "glue_common.h"
+#include <sddl.h>
+#include <aclapi.h>
+#include <wincrypt.h>
+#include <bcrypt.h>
+#include <userenv.h>
+#define SECURITY_WIN32
+#include <sspi.h>
+
+BOOLEAN WINAPI SystemFunction036(PVOID buf, ULONG len);
+PIMAGE_NT_HEADERS WINAPI ImageNtHeader(PVOID base);
+
+static unsigned char g_tok[1024];
+static WCHAR g_w[1024];
+static char g_s[1024];
+
+static int hex_is(const unsigned char *d, DWORD n, const char *hex) {
+    static const char digits[] = "0123456789abcdef";
+    for (DWORD i = 0; i < n; i++) {
+        if (hex[2 * i] != digits[d[i] >> 4] || hex[2 * i + 1] != digits[d[i] & 15]) return 0;
+    }
+    return hex[2 * n] == 0;
+}
+
+static int bcrypt_digest(LPCWSTR alg, ULONG flags, const char *key, const char *msg, unsigned char *out, ULONG outlen) {
+    BCRYPT_ALG_HANDLE a = NULL; BCRYPT_HASH_HANDLE h = NULL;
+    if (BCryptOpenAlgorithmProvider(&a, alg, NULL, flags) != 0) return 0;
+    DWORD dl = 0, got = 0;
+    if (BCryptGetProperty(a, BCRYPT_HASH_LENGTH, (PUCHAR)&dl, sizeof(dl), &got, 0) != 0 || dl != outlen) return 0;
+    if (BCryptCreateHash(a, &h, NULL, 0, (PUCHAR)key, key ? slen(key) : 0, 0) != 0) return 0;
+    BCryptHashData(h, (PUCHAR)msg, slen(msg), 0);
+    int ok = BCryptFinishHash(h, out, outlen, 0) == 0;
+    BCryptDestroyHash(h);
+    BCryptCloseAlgorithmProvider(a, 0);
+    return ok;
+}
+
+static int crypt_digest(ALG_ID id, const char *msg, unsigned char *out, DWORD outlen) {
+    HCRYPTPROV p = 0; HCRYPTHASH h = 0;
+    if (!CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) return 0;
+    if (!CryptCreateHash(p, id, 0, 0, &h)) return 0;
+    CryptHashData(h, (const BYTE *)msg, slen(msg), 0);
+    DWORD size = 0, sl = sizeof(size);
+    int ok = CryptGetHashParam(h, HP_HASHSIZE, (BYTE *)&size, &sl, 0) && size == outlen;
+    DWORD len = outlen;
+    ok = ok && CryptGetHashParam(h, HP_HASHVAL, out, &len, 0) && len == outlen;
+    CryptDestroyHash(h);
+    CryptReleaseContext(p, 0);
+    return ok;
+}
+
+void entry(void) {
+    g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD len = 0;
+
+    /* The process token describes the current user. */
+    HANDLE tok = NULL;
+    check("open_process_token", OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && tok);
+    SetLastError(0);
+    check_num("token_user_size", !GetTokenInformation(tok, TokenUser, NULL, 0, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 16, GetLastError());
+    check("token_user", GetTokenInformation(tok, TokenUser, g_tok, sizeof(g_tok), &len));
+    PSID user = ((TOKEN_USER *)g_tok)->User.Sid;
+    LPSTR sidstr = NULL;
+    check("user_sid_string", IsValidSid(user) && ConvertSidToStringSidA(user, &sidstr) && contains(sidstr, "S-1-5-21-"));
+    LocalFree(sidstr);
+    TOKEN_ELEVATION el; el.TokenIsElevated = 7;
+    check("token_elevation", GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &len) && el.TokenIsElevated <= 1);
+    static unsigned char groups[1024];
+    check("token_groups", GetTokenInformation(tok, TokenGroups, groups, sizeof(groups), &len) && ((TOKEN_GROUPS *)groups)->GroupCount >= 3);
+
+    /* SIDs. */
+    SID_IDENTIFIER_AUTHORITY world = SECURITY_WORLD_SID_AUTHORITY, nt = SECURITY_NT_AUTHORITY;
+    PSID everyone = NULL, admins = NULL, parsed = NULL;
+    check("allocate_sid", AllocateAndInitializeSid(&world, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &everyone));
+    check("allocate_admins", AllocateAndInitializeSid(&nt, 2, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS, 0, 0, 0, 0, 0, 0, &admins));
+    BOOL member = FALSE;
+    check("member_of_everyone", CheckTokenMembership(NULL, everyone, &member) && member);
+    check("string_sid", ConvertStringSidToSidA("S-1-5-32-544", &parsed) && EqualSid(parsed, admins) && GetLengthSid(admins) == 16);
+    check("sid_fields", *GetSidSubAuthorityCount(admins) == 2 && *GetSidSubAuthority(admins, 1) == DOMAIN_ALIAS_RID_ADMINS);
+    static unsigned char copy[64];
+    SetLastError(0);
+    check_num("copy_sid_small", !CopySid(8, copy, admins) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, GetLastError());
+    check("copy_sid", CopySid(sizeof(copy), copy, admins) && EqualSid(copy, admins) && !EqualSid(copy, everyone));
+    DWORD nlen = 64, dlen = 64; SID_NAME_USE use;
+    static char name[64], dom[64];
+    check("lookup_account_sid", LookupAccountSidA(NULL, admins, name, &nlen, dom, &dlen, &use) && seq(name, "Administrators") && seq(dom, "BUILTIN"));
+    nlen = 64; dlen = 64;
+    check("lookup_user_sid", LookupAccountSidA(NULL, user, name, &nlen, dom, &dlen, &use) && use == SidTypeUser && nlen > 0);
+    LocalFree(parsed);
+    FreeSid(admins);
+
+    /* Privileges and impersonation. */
+    LUID luid;
+    check("lookup_privilege", LookupPrivilegeValueW(NULL, L"SeDebugPrivilege", &luid) && luid.LowPart == 20);
+    SetLastError(0);
+    check_num("unknown_privilege", !LookupPrivilegeValueA(NULL, "SeNoSuchPrivilege", &luid) && GetLastError() == ERROR_NO_SUCH_PRIVILEGE, GetLastError());
+    TOKEN_PRIVILEGES tp; tp.PrivilegeCount = 1; tp.Privileges[0].Luid.LowPart = 20; tp.Privileges[0].Luid.HighPart = 0; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    SetLastError(0);
+    check_num("adjust_privileges_not_held", AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL) && GetLastError() == ERROR_NOT_ALL_ASSIGNED, GetLastError());
+    HANDLE tt = NULL;
+    SetLastError(0);
+    check_num("no_thread_token", !OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt) && GetLastError() == ERROR_NO_TOKEN, GetLastError());
+    check("impersonate_self", ImpersonateSelf(SecurityImpersonation) && OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt) && tt);
+    CloseHandle(tt);
+    check("revert_to_self", RevertToSelf());
+    CloseHandle(tok);
+    DWORD ul = 2;
+    SetLastError(0);
+    check_num("user_name_size", !GetUserNameW(g_w, &ul) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && ul > 1, GetLastError());
+    ul = 1024;
+    check("user_name", GetUserNameA(g_s, &ul) && ul == slen(g_s) + 1);
+
+    /* Security descriptors. */
+    SECURITY_DESCRIPTOR sd;
+    BOOL present = FALSE, defaulted = TRUE; PACL dacl = (PACL)1;
+    check("security_descriptor", InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE)
+          && GetSecurityDescriptorDacl(&sd, &present, &dacl, &defaulted) && present && dacl == NULL && !defaulted);
+    PSECURITY_DESCRIPTOR psd = NULL; ULONG sdlen = 0;
+    check("sddl", ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;GA;;;WD)(A;;0x1200a9;;;BU)", SDDL_REVISION_1, &psd, &sdlen) && sdlen > 20);
+    PSID owner = NULL; BOOL od = TRUE;
+    PSID admins2 = NULL; ConvertStringSidToSidW(L"BA", &admins2);
+    check("sddl_owner", GetSecurityDescriptorOwner(psd, &owner, &od) && admins2 && EqualSid(owner, admins2));
+    check("sddl_dacl", GetSecurityDescriptorDacl(psd, &present, &dacl, &defaulted) && present && dacl && dacl->AceCount == 2);
+    LocalFree(psd); LocalFree(admins2);
+    SetLastError(0);
+    check_num("sddl_bad", !ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(Z;;GA;;;WD)", SDDL_REVISION_1, &psd, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    HANDLE f = CreateFileA("owned.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CloseHandle(f);
+    PSECURITY_DESCRIPTOR fsd = NULL; PSID fowner = NULL; PACL fdacl = NULL;
+    DWORD err = GetNamedSecurityInfoW(L"owned.txt", SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &fowner, NULL, &fdacl, NULL, &fsd);
+    check_num("file_owner_is_user", err == ERROR_SUCCESS && fowner && EqualSid(fowner, user) && fdacl && fdacl->AceCount == 3, err);
+    LocalFree(fsd);
+
+    /* Random numbers. */
+    unsigned char rnd[32]; zero(rnd, sizeof(rnd));
+    check("bcrypt_gen_random", BCryptGenRandom(NULL, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0);
+    int nonzero = 0; for (int i = 0; i < 32; i++) nonzero |= rnd[i];
+    check("random_bytes", nonzero);
+    check("rtl_gen_random", SystemFunction036(rnd, sizeof(rnd)));
+    check("bcrypt_rng_needs_handle_or_flag", BCryptGenRandom(NULL, rnd, sizeof(rnd), 0) != 0);
+
+    /* Hashes. */
+    unsigned char d[64];
+    check("sha256_abc", bcrypt_digest(BCRYPT_SHA256_ALGORITHM, 0, NULL, "abc", d, 32) && hex_is(d, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+    check("sha256_two_blocks", bcrypt_digest(BCRYPT_SHA256_ALGORITHM, 0, NULL, "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", d, 32) && hex_is(d, 32, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    check("hmac_sha256", bcrypt_digest(BCRYPT_SHA256_ALGORITHM, BCRYPT_ALG_HANDLE_HMAC_FLAG, "key", "The quick brown fox jumps over the lazy dog", d, 32) && hex_is(d, 32, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"));
+    check("sha512_abc", bcrypt_digest(BCRYPT_SHA512_ALGORITHM, 0, NULL, "abc", d, 64) && hex_is(d, 64, "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"));
+    check("sha384_abc", bcrypt_digest(BCRYPT_SHA384_ALGORITHM, 0, NULL, "abc", d, 48) && hex_is(d, 48, "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"));
+    check("md5_abc", crypt_digest(CALG_MD5, "abc", d, 16) && hex_is(d, 16, "900150983cd24fb0d6963f7d28e17f72"));
+    check("sha1_abc", crypt_digest(CALG_SHA1, "abc", d, 20) && hex_is(d, 20, "a9993e364706816aba3e25717850c26c9cd0d89d"));
+    check("sha256_cryptoapi", crypt_digest(CALG_SHA_256, "", d, 32) && hex_is(d, 32, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+    BCRYPT_ALG_HANDLE bad = NULL;
+    check("unknown_algorithm", BCryptOpenAlgorithmProvider(&bad, L"NOPE", NULL, 0) != 0);
+
+    /* Profile folders, text detection, PE headers, handler registration. */
+    DWORD psz = 1024;
+    check("profile_directory", GetUserProfileDirectoryW(NULL, g_w, &psz) && g_w[0] == 'C' && g_w[1] == ':' && psz > 3);
+    check("is_text_unicode", IsTextUnicode(L"hello world", 22, NULL));
+    PIMAGE_NT_HEADERS nth = ImageNtHeader(GetModuleHandleA(NULL));
+    check("image_nt_header", nth && nth->Signature == IMAGE_NT_SIGNATURE);
+    PVOID veh = AddVectoredExceptionHandler(1, (PVECTORED_EXCEPTION_HANDLER)entry);
+    check("vectored_handler", veh && RemoveVectoredExceptionHandler(veh) && !RemoveVectoredExceptionHandler(veh));
+
+    /* SSPI and certificate stores fail with their documented codes. */
+    CredHandle cred; TimeStamp ts;
+    check("sspi_no_package", AcquireCredentialsHandleA(NULL, "Negotiate", SECPKG_CRED_OUTBOUND, NULL, NULL, NULL, NULL, &cred, &ts) == SEC_E_SECPKG_NOT_FOUND);
+    check("no_cert_store", CertOpenSystemStoreA(0, "ROOT") == NULL);
+
+    FreeSid(everyone);
+    finish("glue_security");
+}

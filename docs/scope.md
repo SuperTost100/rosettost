@@ -30,6 +30,11 @@ Converted apps see the Mac's own file system, with no sandbox and no private dri
 | `GetModuleFileName` | The real path of the executable, as `C:\...` |
 | `GetTempPath` | `$TMPDIR` (or `/tmp`), as `C:\...` |
 | `HKCU\Software\...` | `NSUserDefaults` / plist in `~/Library/Preferences/` |
+| `GetWindowsDirectory` / `GetSystemDirectory` | `/usr` and `/usr/lib`, as `C:\usr` and `C:\usr\lib` (read-only system folders, as on Windows) |
+| `GetUserProfileDirectory` | `$HOME`, as `C:\...` |
+| Named pipes `\\.\pipe\name` | Unix domain sockets in `/tmp/rosettost-pipes-<uid>/` |
+| Named pagefile-backed file mappings | POSIX shared memory objects (`shm_open`), shared with other converted apps |
+| `CreateProcess` | Native Mac programs found on `PATH` (a native `tool` also answers for `tool.exe`); Windows `.exe` files fail with `ERROR_BAD_EXE_FORMAT` |
 
 Mac paths such as `/Users/you/file.txt` work too, because `\` and `/` both separate and a path starting with one is relative to the root of `C:`. Other drive letters and network paths (`\\server\share`) fail with the usual Windows errors.
 
@@ -75,6 +80,7 @@ Limits:
 - A host `SIGSEGV` or `SIGBUS` has no precise guest instruction, so it ends the app as an unhandled `EXCEPTION_ACCESS_VIOLATION` instead of reaching `__except` blocks or vectored handlers.
 - An exception thrown in a guest callback that native glue calls (a `qsort` comparator, a window procedure) counts as unhandled there instead of unwinding into the code that called the API.
 - `longjmp` from a statically linked MSVC CRT continues at its `setjmp` only if the lifter gave that call a resume point, which it does not do yet.
+- `RtlRestoreContext` can continue at a context `RtlCaptureContext` took only when the capture was a direct call: a call through a function pointer gets no resume point, because giving one to every indirect call would put a jump point in most functions.
 - ARM64 and x86 guests keep the old behaviour: the unwinding APIs are no-ops and `RaiseException` stops the app with a message.
 
 ## Unsupported APIs and binaries

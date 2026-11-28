@@ -200,7 +200,7 @@ fn lifted_x64_vector_and_bit_instructions_match_the_real_cpu() {
     let mismatches: Vec<String> = expected
         .lines()
         .zip(actual_out.lines())
-        .filter(|(e, a)| e != a && !e.ends_with(" skipped"))
+        .filter(|(e, a)| e != a && !e.ends_with(" skipped") && !dot_product_nans_agree(e, a))
         .take(20)
         .map(|(e, a)| format!("  real CPU {e}\n  lifted   {a}"))
         .collect();
@@ -397,4 +397,74 @@ fn lock_bit_ops_use_byte_atomics() {
         }
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// DPPS and DPPD add their products in an order Intel and AMD don't specify, so when two
+/// products are NaN, which payload comes out differs between CPU models (CI runners and
+/// Ryzen disagree). For those instructions a quiet-NaN result lane matches any quiet NaN;
+/// every other bit, including the other registers and every non-NaN lane, must still match.
+/// shortcut: a lane with a single NaN product has only one valid payload, but the printed line
+/// doesn't say how many products were NaN, so it gets the same tolerance; make the fixture
+/// print per-lane NaN counts if payload propagation through DPPS ever needs a tighter check.
+fn dot_product_nans_agree(expected: &str, actual: &str) -> bool {
+    let mnemonic = expected.split_whitespace().next().unwrap_or("");
+    let lane_hex = match mnemonic.trim_start_matches('v') {
+        "dpps" => 8,
+        "dppd" => 16,
+        _ => return false,
+    };
+    let (e_fields, a_fields): (Vec<&str>, Vec<&str>) = (
+        expected.split_whitespace().collect(),
+        actual.split_whitespace().collect(),
+    );
+    // Fields: mnemonic and operands up to "#<input set>", then ymm0 (the result), then the rest.
+    let Some(result_at) = e_fields.iter().position(|f| f.contains('#')).map(|i| i + 1) else {
+        return false;
+    };
+    if e_fields.len() != a_fields.len()
+        || e_fields[..result_at] != a_fields[..result_at]
+        || e_fields[result_at + 1..] != a_fields[result_at + 1..]
+    {
+        return false;
+    }
+    let (e, a) = (e_fields[result_at], a_fields[result_at]);
+    if e.len() != a.len() || e.len() % lane_hex != 0 {
+        return false;
+    }
+    // An arithmetic result is always a quiet NaN, whichever payload wins, so only quiet NaNs
+    // (exponent all ones, top mantissa bit set) count.
+    let is_quiet_nan = |lane: &str| {
+        let bits = u64::from_str_radix(lane, 16).unwrap_or(0);
+        if lane_hex == 8 {
+            (bits >> 22) & 0x1ff == 0x1ff
+        } else {
+            (bits >> 51) & 0xfff == 0xfff
+        }
+    };
+    (0..e.len()).step_by(lane_hex).all(|i| {
+        let (el, al) = (&e[i..i + lane_hex], &a[i..i + lane_hex]);
+        el == al || (is_quiet_nan(el) && is_quiet_nan(al))
+    })
+}
+
+#[test]
+fn dot_product_nan_tolerance_is_narrow() {
+    let real = "dpps $0xf3, %xmm1, %xmm0#3 ff8000007fe00000 aa";
+    assert!(dot_product_nans_agree(
+        real,
+        "dpps $0xf3, %xmm1, %xmm0#3 ff8000007fc00000 aa"
+    ));
+    // A NaN against a number, a different other register, or another instruction still differs.
+    assert!(!dot_product_nans_agree(
+        real,
+        "dpps $0xf3, %xmm1, %xmm0#3 ff80000000000000 aa"
+    ));
+    assert!(!dot_product_nans_agree(
+        real,
+        "dpps $0xf3, %xmm1, %xmm0#3 ff8000007fc00000 ab"
+    ));
+    assert!(!dot_product_nans_agree(
+        "addps %xmm1, %xmm0#3 7fe00000 aa",
+        "addps %xmm1, %xmm0#3 7fc00000 aa"
+    ));
 }

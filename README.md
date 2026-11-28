@@ -45,6 +45,7 @@ cargo run --release -p rosettost-cli -- convert path/to/app.exe -o MyApp.app --e
 - **Loader:** static TLS (`__declspec(thread)`, `thread_local`) with a block per thread and module, and TLS callbacks for process and thread attach and detach, on all three architectures. Delay-loaded imports are audited and resolved at startup like normal imports, so a delay-loaded companion DLL's `DllMain` runs at startup instead of on first call. An x86 exe without base relocations runs when its preferred base fits in the 2 GiB guest address space.
 - **Win32 GUI apps:** Classic `user32`/`gdi32` windows, buttons, labels, text inputs, menus, keyboard events, timers, and painting lowered directly to Objective-C `AppKit` and `CoreGraphics`. Window positions follow Windows screen coordinates measured from the top of the screen, and Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE` so the app shuts down through its own code.
 - **Registry:** `advapi32` keys and values lowered directly to macOS `CFPreferences` plists.
+- **System APIs:** kernel objects and `WaitForMultipleObjects`, native child processes with pipes and named pipes, the Windows file system calls on the Mac's own disk, Winsock over BSD sockets, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files and serial ports. Calls that can't be done on a Mac fail with the documented Windows error.
 
 `inspect` ends with one of three statuses:
 

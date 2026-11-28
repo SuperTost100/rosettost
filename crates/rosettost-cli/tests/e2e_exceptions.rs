@@ -47,13 +47,8 @@ fn assert_ok(what: &str, out: &Output) {
 }
 
 fn convert(exe: &Path, bin: &Path) {
-    convert_with(exe, bin, &[]);
-}
-
-fn convert_with(exe: &Path, bin: &Path, extra: &[&str]) {
     let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
         .args(["convert", "--host-binary"])
-        .args(extra)
         .arg(exe)
         .arg("-o")
         .arg(bin)
@@ -196,9 +191,7 @@ fn mingw_cxx_exceptions_unwind_through_the_lowered_ntdll_primitives() {
         .unwrap();
     assert_ok("x86_64-w64-mingw32-g++", &cc);
     let bin = dir.join("eh_cxx_mingw");
-    // shortcut: the static libstdc++ imports GetThreadId, which the system API lowering
-    // (PR #24) adds; the fixture never calls it. Drop --allow-stubs once that is on main.
-    convert_with(&exe, &bin, &["--allow-stubs"]);
+    convert(&exe, &bin);
 
     let out = run(&bin, &[]);
     assert_checks(&out, "eh_cxx");

@@ -40,20 +40,6 @@ fn assert_ok(what: &str, out: &Output) {
     );
 }
 
-/// Clears the PE32+ TLS data directory.
-/// shortcut: the loader does not run TLS callbacks yet, and the MinGW startup always links a
-/// TLS directory; its callbacks only serve thread_local and emulated TLS, which these fixtures
-/// don't use. Drop this once Rosettost supports TLS directories.
-fn clear_tls_directory(exe: &Path) {
-    let mut b = fs::read(exe).unwrap();
-    let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
-    let magic = u16::from_le_bytes(b[pe + 24..pe + 26].try_into().unwrap());
-    assert_eq!(magic, 0x20b, "not a PE32+ image");
-    let tls_entry = pe + 24 + 112 + 9 * 8;
-    b[tls_entry..tls_entry + 8].fill(0);
-    fs::write(exe, b).unwrap();
-}
-
 fn convert(exe: &Path, bin: &Path) {
     let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
         .args(["convert", "--host-binary"])
@@ -90,7 +76,6 @@ fn build_mingw(dir: &Path, fixture: &str) -> Option<PathBuf> {
         .output()
         .unwrap();
     assert_ok("x86_64-w64-mingw32-gcc", &cc);
-    clear_tls_directory(&exe);
     let bin = dir.join(fixture);
     convert(&exe, &bin);
     Some(bin)
