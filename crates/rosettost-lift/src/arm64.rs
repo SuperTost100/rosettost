@@ -1371,6 +1371,17 @@ fn emit_indirect_branch(ctx: &LiftCtx, rva: u32, target: &str, out: &mut Vec<Str
     out.push("rt_tail_indirect(c, _jt); return; }".to_string());
 }
 
+/// Windows maps KUSER_SHARED_DATA (SharedUserData) here; macOS cannot, because the address is
+/// inside `__PAGEZERO`. Instructions that build this constant (MOVZ #0x7FFE, LSL #16, its ORR
+/// spelling, and a MOVK of 0x7FFE into bits 16-31 that lands inside the page) get the runtime's
+/// copy of the page instead. Its 64 KB alignment keeps a later MOVK of bits 0-15 inside it.
+///
+/// shortcut: the register holds a host address, not 0x7FFE0000, so a guest that compares the
+/// pointer, does 32-bit arithmetic on it or uses the constant as a plain number sees a
+/// different value, and an address loaded from a literal pool or built with ADD/ORR from other
+/// constants still faults; upgrade to tracking the constant through data flow if an app needs it.
+const KUSER_SHARED_DATA_VA: u64 = 0x7FFE_0000;
+
 fn rx(r: u32, is_64: bool) -> String {
     if r == 31 {
         "0ULL".to_string()
@@ -1711,18 +1722,28 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             2 => {
                 // MOVZ
                 let v = imm16 << hw;
-                wx(rd, is_64, &format!("0x{v:x}ULL"), out);
+                if v == KUSER_SHARED_DATA_VA {
+                    wx(rd, true, "rt_kuser_base()", out);
+                } else {
+                    wx(rd, is_64, &format!("0x{v:x}ULL"), out);
+                }
             }
             3 => {
                 // MOVK
                 let mask = !(0xFFFFu64 << hw);
                 let v = imm16 << hw;
-                wx(
-                    rd,
-                    is_64,
-                    &format!("(({} & 0x{mask:x}ULL) | 0x{v:x}ULL)", rx(rd, is_64)),
-                    out,
-                );
+                let merged = format!("(({} & 0x{mask:x}ULL) | 0x{v:x}ULL)", rx(rd, is_64));
+                if hw == 16 && imm16 == KUSER_SHARED_DATA_VA >> 16 {
+                    // `MOVZ #off; MOVK #0x7FFE, LSL #16` builds an address inside the page.
+                    let merged = if is_64 {
+                        merged
+                    } else {
+                        format!("(uint32_t){merged}")
+                    };
+                    wx(rd, true, &format!("rt_kuser_map({merged})"), out);
+                } else {
+                    wx(rd, is_64, &merged, out);
+                }
             }
             _ => {}
         }
@@ -1772,6 +1793,10 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             let bits = if is_64 { 64 } else { 32 };
             match opc {
                 0 => wx_sp(rd, is_64, &format!("({lhs} & 0x{imm:x}ULL)"), out),
+                // `ORR Xd, XZR, #0x7FFE0000`, the bitmask-immediate spelling of the MOV.
+                1 if rn == 31 && imm == KUSER_SHARED_DATA_VA => {
+                    wx_sp(rd, true, "rt_kuser_base()", out);
+                }
                 1 => wx_sp(rd, is_64, &format!("({lhs} | 0x{imm:x}ULL)"), out),
                 2 => wx_sp(rd, is_64, &format!("({lhs} ^ 0x{imm:x}ULL)"), out),
                 _ => {
@@ -2709,6 +2734,26 @@ mod tests {
                 "0x{word:08x} lifted to: {c}"
             );
         }
+    }
+
+    #[test]
+    fn the_kuser_shared_data_address_becomes_the_runtimes_page() {
+        for (word, want) in [
+            (0xD2AF_FFD0u32, "c->x[16] = (uint64_t)(rt_kuser_base());"), // mov x16, #0x7ffe0000
+            (0x52AF_FFC3, "c->x[3] = (uint64_t)(rt_kuser_base());"),     // mov w3, #0x7ffe0000
+            (0xB26F_37E0, "c->x[0] = (uint64_t)(rt_kuser_base());"),     // orr x0, xzr, #0x7ffe0000
+            (0x320F_37E5, "c->x[5] = (uint64_t)(rt_kuser_base());"),     // orr w5, wzr, #0x7ffe0000
+            (0xF2AF_FFC0, "c->x[0] = (uint64_t)(rt_kuser_map("), // movk x0, #0x7ffe, lsl #16
+            (0x72AF_FFC2, "c->x[2] = (uint64_t)(rt_kuser_map((uint32_t)"), // movk w2, #0x7ffe, lsl #16
+        ] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(c.contains(want), "0x{word:08x} lifted to: {c}");
+        }
+        // Neighbouring constants stay plain numbers.
+        let insns = BTreeMap::from([(0x1000, 0xD2AF_FFB0u32)]); // mov x16, #0x7ffd0000
+        let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+        assert!(c.contains("0x7ffd0000ULL") && !c.contains("kuser"), "{c}");
     }
 
     #[test]

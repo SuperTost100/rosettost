@@ -1192,6 +1192,25 @@ fn lift_instruction(
         )),
 
         // --- Data movement ---
+        // `mov ecx, 0x7FFE0000` (or an address inside the page, which compilers build for a
+        // loop over a field) points into KUSER_SHARED_DATA: the full register gets the address
+        // in the runtime's page, which is above 4 GB.
+        Mnemonic::Mov
+            if instr.op0_kind() == OpKind::Register
+                && matches!(op_bit_width(instr, 0), 32 | 64)
+                && matches!(
+                    instr.op1_kind(),
+                    OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
+                )
+                && instr.immediate(1).wrapping_sub(KUSER_SHARED_DATA_VA) < 0x1000 =>
+        {
+            let offset = instr.immediate(1) - KUSER_SHARED_DATA_VA;
+            write_reg(
+                instr.op0_register().full_register(),
+                &format!("(rt_kuser_base() + 0x{offset:x}ULL)"),
+                out,
+            );
+        }
         Mnemonic::Mov => {
             let src = read_op(pe, instr, 1);
             write_op(pe, instr, 0, &src, out);
@@ -2897,6 +2916,16 @@ fn sign_extend_expr(expr: &str, bits: u32) -> String {
     }
 }
 
+/// Windows maps KUSER_SHARED_DATA (SharedUserData) here; macOS cannot, because the address is
+/// inside `__PAGEZERO`. A displacement inside the page and a `mov r32/r64, imm` of an address
+/// inside it go to the runtime's copy of the page instead (`rt_kuser_base()`).
+///
+/// shortcut: the register then holds a host address, so a guest that compares the pointer, keeps
+/// a number in 0x7FFE0000..0x7FFE0FFF that is not an address, or builds the address another way
+/// (LEA into a 32-bit register, arithmetic on other constants) sees a different value or faults;
+/// upgrade to tracking the constant through data flow if an app needs it.
+const KUSER_SHARED_DATA_VA: u64 = 0x7FFE_0000;
+
 fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
     if instr.is_ip_rel_memory_operand() {
         let target_va = instr.ip_rel_memory_address();
@@ -2921,7 +2950,12 @@ fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
         }
     }
     let disp = instr.memory_displacement64() as i64;
-    if disp != 0 || parts.is_empty() {
+    let kuser_offset = (disp as u64).wrapping_sub(KUSER_SHARED_DATA_VA);
+    if kuser_offset < 0x1000 && instr.segment_prefix() != Register::GS {
+        // An absolute address inside KUSER_SHARED_DATA: `mov eax, [0x7FFE0320]`, the moffs
+        // form, or an index plus the address (`movzx eax, byte [rcx+0x7FFE0274]`).
+        parts.push(format!("(rt_kuser_base() + 0x{kuser_offset:x}ULL)"));
+    } else if disp != 0 || parts.is_empty() {
         if disp >= 0 {
             parts.push(format!("0x{:x}ULL", disp as u64));
         } else {

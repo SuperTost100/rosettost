@@ -6,6 +6,7 @@ mod eh_glue;
 mod files_glue;
 mod glue;
 mod gui_glue;
+mod kuser_glue;
 mod loader_glue;
 mod net_glue;
 mod ole_shell_glue;
@@ -794,6 +795,7 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     if module.architecture == Architecture::Arm64 {
         out.push_str(arm64_glue::ARM64_STATE_C);
     }
+    out.push_str(kuser_glue::GLUE_KUSER_C);
 
     // Emit per-module metadata and base relocation table.
     out.push_str("typedef struct { uint32_t rva_offset; uint64_t preferred_base; } RtModMeta;\n");

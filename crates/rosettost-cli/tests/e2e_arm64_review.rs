@@ -290,3 +290,29 @@ fn arm64_structure_system_and_discovery_cases() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// The ARM64 build of `kuser_shared_data.c`: MSVC-style code that builds the address 0x7FFE0000
+/// with MOVZ/MOVK/ORR and reads KUSER_SHARED_DATA must see the same values the APIs report.
+#[test]
+fn arm64_kuser_shared_data_matches_the_apis() {
+    let tmp = temp_dir("a64_kuser");
+    let Some(tc) = toolchain(&tmp, "arm64_kuser_shared_data_matches_the_apis") else {
+        return;
+    };
+    let exe = tmp.join("kuser_shared_data.exe");
+    build_arm64_pe(
+        &tc,
+        &fixture("kuser_shared_data.c"),
+        &exe,
+        &["-march=armv8.1-a"],
+    );
+    let run = lift_and_run(&exe);
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        !out.contains("FAIL") && out.ends_with("kuser_shared_data=ok\n"),
+        "output:\n{out}\nstderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_ok("lifted kuser_shared_data", &run);
+    let _ = fs::remove_dir_all(&tmp);
+}

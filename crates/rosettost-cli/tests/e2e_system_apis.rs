@@ -139,6 +139,19 @@ fn system_information_messages_locale_and_resources() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Inlined MSVC code reads KUSER_SHARED_DATA at 0x7FFE0000 directly (tick count, version,
+/// processor features); its fields must agree with the APIs that report the same things.
+#[test]
+fn kuser_shared_data_matches_the_apis() {
+    let tmp = fresh_dir("kuser");
+    let Some(bin) = build_fixture(&tmp, "kuser_shared_data", &[]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "kuser_shared_data=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn sockets_behave_like_winsock() {
     let tmp = fresh_dir("net");

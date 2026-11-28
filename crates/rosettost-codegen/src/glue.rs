@@ -24,6 +24,16 @@ static inline void wr16(uint64_t a, uint16_t v) { memcpy((void*)(uintptr_t)a, &v
 static inline void wr32(uint64_t a, uint32_t v) { memcpy((void*)(uintptr_t)a, &v, 4); }
 static inline void wr64(uint64_t a, uint64_t v) { memcpy((void*)(uintptr_t)a, &v, 8); }
 
+/* KUSER_SHARED_DATA (kuser_glue.rs): Windows maps it at 0x7FFE0000, the runtime keeps it at
+   rt_kuser_base(). rt_kuser_map turns a guest address inside the page into the runtime's copy
+   and leaves every other value alone. */
+#define RT_KUSER_VA 0x7FFE0000ULL
+uint64_t rt_kuser_base(void);
+static inline uint64_t rt_kuser_map(uint64_t a) {
+    return a - RT_KUSER_VA < 0x1000ULL ? rt_kuser_base() + (a - RT_KUSER_VA) : a;
+}
+uint64_t rt_processor_feature(uint32_t pf);
+
 static inline double rt_xmm_f64(const uint8_t reg[16]) { double d; memcpy(&d, reg, 8); return d; }
 static inline double rt_rd_f64(uint64_t a) { double d; memcpy(&d, (const void*)(uintptr_t)a, 8); return d; }
 static inline float rt_xmm_f32(const uint8_t reg[16]) { float f; memcpy(&f, reg, 4); return f; }
