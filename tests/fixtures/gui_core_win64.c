@@ -121,11 +121,21 @@ static void test_message_order(void) {
     g_logging = 1;
     HWND p = CreateWindowExW(0, L"RtParent", L"parent", WS_OVERLAPPEDWINDOW, 10, 10, 300, 200, NULL, NULL,
                              GetModuleHandleW(NULL), NULL);
-    expect_log("create_top_level_order", "P:minmax P:nccreate P:nccalcsize P:create P:size P:move");
+    /* an overlapped window gets WM_SIZE and WM_MOVE from its first ShowWindow, not from CreateWindow */
+    expect_log("create_top_level_order", "P:minmax P:nccreate P:nccalcsize P:create");
     HWND c = CreateWindowExW(0, L"RtChild", L"child", WS_CHILD | WS_VISIBLE, 5, 5, 50, 20, p, (HMENU)7,
                              GetModuleHandleW(NULL), NULL);
     expect_log("create_child_order", "C:nccreate C:nccalcsize C:create C:size C:move P:parentnotify");
     check("child_id", GetDlgCtrlID(c) == 7 && GetParent(c) == p);
+    ShowWindow(p, SW_SHOWNOACTIVATE);
+    expect_log("first_show_sizes", "P:size P:move");
+    ShowWindow(p, SW_HIDE);
+    ShowWindow(p, SW_SHOWNOACTIVATE);
+    expect_log("second_show_quiet", "");
+    HWND pop = CreateWindowExW(0, L"RtParent", L"popup", WS_POPUP, 0, 0, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    expect_log("create_popup_order", "P:nccreate P:nccalcsize P:create P:size P:move");
+    DestroyWindow(pop);
+    expect_log("destroy_popup_order", "P:destroy P:ncdestroy");
     DestroyWindow(p);
     expect_log("destroy_order", "P:destroy C:destroy C:ncdestroy P:ncdestroy");
     check("destroyed", !IsWindow(p) && !IsWindow(c));

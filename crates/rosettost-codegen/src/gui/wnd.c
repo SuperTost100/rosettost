@@ -333,6 +333,7 @@ typedef struct RtWnd {
     uint32_t tid;
     RtRgn upd;              /* update region, client coordinates */
     bool upd_erase, upd_frame, internal_paint;
+    bool need_size;         /* overlapped window not shown yet: WM_SIZE and WM_MOVE still owed */
     RtProp *props;
     bool created, destroying, in_destroy;
     RtScroll sb[2];         /* SB_HORZ, SB_VERT of the non-client scroll bars */
@@ -814,8 +815,10 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
         return 0;
     }
     w = rt_wnd(hwnd);
-    /* WM_SIZE and WM_MOVE */
-    if (!(w->style & WS_MINIMIZE)) {
+    /* WM_SIZE and WM_MOVE. An overlapped window gets them from its first ShowWindow instead, as
+       on Windows; apps such as PuTTY attach their state to the window only after CreateWindow. */
+    if (!(w->style & (WS_CHILD | WS_POPUP))) w->need_size = true;
+    else if (!(w->style & WS_MINIMIZE)) {
         rt_msg_send(hwnd, WM_SIZE, 0, RT_MAKELONG(w->cr.r - w->cr.l, w->cr.b - w->cr.t), true);
         w = rt_wnd(hwnd);
         if (!w) return 0;
@@ -1020,8 +1023,25 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
         rt_msg_send(hwnd, WM_WINDOWPOSCHANGED, 0, (uint64_t)(uintptr_t)wp, true);
 }
 
+static bool rt_wnd_show_cmd(RtWnd *w, int cmd);
 /* ShowWindow commands. Returns whether the window was visible before. */
 static bool rt_wnd_show(RtWnd *w, int cmd) {
+    if (!w) return false;
+    uint64_t hwnd = w->hwnd;
+    bool was = rt_wnd_show_cmd(w, cmd);
+    w = rt_wnd(hwnd);
+    if (w && w->need_size) {
+        /* the WM_SIZE and WM_MOVE that CreateWindow held back */
+        w->need_size = false;
+        uint64_t type = (w->style & WS_MAXIMIZE) ? 2 : (w->style & WS_MINIMIZE) ? 1 : 0;
+        uint64_t size = type == 1 ? 0 : RT_MAKELONG(w->cr.r - w->cr.l, w->cr.b - w->cr.t);
+        int mx = w->cr.l, my = w->cr.t;
+        rt_msg_send(hwnd, WM_SIZE, type, size, true);
+        if (rt_wnd(hwnd)) rt_msg_send(hwnd, WM_MOVE, 0, RT_MAKELONG(mx, my), true);
+    }
+    return was;
+}
+static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
     if (!w) return false;
     uint64_t hwnd = w->hwnd;
     bool was = (w->style & WS_VISIBLE) != 0;
