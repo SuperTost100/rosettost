@@ -348,6 +348,55 @@ static uint64_t rt_shfolder_new(const uint16_t *path) {
     return (uint64_t)(uintptr_t)f;
 }
 
+/* ---- the system image list ----
+   The process's small (SM_CXSMICON) and large (SM_CXICON) image lists of shell icons, one entry
+   per kind of item: folders, and each file extension. An item's index is the same in both.
+   shortcut: a file shows its extension's icon, the one of the first such file asked for, so an
+   .exe or a file with its own icon shows its type's; key on the path when an app needs that. */
+static uint64_t g_sysil_small, g_sysil_large;
+static char **g_sysil_keys;
+static int g_sysil_n, g_sysil_cap;
+static pthread_mutex_t g_sysil_mu = PTHREAD_MUTEX_INITIALIZER;
+static int rt_sys_image_index(const char *host, bool exists, bool dir, const char *name, uint64_t *small, uint64_t *large) {
+    char key[64];
+    const char *dot = dir ? NULL : strrchr(name, '.');
+    if (dir) snprintf(key, sizeof(key), "/folder");
+    else {
+        size_t k = 0;
+        for (const char *q = dot ? dot : ""; *q && k < sizeof(key) - 1; q++) key[k++] = (char)tolower((unsigned char)*q);
+        key[k] = 0;
+    }
+    pthread_mutex_lock(&g_sysil_mu);
+    if (!g_sysil_small) {
+        g_sysil_small = rt_il_create(rt_sys_metric(49), rt_sys_metric(50), RT_ILC_COLOR32 | RT_ILC_MASK, 16, 16);
+        g_sysil_large = rt_il_create(rt_sys_metric(11), rt_sys_metric(12), RT_ILC_COLOR32 | RT_ILC_MASK, 16, 16);
+    }
+    *small = g_sysil_small;
+    *large = g_sysil_large;
+    int idx = -1;
+    for (int i = 0; i < g_sysil_n && idx < 0; i++) if (strcmp(g_sysil_keys[i], key) == 0) idx = i;
+    if (idx < 0 && g_sysil_small && g_sysil_large) {
+        uint64_t is = rt_shell_icon(host, exists, dir, rt_sys_metric(49)), il = rt_shell_icon(host, exists, dir, rt_sys_metric(11));
+        int a = is ? rt_il_replace_icon(g_sysil_small, -1, is) : -1;
+        int b = il ? rt_il_replace_icon(g_sysil_large, -1, il) : -1;
+        if (is) rt_icon_destroy(is);
+        if (il) rt_icon_destroy(il);
+        if (a >= 0 && a == b) {
+            if (g_sysil_n == g_sysil_cap) {
+                g_sysil_cap = g_sysil_cap ? g_sysil_cap * 2 : 32;
+                char **nk = (char **)realloc(g_sysil_keys, (size_t)g_sysil_cap * sizeof(char *));
+                if (!nk) rt_trap("out of memory growing the system image list");
+                g_sysil_keys = nk;
+            }
+            g_sysil_keys[g_sysil_n++] = strdup(key);
+            idx = a;
+        }
+    }
+    pthread_mutex_unlock(&g_sysil_mu);
+    if (idx < 0) g_last_error = 8;
+    return idx;
+}
+
 /* SHGetDesktopFolder(IShellFolder **) */
 RT_GUI_API(rt_api_sh_get_desktop_folder) {
     if (!GP(0)) { GRET(RT_E_INVALIDARG_HR); return; }

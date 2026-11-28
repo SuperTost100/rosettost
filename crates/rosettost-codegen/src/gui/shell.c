@@ -485,12 +485,13 @@ static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, int s) {
     return rt_icon_register(ic);
 }
 
+static int rt_sys_image_index(const char *host, bool exists, bool dir, const char *name, uint64_t *small, uint64_t *large);
+
 static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sfi, uint32_t cb, uint32_t flags, bool wide) {
     uint16_t *wpath = (flags & RT_SHGFI_PIDL) ? rt_pidl_dup_path((const uint8_t *)(uintptr_t)path_p) : (path_p ? rt_arg_wstr(path_p, wide) : NULL);
     if (!wpath) { g_last_error = 87; return 0; }
-    if (flags & (RT_SHGFI_SYSICONINDEX | RT_SHGFI_EXETYPE)) {
-        /* shortcut: there is no system image list (comctl32 image lists of shell icons) and no
-           executable-type probe; both requests fail until an app needs them */
+    if (flags & RT_SHGFI_EXETYPE) {
+        /* shortcut: no executable-type probe; the request fails until an app needs it */
         free(wpath);
         g_last_error = 50; /* ERROR_NOT_SUPPORTED */
         return 0;
@@ -507,6 +508,15 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
     bool dir = use_attrs ? (attrs & 0x10u) != 0 : S_ISDIR(st.st_mode);
     const char *base = strrchr(p8, '\\');
     base = (base && base[1]) ? base + 1 : p8;
+    uint64_t result = 1;
+    if (flags & RT_SHGFI_SYSICONINDEX) {
+        /* the system image list's handle, small or large, and the item's index in it */
+        uint64_t small = 0, large = 0;
+        int32_t idx = rt_sys_image_index(host, exists, dir, base, &small, &large);
+        if (idx < 0) { free(p8); return 0; }
+        result = (flags & RT_SHGFI_SMALLICON) ? small : large;
+        if (sfi) memcpy(sfi + 8, &idx, 4);
+    }
     if (sfi) {
         if (flags & RT_SHGFI_ICON) {
             int s = (flags & RT_SHGFI_SMALLICON) ? rt_sys_metric(49) : rt_sys_metric(11);
@@ -560,7 +570,7 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
         }
     }
     free(p8);
-    return 1;
+    return result;
 }
 
 /* SHCreateDirectoryEx: the folder and the ones above it. Returns a Win32 error code. */

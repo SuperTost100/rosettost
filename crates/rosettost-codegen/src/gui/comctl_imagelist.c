@@ -251,15 +251,14 @@ RT_GUI_API(rt_api_imagelist_replace) {
     GRET(rt_il_add_bitmap(GA(0), GA(2), GA(3), false, 0, GI(1)) >= 0);
 }
 /* ImageList_ReplaceIcon(himl, i, hicon): i == -1 appends. */
-RT_GUI_API(rt_api_imagelist_replace_icon) {
-    RtImageList *il = rt_il(GA(0));
-    int i = GI(1);
-    if (!il || i < -1 || i >= il->n) { g_last_error = 87; GRETI(-1); return; }
+static int rt_il_replace_icon(uint64_t himl, int i, uint64_t hicon) {
+    RtImageList *il = rt_il(himl);
+    if (!il || i < -1 || i >= il->n) { g_last_error = 87; return -1; }
     uint32_t *px = NULL;
-    if (!rt_icon_pixels(GA(2), il->cx, il->cy, &px) || !px) { g_last_error = 1402; GRETI(-1); return; } /* ERROR_INVALID_CURSOR_HANDLE */
+    if (!rt_icon_pixels(hicon, il->cx, il->cy, &px) || !px) { g_last_error = 1402; return -1; } /* ERROR_INVALID_CURSOR_HANDLE */
     pthread_mutex_lock(&g_il_mu);
     if (i == -1) {
-        if (!rt_il_reserve(il, il->n + 1)) { pthread_mutex_unlock(&g_il_mu); free(px); g_last_error = 8; GRETI(-1); return; }
+        if (!rt_il_reserve(il, il->n + 1)) { pthread_mutex_unlock(&g_il_mu); free(px); g_last_error = 8; return -1; }
         i = il->n++;
     }
     uint32_t flags = il->flags;
@@ -272,8 +271,9 @@ RT_GUI_API(rt_api_imagelist_replace_icon) {
     rt_il_drop_bitmaps(il);
     pthread_mutex_unlock(&g_il_mu);
     free(msk); free(px);
-    GRETI(i);
+    return i;
 }
+RT_GUI_API(rt_api_imagelist_replace_icon) { GRETI(rt_il_replace_icon(GA(0), GI(1), GA(2))); }
 /* ImageList_Remove(himl, i): -1 removes all. */
 RT_GUI_API(rt_api_imagelist_remove) {
     pthread_mutex_lock(&g_il_mu);

@@ -223,6 +223,54 @@ static int fileop(UINT func, const WCHAR *from, const WCHAR *to, FILEOP_FLAGS fl
     return SHFileOperationW(&op);
 }
 
+/* The system image list: SHGetFileInfo(SHGFI_SYSICONINDEX) returns the process's small or large
+   list and the item's index in it, the same in both and the same for items of one kind, as file
+   managers such as 7-Zip's use it for their list views. */
+static void test_system_image_list(void) {
+    make_file(L"sysil_a.txt", "a");
+    make_file(L"sysil_b.txt", "b");
+    static WCHAR a[MAX_PATH], b[MAX_PATH];
+    in_dir(a, L"sysil_a.txt");
+    in_dir(b, L"sysil_b.txt");
+    SHFILEINFOW fa, fb, fd, fl, fv;
+    zero(&fa, sizeof fa); zero(&fb, sizeof fb); zero(&fd, sizeof fd); zero(&fl, sizeof fl); zero(&fv, sizeof fv);
+    HIMAGELIST small = (HIMAGELIST)SHGetFileInfoW(a, 0, &fa, sizeof fa, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST small2 = (HIMAGELIST)SHGetFileInfoW(b, 0, &fb, sizeof fb, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST small3 = (HIMAGELIST)SHGetFileInfoW(g_dir, 0, &fd, sizeof fd, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST large = (HIMAGELIST)SHGetFileInfoW(a, 0, &fl, sizeof fl, SHGFI_SYSICONINDEX);
+    HIMAGELIST virt = (HIMAGELIST)SHGetFileInfoW(L"nowhere.txt", FILE_ATTRIBUTE_NORMAL, &fv, sizeof fv,
+                                                SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    check("sysil_small", small != NULL && small2 == small && small3 == small && virt == small && large != NULL && large != small);
+    int cx = 0, cy = 0, lx = 0, ly = 0;
+    check("sysil_sizes", ImageList_GetIconSize(small, &cx, &cy) && cx == GetSystemMetrics(SM_CXSMICON) && cy == GetSystemMetrics(SM_CYSMICON) &&
+                             ImageList_GetIconSize(large, &lx, &ly) && lx == GetSystemMetrics(SM_CXICON));
+    check("sysil_same_kind_same_index", fa.iIcon == fb.iIcon && fv.iIcon == fa.iIcon && fl.iIcon == fa.iIcon);
+    check("sysil_folder_differs", fd.iIcon != fa.iIcon);
+    check_num("sysil_indexes_in_list", ImageList_GetImageCount(small) > fa.iIcon && ImageList_GetImageCount(small) > fd.iIcon &&
+              ImageList_GetImageCount(large) == ImageList_GetImageCount(small), (unsigned)ImageList_GetImageCount(small));
+    /* the icon draws */
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi;
+    zero(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = 32;
+    bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    DWORD *px = NULL;
+    HBITMAP bm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HGDIOBJ old = SelectObject(dc, bm);
+    for (int i = 0; i < 32 * 32; i++) px[i] = 0x00123456u;
+    ImageList_Draw(small, fd.iIcon, dc, 0, 0, ILD_NORMAL);
+    GdiFlush();
+    int changed = 0;
+    for (int i = 0; i < 32 * 32; i++) if ((px[i] & 0xFFFFFFu) != 0x00123456u) changed++;
+    check_num("sysil_icon_draws", changed > 20, (unsigned)changed);
+    SelectObject(dc, old);
+    DeleteObject(bm);
+    DeleteDC(dc);
+}
+
 static void test_file_operations(void) {
     make_file(L"a.txt", "hello");
     { WCHAR p[MAX_PATH]; in_dir(p, L"sub"); CreateDirectoryW(p, NULL); }
@@ -830,6 +878,7 @@ void entry(void) {
     test_windows(main);
     test_drag_drop(main);
     test_system();
+    test_system_image_list();
     DestroyWindow(main);
     finish("gui_shell_ole");
 }
