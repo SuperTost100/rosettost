@@ -151,6 +151,28 @@ fn sockets_behave_like_winsock() {
 }
 
 #[test]
+fn console_program_helpers_behave_like_windows() {
+    let tmp = fresh_dir("console_apps");
+    let libs = [
+        "-luser32",
+        "-lshell32",
+        "-lole32",
+        "-lnetapi32",
+        "-ladvapi32",
+    ];
+    let Some(bin) = build_fixture(&tmp, "glue_console_apps_win64", &libs) else {
+        return;
+    };
+    let out = Command::new(&bin)
+        .current_dir(&tmp)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "glue_console_apps=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn security_tokens_descriptors_and_hashes() {
     let tmp = fresh_dir("security");
     let libs = [

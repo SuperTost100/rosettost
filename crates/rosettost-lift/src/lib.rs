@@ -354,6 +354,17 @@ pub fn lift_pe_with_dlls(
         });
     }
 
+    let dynamic_lowerings = if required_features.contains(&Feature::DynamicLoader) {
+        discover_dynamic_lowerings(
+            &combined_image,
+            pe.architecture,
+            &combined_iat_lowerings,
+            &required_features,
+        )
+    } else {
+        Vec::new()
+    };
+
     Ok(TranslatedModule {
         app_name: app_name.to_string(),
         architecture: pe.architecture,
@@ -366,6 +377,7 @@ pub fn lift_pe_with_dlls(
         functions: all_functions,
         iat_lowerings: combined_iat_lowerings,
         iat_patches: combined_iat_patches,
+        dynamic_lowerings,
         required_features,
         report,
     })
@@ -573,6 +585,75 @@ fn resolve_module_imports(
     }
 
     (local_iats, patches)
+}
+
+/// Lowered kernel32 APIs that `GetProcAddress` can return although nothing imports them.
+///
+/// Programs look up newer APIs at run time and fall back when they are missing: Rust's std
+/// resolves `WaitOnAddress` from `api-ms-win-core-synch-l1-2-0` and panics when neither it nor
+/// the NT keyed events exist. Every lowering is compiled in per import, so the converter has to
+/// know these names in advance. It collects the NUL-terminated identifiers in the image (the
+/// string literals the program passes to `GetProcAddress`) that name a kernel32 lowering. A
+/// lowering whose glue family the program doesn't use already is left out, so a stray string
+/// can't pull in glue such as the GUI.
+fn discover_dynamic_lowerings(
+    image: &[u8],
+    arch: Architecture,
+    iat_lowerings: &BTreeMap<u32, ResolvedImport>,
+    required_features: &BTreeSet<Feature>,
+) -> Vec<ResolvedImport> {
+    let imported: BTreeSet<&str> = iat_lowerings.values().map(|r| r.symbol.as_str()).collect();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut found = Vec::new();
+    for name in nul_terminated_identifiers(image) {
+        if imported.contains(name) || !seen.insert(name) {
+            continue;
+        }
+        let sym = ImportSymbol::ByName(name.to_string());
+        let Some(spec) = lookup_api_for_arch(arch, "kernel32.dll", &sym) else {
+            continue;
+        };
+        if spec
+            .lowering_symbol
+            .starts_with(rosettost_ir::CRT_DATA_PREFIX)
+            || spec
+                .feature
+                .is_some_and(|f| !required_features.contains(&f))
+        {
+            continue;
+        }
+        found.push(ResolvedImport {
+            dll: "kernel32.dll".to_string(),
+            symbol: name.to_string(),
+            lowering_symbol: spec.lowering_symbol.to_string(),
+            is_stub: false,
+            macos_equivalent: spec.macos_equivalent.to_string(),
+        });
+    }
+    found
+}
+
+/// Runs of 4 to 64 identifier characters (starting with a letter) followed by a NUL byte.
+fn nul_terminated_identifiers(image: &[u8]) -> impl Iterator<Item = &str> {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    let mut i = 0usize;
+    std::iter::from_fn(move || {
+        while i < image.len() {
+            let b = image[i];
+            i += 1;
+            if is_ident(b) {
+                continue;
+            }
+            let run = &image[start..i - 1];
+            start = i;
+            if b == 0 && (4..=64).contains(&run.len()) && run[0].is_ascii_alphabetic() {
+                // The run holds ASCII identifier bytes only.
+                return std::str::from_utf8(run).ok();
+            }
+        }
+        None
+    })
 }
 
 fn sanitize_ident(s: &str) -> String {

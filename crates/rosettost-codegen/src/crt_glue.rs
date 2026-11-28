@@ -2149,6 +2149,7 @@ mod tests {
             functions: vec![setjmp_fn],
             iat_lowerings,
             iat_patches: Default::default(),
+            dynamic_lowerings: Vec::new(),
             required_features,
             report: CompatibilityReport {
                 architecture: arch,

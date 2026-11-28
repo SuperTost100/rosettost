@@ -1,6 +1,7 @@
 mod apis;
 mod arm64_glue;
 mod comm_glue;
+mod console_ui_glue;
 mod crt_glue;
 mod eh_glue;
 mod files_glue;
@@ -8,6 +9,7 @@ mod glue;
 mod gui_glue;
 mod loader_glue;
 mod net_glue;
+mod netapi_glue;
 mod ole_shell_glue;
 mod process_glue;
 mod registry_glue;
@@ -727,7 +729,7 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
 
     // Forward declare all lowered API functions.
     let mut emitted: BTreeSet<String> = BTreeSet::new();
-    for imp in module.iat_lowerings.values() {
+    for imp in module.api_lowerings() {
         if emitted.insert(imp.lowering_symbol.clone()) {
             writeln!(out, "void {}(CpuState *c);", imp.lowering_symbol).unwrap();
             if module.architecture == Architecture::X86 {
@@ -838,7 +840,7 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     out.push_str("    { 0u, 0, 0u }\n};\n\n");
 
     // Emit ASLR-safe sentinel table BEFORE API lowerings so GetProcAddress can return sentinels!
-    let sentinel_count = module.iat_lowerings.len().max(1);
+    let sentinel_count = module.api_lowering_count().max(1);
     writeln!(
         out,
         "static const uint8_t g_api_sentinels[{sentinel_count}] = {{0}};"
@@ -847,7 +849,7 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     writeln!(
         out,
         "static const size_t g_api_sentinel_count = {};",
-        module.iat_lowerings.len()
+        module.api_lowering_count()
     )
     .unwrap();
 
@@ -905,7 +907,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     if module.required_features.contains(&Feature::DynamicLoader) {
         out.push_str("typedef struct { const char *name; size_t idx; } RtApiNameEntry;\n");
         out.push_str("static const RtApiNameEntry g_api_name_table[] = {\n");
-        for (idx, imp) in module.iat_lowerings.values().enumerate() {
+        for (idx, imp) in module.api_lowerings().enumerate() {
             if !imp.is_stub {
                 writeln!(out, "    {{ \"{}\", {idx} }},", escape_c_str(&imp.symbol)).unwrap();
             }
@@ -1007,7 +1009,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
 
     // Emit each distinct imported lowering symbol once.
     let mut emitted: BTreeSet<String> = BTreeSet::new();
-    for imp in module.iat_lowerings.values() {
+    for imp in module.api_lowerings() {
         if !emitted.insert(imp.lowering_symbol.clone()) {
             continue;
         }
@@ -1190,7 +1192,7 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
         "target - sent_base"
     };
     writeln!(out, "        switch ({sentinel_index}) {{").unwrap();
-    for (idx, imp) in module.iat_lowerings.values().enumerate() {
+    for (idx, imp) in module.api_lowerings().enumerate() {
         let sym = &imp.lowering_symbol;
         let eh_ret = rosettost_ir::eh_needs_return_address(sym);
         match arch {
@@ -1546,6 +1548,7 @@ mod tests {
             functions: vec![lifted(0x1000, &["return;"]), lifted(0x11000, &["return;"])],
             iat_lowerings,
             iat_patches: Default::default(),
+            dynamic_lowerings: Vec::new(),
             required_features: Default::default(),
             report: CompatibilityReport {
                 architecture: arch,

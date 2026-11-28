@@ -10,8 +10,8 @@ pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
 mod x86_abi;
 pub use x86_abi::{
     X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
-    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_signature,
-    x86_stdcall_arg_bytes,
+    is_x86_supported_lowering, parse_x86_sig, x86_adapter_is_cdecl, x86_adapter_pops,
+    x86_signature, x86_stdcall_arg_bytes,
 };
 mod seh_catalog;
 pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
@@ -175,8 +175,27 @@ pub struct TranslatedModule {
     pub iat_lowerings: BTreeMap<u32, ResolvedImport>,
     /// Maps each combined PE IAT slot RVA to a target combined RVA inside a statically linked companion DLL.
     pub iat_patches: BTreeMap<u32, u32>,
+    /// Lowered kernel32 APIs the program does not import but names in its image, so it can
+    /// reach them through `GetProcAddress` (Rust's std resolves `WaitOnAddress` that way).
+    /// Their call sentinels follow the IAT ones.
+    pub dynamic_lowerings: Vec<ResolvedImport>,
     pub required_features: BTreeSet<Feature>,
     pub report: CompatibilityReport,
+}
+
+impl TranslatedModule {
+    /// Every API lowering with a call sentinel, in sentinel order: the IAT slots, then the
+    /// lowerings only `GetProcAddress` reaches.
+    pub fn api_lowerings(&self) -> impl Iterator<Item = &ResolvedImport> {
+        self.iat_lowerings
+            .values()
+            .chain(self.dynamic_lowerings.iter())
+    }
+
+    /// Number of call sentinels.
+    pub fn api_lowering_count(&self) -> usize {
+        self.iat_lowerings.len() + self.dynamic_lowerings.len()
+    }
 }
 
 #[derive(Debug, Clone)]

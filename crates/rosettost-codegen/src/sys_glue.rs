@@ -3,8 +3,8 @@
 //! registry pieces of `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, files_glue, net_glue, ole_shell_glue, process_glue, registry_glue, security_glue,
-    shlwapi_glue, sync_glue, sysinfo_glue,
+    comm_glue, console_ui_glue, files_glue, net_glue, netapi_glue, ole_shell_glue, process_glue,
+    registry_glue, security_glue, shlwapi_glue, sync_glue, sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -46,6 +46,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str("#define RT_HAVE_HEAP 1\n");
         }
         out.push_str(shlwapi_glue::GLUE_SHLWAPI_C);
+        out.push_str(ole_shell_glue::GLUE_DLL_DIRS_C);
     }
     if f.contains(&Feature::SystemInfo) {
         out.push_str(sysinfo_glue::GLUE_SYSINFO_C);
@@ -54,6 +55,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str(sysinfo_glue::GLUE_CONSOLE_EXT_C);
         }
         out.push_str(ole_shell_glue::GLUE_OLE_C);
+        out.push_str(console_ui_glue::GLUE_CONSOLE_SYS_C);
     }
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
@@ -67,12 +69,17 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str("#define RT_HAVE_API_NAMES 1\n");
         }
         out.push_str(security_glue::GLUE_SECURITY_C);
+        out.push_str(netapi_glue::GLUE_NETAPI_C);
     }
     if f.contains(&Feature::Registry) {
         if needs_kobj(f) {
             out.push_str("#define RT_REG_NOTIFY_EVENTS 1\n");
         }
         out.push_str(registry_glue::GLUE_REGISTRY_NOTIFY_C);
+    }
+    // The window questions read the GUI glue's window table.
+    if f.contains(&Feature::GuiWindowing) {
+        out.push_str(console_ui_glue::GLUE_CONSOLE_GUI_C);
     }
 }
 
@@ -88,6 +95,8 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| registry_glue::api_body(sym))
         .or_else(|| shlwapi_glue::api_body(sym))
         .or_else(|| ole_shell_glue::api_body(sym))
+        .or_else(|| console_ui_glue::api_body(sym))
+        .or_else(|| netapi_glue::api_body(sym))
 }
 
 #[cfg(test)]
@@ -170,6 +179,7 @@ mod tests {
             }],
             iat_lowerings,
             iat_patches: Default::default(),
+            dynamic_lowerings: Vec::new(),
             required_features: features.clone(),
             report: CompatibilityReport {
                 architecture: arch,
