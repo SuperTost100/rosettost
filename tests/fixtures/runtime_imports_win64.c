@@ -32,6 +32,13 @@ void entry(void) {
     HMODULE user = LoadLibraryA("user32");
     GetSystemMetricsFn gsm = user ? (GetSystemMetricsFn)(void *)GetProcAddress(user, "GetSystemMetrics") : NULL;
     check("user32_by_name", gsm && gsm(SM_CXVSCROLL) > 0);
+    /* a name two DLLs export is found through each of them */
+    HMODULE nt = LoadLibraryA("ntdll.dll");
+    check("ntdll_export", nt && GetProcAddress(nt, "VerSetConditionMask") != NULL);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    check("kernel32_export", k32 && GetProcAddress(k32, "VerSetConditionMask") != NULL);
+    /* and kernel32 doesn't hand out another DLL's functions */
+    check("kernel32_not_user32", k32 && GetProcAddress(k32, "GetSystemMetrics") == NULL);
     SetLastError(0);
     check_num("unknown_dll_fails", LoadLibraryA("d3d12.dll") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND, GetLastError());
     SetLastError(0);
