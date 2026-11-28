@@ -67,6 +67,40 @@ ty_after:
         .text
         .seh_endproc
 
+# fpc_typed_text(mode): fpc_typed with its filter list in .text, as in an executable linked
+# with .rdata merged into .text.
+        .globl fpc_typed_text
+        .def fpc_typed_text; .scl 2; .type 32; .endef
+        .seh_proc fpc_typed_text
+        .seh_handler fpc_handler, @unwind, @except
+fpc_typed_text:
+        push rbx
+        .seh_pushreg rbx
+        sub rsp, 0x20
+        .seh_stackalloc 0x20
+        .seh_endprologue
+        xor ebx, ebx
+tt_start:
+        call maybe_throw
+        nop
+        jmp tt_after
+tt_end:
+tt_on_a:
+        mov ebx, 10
+        jmp tt_after
+tt_else:
+        mov ebx, 11
+tt_after:
+        mov eax, ebx
+        add rsp, 0x20
+        pop rbx
+        ret
+        .seh_handlerdata
+        .long 1
+        .rva tt_filters, tt_start, tt_end, tt_after
+        .text
+        .seh_endproc
+
 # fpc_finally(mode): try try maybe_throw(mode) finally inc(g_finally) end except result := 5 end.
         .globl fpc_finally
         .def fpc_finally; .scl 2; .type 32; .endef
@@ -192,6 +226,15 @@ fpc_finally_proc:
         inc dword ptr [rip + g_finally]
         ret
         .seh_endproc
+
+# fpc_typed_text's filter list, outside any function in .text.
+        .text
+        .p2align 2
+tt_filters:
+        .long 2
+        .rva class_a, tt_on_a
+        .long 0xFFFFFFFF
+        .rva tt_else
 
         .section .rdata,"dr"
         .p2align 2

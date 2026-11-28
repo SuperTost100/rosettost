@@ -208,12 +208,8 @@ pub(crate) fn parse_fpc_scopes(pe: &PeFile, data: u32, lo: u32, hi: u32, out: &m
                 targets.push(end);
             }
             filters => {
-                if !pe
-                    .section_containing_rva(filters)
-                    .is_some_and(|s| !s.executable)
-                {
-                    return false;
-                }
+                // The list may sit in an executable section (.rdata merged into .text); its
+                // entries are what tells it apart from other handler data.
                 let Some(n) = read_u32(pe, filters) else {
                     return false;
                 };

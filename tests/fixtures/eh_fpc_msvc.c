@@ -40,6 +40,7 @@ int g_finally;
 
 int fpc_catchall(int mode);
 int fpc_typed(int mode);
+int fpc_typed_text(int mode);
 int fpc_finally(int mode);
 int fpc_implicit(int mode);
 int fpc_exit_finally(void);
@@ -100,6 +101,7 @@ void entry(void) {
     check(fpc_typed(0) == 0, "typed scope, no exception");
     check(fpc_typed(1) == 10, "typed scope picks the handler of the matching class");
     check(fpc_typed(2) == 11, "typed scope falls back to the else handler");
+    check(fpc_typed_text(1) == 10 && fpc_typed_text(2) == 11, "typed scope with its filter list in .text");
     g_finally = 0;
     check(fpc_finally(1) == 5 && g_finally == 1, "finally procedure runs before the outer except");
     g_finally = 0;
