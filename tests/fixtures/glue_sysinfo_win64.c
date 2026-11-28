@@ -206,10 +206,11 @@ void entry(void) {
     check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
     CloseHandle(f);
 
-    /* Virtual memory with real protections. Windows' pages are 4 KiB and regions start on 64 KiB
-       boundaries, whatever the host's page size (16 KiB on Apple Silicon). */
+    /* Virtual memory with real protections. */
     SYSTEM_INFO msi; GetSystemInfo(&msi);
     DWORD psz = msi.dwPageSize;
+    /* Windows' pages are 4 KiB and regions start on 64 KiB boundaries, whatever the host's page
+       size (16 KiB on Apple Silicon). */
     check_num("page_size_4k", psz == 4096 && msi.dwAllocationGranularity == 65536, psz);
     MEMORY_BASIC_INFORMATION pmb;
     char *one = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
