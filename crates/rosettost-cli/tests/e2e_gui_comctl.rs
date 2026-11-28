@@ -86,3 +86,13 @@ fn comctl32_subclassing_imagelists_and_tree_view() {
     };
     assert_eq!(out.trim(), "gui_comctl=ok", "{out}");
 }
+
+/// Status bar, progress bar, trackbar, up-down control and the drag-list helpers: their
+/// messages, the WM_NOTIFY and scroll messages the parent gets, and the drawn result.
+#[test]
+fn comctl32_bars_updown_and_drag_lists() {
+    let Some(out) = convert_and_run("gui_comctl_bars_win64.c", "gui_comctl_bars") else {
+        return;
+    };
+    assert_eq!(out.trim(), "gui_comctl_bars=ok", "{out}");
+}

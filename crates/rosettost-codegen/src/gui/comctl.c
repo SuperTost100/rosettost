@@ -438,11 +438,13 @@ static void rt_cc_register(const uint16_t *name, RtWndProcC fn, RtGuiNativeFn en
 
 /* ---- InitCommonControls ---- */
 static void rt_cc_register_tree(void);
+static void rt_cc_register_bars(void);
 
 /* All comctl32 classes. Called with the other built-in classes (rt_builtin_classes_init), so
    they exist before any window is created, as they do in a process that links comctl32. */
 static void rt_comctl_register_classes(void) {
     rt_cc_register_tree();
+    rt_cc_register_bars();
 }
 
 static void rt_cc_ensure_classes(void) { pthread_once(&g_builtin_once, rt_builtin_classes_init); }
@@ -569,64 +571,293 @@ static uint64_t rt_cc_subclass_wndproc(uint64_t hwnd, uint32_t msg, uint64_t wp,
     return r;
 }
 
-/* SetWindowSubclass(hwnd, proc, id, ref) */
-RT_GUI_API(rt_api_set_window_subclass) {
-    uint64_t hwnd = GA(0), proc = GA(1), id = GA(2), ref = GA(3);
+/* SetWindowSubclass for the glue's own controls too: `proc` is a guest address or a native
+   entry (RT_CC_SUBCLASSPROC). */
+static bool rt_cc_set_subclass(uint64_t hwnd, uint64_t proc, uint64_t id, uint64_t ref) {
     RtWnd *w = rt_wnd(hwnd);
-    if (!w || !proc) { g_last_error = w ? 87 : 1400; GRET(0); return; }
-    if (w->tid != (uint32_t)rt_thread_id()) { g_last_error = 5; GRET(0); return; } /* other threads' windows can't be subclassed */
+    if (!w || !proc) { g_last_error = w ? 87 : 1400; return false; }
+    if (w->tid != (uint32_t)rt_thread_id()) { g_last_error = 5; return false; } /* other threads' windows can't be subclassed */
     RtSubInfo *si = rt_sub_info(hwnd);
     if (!si) {
         si = (RtSubInfo *)rt_gui_xalloc(sizeof(RtSubInfo));
         si->hwnd = hwnd;
         si->orig_proc = w->proc;
         si->orig_unicode = w->unicode;
-        if (!rt_prop_set(hwnd, k_subclass_prop, 0, (uint64_t)(uintptr_t)si)) { free(si); GRET(0); return; }
+        if (!rt_prop_set(hwnd, k_subclass_prop, 0, (uint64_t)(uintptr_t)si)) { free(si); return false; }
         rt_wnd_set_long(hwnd, GWL_WNDPROC, rt_sub_addr(), 8, true);
     }
     for (RtSubEntry *e = si->top; e; e = e->next) {
-        if (!e->removed && e->proc == proc && e->id == id) { e->ref = ref; GRET(1); return; }
+        if (!e->removed && e->proc == proc && e->id == id) { e->ref = ref; return true; }
     }
     RtSubEntry *e = (RtSubEntry *)rt_gui_xalloc(sizeof(RtSubEntry));
     e->proc = proc; e->id = id; e->ref = ref;
     e->next = si->top;
     si->top = e;
-    GRET(1);
+    return true;
 }
-/* GetWindowSubclass(hwnd, proc, id, *ref) */
-RT_GUI_API(rt_api_get_window_subclass) {
-    RtSubInfo *si = rt_wnd(GA(0)) ? rt_sub_info(GA(0)) : NULL;
+static bool rt_cc_get_subclass(uint64_t hwnd, uint64_t proc, uint64_t id, uint64_t *ref) {
+    RtSubInfo *si = rt_wnd(hwnd) ? rt_sub_info(hwnd) : NULL;
     if (si) {
         for (RtSubEntry *e = si->top; e; e = e->next) {
-            if (!e->removed && e->proc == GA(1) && e->id == GA(2)) {
-                if (GP(3)) wr64(GA(3), e->ref);
-                GRET(1);
-                return;
-            }
+            if (!e->removed && e->proc == proc && e->id == id) { if (ref) *ref = e->ref; return true; }
         }
     }
-    if (GP(3)) wr64(GA(3), 0);
-    GRET(0);
+    if (ref) *ref = 0;
+    return false;
 }
-/* RemoveWindowSubclass(hwnd, proc, id) */
-RT_GUI_API(rt_api_remove_window_subclass) {
-    RtSubInfo *si = rt_wnd(GA(0)) ? rt_sub_info(GA(0)) : NULL;
-    if (!si) { GRET(0); return; }
+static bool rt_cc_remove_subclass(uint64_t hwnd, uint64_t proc, uint64_t id) {
+    RtSubInfo *si = rt_wnd(hwnd) ? rt_sub_info(hwnd) : NULL;
+    if (!si) return false;
     bool found = false;
     for (RtSubEntry *e = si->top; e && !found; e = e->next) {
-        if (!e->removed && e->proc == GA(1) && e->id == GA(2)) { e->removed = true; found = true; }
+        if (!e->removed && e->proc == proc && e->id == id) { e->removed = true; found = true; }
     }
     if (found) rt_sub_maybe_uninstall(si);
-    GRET(found);
+    return found;
 }
-/* DefSubclassProc(hwnd, msg, wp, lp): the next procedure down the stack. */
-RT_GUI_API(rt_api_def_subclass_proc) {
-    uint64_t hwnd = GA(0);
+/* DefSubclassProc: the next procedure down the stack. */
+static uint64_t rt_cc_def_subclass(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     RtSubInfo *si = rt_wnd(hwnd) ? rt_sub_info(hwnd) : NULL;
-    if (!si || !si->running || si->at_orig) {
-        /* Not inside a subclass procedure of this window: the default procedure. */
-        GRET(rt_def_window_proc(hwnd, GU(1), GA(2), GA(3), true));
+    /* Not inside a subclass procedure of this window: the default procedure. */
+    if (!si || !si->running || si->at_orig) return rt_def_window_proc(hwnd, msg, wp, lp, true);
+    return rt_sub_run(si, si->cur ? si->cur->next : NULL, hwnd, msg, wp, lp);
+}
+
+/* A subclass procedure written in C: `name` gets a native entry the stack can call. */
+#define RT_CC_SUBCLASSPROC(name) \
+    static uint64_t name(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t id, uint64_t ref); \
+    RT_GUI_API(name##_entry) { GRET(name(GA(0), GU(1), GA(2), GA(3), GA(4), GA(5))); }
+
+RT_GUI_API(rt_api_set_window_subclass) { GRET(rt_cc_set_subclass(GA(0), GA(1), GA(2), GA(3))); }
+RT_GUI_API(rt_api_get_window_subclass) {
+    uint64_t ref = 0;
+    bool ok = rt_cc_get_subclass(GA(0), GA(1), GA(2), &ref);
+    if (GP(3)) wr64(GA(3), ref);
+    GRET(ok);
+}
+RT_GUI_API(rt_api_remove_window_subclass) { GRET(rt_cc_remove_subclass(GA(0), GA(1), GA(2))); }
+RT_GUI_API(rt_api_def_subclass_proc) { GRET(rt_cc_def_subclass(GA(0), GU(1), GA(2), GA(3))); }
+
+/* A string resource (RT_STRING) as a new UTF-16 string, or NULL. */
+static uint16_t *rt_cc_load_string(uint64_t hinst, uint32_t id) {
+    uint8_t *data; uint32_t size;
+    if (!rt_resource_find(hinst, 6, (uint64_t)(id / 16u + 1u), 0, &data, &size)) return NULL;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < 16; i++) {
+        if (off + 2 > size) return NULL;
+        uint16_t n = rt_cc_u16(data, (int)off);
+        off += 2;
+        if (i == id % 16u) {
+            if (off + 2u * n > size) return NULL;
+            return rt_gui_wdup((const uint16_t *)(data + off), n);
+        }
+        off += 2u * n;
+    }
+    return NULL;
+}
+/* A text argument that may be a string resource id: copies it as UTF-16 (caller frees). */
+static uint16_t *rt_cc_text_arg(uint64_t hinst, uint64_t p, bool wide) {
+    if (p && p != RT_TEXTCALLBACK && RT_IS_INTRES(p)) {
+        uint16_t *s = rt_cc_load_string(hinst, (uint32_t)p);
+        return s ? s : rt_gui_wdup((const uint16_t *)u"", 0);
+    }
+    return rt_cc_str(p, wide);
+}
+
+/* ---- drag lists: MakeDragList, LBItemFromPt, DrawInsert ----
+   MakeDragList subclasses a list box. A left press asks the parent with DL_BEGINDRAG
+   (sent as the registered DRAGLISTMSGSTRING message, wParam the control id, lParam a
+   DRAGLISTINFO { uNotification 0, hWnd 8, ptCursor 16 } in screen coordinates); when the
+   parent accepts, mouse moves and a timer report DL_DRAGGING (the answer picks the cursor),
+   release reports DL_DROPPED, and a right press or Escape DL_CANCELDRAG, as comctl32 does.
+   The press still reaches the list box, so it selects the item. */
+#define RT_DL_BEGINDRAG 0x485u
+#define RT_DL_DRAGGING 0x486u
+#define RT_DL_DROPPED 0x487u
+#define RT_DL_CANCELDRAG 0x488u
+#define RT_LB_GETTOPINDEX 0x18Eu
+#define RT_LB_SETTOPINDEX 0x197u
+#define RT_LB_GETITEMRECT 0x198u
+
+typedef struct { bool dragging; uint64_t cursor; } RtDragList;
+static uint32_t g_draglist_msg;
+
+static void rt_cc_cursor_pos(int32_t *x, int32_t *y) {
+#ifdef __APPLE__
+    if (!rt_gui_headless()) {
+        NSPoint p = [NSEvent mouseLocation];
+        NSRect a = rt_ns_area();
+        g_cursor_x = (int32_t)floor(p.x - a.origin.x);
+        g_cursor_y = (int32_t)floor((a.origin.y + a.size.height) - p.y);
+    }
+#endif
+    *x = g_cursor_x;
+    *y = g_cursor_y;
+}
+static uint64_t rt_dl_notify(uint64_t lb, uint32_t code) {
+    uint8_t dli[24];
+    memset(dli, 0, sizeof(dli));
+    rt_cc_set32(dli, 0, code);
+    rt_cc_set64(dli, 8, lb);
+    int32_t x, y;
+    rt_cc_cursor_pos(&x, &y);
+    rt_cc_set32(dli, 16, (uint32_t)x);
+    rt_cc_set32(dli, 20, (uint32_t)y);
+    uint64_t parent = rt_cc_parent(lb);
+    if (!parent) return 0;
+    return rt_msg_send(parent, g_draglist_msg, rt_cc_id(lb), (uint64_t)(uintptr_t)dli, true);
+}
+static void rt_dl_end(uint64_t lb, RtDragList *d) {
+    d->dragging = false;
+    rt_timer_kill(lb, 0x7DA0, false);
+    if (g_capture == lb) rt_wnd_set_capture(0);
+}
+
+RT_CC_SUBCLASSPROC(rt_dl_proc)
+static uint64_t rt_dl_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t id, uint64_t ref) {
+    (void)id;
+    RtDragList *d = (RtDragList *)(uintptr_t)ref;
+    switch (msg) {
+    case WM_LBUTTONDOWN:
+        rt_wnd_set_focus(hwnd);
+        d->dragging = rt_dl_notify(hwnd, RT_DL_BEGINDRAG) != 0;
+        if (d->dragging) {
+            rt_wnd_set_capture(hwnd);
+            rt_timer_set(hwnd, 0x7DA0, 200, 0, false);
+        }
+        break; /* the list box still gets the press */
+    case WM_KEYDOWN: case WM_RBUTTONDOWN:
+        if (d->dragging && (msg == WM_RBUTTONDOWN || wp == RT_VK_ESCAPE)) {
+            rt_dl_end(hwnd, d);
+            rt_dl_notify(hwnd, RT_DL_CANCELDRAG);
+            return 0;
+        }
+        break;
+    case WM_MOUSEMOVE: case WM_TIMER:
+        if (msg == WM_TIMER && wp != 0x7DA0) break;
+        if (d->dragging) {
+            uint64_t cur = rt_dl_notify(hwnd, RT_DL_DRAGGING);
+            /* DL_STOPCURSOR 1, DL_COPYCURSOR 2, DL_MOVECURSOR 3
+               shortcut: the copy and move cursors are the arrow; ship comctl32's cursors when an app shows them */
+            uint64_t hc = cur == 1 ? (0x05000000ULL | 32648u) : RT_IDC_ARROW;
+            if (cur && hc != d->cursor) { d->cursor = hc; g_cursor_cur = hc; rt_platform_set_cursor(hc); }
+            return 0;
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (d->dragging) {
+            rt_dl_end(hwnd, d);
+            rt_dl_notify(hwnd, RT_DL_DROPPED);
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (d->dragging && lp != hwnd) { rt_dl_end(hwnd, d); rt_dl_notify(hwnd, RT_DL_CANCELDRAG); }
+        break;
+    case WM_SETCURSOR:
+        if (d->dragging) return 1;
+        break;
+    case WM_GETDLGCODE:
+        return RT_DLGC_WANTALLKEYS; /* so dialogs pass Escape on */
+    case WM_NCDESTROY: {
+        uint64_t r = rt_cc_def_subclass(hwnd, msg, wp, lp);
+        rt_cc_remove_subclass(hwnd, rt_gui_native_addr(rt_dl_proc_entry), 0);
+        free(d);
+        return r;
+    }
+    default: break;
+    }
+    return rt_cc_def_subclass(hwnd, msg, wp, lp);
+}
+
+/* MakeDragList(hwndLB) */
+RT_GUI_API(rt_api_make_drag_list) {
+    uint64_t lb = GA(0);
+    if (!rt_wnd(lb)) { g_last_error = 1400; GRET(0); return; }
+    if (!g_draglist_msg) {
+        static const uint16_t name[] = { 'c','o','m','m','c','t','r','l','_','D','r','a','g','L','i','s','t','M','s','g',0 };
+        g_draglist_msg = rt_global_atom_add(name);
+    }
+    uint64_t proc = rt_gui_native_addr(rt_dl_proc_entry);
+    if (rt_cc_get_subclass(lb, proc, 0, NULL)) { GRET(1); return; }
+    RtDragList *d = (RtDragList *)rt_gui_xalloc(sizeof(RtDragList));
+    if (!rt_cc_set_subclass(lb, proc, 0, (uint64_t)(uintptr_t)d)) { free(d); GRET(0); return; }
+    GRET(1);
+}
+
+/* LBItemFromPt(hwndLB, pt, bAutoScroll): the item under screen point `pt`, or -1. Outside
+   the list, above or below it, it scrolls one item every 200 ms when asked to. */
+RT_GUI_API(rt_api_lb_item_from_pt) {
+    uint64_t lb = GA(0);
+    RtWnd *w = rt_wnd(lb);
+    if (!w) { GRETI(-1); return; }
+    /* POINT is passed by value in one register: x low, y high */
+    int32_t x = (int32_t)(uint32_t)GA(1), y = (int32_t)(uint32_t)(GA(1) >> 32);
+    int ox = 0, oy = 0;
+    rt_wnd_client_to_screen(w, &ox, &oy);
+    x -= ox; y -= oy;
+    RtRect cl = rt_cc_client(lb);
+    int idx = (int)(int32_t)rt_msg_send(lb, RT_LB_GETTOPINDEX, 0, 0, true);
+    if (rt_rect_has(cl, x, y)) {
+        for (int guard = 0; guard < 100000; guard++, idx++) {
+            uint8_t r[16];
+            if ((int32_t)rt_msg_send(lb, RT_LB_GETITEMRECT, (uint64_t)idx, (uint64_t)(uintptr_t)r, true) == -1) { GRETI(-1); return; }
+            if (rt_rect_has(rt_rect_read(r), x, y)) { GRETI(idx); return; }
+        }
+        GRETI(-1);
         return;
     }
-    GRET(rt_sub_run(si, si->cur ? si->cur->next : NULL, hwnd, GU(1), GA(2), GA(3)));
+    if (!GI(2) || x < cl.l || x >= cl.r) { GRETI(-1); return; }
+    static uint32_t last_scroll;
+    uint32_t now = rt_msg_now();
+    if (now - last_scroll >= 200) {
+        last_scroll = now;
+        rt_msg_send(lb, RT_LB_SETTOPINDEX, (uint64_t)(int64_t)(y < 0 ? idx - 1 : idx + 1), 0, true);
+    }
+    GRETI(-1);
+}
+
+/* DrawInsert(hwndParent, hwndLB, nItem): the insert arrow left of the list box, pointing at
+   the top of item nItem, in the parent's client area; -1 takes it away. comctl32 draws an
+   icon there; this draws the same black arrow with GDI. */
+static struct { uint64_t parent; RtRect r; bool shown; } g_dl_insert;
+RT_GUI_API(rt_api_draw_insert) {
+    uint64_t parent = GA(0), lb = GA(1);
+    int item = GI(2);
+    RtWnd *pw = rt_wnd(parent), *lw = rt_wnd(lb);
+    if (!pw || !lw) { GRET(0); return; }
+    RtRect r = rt_rect(0, 0, 0, 0);
+    bool show = false;
+    if (item >= 0) {
+        uint8_t ir[16];
+        if ((int32_t)rt_msg_send(lb, RT_LB_GETITEMRECT, (uint64_t)item, (uint64_t)(uintptr_t)ir, true) != -1) {
+            RtRect it = rt_rect_read(ir);
+            /* list box client -> parent client */
+            int lx = 0, ly = 0, px = 0, py = 0;
+            rt_wnd_client_to_screen(lw, &lx, &ly);
+            rt_wnd_client_to_screen(pw, &px, &py);
+            int top = it.t + ly - py;
+            int left = lx - (lw->cr.l - lw->wr.l) - px; /* the list box's outer left edge */
+            r = rt_rect(left - 17, top - 7, left - 17 + 32, top - 7 + 32);
+            show = true;
+        }
+    }
+    if (g_dl_insert.shown && (g_dl_insert.parent != parent || !show || memcmp(&g_dl_insert.r, &r, sizeof(r)) != 0)) {
+        RtWnd *ow = rt_wnd(g_dl_insert.parent);
+        if (ow) { rt_wnd_invalidate(ow, &g_dl_insert.r, true, false); rt_wnd_update_now(g_dl_insert.parent, false); }
+        g_dl_insert.shown = false;
+    }
+    if (show) {
+        uint64_t hdc = rt_wnd_get_dc(parent, false, NULL, false);
+        if (hdc) {
+            uint32_t k = rt_sys_color(RT_COLOR_WINDOWTEXT);
+            int tip = r.l + 15, cy = r.t + 7;
+            for (int i = 0; i < 6; i++) rt_cc_vline(hdc, tip - i, cy - i, cy + i + 1, k);  /* the head */
+            rt_cc_fill(hdc, rt_rect(r.l + 2, cy - 1, tip - 5, cy + 2), k);                   /* the shaft */
+            rt_wnd_release_dc(parent, hdc);
+        }
+        g_dl_insert.parent = parent;
+        g_dl_insert.r = r;
+        g_dl_insert.shown = true;
+    }
+    GRET(0);
 }
