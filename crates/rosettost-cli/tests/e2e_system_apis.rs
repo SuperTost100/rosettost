@@ -152,6 +152,55 @@ fn kuser_shared_data_matches_the_apis() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// The page's clocks must not race with guest loads: Apple Silicon reorders plain loads that
+/// x64 code expects in order, and a KSYSTEM_TIME read could accept a torn time. Builds the
+/// translated fixture with ThreadSanitizer and requires a clean run.
+#[cfg(target_os = "linux")]
+#[test]
+fn kuser_shared_data_clock_reads_do_not_race() {
+    let tmp = fresh_dir("kuser_tsan");
+    if build_fixture(&tmp, "kuser_shared_data", &[]).is_none() || !common::require_tool("clang") {
+        return;
+    }
+    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--emit-only", "--host-binary"])
+        .arg(tmp.join("kuser_shared_data.exe"))
+        .arg("-o")
+        .arg(tmp.join("emit.app"))
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let bin = tmp.join("kuser_tsan");
+    let cc = Command::new("clang")
+        .args(["-O1", "-w", "-fsanitize=thread", "-frounding-math"])
+        .arg(tmp.join("emit.app/Contents/RosettostSource/translated.c"))
+        .arg("-o")
+        .arg(&bin)
+        .args(["-pthread", "-lm", "-ldl"])
+        .output()
+        .unwrap();
+    assert!(
+        cc.status.success(),
+        "clang -fsanitize=thread failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    // setarch -R: ThreadSanitizer refuses some of the address layouts newer kernels randomize.
+    let out = Command::new("setarch")
+        .args([std::env::consts::ARCH, "-R"])
+        .arg(&bin)
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("ThreadSanitizer"), "{stderr}");
+    assert_all_checks_passed(&out, "kuser_shared_data=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn sockets_behave_like_winsock() {
     let tmp = fresh_dir("net");

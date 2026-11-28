@@ -1142,7 +1142,7 @@ fn api_call_stmt(lowering_symbol: &str, ret_rva: u32) -> String {
 /// The C statement for a tail jump to an imported API: the API returns straight to our caller.
 fn api_tail_stmt(lowering_symbol: &str) -> String {
     if rosettost_ir::eh_needs_return_address(lowering_symbol) {
-        format!("rt_eh_ret = rd64(c->rsp); c->rsp += 8; {lowering_symbol}(c); return;")
+        format!("rt_eh_ret = rd64_raw(c->rsp); c->rsp += 8; {lowering_symbol}(c); return;")
     } else {
         format!("c->rsp += 8; {lowering_symbol}(c); return;")
     }
@@ -1216,25 +1216,6 @@ fn lift_instruction(
         )),
 
         // --- Data movement ---
-        // `mov ecx, 0x7FFE0000` (or an address inside the page, which compilers build for a
-        // loop over a field) points into KUSER_SHARED_DATA: the full register gets the address
-        // in the runtime's page, which is above 4 GB.
-        Mnemonic::Mov
-            if instr.op0_kind() == OpKind::Register
-                && matches!(op_bit_width(instr, 0), 32 | 64)
-                && matches!(
-                    instr.op1_kind(),
-                    OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate64
-                )
-                && instr.immediate(1).wrapping_sub(KUSER_SHARED_DATA_VA) < 0x1000 =>
-        {
-            let offset = instr.immediate(1) - KUSER_SHARED_DATA_VA;
-            write_reg(
-                instr.op0_register().full_register(),
-                &format!("(rt_kuser_base() + 0x{offset:x}ULL)"),
-                out,
-            );
-        }
         Mnemonic::Mov => {
             let src = read_op(pe, instr, 1);
             write_op(pe, instr, 0, &src, out);
@@ -1291,13 +1272,13 @@ fn lift_instruction(
             let size = instr.stack_pointer_increment();
             let bits = size * 8;
             out.push(format!(
-                "{{ uint64_t _v = rd{bits}(c->rsp); c->rsp += {size};"
+                "{{ uint64_t _v = rd{bits}_raw(c->rsp); c->rsp += {size};"
             ));
             write_op(pe, instr, 0, "_v", out);
             out.push("}".to_string());
         }
         Mnemonic::Leave => {
-            out.push("c->rsp = c->rbp; c->rbp = rd64(c->rsp); c->rsp += 8;".to_string());
+            out.push("c->rsp = c->rbp; c->rbp = rd64_raw(c->rsp); c->rsp += 8;".to_string());
         }
         Mnemonic::Cbw => {
             out.push(
@@ -1890,8 +1871,9 @@ fn lift_instruction(
         Mnemonic::Pushfq => {
             out.push("{ uint64_t _f = rt_rflags(c); c->rsp -= 8; wr64(c->rsp, _f); }".to_string())
         }
-        Mnemonic::Popfq => out
-            .push("{ uint64_t _f = rd64(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string()),
+        Mnemonic::Popfq => out.push(
+            "{ uint64_t _f = rd64_raw(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string(),
+        ),
         Mnemonic::Cpuid => out.push("rt_cpuid(c);".to_string()),
         Mnemonic::Xgetbv => out.push("rt_xgetbv(c);".to_string()),
         // Guest threads run on host threads, so a fence orders the host's memory accesses too.
@@ -2940,16 +2922,6 @@ fn sign_extend_expr(expr: &str, bits: u32) -> String {
     }
 }
 
-/// Windows maps KUSER_SHARED_DATA (SharedUserData) here; macOS cannot, because the address is
-/// inside `__PAGEZERO`. A displacement inside the page and a `mov r32/r64, imm` of an address
-/// inside it go to the runtime's copy of the page instead (`rt_kuser_base()`).
-///
-/// shortcut: the register then holds a host address, so a guest that compares the pointer, keeps
-/// a number in 0x7FFE0000..0x7FFE0FFF that is not an address, or builds the address another way
-/// (LEA into a 32-bit register, arithmetic on other constants) sees a different value or faults;
-/// upgrade to tracking the constant through data flow if an app needs it.
-const KUSER_SHARED_DATA_VA: u64 = 0x7FFE_0000;
-
 fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
     if instr.is_ip_rel_memory_operand() {
         let target_va = instr.ip_rel_memory_address();
@@ -2974,12 +2946,7 @@ fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
         }
     }
     let disp = instr.memory_displacement64() as i64;
-    let kuser_offset = (disp as u64).wrapping_sub(KUSER_SHARED_DATA_VA);
-    if kuser_offset < 0x1000 && instr.segment_prefix() != Register::GS {
-        // An absolute address inside KUSER_SHARED_DATA: `mov eax, [0x7FFE0320]`, the moffs
-        // form, or an index plus the address (`movzx eax, byte [rcx+0x7FFE0274]`).
-        parts.push(format!("(rt_kuser_base() + 0x{kuser_offset:x}ULL)"));
-    } else if disp != 0 || parts.is_empty() {
+    if disp != 0 || parts.is_empty() {
         if disp >= 0 {
             parts.push(format!("0x{:x}ULL", disp as u64));
         } else {
@@ -2995,13 +2962,28 @@ fn mem_addr_expr(pe: &PeFile, instr: &Instruction) -> String {
     format!("({})", parts.join(" + "))
 }
 
+/// Whether the memory operand is on the stack, in the module's image or in the TEB, so it can
+/// never be inside KUSER_SHARED_DATA and its load skips the check in `rd8`..`rd64`.
+fn outside_kuser_page(pe: &PeFile, instr: &Instruction) -> bool {
+    if instr.is_ip_rel_memory_operand() {
+        return va_to_rva(pe, instr.ip_rel_memory_address()).is_some();
+    }
+    instr.segment_prefix() == Register::GS
+        || (instr.memory_base() == Register::RSP && instr.memory_index() == Register::None)
+}
+
 fn read_op(pe: &PeFile, instr: &Instruction, op: u32) -> String {
     match instr.op_kind(op) {
         OpKind::Register => read_reg(instr.op_register(op)),
         OpKind::Memory => {
             let addr = mem_addr_expr(pe, instr);
             let bits = op_bit_width(instr, op);
-            format!("rd{bits}({addr})")
+            let raw = if outside_kuser_page(pe, instr) {
+                "_raw"
+            } else {
+                ""
+            };
+            format!("rd{bits}{raw}({addr})")
         }
         OpKind::Immediate8 => format!("0x{:x}ULL", instr.immediate8()),
         OpKind::Immediate8_2nd => format!("0x{:x}ULL", instr.immediate8_2nd()),

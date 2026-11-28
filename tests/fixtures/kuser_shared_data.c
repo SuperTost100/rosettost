@@ -119,6 +119,9 @@ static u32 asm_forms(void) {
     ok += (u32)v == want_major;
     __asm__ volatile("orr %0, xzr, #0x7ffe0000\n\tldr %w0, [%0, #0x26c]" : "=&r"(v));
     ok += (u32)v == want_major;
+    /* The high half first, then the low half with a 32-bit MOVK. */
+    __asm__ volatile("movz %w0, #0x7ffe, lsl #16\n\tmovk %w0, #0x26c\n\tldr %w0, [%0]" : "=&r"(v));
+    ok += (u32)v == want_major;
 #elif defined(__x86_64__)
     u64 v;
     __asm__ volatile("movl $0x7ffe0000, %k0\n\tmovl 0x26c(%0), %k0" : "=&r"(v));
@@ -130,6 +133,29 @@ static u32 asm_forms(void) {
     u32 a;
     __asm__ volatile("movabsl 0x7ffe026c, %0" : "=a"(a));
     ok += a == want_major;
+#endif
+    return ok;
+}
+
+/* The page's address is also a plain number: guest code that moves it into a register and
+   compares it, or computes with it, sees the value it would see on Windows. */
+static u32 asm_numbers(void) {
+    u32 ok = 0;
+    u64 v;
+#if defined(__aarch64__)
+    __asm__ volatile("mov %w0, #0x7ffe0000" : "=r"(v));
+    ok += v == 0x7FFE0000ULL;
+    __asm__ volatile("movz %w0, #0x7ffe, lsl #16\n\tmovk %w0, #0x26c" : "=r"(v));
+    ok += v == 0x7FFE026CULL;
+    __asm__ volatile("movz %0, #0x26c\n\tmovk %0, #0x7ffe, lsl #16\n\tadd %w0, %w0, #4" : "=r"(v));
+    ok += v == 0x7FFE0270ULL;
+#elif defined(__x86_64__)
+    __asm__ volatile("movl $0x7ffe0000, %k0" : "=r"(v));
+    ok += v == 0x7FFE0000ULL;
+    __asm__ volatile("movq $0x7ffe0010, %0\n\taddl $4, %k0" : "=r"(v));
+    ok += v == 0x7FFE0014ULL;
+    __asm__ volatile("leaq 0x7ffe0020, %0" : "=r"(v));
+    ok += v == 0x7FFE0020ULL;
 #endif
     return ok;
 }
@@ -212,17 +238,19 @@ void entry(void) {
     u16 windir[260];
     u32 len = GetWindowsDirectoryW(windir, 260);
     u32 same = len > 0;
-    /* The barrier keeps GCC from addressing windir as an offset from the page's address
-       (windir - 0x7FFE0030 + p), arithmetic the lifters can't follow (see x64.rs). */
-    const volatile u16 *root = (const volatile u16 *)(KUSER + 0x30);
-    for (u32 i = 0; same && i <= len; i++) {
-        __asm__ volatile("" : "+r"(root));
-        same = root[i] == windir[i];
-    }
+    /* GCC addresses windir here as an offset from the page's address (windir - 0x7FFE0030 plus
+       the loop pointer), so that sum must reach windir, not the runtime's copy of the page. */
+    for (u32 i = 0; same && i <= len; i++) same = KU16(0x30 + 2 * i) == windir[i];
     check("nt_system_root", same, len);
 
     u32 forms = asm_forms();
+#if defined(__aarch64__)
+    check("pointer_forms", forms == 5, forms);
+#else
     check("pointer_forms", forms == 4, forms);
+#endif
+    u32 numbers = asm_numbers();
+    check("address_is_a_number", numbers == 3, numbers);
 
     put(g_fails ? "kuser_shared_data=fail\n" : "kuser_shared_data=ok\n");
     ExitProcess(g_fails ? 1 : 0);
