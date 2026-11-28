@@ -118,6 +118,33 @@ static CTFontRef rt_font_ct_at(const RtFontObj *f, double size) {
 }
 #endif
 
+#ifndef __APPLE__
+/* Without CoreText (headless Linux builds) fonts get fixed metrics: monospaced faces the
+   Courier advance, proportional ones Helvetica's widths, which Arial shares.
+   shortcut: no glyph shapes and no fonts beyond these two widths; enough for layout tests,
+   upgrade with FreeType if a non-Mac build ever has to draw text. */
+static bool rt_font_fallback_fixed(const RtFontObj *f) {
+    static const char *mono[] = { "Courier", "Courier New", "Consolas", "Lucida Console", "Lucida Sans Typewriter",
+                                  "Fixedsys", "Terminal", "Menlo", "Monaco", "Cascadia Mono", "Cascadia Code",
+                                  "DejaVu Sans Mono", "Source Code Pro" };
+    for (size_t i = 0; i < sizeof mono / sizeof mono[0]; i++)
+        if (rt_face_is(f->face, mono[i])) return true;
+    return (f->pitch_family & 3) == 1 /* FIXED_PITCH */ || (f->pitch_family & 0xF0) == 0x30 /* FF_MODERN */;
+}
+static int rt_font_fallback_adv(const RtFontObj *f, uint32_t ch) {
+    /* Helvetica advance widths of U+0020..U+007E in 1/1000 em */
+    static const uint16_t helv[95] = {
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556,
+        556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778,
+        722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278,
+        278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+        556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+    };
+    int units = ch >= 0x20 && ch <= 0x7E ? helv[ch - 0x20] : ch >= 0x2E80 ? 1000 : 556;
+    return (units * f->em + 500) / 1000 + (f->weight >= 600 ? 1 : 0);
+}
+#endif
+
 /* Resolve the LOGFONT into metrics. */
 static void rt_font_resolve(RtFontObj *f) {
     int32_t h, w, esc, weight;
@@ -186,9 +213,11 @@ static void rt_font_resolve(RtFontObj *f) {
     f->height = f->ascent + f->descent;
     f->int_leading = RT_MAX(0, f->height - em);
     f->ext_leading = 0;
-    f->ave_w = w > 0 ? w : RT_MAX(1, (em * 3 + 2) / 5);
-    f->max_w = f->ave_w;
-    f->fixed = true;
+    f->fixed = rt_font_fallback_fixed(f);
+    /* Courier's advance is 0.6 em; Arial's tmAveCharWidth is about 0.44 em */
+    f->ave_w = w > 0 ? w : RT_MAX(1, f->fixed ? (em * 3 + 2) / 5 : (em * 44 + 50) / 100);
+    if (w <= 0 && f->weight >= 600) f->ave_w += 1; /* Windows' simulated bold: one pixel wider */
+    f->max_w = f->fixed ? f->ave_w : RT_MAX(f->ave_w, rt_font_fallback_adv(f, 0x40));
 #endif
 }
 
@@ -304,7 +333,7 @@ static RtGlyphEnt rt_font_glyph(RtFontObj *f, uint32_t ch) {
     if (f->fixed && r.font == -1 && ch >= 0x20) r.adv = (int16_t)f->ave_w;
 #else
     r.glyph = (uint16_t)ch;
-    r.adv = (int16_t)f->ave_w;
+    r.adv = (int16_t)(f->fixed ? f->ave_w : rt_font_fallback_adv(f, ch));
 #endif
     if (ch < 0x20 && ch != '\t') r.adv = 0;
     *e = r;
