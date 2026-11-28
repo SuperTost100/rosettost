@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/SuperTost100/rosettost/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/SuperTost100/rosettost/ci.yml?branch=main&label=checks&color=0284c7"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-0284c7"></a>
 </p>
 
 <p align="center">
@@ -181,4 +182,4 @@ A second CI job builds Rosettost on an Apple Silicon runner, converts the test p
 
 ## License
 
-`Cargo.toml` declares the MIT license for every crate in the workspace.
+Rosettost is released under the [MIT license](LICENSE).
