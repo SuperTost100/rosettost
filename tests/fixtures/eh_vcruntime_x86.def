@@ -1,0 +1,10 @@
+LIBRARY vcruntime140.dll
+EXPORTS
+__CxxFrameHandler3
+_CxxThrowException@8
+__current_exception
+_except_handler3
+memset
+memcpy
+??3@YAXPAX@Z
+??3@YAXPAXI@Z

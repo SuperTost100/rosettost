@@ -1,7 +1,8 @@
 /* ---- ROSETTOST_GUI_SCRIPT: drive a translated app from a script ----
    A testing aid. With ROSETTOST_GUI_SCRIPT=<file>, a thread reads the file and sends mouse and
    keyboard events straight to the app's own views (no system-wide input, the real cursor stays
-   where it is), picks menu items and saves window snapshots. The events go through the same
+   where it is, and the app never makes itself the active app), picks menu items and saves window
+   snapshots. The events go through the same
    handlers as real AppKit input, so they exercise hit testing, capture, activation, keyboard
    translation and accelerators.
 

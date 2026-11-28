@@ -1,5 +1,6 @@
-//! End-to-end tests for Windows exceptions in x64 guests: structured exceptions, C++
-//! exceptions and the exceptions the translated code raises itself (divide errors, int3).
+//! End-to-end tests for Windows exceptions in x64, ARM64 and x86 guests: structured
+//! exceptions, C++ exceptions and the exceptions the translated code raises itself (divide
+//! errors, int3, brk).
 //!
 //! - `eh_cxx_mingw.cpp`: g++ -static, where libstdc++ and libgcc's SEH unwinder are guest code
 //!   running on the lowered RaiseException, RtlUnwindEx and RtlVirtualUnwind.
@@ -7,6 +8,9 @@
 //!   vcruntime's `__C_specific_handler`.
 //! - `eh_cxx_msvc.cpp`: clang C++ for the MSVC ABI, `throw` and `catch` through vcruntime's
 //!   `_CxxThrowException` and `__CxxFrameHandler3`.
+//! - `eh_fh4_msvc.cpp` with `eh_fh4_x64.s` or `eh_fh4_arm64.s`: hand-written FuncInfo4 tables
+//!   for `__CxxFrameHandler4`.
+//! - The MSVC fixtures are built for x64 and ARM64 (clang for aarch64-pc-windows-msvc).
 //!
 //! Each fixture prints `ok <check>` or `FAIL <check>` and a final `<tag>=ok`.
 
@@ -99,11 +103,65 @@ fn find_lld_link() -> Option<PathBuf> {
     candidates.into_iter().find(|c| runs(c, "--version"))
 }
 
+fn find_llvm_dlltool() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = [
+        "llvm-dlltool",
+        "llvm-dlltool-20",
+        "llvm-dlltool-19",
+        "llvm-dlltool-18",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    candidates.push(PathBuf::from("/opt/rocm/llvm/bin/llvm-dlltool"));
+    candidates.into_iter().find(|c| {
+        Command::new(c)
+            .arg("--help")
+            .output()
+            .is_ok_and(|o| !o.stdout.is_empty() || !o.stderr.is_empty())
+    })
+}
+
 /// Builds `sources` (C, C++ or assembly in `tests/fixtures`) with clang for the MSVC ABI and
 /// links them with lld-link against import libraries made from `eh_kernel32.def`,
 /// `eh_vcruntime.def` and `eh_msvcrt.def`. The first source names the program. None when the
 /// toolchain is missing and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_msvc(dir: &Path, sources: &[&str], extra_flags: &[&str]) -> Option<PathBuf> {
+    build_msvc_for(Arch::X64, dir, sources, extra_flags)
+}
+
+/// The guest architecture a fixture is built for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Arch {
+    X64,
+    Arm64,
+    X86,
+}
+
+impl Arch {
+    fn triple(self) -> &'static str {
+        match self {
+            Arch::X64 => "--target=x86_64-pc-windows-msvc",
+            Arch::Arm64 => "--target=aarch64-pc-windows-msvc",
+            Arch::X86 => "--target=i686-pc-windows-msvc",
+        }
+    }
+    fn machine(self) -> &'static str {
+        match self {
+            Arch::X64 => "/machine:x64",
+            Arch::Arm64 => "/machine:arm64",
+            Arch::X86 => "/machine:x86",
+        }
+    }
+}
+
+/// `build_msvc` for any of the three architectures.
+fn build_msvc_for(
+    arch: Arch,
+    dir: &Path,
+    sources: &[&str],
+    extra_flags: &[&str],
+) -> Option<PathBuf> {
     for tool in ["clang", "clang++"] {
         if !common::require_tool(tool) {
             return None;
@@ -114,20 +172,41 @@ fn build_msvc(dir: &Path, sources: &[&str], extra_flags: &[&str]) -> Option<Path
         return None;
     };
     let mut libs = Vec::new();
-    for def in ["eh_kernel32", "eh_vcruntime", "eh_msvcrt"] {
-        let lib = dir.join(format!("{def}.lib"));
-        let out = Command::new(&lld_link)
-            .arg("/lib")
-            .arg(format!(
-                "/def:{}",
-                fixtures().join(format!("{def}.def")).display()
-            ))
-            .arg("/machine:x64")
-            .arg(format!("/out:{}", lib.display()))
-            .output()
-            .unwrap();
-        assert_ok("lld-link /lib", &out);
-        libs.push(lib);
+    if arch == Arch::X86 {
+        // x86 import libraries need stdcall decorations (GetStdHandle@4) on the symbols but not
+        // on the imported names, which llvm-dlltool's --kill-at gives and lld-link /lib does not.
+        let Some(dlltool) = find_llvm_dlltool() else {
+            common::tool_missing("llvm-dlltool");
+            return None;
+        };
+        for def in ["eh_kernel32_x86", "eh_vcruntime_x86", "eh_msvcrt_x86"] {
+            let lib = dir.join(format!("{def}.lib"));
+            let out = Command::new(&dlltool)
+                .args(["-m", "i386", "-k", "-d"])
+                .arg(fixtures().join(format!("{def}.def")))
+                .arg("-l")
+                .arg(&lib)
+                .output()
+                .unwrap();
+            assert_ok("llvm-dlltool", &out);
+            libs.push(lib);
+        }
+    } else {
+        for def in ["eh_kernel32", "eh_vcruntime", "eh_vcruntime1", "eh_msvcrt"] {
+            let lib = dir.join(format!("{def}.lib"));
+            let out = Command::new(&lld_link)
+                .arg("/lib")
+                .arg(format!(
+                    "/def:{}",
+                    fixtures().join(format!("{def}.def")).display()
+                ))
+                .arg(arch.machine())
+                .arg(format!("/out:{}", lib.display()))
+                .output()
+                .unwrap();
+            assert_ok("lld-link /lib", &out);
+            libs.push(lib);
+        }
     }
     let mut objs = Vec::new();
     for source in sources {
@@ -135,7 +214,7 @@ fn build_msvc(dir: &Path, sources: &[&str], extra_flags: &[&str]) -> Option<Path
         let obj = dir.join(format!("{stem}.obj"));
         let compiler = if ext == "cpp" { "clang++" } else { "clang" };
         let mut cc = Command::new(compiler);
-        cc.args(["--target=x86_64-pc-windows-msvc", "-c"]);
+        cc.args([arch.triple(), "-c"]);
         if ext != "s" {
             // MSVC gives every non-leaf function unwind data; clang needs asking for it.
             cc.args([
@@ -164,6 +243,12 @@ fn build_msvc(dir: &Path, sources: &[&str], extra_flags: &[&str]) -> Option<Path
     let exe = dir.join(format!("{stem}.exe"));
     let link = Command::new(&lld_link)
         .args(["/entry:entry", "/subsystem:console", "/nodefaultlib"])
+        // The fixtures have no SAFESEH table (the runtime does not check one either).
+        .args(if arch == Arch::X86 {
+            &["/safeseh:no"][..]
+        } else {
+            &[][..]
+        })
         .args(&objs)
         .args(&libs)
         .arg(format!("/out:{}", exe.display()))
@@ -215,8 +300,18 @@ fn mingw_cxx_exceptions_unwind_through_the_lowered_ntdll_primitives() {
 
 #[test]
 fn msvc_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers() {
-    let dir = fresh_dir("msvc_seh");
-    let Some(bin) = build_msvc(&dir, &["eh_seh_msvc.c"], &[]) else {
+    seh_checks(Arch::X64, "msvc_seh");
+}
+
+/// ARM64: the same fixture, with its divide check raised by `brk #0xf004` as MSVC emits it.
+#[test]
+fn arm64_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers() {
+    seh_checks(Arch::Arm64, "arm64_seh");
+}
+
+fn seh_checks(arch: Arch, name: &str) {
+    let dir = fresh_dir(name);
+    let Some(bin) = build_msvc_for(arch, &dir, &["eh_seh_msvc.c"], &[]) else {
         return;
     };
     let out = run(&bin, &[]);
@@ -243,7 +338,7 @@ fn msvc_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers()
     );
     assert_eq!(out.status.code(), Some(0x42));
 
-    // An unhandled int3 is EXCEPTION_BREAKPOINT (0x80000003).
+    // An unhandled int3 (brk #0xf000 on ARM64) is EXCEPTION_BREAKPOINT (0x80000003).
     let out = run(&bin, &["breakpoint"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -256,8 +351,18 @@ fn msvc_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers()
 
 #[test]
 fn msvc_cxx_exceptions_go_through_the_vcruntime_frame_handler() {
-    let dir = fresh_dir("msvc_cxx");
-    let Some(bin) = build_msvc(&dir, &["eh_cxx_msvc.cpp"], &[]) else {
+    cxx_checks(Arch::X64, "msvc_cxx");
+}
+
+/// ARM64 catch funclets run with the parent frame's x29 and nonvolatile registers.
+#[test]
+fn arm64_cxx_exceptions_go_through_the_vcruntime_frame_handler() {
+    cxx_checks(Arch::Arm64, "arm64_cxx");
+}
+
+fn cxx_checks(arch: Arch, name: &str) {
+    let dir = fresh_dir(name);
+    let Some(bin) = build_msvc_for(arch, &dir, &["eh_cxx_msvc.cpp"], &[]) else {
         return;
     };
     let out = run(&bin, &[]);
@@ -301,6 +406,144 @@ fn exception_edge_cases_in_cxx() {
     };
     let out = run(&bin, &[]);
     assert_checks(&out, "eh_regress_cxx");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// __CxxFrameHandler4 (vcruntime140_1.dll) with hand-written FuncInfo4 tables: continuation
+/// indexes and addresses, DtorWithObj and DtorWithPtrToObj unwind entries.
+#[test]
+fn x64_fh4_tables_go_through_the_lowered_cxx_frame_handler4() {
+    let dir = fresh_dir("x64_fh4");
+    let Some(bin) = build_msvc(&dir, &["eh_fh4_msvc.cpp", "eh_fh4_x64.s"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_fh4");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arm64_fh4_tables_go_through_the_lowered_cxx_frame_handler4() {
+    let dir = fresh_dir("arm64_fh4");
+    let Some(bin) = build_msvc_for(
+        Arch::Arm64,
+        &dir,
+        &["eh_fh4_msvc.cpp", "eh_fh4_arm64.s"],
+        &[],
+    ) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_fh4");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The ARM64 unwinder from guest code: RtlVirtualUnwind over packed and full unwind data, and
+/// a handler stepping over `brk #0xf000`.
+#[test]
+fn arm64_virtual_unwind_walks_packed_and_full_unwind_data() {
+    let dir = fresh_dir("arm64_unwind");
+    let Some(bin) = build_msvc_for(
+        Arch::Arm64,
+        &dir,
+        &["eh_unwind_arm64.c", "eh_unwind_any_reg_arm64.s"],
+        &[],
+    ) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_unwind");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// x86: `__try` through msvcrt's `_except_handler3` on the `fs:[0]` chain, faults raised by
+/// the translated code (divide errors, int3) included.
+#[test]
+fn x86_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers() {
+    seh_checks(Arch::X86, "x86_seh");
+}
+
+/// x86 C++ through `__CxxFrameHandler3` (FuncInfo in eax), catch funclets returning their
+/// continuation, and `_CxxThrowException` with absolute ThrowInfo pointers.
+#[test]
+fn x86_cxx_exceptions_go_through_the_vcruntime_frame_handler() {
+    cxx_checks(Arch::X86, "x86_cxx");
+}
+
+/// MinGW i686 uses DWARF-2 unwinding: libgcc's unwinder is guest code that reads .eh_frame,
+/// and __builtin_eh_return returns into a landing pad in a live frame.
+#[test]
+fn mingw_i686_dw2_cxx_exceptions_reach_their_landing_pads() {
+    if !common::require_tool("i686-w64-mingw32-g++") {
+        return;
+    }
+    let dir = fresh_dir("mingw_i686_cxx");
+    let exe = dir.join("eh_cxx_mingw.exe");
+    let cc = Command::new("i686-w64-mingw32-g++")
+        .args(["-O2", "-static"])
+        .arg(fixtures().join("eh_cxx_mingw.cpp"))
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert_ok("i686-w64-mingw32-g++", &cc);
+    let bin = dir.join("eh_cxx_mingw");
+    convert(&exe, &bin);
+
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_cxx");
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run(&bin, &["terminate"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("terminate called after throwing an instance of 'std::runtime_error'"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Catch blocks abandoned from a nested catch, and catches nested in a recursive catch.
+fn catch_cases(arch: Arch, name: &str) {
+    let dir = fresh_dir(name);
+    let Some(bin) = build_msvc_for(arch, &dir, &["eh_catch_cases.cpp"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_catch_cases");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn x64_catch_blocks_end_in_unusual_ways() {
+    catch_cases(Arch::X64, "x64_catch_cases");
+}
+
+#[test]
+fn arm64_catch_blocks_end_in_unusual_ways() {
+    catch_cases(Arch::Arm64, "arm64_catch_cases");
+}
+
+#[test]
+fn x86_catch_blocks_end_in_unusual_ways() {
+    catch_cases(Arch::X86, "x86_catch_cases");
+}
+
+/// x86 longjmp out of a __try unwinds the SEH chain back to the setjmp frame.
+#[test]
+fn x86_longjmp_unwinds_the_seh_chain() {
+    let dir = fresh_dir("x86_longjmp");
+    let Some(bin) = build_msvc_for(Arch::X86, &dir, &["eh_longjmp_x86.c"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_longjmp");
     assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
 }
