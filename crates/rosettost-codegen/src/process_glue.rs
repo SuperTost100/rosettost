@@ -118,8 +118,9 @@ static bool rt_ends_with_exe(const char *s) {
 
 /* Find the program the way CreateProcess does: a path names one file; a bare name is searched
    for in the folder of this program, the current directory and PATH. A native program does not
-   end in ".exe", so "tool.exe" also matches a native "tool". Windows programs fail with
-   ERROR_BAD_EXE_FORMAT: they would need their own translation. */
+   end in ".exe", so "tool.exe" also matches a native "tool", even when the Windows "tool.exe"
+   is there too. Windows programs without a native build fail with ERROR_BAD_EXE_FORMAT: they
+   would need their own translation. */
 static uint32_t rt_resolve_program(const char *name, char *out, size_t cap) {
     if (!name || !*name) return 2;
     char cand[2048];
@@ -128,7 +129,9 @@ static uint32_t rt_resolve_program(const char *name, char *out, size_t cap) {
         char mapped[2048];
         if (!rt_map_win_path(name, mapped, sizeof(mapped))) return g_last_error ? g_last_error : 3;
         uint32_t err = rt_check_program(mapped);
-        if (err == 2 && rt_ends_with_exe(mapped)) {
+        /* "dir\tool.exe" also names the native "dir/tool" next to it, which is what a Windows
+           program becomes once it is translated, as the search below already allows */
+        if ((err == 2 || err == 193) && rt_ends_with_exe(mapped)) {
             snprintf(cand, sizeof(cand), "%.*s", (int)(strlen(mapped) - 4), mapped);
             if (rt_check_program(cand) == 0) { snprintf(out, cap, "%s", cand); return 0; }
         }

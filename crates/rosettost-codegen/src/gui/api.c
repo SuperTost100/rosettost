@@ -439,8 +439,8 @@ RT_GUI_API(rt_api_set_window_placement) {
     GRET(1);
 }
 
-RT_GUI_API(rt_api_window_from_point) {
-    int32_t x = (int32_t)(GA(0) & 0xFFFFFFFFu), y = (int32_t)(GA(0) >> 32);
+/* The deepest visible window at screen point (x, y), or 0. */
+static uint64_t rt_window_from_point(int32_t x, int32_t y) {
     uint64_t tops[512]; int n = rt_wnd_toplevels(tops, 512);
     uint64_t r = 0;
     for (int i = 0; i < n && !r; i++) {
@@ -456,8 +456,9 @@ RT_GUI_API(rt_api_window_from_point) {
         }
         r = cur;
     }
-    GRET(r);
+    return r;
 }
+RT_GUI_API(rt_api_window_from_point) { GRET(rt_window_from_point((int32_t)(GA(0) & 0xFFFFFFFFu), (int32_t)(GA(0) >> 32))); }
 static uint64_t rt_child_from_point(uint64_t parent, int32_t x, int32_t y, uint32_t flags) {
     RtWnd *w = rt_wnd(parent);
     if (!w) return 0;

@@ -107,3 +107,34 @@ fn windows_dialogs_text_and_pixels_behave_like_win32() {
     assert_all_checks_passed(&run_headless(&bin), "gui_core=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn shell_ole_and_user32_extras_behave_like_win32() {
+    let tmp = fresh_dir("shell_ole");
+    let Some(bin) = build_fixture(
+        &tmp,
+        "gui_shell_ole_win64",
+        &[
+            "-lole32",
+            "-lshell32",
+            "-lshlwapi",
+            "-lwininet",
+            "-lsensapi",
+            "-lwintrust",
+        ],
+    ) else {
+        return;
+    };
+    let work = tmp.join("work");
+    let trash = tmp.join("trash");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&trash).unwrap();
+    let out = Command::new(&bin)
+        .current_dir(&work)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .env("ROSETTOST_TEST_TRASH_DIR", &trash)
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "gui_shell_ole=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

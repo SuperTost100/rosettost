@@ -56,6 +56,7 @@ impl Feature {
                 "CoreText",
                 "AppKit",
                 "Carbon",
+                "UniformTypeIdentifiers",
             ],
             Feature::Registry => &["CoreFoundation"],
             _ => &[],

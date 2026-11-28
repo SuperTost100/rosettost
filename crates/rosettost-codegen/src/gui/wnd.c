@@ -1189,7 +1189,11 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
         w->redraw_off = !wp;
         if (wp) rt_wnd_invalidate(w, NULL, true, true);
         return 0;
-    case WM_SHOWWINDOW: return 0;
+    case WM_SHOWWINDOW:
+        /* With a reason in lParam (SW_PARENTCLOSING 1, SW_PARENTOPENING 3, from ShowOwnedPopups)
+           an owned popup hides or shows itself; from ShowWindow (lParam 0) nothing more happens. */
+        if (lp && w->owner && ((w->style & WS_VISIBLE) != 0) != (wp != 0)) rt_wnd_show(w, wp ? 4 : 0); /* SW_SHOWNOACTIVATE */
+        return 0;
     case WM_QUERYENDSESSION: return 1;
     case WM_NOTIFYFORMAT: return w->unicode ? 2 : 1; /* NFR_UNICODE / NFR_ANSI */
     case WM_QUERYUISTATE: return w->ui_state;

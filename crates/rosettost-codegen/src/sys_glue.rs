@@ -58,6 +58,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
         out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_C);
+        out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_EX_C);
     }
     if f.contains(&Feature::Sockets) {
         out.push_str(net_glue::GLUE_NET_C);

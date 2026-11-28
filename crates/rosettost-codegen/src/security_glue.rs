@@ -777,11 +777,73 @@ static uint64_t rt_win_lookup_account_sid(const uint8_t *sid, void *name, uint32
     if (use) *use = u;
     return 1;
 }
+
+/* --- wintrust WinVerifyTrust ---
+   Authenticode needs Windows' certificate stores and trust providers, which a Mac does not have.
+   WINTRUST_ACTION_GENERIC_VERIFY_V2 on a file still gets a true answer where one is possible: a
+   file with no Authenticode signature (no certificate table in its PE header) gets
+   TRUST_E_NOSIGNATURE; a signed file gets TRUST_E_SUBJECT_NOT_TRUSTED, because its signature
+   cannot be verified here. Other actions are TRUST_E_PROVIDER_UNKNOWN and subjects other than
+   files TRUST_E_SUBJECT_FORM_UNKNOWN. Closing a state (WTD_STATEACTION_CLOSE) succeeds.
+   WINTRUST_DATA: cbStruct 0, dwUnionChoice 32, pFile 40, dwStateAction 48, hWVTStateData 56.
+   WINTRUST_FILE_INFO: cbStruct 0, pcwszFilePath 8, hFile 16. */
+#define RT_TRUST_E_PROVIDER_UNKNOWN 0x800B0001u
+#define RT_TRUST_E_SUBJECT_FORM_UNKNOWN 0x800B0003u
+#define RT_TRUST_E_SUBJECT_NOT_TRUSTED 0x800B0004u
+#define RT_TRUST_E_NOSIGNATURE 0x800B0100u
+/* Whether the PE file at `host` has a certificate table, or -1 when it cannot be read. */
+static int rt_pe_has_certificates(const char *host) {
+    int fd = open(host, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    uint8_t h[0x400];
+    ssize_t n = pread(fd, h, sizeof(h), 0);
+    int r = 0;
+    if (n >= 0x40 && h[0] == 'M' && h[1] == 'Z') {
+        uint32_t pe; memcpy(&pe, h + 0x3C, 4);
+        uint8_t nt[0x108];
+        if (pread(fd, nt, sizeof(nt), pe) >= 0x98 && memcmp(nt, "PE\0\0", 4) == 0) {
+            uint16_t magic; memcpy(&magic, nt + 24, 2);
+            /* the data directories start 96 (PE32) or 112 (PE32+) bytes into the optional header */
+            size_t dir = 24 + (magic == 0x20B ? 112u : 96u) + 4 * 8; /* IMAGE_DIRECTORY_ENTRY_SECURITY */
+            if (dir + 8 <= sizeof(nt)) {
+                uint32_t off, size; memcpy(&off, nt + dir, 4); memcpy(&size, nt + dir + 4, 4);
+                r = (off && size) ? 1 : 0;
+            }
+        }
+    }
+    close(fd);
+    return r;
+}
+static uint32_t rt_win_verify_trust(const uint8_t *action, uint8_t *wd) {
+    static const uint8_t generic_v2[16] = { 0x6B, 0xC5, 0xAA, 0x00, 0x44, 0xCD, 0xD0, 0x11, 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE };
+    if (!action || !wd) return 0x80070057u; /* E_INVALIDARG */
+    uint32_t cb, choice, state;
+    memcpy(&cb, wd, 4);
+    if (cb < 56) return 0x80070057u;
+    memcpy(&choice, wd + 32, 4); memcpy(&state, wd + 48, 4);
+    if (state == 2u) return 0; /* WTD_STATEACTION_CLOSE */
+    uint64_t z = 0; memcpy(wd + 56, &z, 8);
+    if (memcmp(action, generic_v2, 16) != 0) return RT_TRUST_E_PROVIDER_UNKNOWN;
+    if (choice != 1u) return RT_TRUST_E_SUBJECT_FORM_UNKNOWN; /* WTD_CHOICE_FILE */
+    uint64_t fi; memcpy(&fi, wd + 40, 8);
+    if (!fi) return 0x80070057u;
+    uint64_t path; memcpy(&path, (const uint8_t *)(uintptr_t)fi + 8, 8);
+    char win[2048], host[2048];
+    if (!path || !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)path, win, sizeof(win)) || !rt_map_win_path(win, host, sizeof(host))) return 0x80070002u;
+    int certs = rt_pe_has_certificates(host);
+    if (certs < 0) return errno == ENOENT ? 0x80070002u : 0x80070005u;
+    return certs ? RT_TRUST_E_SUBJECT_NOT_TRUSTED : RT_TRUST_E_NOSIGNATURE;
+}
+
 "##;
 
 /// Lowering bodies for the security family.
 pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
+        // WinVerifyTrust(hwnd, pgActionID, pWVTData).
+        "rt_api_win_verify_trust" => {
+            "c->rax = (uint64_t)(int64_t)(int32_t)rt_win_verify_trust((const uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8);"
+        }
         // --- Tokens ---
         "rt_api_open_process_token" => {
             "if (!c->r8) { g_last_error = 998; c->rax = 0; } else if (!rt_is_self_process(c->rcx)) { g_last_error = 5; c->rax = 0; } else { uint64_t _t = rt_new_token(false); if (_t) wr64(c->r8, _t); c->rax = _t ? 1 : 0; }"

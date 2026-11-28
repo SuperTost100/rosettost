@@ -1,0 +1,693 @@
+/* The shell, OLE and user32 extras that Notepad2 and Notepad++ import: wsprintf against the
+   outputs of Windows' own formatter, URL cracking, GUID strings, the shell folder objects, file
+   operations, frame controls drawn pixel by pixel, the menu bar, printing failures, OLE drag and
+   drop and synthetic input. Runs headless (ROSETTOST_HEADLESS_GUI=1) in a scratch folder, with
+   ROSETTOST_TEST_TRASH_DIR standing in for the Trash. */
+#define _WIN32_WINNT 0x0A00
+#define COBJMACROS
+#include "glue_common.h"
+#include <stdarg.h>
+#include <ole2.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shellapi.h>
+#include <wininet.h>
+#include <sensapi.h>
+#include <wintrust.h>
+#include <softpub.h>
+
+static void wput(const WCHAR *w) {
+    char b[1024]; int i = 0;
+    while (*w && i < 1000) { b[i++] = *w < 0x80 ? (char)*w : '?'; w++; }
+    b[i] = 0;
+    put(b);
+}
+static void check_w(const char *name, const WCHAR *got, const WCHAR *want) {
+    int ok = got && wseq(got, want);
+    check(name, ok);
+    if (!ok) { put("  got  ["); if (got) wput(got); put("]\n  want ["); wput(want); put("]\n"); }
+}
+static void check_hr(const char *name, HRESULT got, HRESULT want) { check_num(name, got == want, (unsigned long)got); }
+static int wlen(const WCHAR *s) { int n = 0; while (s[n]) n++; return n; }
+static void wcat(WCHAR *d, const WCHAR *s) { while (*d) d++; while (*s) *d++ = *s++; *d = 0; }
+static void wcpy(WCHAR *d, const WCHAR *s) { while ((*d++ = *s++)) {} }
+static int bytes_differ(const void *a, const void *b, int n) {
+    const unsigned char *x = a, *y = b;
+    for (int i = 0; i < n; i++) if (x[i] != y[i]) return 1;
+    return 0;
+}
+
+/* ---- wsprintf ---- */
+static int vfmt(WCHAR *b, const WCHAR *f, ...) {
+    va_list a;
+    va_start(a, f);
+    int n = wvsprintfW(b, f, a);
+    va_end(a);
+    return n;
+}
+static void test_wsprintf(void) {
+    static WCHAR b[2048];
+    static char a[256];
+    int n = wsprintfW(b, L"%d|%u|%x|%X|%5d|%-5d|%05d|%.3d|%i", 42, 42u, 255u, 255u, 42, 42, 42, 7, -12);
+    check_w("wsprintf_numbers", b, L"42|42|ff|FF|   42|42   |00042|007|-12");
+    check_num("wsprintf_returns_length", n == wlen(b), (unsigned)n);
+    wsprintfW(b, L"%s|%S|%c|%C|%ls|%hs|%lc|%hc", L"wide", "ansi", L'W', 'A', L"l", "h", L'x', 'y');
+    check_w("wsprintf_strings_and_chars", b, L"wide|ansi|W|A|l|h|x|y");
+    wsprintfW(b, L"%#x|%#X|%I64d|%I64x|%lu|%u", 255u, 255u, (LONGLONG)1 << 40, 0x123456789abcULL, 4000000000u, (unsigned)-1);
+    check_w("wsprintf_prefix_and_64bit", b, L"0xff|0XFF|1099511627776|123456789abc|4000000000|4294967295");
+    wsprintfW(b, L"[%s]", (WCHAR *)NULL);
+    check_w("wsprintf_null_string", b, L"[(null)]");
+    wsprintfW(b, L"%.2s|%5.1s|%-4s|%3s", L"abcdef", L"xyz", L"ab", L"long");
+    check_w("wsprintf_width_precision", b, L"ab|    x|ab  |long");
+    wsprintfW(b, L"%d%%|%y|%", 5);
+    check_w("wsprintf_percent_and_unknown", b, L"5%|y|");
+    /* user32 stops at 1024 characters with the NUL */
+    static WCHAR big[1501];
+    for (int i = 0; i < 1500; i++) big[i] = (WCHAR)('a' + i % 26);
+    big[1500] = 0;
+    n = wsprintfW(b, L"%s", big);
+    check_num("wsprintf_1024_limit", n == 1023 && b[1023] == 0 && b[1022] == big[1022], (unsigned)n);
+    n = wsprintfA(a, "%s-%S-%d-%c-%C", "a", L"b", -7, 'z', L'Q');
+    check("wsprintfa_mixed", seq(a, "a-b--7-z-Q") && n == 10);
+    if (!seq(a, "a-b--7-z-Q")) { put("  got "); put(a); put("\n"); }
+    vfmt(b, L"%s=%d (%04X)", L"key", 99, 0xBEEFu);
+    check_w("wvsprintf_va_list", b, L"key=99 (BEEF)");
+}
+
+/* ---- InternetCrackUrl ---- */
+static void test_crack_url(void) {
+    const WCHAR *url = L"http://user:pw@www.example.com:8080/dir/page.html?x=1#frag";
+    URL_COMPONENTSW uc;
+    zero(&uc, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUserNameLength = uc.dwPasswordLength = 1;
+    uc.dwUrlPathLength = uc.dwExtraInfoLength = 1;
+    BOOL ok = InternetCrackUrlW(url, 0, 0, &uc);
+    check("crackurl_pointers", ok && uc.nScheme == INTERNET_SCHEME_HTTP && uc.nPort == 8080 &&
+                                   uc.lpszScheme == url && uc.dwSchemeLength == 4 &&
+                                   uc.lpszUserName == url + 7 && uc.dwUserNameLength == 4 &&
+                                   uc.lpszPassword == url + 12 && uc.dwPasswordLength == 2 &&
+                                   uc.lpszHostName == url + 15 && uc.dwHostNameLength == 15 &&
+                                   uc.lpszUrlPath == url + 35 && uc.dwUrlPathLength == 14 &&
+                                   uc.lpszExtraInfo == url + 49 && uc.dwExtraInfoLength == 9);
+    WCHAR host[64], path[64], extra[64];
+    zero(&uc, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = host; uc.dwHostNameLength = 64;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 64;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 64;
+    ok = InternetCrackUrlW(L"https://Example.org", 0, 0, &uc);
+    check("crackurl_default_port", ok && uc.nScheme == INTERNET_SCHEME_HTTPS && uc.nPort == 443 && uc.dwUrlPathLength == 0 && uc.dwExtraInfoLength == 0);
+    check_w("crackurl_copied_host", host, L"Example.org");
+    check_num("crackurl_copied_host_length", uc.dwHostNameLength == 11, uc.dwHostNameLength);
+    zero(&uc, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 64;
+    ok = InternetCrackUrlW(L"ftp://h/a%20b/c", 0, ICU_DECODE, &uc);
+    check("crackurl_decode", ok && uc.nPort == 21);
+    check_w("crackurl_decoded_path", path, L"/a b/c");
+    WCHAR tiny[4];
+    zero(&uc, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.lpszHostName = tiny; uc.dwHostNameLength = 4;
+    SetLastError(0);
+    ok = InternetCrackUrlW(L"http://example.com/", 0, 0, &uc);
+    check_num("crackurl_small_buffer", !ok && GetLastError() == ERROR_INSUFFICIENT_BUFFER && uc.dwHostNameLength == 12, GetLastError());
+    zero(&uc, sizeof uc);
+    uc.dwStructSize = sizeof uc;
+    uc.dwHostNameLength = 1;
+    ok = InternetCrackUrlW(L"nocolon", 0, 0, &uc);
+    check_num("crackurl_no_scheme", !ok && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME, GetLastError());
+    uc.dwStructSize = 10;
+    ok = InternetCrackUrlW(L"http://x/", 0, 0, &uc);
+    check_num("crackurl_bad_struct_size", !ok && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+}
+
+/* ---- GUIDs ---- */
+static void test_guids(void) {
+    static const GUID g = { 0x6B29FC40, 0xCA47, 0x1067, { 0xB3, 0x1D, 0x00, 0xDD, 0x01, 0x06, 0x62, 0xDA } };
+    WCHAR b[64];
+    int n = StringFromGUID2(&g, b, 64);
+    check_num("stringfromguid2_length", n == 39, (unsigned)n);
+    check_w("stringfromguid2_text", b, L"{6B29FC40-CA47-1067-B31D-00DD010662DA}");
+    check_num("stringfromguid2_small_buffer", StringFromGUID2(&g, b, 38) == 0, 0);
+    CLSID c;
+    memset(&c, 0xAB, sizeof c);
+    HRESULT hr = CLSIDFromProgID(L"Rosettost.NoSuchClass", &c);
+    const unsigned char *cb = (const unsigned char *)&c;
+    int zeroed = 1;
+    for (int i = 0; i < 16; i++) if (cb[i]) zeroed = 0;
+    check_hr("clsidfromprogid_unknown", hr, CO_E_CLASSSTRING);
+    check("clsidfromprogid_clsid_null", zeroed);
+    GUID a1, a2;
+    check("cocreateguid", CoCreateGuid(&a1) == S_OK && CoCreateGuid(&a2) == S_OK && bytes_differ(&a1, &a2, 16) &&
+                              (a1.Data3 >> 12) == 4 && (a1.Data4[0] & 0xC0) == 0x80);
+}
+
+/* ---- the scratch folder ---- */
+static WCHAR g_dir[MAX_PATH];
+
+static void make_file(const WCHAR *name, const char *text) {
+    static WCHAR p[MAX_PATH];
+    wcpy(p, g_dir); wcat(p, L"\\"); wcat(p, name);
+    HANDLE f = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD w;
+    WriteFile(f, text, slen(text), &w, NULL);
+    CloseHandle(f);
+}
+static int exists(const WCHAR *name) {
+    static WCHAR p[MAX_PATH];
+    wcpy(p, g_dir); wcat(p, L"\\"); wcat(p, name);
+    return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES;
+}
+static void in_dir(WCHAR *out, const WCHAR *name) { wcpy(out, g_dir); wcat(out, L"\\"); wcat(out, name); }
+/* A double-NUL list of one path in the scratch folder. */
+static void list1(WCHAR *out, const WCHAR *name) { in_dir(out, name); out[wlen(out) + 1] = 0; }
+
+/* Paths are in the scratch folder; a `to` starting with '=' is passed as it is. */
+static int fileop(UINT func, const WCHAR *from, const WCHAR *to, FILEOP_FLAGS flags) {
+    static WCHAR f[2 * MAX_PATH], t[2 * MAX_PATH];
+    zero(f, sizeof f); zero(t, sizeof t);
+    list1(f, from);
+    if (to && to[0] == '=') wcpy(t, to + 1);
+    else if (to) list1(t, to);
+    SHFILEOPSTRUCTW op;
+    zero(&op, sizeof op);
+    op.wFunc = func;
+    op.pFrom = f;
+    op.pTo = to ? t : NULL;
+    op.fFlags = flags | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+    return SHFileOperationW(&op);
+}
+
+static void test_file_operations(void) {
+    make_file(L"a.txt", "hello");
+    { WCHAR p[MAX_PATH]; in_dir(p, L"sub"); CreateDirectoryW(p, NULL); }
+    check_num("fileop_copy", fileop(FO_COPY, L"a.txt", L"b.txt", 0) == 0 && exists(L"b.txt") && exists(L"a.txt"), 0);
+    check_num("fileop_copy_onto_itself_renames", fileop(FO_COPY, L"a.txt", L"a.txt", FOF_RENAMEONCOLLISION) == 0 && exists(L"a - Copy.txt"), 0);
+    check_num("fileop_copy_onto_itself_fails", fileop(FO_COPY, L"a.txt", L"a.txt", 0) == 0x71, 0); /* DE_SAMEFILE */
+    check("fileop_move_into_folder", fileop(FO_MOVE, L"b.txt", L"sub", 0) == 0 && !exists(L"b.txt") && exists(L"sub\\b.txt"));
+    check("fileop_rename_bare_name", fileop(FO_RENAME, L"sub\\b.txt", L"=c.txt", 0) == 0 && exists(L"sub\\c.txt") && !exists(L"sub\\b.txt"));
+    check("fileop_copy_folder", fileop(FO_COPY, L"sub", L"sub2", 0) == 0 && exists(L"sub2\\c.txt"));
+    make_file(L"x.tmp", "1");
+    make_file(L"y.tmp", "2");
+    check("fileop_delete_pattern", fileop(FO_DELETE, L"*.tmp", NULL, 0) == 0 && !exists(L"x.tmp") && !exists(L"y.tmp") && exists(L"a.txt"));
+    check("fileop_delete_missing", fileop(FO_DELETE, L"nothing.here", NULL, 0) == ERROR_FILE_NOT_FOUND);
+    /* FOF_ALLOWUNDO goes to the Trash (the test folder standing in for it) */
+    static char trash[MAX_PATH];
+    DWORD tn = GetEnvironmentVariableA("ROSETTOST_TEST_TRASH_DIR", trash, MAX_PATH);
+    static WCHAR tw[MAX_PATH];
+    int i = 0;
+    tw[i++] = 'C'; tw[i++] = ':';
+    for (DWORD k = 0; k < tn; k++) tw[i++] = trash[k] == '/' ? '\\' : (WCHAR)trash[k];
+    tw[i] = 0;
+    wcat(tw, L"\\a - Copy.txt");
+    check("fileop_delete_to_trash", tn && fileop(FO_DELETE, L"a - Copy.txt", NULL, FOF_ALLOWUNDO) == 0 && !exists(L"a - Copy.txt") &&
+                                        GetFileAttributesW(tw) != INVALID_FILE_ATTRIBUTES);
+    /* several sources into a folder that does not exist yet */
+    static WCHAR f[4 * MAX_PATH], t[2 * MAX_PATH];
+    zero(f, sizeof f); zero(t, sizeof t);
+    in_dir(f, L"a.txt");
+    in_dir(f + wlen(f) + 1, L"sub\\c.txt");
+    list1(t, L"made");
+    SHFILEOPSTRUCTW op;
+    zero(&op, sizeof op);
+    op.wFunc = FO_COPY; op.pFrom = f; op.pTo = t; op.fFlags = FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_SILENT;
+    check("fileop_many_into_new_folder", SHFileOperationW(&op) == 0 && exists(L"made\\a.txt") && exists(L"made\\c.txt"));
+    check("fileop_delete_tree", fileop(FO_DELETE, L"sub2", NULL, 0) == 0 && !exists(L"sub2"));
+}
+
+/* ---- the shell namespace ---- */
+static const GUID k_iid_shell_folder = { 0x000214E6, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static const GUID k_iid_shell_item = { 0x43826D1E, 0xE718, 0x42EE, { 0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE } };
+
+static void test_shell_folder(void) {
+    make_file(L"one.txt", "12345");
+    make_file(L".hidden", "x");
+    IShellFolder *desk = NULL, *folder = NULL;
+    check_hr("shgetdesktopfolder", SHGetDesktopFolder(&desk), S_OK);
+    if (!desk) return;
+    ULONG eaten = 0, attrs = SFGAO_FOLDER | SFGAO_FILESYSTEM;
+    LPITEMIDLIST dir_pidl = NULL;
+    HRESULT hr = IShellFolder_ParseDisplayName(desk, NULL, NULL, g_dir, &eaten, &dir_pidl, &attrs);
+    check("parsedisplayname", hr == S_OK && dir_pidl && eaten == (ULONG)wlen(g_dir) && attrs == (SFGAO_FOLDER | SFGAO_FILESYSTEM));
+    hr = IShellFolder_BindToObject(desk, dir_pidl, NULL, &k_iid_shell_folder, (void **)&folder);
+    check_hr("bindtoobject", hr, S_OK);
+    if (!folder) return;
+    IEnumIDList *e = NULL;
+    check_hr("enumobjects", IShellFolder_EnumObjects(folder, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &e), S_OK);
+    int count = 0, saw_one = 0, saw_hidden = 0, sub_is_folder = 0, one_size = 0, joined_ok = 0;
+    LPITEMIDLIST child, one_pidl = NULL, sub_pidl = NULL;
+    while (e && IEnumIDList_Next(e, 1, &child, NULL) == S_OK) {
+        count++;
+        STRRET sr;
+        static WCHAR name[MAX_PATH];
+        IShellFolder_GetDisplayNameOf(folder, child, SHGDN_INFOLDER, &sr);
+        StrRetToBufW(&sr, child, name, MAX_PATH);
+        if (wseq(name, L".hidden")) saw_hidden = 1;
+        if (wseq(name, L"one.txt")) {
+            saw_one = 1;
+            one_pidl = child;
+            WIN32_FIND_DATAW fd;
+            HRESULT dh = SHGetDataFromIDListW(folder, child, SHGDFIL_FINDDATA, &fd, sizeof fd);
+            if (dh == S_OK && wseq(fd.cFileName, L"one.txt")) one_size = (int)fd.nFileSizeLow;
+            else { put("  SHGetDataFromIDListW "); put_num((unsigned long)dh); put(" "); if (dh == S_OK) wput(fd.cFileName); put("\n"); }
+            /* a folder's ID joined to a child's names the child, as Notepad2 builds them */
+            UINT a = 0, b = 0;
+            while (((BYTE *)dir_pidl)[a] || ((BYTE *)dir_pidl)[a + 1]) a += *(USHORT *)((BYTE *)dir_pidl + a);
+            while (((BYTE *)child)[b] || ((BYTE *)child)[b + 1]) b += *(USHORT *)((BYTE *)child + b);
+            BYTE *joined = (BYTE *)CoTaskMemAlloc(a + b + 2);
+            memcpy(joined, dir_pidl, a);
+            memcpy(joined + a, child, b + 2);
+            static WCHAR path[MAX_PATH], want[MAX_PATH];
+            in_dir(want, L"one.txt");
+            joined_ok = SHGetPathFromIDListW((LPCITEMIDLIST)joined, path) && wseq(path, want);
+            CoTaskMemFree(joined);
+            continue;
+        }
+        if (wseq(name, L"sub")) {
+            ULONG at = SFGAO_FOLDER | SFGAO_STREAM;
+            IShellFolder_GetAttributesOf(folder, 1, (LPCITEMIDLIST *)&child, &at);
+            sub_is_folder = at == SFGAO_FOLDER;
+            sub_pidl = child;
+            continue;
+        }
+        CoTaskMemFree(child);
+    }
+    check("enum_skips_hidden", saw_one && !saw_hidden);
+    check_num("enum_counts_visible_items", count == 4, (unsigned)count); /* a.txt, one.txt, sub, made */
+    check("getattributesof_folder", sub_is_folder);
+    check_num("shgetdatafromidlist_finddata", one_size == 5, (unsigned)one_size);
+    check("joined_pidl_names_child", joined_ok);
+    if (one_pidl && sub_pidl) {
+        HRESULT c1 = IShellFolder_CompareIDs(folder, 0, sub_pidl, one_pidl);
+        HRESULT c2 = IShellFolder_CompareIDs(folder, 0, one_pidl, one_pidl);
+        check("compareids_folders_first", (short)HRESULT_CODE(c1) < 0 && HRESULT_CODE(c2) == 0);
+        STRRET sr;
+        static WCHAR full[MAX_PATH], want[MAX_PATH];
+        IShellFolder_GetDisplayNameOf(folder, one_pidl, SHGDN_FORPARSING, &sr);
+        StrRetToBufW(&sr, one_pidl, full, MAX_PATH);
+        in_dir(want, L"one.txt");
+        check_w("getdisplaynameof_forparsing", full, want);
+    }
+    CoTaskMemFree(one_pidl);
+    CoTaskMemFree(sub_pidl);
+    if (e) IEnumIDList_Release(e);
+    IShellFolder_Release(folder);
+    CoTaskMemFree(dir_pidl);
+    IShellFolder_Release(desk);
+
+    /* IShellItem */
+    static WCHAR p[MAX_PATH];
+    in_dir(p, L"one.txt");
+    IShellItem *item = NULL;
+    check_hr("shcreateitemfromparsingname", SHCreateItemFromParsingName(p, NULL, &k_iid_shell_item, (void **)&item), S_OK);
+    if (item) {
+        LPWSTR s = NULL;
+        IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &s);
+        check_w("shellitem_filesyspath", s, p);
+        CoTaskMemFree(s);
+        s = NULL;
+        IShellItem_GetDisplayName(item, SIGDN_NORMALDISPLAY, &s);
+        check_w("shellitem_normal_name", s, L"one.txt");
+        CoTaskMemFree(s);
+        IShellItem *parent = NULL;
+        s = NULL;
+        if (IShellItem_GetParent(item, &parent) == S_OK) { IShellItem_GetDisplayName(parent, SIGDN_FILESYSPATH, &s); IShellItem_Release(parent); }
+        check_w("shellitem_parent", s, g_dir);
+        CoTaskMemFree(s);
+        IShellItem_Release(item);
+    }
+    in_dir(p, L"missing.txt");
+    item = NULL;
+    check_hr("shcreateitem_missing", SHCreateItemFromParsingName(p, NULL, &k_iid_shell_item, (void **)&item), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+
+    /* SHGetNewLinkInfo (Notepad2 imports it as ordinal 180) */
+    static WCHAR name[MAX_PATH], want[MAX_PATH];
+    BOOL must = TRUE;
+    BOOL ok = SHGetNewLinkInfoW(L"C:\\docs\\notes.txt", g_dir, name, &must, SHGNLI_PREFIXNAME);
+    in_dir(want, L"Shortcut to notes.txt.lnk");
+    check("shgetnewlinkinfo_prefix", ok && !must);
+    check_w("shgetnewlinkinfo_name", name, want);
+    make_file(L"Shortcut to notes.txt.lnk", "");
+    SHGetNewLinkInfoW(L"C:\\docs\\notes.txt", g_dir, name, &must, SHGNLI_PREFIXNAME);
+    in_dir(want, L"Shortcut to notes.txt (2).lnk");
+    check_w("shgetnewlinkinfo_unique", name, want);
+    ok = SHGetNewLinkInfoW(L"C:\\docs\\old.lnk", g_dir, name, &must, 0);
+    in_dir(want, L"old.lnk");
+    check("shgetnewlinkinfo_link_must_copy", ok && must);
+    check_w("shgetnewlinkinfo_link_name", name, want);
+
+    /* AssocQueryString: Launch Services knows what opens .txt on every Mac */
+    static WCHAR exe[MAX_PATH];
+    DWORD cch = 0;
+    hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".txt", NULL, NULL, &cch);
+    DWORD need = cch;
+    check_num("assoc_size_query", hr == S_FALSE && need > 3, (unsigned long)hr);
+    cch = MAX_PATH;
+    hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE, L".txt", NULL, exe, &cch);
+    check("assoc_executable", hr == S_OK && cch == need && wlen(exe) == (int)need - 1 && exe[1] == ':');
+    cch = 2;
+    check_hr("assoc_notruncate", AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, L".txt", NULL, exe, &cch), E_POINTER);
+    cch = MAX_PATH;
+    check_hr("assoc_unknown_extension", AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".rosettost-none", NULL, exe, &cch), HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION));
+}
+
+/* ---- frame controls ---- */
+static HDC g_mdc;
+static void fill(COLORREF c) { RECT r = {0, 0, 32, 32}; HBRUSH b = CreateSolidBrush(c); FillRect(g_mdc, &r, b); DeleteObject(b); }
+static int px_is(int x, int y, int sys) { return GetPixel(g_mdc, x, y) == GetSysColor(sys); }
+
+static void test_frame_controls(void) {
+    BITMAPINFO bi;
+    zero(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = 32; bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void *bits;
+    HBITMAP dib = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    g_mdc = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(g_mdc, dib);
+    RECT r = {0, 0, 20, 20};
+    fill(RGB(1, 2, 3));
+    check("dfc_push_ok", DrawFrameControl(g_mdc, &r, DFC_BUTTON, DFCS_BUTTONPUSH));
+    check("dfc_push_raised_edges", px_is(0, 0, COLOR_BTNHIGHLIGHT) && px_is(1, 1, COLOR_3DLIGHT) &&
+                                       px_is(19, 19, COLOR_3DDKSHADOW) && px_is(18, 18, COLOR_BTNSHADOW));
+    check_num("dfc_push_face", px_is(10, 10, COLOR_BTNFACE), GetPixel(g_mdc, 10, 10));
+    check("dfc_push_stays_in_rect", GetPixel(g_mdc, 20, 20) == RGB(1, 2, 3));
+    fill(RGB(1, 2, 3));
+    DrawFrameControl(g_mdc, &r, DFC_BUTTON, DFCS_BUTTONPUSH | DFCS_PUSHED);
+    check("dfc_pushed_sunken", px_is(0, 0, COLOR_BTNSHADOW) && px_is(19, 19, COLOR_BTNHIGHLIGHT));
+    RECT adj = r;
+    DrawFrameControl(g_mdc, &adj, DFC_BUTTON, DFCS_BUTTONPUSH | DFCS_ADJUSTRECT);
+    check("dfc_adjustrect", adj.left == 2 && adj.top == 2 && adj.right == 18 && adj.bottom == 18);
+    /* a check box: sunken square, window-colored inside, the mark only when checked */
+    RECT box = {0, 0, 13, 13};
+    fill(RGB(1, 2, 3));
+    DrawFrameControl(g_mdc, &box, DFC_BUTTON, DFCS_BUTTONCHECK);
+    int marks = 0;
+    for (int y = 2; y < 11; y++) for (int x = 2; x < 11; x++) if (px_is(x, y, COLOR_WINDOWTEXT)) marks++;
+    check("dfc_check_unchecked", px_is(0, 0, COLOR_BTNSHADOW) && px_is(6, 6, COLOR_WINDOW) && marks == 0);
+    DrawFrameControl(g_mdc, &box, DFC_BUTTON, DFCS_BUTTONCHECK | DFCS_CHECKED);
+    marks = 0;
+    for (int y = 2; y < 11; y++) for (int x = 2; x < 11; x++) if (px_is(x, y, COLOR_WINDOWTEXT)) marks++;
+    check_num("dfc_check_checked_mark", marks >= 10, (unsigned)marks);
+    /* menu marks are black on white, for masks */
+    RECT m = {0, 0, 16, 16};
+    fill(RGB(1, 2, 3));
+    DrawFrameControl(g_mdc, &m, DFC_MENU, DFCS_MENUCHECK);
+    int black = 0, white = 0;
+    for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) { COLORREF c = GetPixel(g_mdc, x, y); if (c == 0) black++; else if (c == 0xFFFFFF) white++; }
+    check_num("dfc_menu_check_mask", black >= 10 && black + white == 256, (unsigned)black);
+    fill(RGB(1, 2, 3));
+    DrawFrameControl(g_mdc, &m, DFC_SCROLL, DFCS_SCROLLDOWN);
+    check("dfc_scroll_arrow", px_is(0, 0, COLOR_3DLIGHT) && GetPixel(g_mdc, 8, 8) == 0);
+    check("dfc_bad_type", !DrawFrameControl(g_mdc, &m, 99, 0));
+    SelectObject(g_mdc, old);
+    DeleteObject(dib);
+
+    /* printing: there is no printer DC to start a document on */
+    DOCINFOW di;
+    zero(&di, sizeof di);
+    di.cbSize = sizeof di;
+    di.lpszDocName = L"doc";
+    SetLastError(0);
+    int sd = StartDocW(g_mdc, &di);
+    check_num("startdoc_fails_on_memory_dc", sd <= 0 && GetLastError() == ERROR_NOT_SUPPORTED, GetLastError());
+    check("startpage_endpage_enddoc_fail", StartPage(g_mdc) <= 0 && EndPage(g_mdc) <= 0 && EndDoc(g_mdc) <= 0);
+    SetLastError(0);
+    sd = StartDocW((HDC)(ULONG_PTR)0x1234, &di);
+    check_num("startdoc_bad_handle", sd <= 0 && GetLastError() == ERROR_INVALID_HANDLE, GetLastError());
+    DeleteDC(g_mdc);
+}
+
+/* ---- windows: menu bar, owned popups, message filter, synthetic mouse ---- */
+static int g_popup_parent_closing, g_popup_parent_opening;
+static LRESULT CALLBACK popup_proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_SHOWWINDOW && l == SW_PARENTCLOSING && !w) g_popup_parent_closing++;
+    if (msg == WM_SHOWWINDOW && l == SW_PARENTOPENING && w) g_popup_parent_opening++;
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static HWND make_window(const WCHAR *cls, WNDPROC proc, DWORD style, HWND owner, int x) {
+    WNDCLASSW wc;
+    zero(&wc, sizeof wc);
+    wc.lpfnWndProc = proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = cls;
+    RegisterClassW(&wc);
+    return CreateWindowExW(0, cls, L"w", style, x, 100, 300, 200, owner, NULL, GetModuleHandleW(NULL), NULL);
+}
+
+static void test_windows(HWND main) {
+    HMENU bar = CreateMenu();
+    AppendMenuW(bar, MF_STRING, 1, L"&File");
+    AppendMenuW(bar, MF_STRING, 2, L"&Edit");
+    SetMenu(main, bar);
+    MENUBARINFO mbi;
+    zero(&mbi, sizeof mbi);
+    mbi.cbSize = sizeof mbi;
+    POINT org = {0, 0};
+    ClientToScreen(main, &org);
+    RECT cr;
+    GetClientRect(main, &cr);
+    BOOL ok = GetMenuBarInfo(main, OBJID_MENU, 0, &mbi);
+    check("menubarinfo_bar", ok && mbi.hMenu == bar && mbi.rcBar.left == org.x && mbi.rcBar.top == org.y &&
+                                 mbi.rcBar.bottom == org.y && mbi.rcBar.right == org.x + cr.right && !mbi.fBarFocused);
+    SetLastError(0);
+    check_num("menubarinfo_item_has_no_rect", !GetMenuBarInfo(main, OBJID_MENU, 1, &mbi) && GetLastError() == 1456, GetLastError());
+    check_num("menubarinfo_item_out_of_range", !GetMenuBarInfo(main, OBJID_MENU, 3, &mbi) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    mbi.cbSize = 12;
+    check_num("menubarinfo_bad_size", !GetMenuBarInfo(main, OBJID_MENU, 0, &mbi) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+
+    /* ShowOwnedPopups hides and brings back only the popups it hid */
+    HWND popup = make_window(L"RtPopup", popup_proc, WS_POPUP | WS_VISIBLE, main, 700);
+    HWND hidden = make_window(L"RtPopup2", popup_proc, WS_POPUP, main, 700);
+    ShowOwnedPopups(main, FALSE);
+    check("showownedpopups_hide", !IsWindowVisible(popup) && g_popup_parent_closing == 1);
+    ShowOwnedPopups(main, TRUE);
+    check("showownedpopups_show", IsWindowVisible(popup) && !IsWindowVisible(hidden) && g_popup_parent_opening == 1);
+
+    CHANGEFILTERSTRUCT cfs = { sizeof cfs, 99 };
+    check("changewindowmessagefilterex", ChangeWindowMessageFilterEx(main, WM_COPYDATA, MSGFLT_ALLOW, &cfs) && cfs.ExtStatus == MSGFLTINFO_NONE);
+    cfs.cbSize = 4;
+    check("changewindowmessagefilterex_bad_size", !ChangeWindowMessageFilterEx(main, WM_COPYDATA, MSGFLT_ALLOW, &cfs) && GetLastError() == ERROR_INVALID_PARAMETER);
+    NotifyWinEvent(EVENT_OBJECT_FOCUS, main, OBJID_CLIENT, CHILDID_SELF);
+    RECT a = {0, 0, 10, 10}, b = {50, 50, 100, 100};
+    check("drawanimatedrects", DrawAnimatedRects(main, IDANI_CAPTION, &a, &b));
+
+    /* mouse_event lands on the window under the cursor */
+    POINT pt = {40, 30};
+    ClientToScreen(main, &pt);
+    SetCursorPos(pt.x, pt.y);
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) {}
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    int got_down = 0;
+    while (PeekMessageW(&msg, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE))
+        if (msg.message == WM_LBUTTONDOWN && msg.hwnd == main && LOWORD(msg.lParam) == 40 && HIWORD(msg.lParam) == 30 && (msg.wParam & MK_LBUTTON)) got_down = 1;
+    check("mouse_event_button_down", got_down && (GetAsyncKeyState(VK_LBUTTON) & 0x8000));
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_MOVE, 5, 3, 0, 0);
+    POINT now;
+    GetCursorPos(&now);
+    check("mouse_event_move", now.x == pt.x + 5 && now.y == pt.y + 3 && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000));
+    while (PeekMessageW(&msg, NULL, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE)) {}
+    DestroyWindow(popup);
+    DestroyWindow(hidden);
+}
+
+/* ---- OLE drag and drop ---- */
+typedef struct { IDropTarget t; LONG refs; char log[32]; int n; POINTL last; IDataObject *data; } TestTarget;
+static HRESULT STDMETHODCALLTYPE tt_qi(IDropTarget *t, REFIID iid, void **pp) { (void)iid; *pp = t; ((TestTarget *)t)->refs++; return S_OK; }
+static ULONG STDMETHODCALLTYPE tt_addref(IDropTarget *t) { return ++((TestTarget *)t)->refs; }
+static ULONG STDMETHODCALLTYPE tt_release(IDropTarget *t) { return --((TestTarget *)t)->refs; }
+static void tt_log(TestTarget *t, char c) { if (t->n < 31) { t->log[t->n++] = c; t->log[t->n] = 0; } }
+static HRESULT STDMETHODCALLTYPE tt_enter(IDropTarget *t, IDataObject *d, DWORD k, POINTL p, DWORD *e) {
+    (void)k; TestTarget *x = (TestTarget *)t; tt_log(x, 'E'); x->last = p; x->data = d; *e = DROPEFFECT_COPY; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tt_over(IDropTarget *t, DWORD k, POINTL p, DWORD *e) { (void)k; TestTarget *x = (TestTarget *)t; tt_log(x, 'O'); x->last = p; *e = DROPEFFECT_COPY; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tt_leave(IDropTarget *t) { tt_log((TestTarget *)t, 'L'); return S_OK; }
+static HRESULT STDMETHODCALLTYPE tt_drop(IDropTarget *t, IDataObject *d, DWORD k, POINTL p, DWORD *e) {
+    (void)k; TestTarget *x = (TestTarget *)t; tt_log(x, 'D'); x->last = p; x->data = d; *e = DROPEFFECT_COPY; return S_OK;
+}
+static IDropTargetVtbl g_tt_vtbl = { tt_qi, tt_addref, tt_release, tt_enter, tt_over, tt_leave, tt_drop };
+
+typedef struct { IDropSource s; int calls, feedback; int drop_after; HRESULT end; } TestSource;
+static HRESULT STDMETHODCALLTYPE ts_qi(IDropSource *s, REFIID iid, void **pp) { (void)iid; *pp = s; return S_OK; }
+static ULONG STDMETHODCALLTYPE ts_addref(IDropSource *s) { (void)s; return 2; }
+static ULONG STDMETHODCALLTYPE ts_release(IDropSource *s) { (void)s; return 1; }
+static HRESULT STDMETHODCALLTYPE ts_query(IDropSource *s, BOOL esc, DWORD keys) {
+    (void)esc; (void)keys;
+    TestSource *x = (TestSource *)s;
+    return ++x->calls > x->drop_after ? x->end : S_OK;
+}
+static HRESULT STDMETHODCALLTYPE ts_feedback(IDropSource *s, DWORD e) { (void)e; ((TestSource *)s)->feedback++; return DRAGDROP_S_USEDEFAULTCURSORS; }
+static IDropSourceVtbl g_ts_vtbl = { ts_qi, ts_addref, ts_release, ts_query, ts_feedback };
+
+typedef struct { IUnknown u; LONG refs; } TestUnk;
+static HRESULT STDMETHODCALLTYPE tu_qi(IUnknown *u, REFIID iid, void **pp) { (void)iid; *pp = u; return S_OK; }
+static ULONG STDMETHODCALLTYPE tu_addref(IUnknown *u) { return ++((TestUnk *)u)->refs; }
+static ULONG STDMETHODCALLTYPE tu_release(IUnknown *u) { return --((TestUnk *)u)->refs; }
+static IUnknownVtbl g_tu_vtbl = { tu_qi, tu_addref, tu_release };
+
+static void test_drag_drop(HWND main) {
+    TestTarget tt;
+    zero(&tt, sizeof tt);
+    tt.t.lpVtbl = &g_tt_vtbl;
+    tt.refs = 1;
+    check_hr("registerdragdrop_needs_oleinitialize", RegisterDragDrop(main, &tt.t), E_OUTOFMEMORY);
+    check_hr("oleinitialize", OleInitialize(NULL), S_OK);
+    check_hr("oleinitialize_again", OleInitialize(NULL), S_FALSE);
+    OleUninitialize();
+    check_hr("registerdragdrop_bad_window", RegisterDragDrop((HWND)(ULONG_PTR)0x1234, &tt.t), DRAGDROP_E_INVALIDHWND);
+    check_hr("registerdragdrop_no_target", RegisterDragDrop(main, NULL), E_INVALIDARG);
+    check_hr("registerdragdrop", RegisterDragDrop(main, &tt.t), S_OK);
+    check_num("registerdragdrop_addrefs", tt.refs == 2, (unsigned)tt.refs);
+    check_hr("registerdragdrop_twice", RegisterDragDrop(main, &tt.t), DRAGDROP_E_ALREADYREGISTERED);
+
+    /* DoDragDrop over the window: two moves, then the source drops */
+    POINT pt = {60, 50};
+    ClientToScreen(main, &pt);
+    SetCursorPos(pt.x, pt.y);
+    TestUnk data;
+    data.u.lpVtbl = &g_tu_vtbl;
+    data.refs = 1;
+    TestSource src;
+    zero(&src, sizeof src);
+    src.s.lpVtbl = &g_ts_vtbl;
+    src.drop_after = 2;
+    src.end = DRAGDROP_S_DROP;
+    DWORD eff = 0xFF;
+    HRESULT hr = DoDragDrop((IDataObject *)&data.u, &src.s, DROPEFFECT_COPY | DROPEFFECT_MOVE, &eff);
+    check_hr("dodragdrop_drop", hr, DRAGDROP_S_DROP);
+    check("dodragdrop_target_calls", seq(tt.log, "EOOD"));
+    if (!seq(tt.log, "EOOD")) { put("  got "); put(tt.log); put("\n"); }
+    check("dodragdrop_effect_and_point", eff == DROPEFFECT_COPY && tt.last.x == pt.x && tt.last.y == pt.y && tt.data == (IDataObject *)&data.u &&
+                                             src.feedback == 2);
+    /* a cancel before the first move reaches no target */
+    tt.n = 0; tt.log[0] = 0;
+    zero(&src, sizeof src);
+    src.s.lpVtbl = &g_ts_vtbl;
+    src.end = DRAGDROP_S_CANCEL;
+    eff = 0xFF;
+    hr = DoDragDrop((IDataObject *)&data.u, &src.s, DROPEFFECT_COPY, &eff);
+    check("dodragdrop_cancel", hr == DRAGDROP_S_CANCEL && eff == DROPEFFECT_NONE && tt.n == 0);
+    /* a drop where no window takes it */
+    SetCursorPos(5000, 5000);
+    zero(&src, sizeof src);
+    src.s.lpVtbl = &g_ts_vtbl;
+    src.end = DRAGDROP_S_DROP;
+    hr = DoDragDrop((IDataObject *)&data.u, &src.s, DROPEFFECT_COPY, &eff);
+    check("dodragdrop_no_target", hr == DRAGDROP_S_DROP && eff == DROPEFFECT_NONE && tt.n == 0);
+
+    check_hr("revokedragdrop", RevokeDragDrop(main), S_OK);
+    check_num("revokedragdrop_releases", tt.refs == 1, (unsigned)tt.refs);
+    check_hr("revokedragdrop_twice", RevokeDragDrop(main), DRAGDROP_E_NOTREGISTERED);
+
+    /* ReleaseStgMedium frees by type, or leaves it to pUnkForRelease */
+    STGMEDIUM sm;
+    zero(&sm, sizeof sm);
+    sm.tymed = TYMED_HGLOBAL;
+    sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
+    ReleaseStgMedium(&sm);
+    check("releasestgmedium_hglobal", sm.tymed == TYMED_NULL && sm.hGlobal == NULL);
+    TestUnk owner;
+    owner.u.lpVtbl = &g_tu_vtbl;
+    owner.refs = 2;
+    sm.tymed = TYMED_HGLOBAL;
+    sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
+    sm.pUnkForRelease = &owner.u;
+    ReleaseStgMedium(&sm);
+    check("releasestgmedium_unk_for_release", owner.refs == 1 && sm.pUnkForRelease == NULL);
+
+    /* SHAutoComplete needs the AutoComplete COM class, which is not registered */
+    HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD, 0, 0, 100, 20, main, NULL, GetModuleHandleW(NULL), NULL);
+    check_hr("shautocomplete_no_class", SHAutoComplete(edit, SHACF_FILESYSTEM), REGDB_E_CLASSNOTREG);
+    OleUninitialize();
+    check_hr("shautocomplete_without_com", SHAutoComplete(edit, SHACF_FILESYSTEM), CO_E_NOTINITIALIZED);
+    DestroyWindow(edit);
+}
+
+/* ---- network, trust and ShellExecuteEx ---- */
+static void test_system(void) {
+    DWORD flags = 0xFF;
+    SetLastError(5);
+    BOOL alive = IsNetworkAlive(&flags);
+    check("isnetworkalive", alive ? (flags & (NETWORK_ALIVE_LAN | NETWORK_ALIVE_WAN)) != 0 : (flags == 0 && GetLastError() == 0));
+    QOCINFO q;
+    zero(&q, sizeof q);
+    q.dwSize = sizeof q;
+    check("isdestinationreachable_loopback", IsDestinationReachableW(L"127.0.0.1", &q));
+    check("isdestinationreachable_empty", !IsDestinationReachableW(L"", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* WinVerifyTrust on this (unsigned) program: no signature */
+    static WCHAR self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (n < 4 || self[n - 4] != '.') wcat(self, L".exe"); /* the translated binary sits next to its .exe */
+    WINTRUST_FILE_INFO fi;
+    zero(&fi, sizeof fi);
+    fi.cbStruct = sizeof fi;
+    fi.pcwszFilePath = self;
+    WINTRUST_DATA wd;
+    zero(&wd, sizeof wd);
+    wd.cbStruct = sizeof wd;
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    check_hr("winverifytrust_unsigned", WinVerifyTrust(NULL, &action, &wd), TRUST_E_NOSIGNATURE);
+    GUID other = { 1, 2, 3, { 4, 5, 6, 7, 8, 9, 10, 11 } };
+    check_hr("winverifytrust_unknown_action", WinVerifyTrust(NULL, &other, &wd), TRUST_E_PROVIDER_UNKNOWN);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    check_hr("winverifytrust_close", WinVerifyTrust(NULL, &action, &wd), S_OK);
+
+    /* ShellExecuteEx starts this program's translated build and hands back its process */
+    SHELLEXECUTEINFOW sei;
+    zero(&sei, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.lpFile = self;
+    sei.lpParameters = L"--child";
+    sei.nShow = SW_SHOWNORMAL;
+    BOOL ok = ShellExecuteExW(&sei);
+    DWORD code = 0;
+    if (ok && sei.hProcess) { WaitForSingleObject(sei.hProcess, 20000); GetExitCodeProcess(sei.hProcess, &code); CloseHandle(sei.hProcess); }
+    check_num("shellexecuteex_program_process", ok && (INT_PTR)sei.hInstApp > 32 && code == 7, code);
+    zero(&sei, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.lpFile = self;
+    sei.lpVerb = L"runas";
+    check("shellexecuteex_runas", !ShellExecuteExW(&sei) && GetLastError() == ERROR_NOT_SUPPORTED);
+    sei.lpVerb = L"properties";
+    check("shellexecuteex_unknown_verb", !ShellExecuteExW(&sei) && GetLastError() == ERROR_NO_ASSOCIATION && (INT_PTR)sei.hInstApp == SE_ERR_NOASSOC);
+    sei.lpVerb = NULL;
+    sei.lpFile = L"C:\\no\\such\\file.txt";
+    check("shellexecuteex_missing_file", !ShellExecuteExW(&sei) && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND));
+    sei.cbSize = 8;
+    check("shellexecuteex_bad_size", !ShellExecuteExW(&sei) && GetLastError() == ERROR_ACCESS_DENIED);
+}
+
+static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+
+void entry(void) {
+    /* the child that ShellExecuteEx starts */
+    const WCHAR *cl = GetCommandLineW();
+    for (const WCHAR *p = cl; *p; p++)
+        if (wstarts(p, L"--child")) ExitProcess(7);
+    g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    GetCurrentDirectoryW(MAX_PATH, g_dir);
+    test_wsprintf();
+    test_crack_url();
+    test_guids();
+    test_file_operations();
+    test_shell_folder();
+    test_frame_controls();
+    HWND main = make_window(L"RtMain", main_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL, 100);
+    test_windows(main);
+    test_drag_drop(main);
+    test_system();
+    DestroyWindow(main);
+    finish("gui_shell_ole");
+}

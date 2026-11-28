@@ -158,8 +158,14 @@ static const uint16_t *rt_pidl_path(const uint8_t *p, char *desk_buf, size_t cap
         if (rt_folder_path(&k_folders[0], false, desk_buf, cap) > RT_S_FALSE_HR) desk_buf[0] = 0;
         return NULL;
     }
-    if (cb < 8 || rd32((uint64_t)(uintptr_t)(p + 2)) != RT_PIDL_TAG) return NULL;
-    return (const uint16_t *)(p + 6);
+    /* Every item holds a full path, so in a list made by joining a folder's ID and a child's (as
+       apps do with the IDs EnumObjects returns) the last item names the whole path. */
+    const uint8_t *last = NULL;
+    for (const uint8_t *q = p; (cb = rd16((uint64_t)(uintptr_t)q)) != 0; q += cb) {
+        if (cb < 8 || rd32((uint64_t)(uintptr_t)(q + 2)) != RT_PIDL_TAG) return NULL;
+        last = q;
+    }
+    return (const uint16_t *)(last + 6);
 }
 /* The path of a PIDL as a new UTF-16 string, or NULL. */
 static uint16_t *rt_pidl_dup_path(const uint8_t *p) {
