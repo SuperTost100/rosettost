@@ -519,6 +519,7 @@ static void rt_platform_show(RtWnd *w, bool show, bool activate) {
         if (!ww || !ww->ns_window) return;
         NSWindow *nsw = (__bridge NSWindow *)ww->ns_window;
         g_in_platform_sync = true;
+        RT_GUI_TRACE("platform_show hwnd=%llx show=%d activate=%d", (unsigned long long)hwnd, (int)show, (int)activate);
         if (show) {
             [nsw setFrame:rt_ns_frame_for(ww) display:NO];
             if (activate) { [nsw makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; }

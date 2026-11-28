@@ -756,7 +756,9 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     if (cy < 0) cy = 0;
     w->wr = rt_rect(x, y, x + cx, y + cy);
     rt_wnd_default_client(w, &w->cr);
-    rt_wnd_link(w, (exstyle & WS_EX_TOPMOST) ? -1 : -1);
+    /* A new top-level window goes on top; a new child at the bottom, so siblings stay in
+       creation order, which is the tab order of a dialog. */
+    rt_wnd_link(w, (style & WS_CHILD) ? -2 : -1);
     uint64_t hwnd = w->hwnd;
     rt_wnd_unlock();
 

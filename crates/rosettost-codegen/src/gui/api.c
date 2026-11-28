@@ -1494,8 +1494,6 @@ RT_GUI_API(rt_api_get_dlg_item_int) {
     if (GP(2)) memcpy(GP(2), &ok, 4);
     GRET(ok ? v : 0);
 }
-#define BM_GETCHECK 0x00F0u
-#define BM_SETCHECK 0x00F1u
 RT_GUI_API(rt_api_check_dlg_button) { uint64_t h = rt_dlg_item(GA(0), GI(1)); if (h) rt_msg_send(h, BM_SETCHECK, GU(2), 0, true); GRET(h != 0); }
 RT_GUI_API(rt_api_is_dlg_button_checked) { uint64_t h = rt_dlg_item(GA(0), GI(1)); GRET(h ? rt_msg_send(h, BM_GETCHECK, 0, 0, true) : 0); }
 RT_GUI_API(rt_api_check_radio_button) {

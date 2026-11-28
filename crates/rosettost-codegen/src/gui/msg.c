@@ -937,6 +937,30 @@ static uint32_t rt_queue_status(uint32_t flags) {
     return ((nw & flags) << 16) | (cur & flags);
 }
 
+/* ROSETTOST_GUI_DUMP=<dir>: after each WM_PAINT, write the top-level window's surface to
+   <dir>/<hwnd>.ppm, a debugging aid that also works headless. */
+static void rt_gui_dump_surface(uint64_t hwnd) {
+    static const char *dir = (const char *)1;
+    if (dir == (const char *)1) dir = getenv("ROSETTOST_GUI_DUMP");
+    if (!dir || !*dir) return;
+    RtWnd *w = rt_wnd(hwnd);
+    RtWnd *top = w ? rt_wnd_top(w) : NULL;
+    if (!top || !top->surf) return;
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%llx.ppm", dir, (unsigned long long)top->hwnd);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    RtSurf *s = top->surf;
+    pthread_mutex_lock(&s->mu);
+    fprintf(f, "P6\n%d %d\n255\n", s->w, s->h);
+    for (int y = 0; y < s->h; y++) {
+        const uint32_t *row = rt_surf_row(s, y);
+        for (int x = 0; x < s->w; x++) { uint8_t px[3] = { (uint8_t)(row[x] >> 16), (uint8_t)(row[x] >> 8), (uint8_t)row[x] }; fwrite(px, 1, 3, f); }
+    }
+    pthread_mutex_unlock(&s->mu);
+    fclose(f);
+}
+
 /* DispatchMessage */
 static uint64_t rt_dispatch_message(const uint8_t *m, bool unicode) {
     uint64_t hwnd, wp, lp; uint32_t msg;
@@ -945,14 +969,15 @@ static uint64_t rt_dispatch_message(const uint8_t *m, bool unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) { if (hwnd) g_last_error = 1400; return 0; }
     if (msg == WM_PAINT) {
+        RT_GUI_TRACE("WM_PAINT hwnd=%llx upd=%d rects bounds=(%d,%d,%d,%d)", (unsigned long long)hwnd, w->upd.n, rt_rgn_bounds(&w->upd).l, rt_rgn_bounds(&w->upd).t, rt_rgn_bounds(&w->upd).r, rt_rgn_bounds(&w->upd).b);
+        /* As on Windows, WM_PAINT repeats until the handler validates the update region (with
+           BeginPaint, ValidateRect or DefWindowProc); an invalidation that arrives while the
+           handler runs stays for the next WM_PAINT. */
+        if (w->internal_paint && !w->upd.n) w->internal_paint = false;
         uint64_t r = rt_wnd_deliver(hwnd, msg, wp, lp, unicode);
-        /* A WM_PAINT handler that didn't call BeginPaint leaves the region: Windows then
-           validates it, or the message would repeat forever. */
         w = rt_wnd(hwnd);
-        if (w && (w->upd.n || w->internal_paint)) {
-            rt_wnd_lock(); w->upd.n = 0; w->internal_paint = false; w->upd_erase = false; rt_wnd_unlock();
-        }
         if (w && w->upd_frame) { w->upd_frame = false; rt_msg_send(hwnd, WM_NCPAINT, 1, 0, true); }
+        rt_gui_dump_surface(hwnd);
         return r;
     }
     return rt_wnd_deliver(hwnd, msg, wp, lp, unicode);
