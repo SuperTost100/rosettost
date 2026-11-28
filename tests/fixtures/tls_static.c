@@ -13,6 +13,7 @@ __declspec(dllimport) DWORD dll_tls_get(void);
 __declspec(dllimport) void dll_tls_add(DWORD v);
 __declspec(dllimport) DWORD dll_thread_attaches(void);
 __declspec(dllimport) DWORD dll_thread_detaches(void);
+__declspec(dllimport) DWORD dll_disable_result(void);
 #endif
 
 __declspec(thread) DWORD t_counter = 42;
@@ -144,6 +145,7 @@ void entry(void) {
     check("main_block_kept", t_counter == 1000 && t_name[0] == 'M', t_counter);
 #ifdef WITH_DLL
     check("dll_main_block_kept", dll_tls_get() == 107, dll_tls_get());
+    check("dll_disable_thread_calls_refused", dll_disable_result() == 0, dll_disable_result());
 #endif
     put(g_fails ? "tls_static=fail\n" : "tls_static=ok\n");
     ExitProcess(g_fails ? 1 : 0);

@@ -1286,7 +1286,10 @@ static int rt_crt_system(const char *cmd) {
 }
 /* _spawnv(mode, path, argv[, envp]): _P_WAIT 0 returns the exit code, _P_NOWAIT 1 and
    _P_NOWAITO 3 return a process handle for _cwait, _P_OVERLAY 2 replaces this process. The
-   program runs on the host, so a Windows .exe fails with ENOEXEC. */
+   program runs on the host, so a Windows .exe fails with ENOEXEC, except this program itself,
+   which starts its native executable. With the process glue the handle is a kernel32 process
+   handle, as msvcrt's is, so WaitForSingleObject and GetExitCodeProcess work on it, and the
+   arguments travel as one command line (see rt_proc_spawn_crt). */
 static char **rt_crt_copy_argv(uint64_t v) {
     size_t n = 0;
     if (v) while (rd64(v + 8u * n)) n++;
@@ -1305,6 +1308,24 @@ static char **rt_crt_copy_wargv(uint64_t v) {
 }
 static int64_t rt_crt_spawn(int mode, const char *path, char **argv, char **envp, bool search) {
     if (!path || !argv) { rt_crt_fail(RT_WEINVAL); return -1; }
+#ifdef RT_HAVE_PROC_SPAWN
+    if (mode == 2) {
+        rt_crt_fail_host(rt_proc_exec_crt(path, argv, envp ? envp : g_crt_environ, search));
+        return -1;
+    }
+    {
+        fflush(NULL);
+        int err = 0;
+        uint64_t h = rt_proc_spawn_crt(path, argv, envp ? envp : g_crt_environ, search, &err);
+        if (!h) { rt_crt_fail_host(err); return -1; }
+        if (mode != 0) return (int64_t)h;
+        rt_ko_wait(NULL, 1, &h, false, 0xFFFFFFFFu, false);
+        uint32_t code = 0;
+        rt_win_get_exit_code_process(h, &code);
+        rt_win_close_handle(h);
+        return (int64_t)code;
+    }
+#endif
     char host[2048];
     bool has_sep = strchr(path, '/') || strchr(path, '\\') || strchr(path, ':');
     if (search && !has_sep) snprintf(host, sizeof(host), "%s", path);
@@ -1353,6 +1374,16 @@ static int64_t rt_crt_spawn(int mode, const char *path, char **argv, char **envp
     return (int64_t)pid;
 }
 static int64_t rt_crt_cwait(int *status, int64_t pid) {
+#ifdef RT_HAVE_PROC_SPAWN
+    /* msvcrt waits on the process handle, stores the exit code and closes the handle. */
+    uint64_t h = (uint64_t)pid;
+    if (rt_ko_wait(NULL, 1, &h, false, 0xFFFFFFFFu, false) == RT_WAIT_FAILED) { rt_crt_fail(10); return -1; } /* ECHILD */
+    uint32_t code = 0;
+    rt_win_get_exit_code_process(h, &code);
+    if (status) *status = (int)code;
+    rt_win_close_handle(h);
+    return pid;
+#endif
     int st;
     while (waitpid((pid_t)pid, &st, 0) < 0) {
         if (errno != EINTR) { rt_crt_fail(errno == ECHILD ? 10 : rt_crt_win_errno(errno)); return -1; }

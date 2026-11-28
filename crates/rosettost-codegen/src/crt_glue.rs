@@ -1015,6 +1015,11 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         | "_wexecv" | "_wexecve" | "_wexecvp" | "_wexecvpe" => {
             return Some(spawn_body(name).into());
         }
+        "_spawnl" | "_spawnle" | "_spawnlp" | "_spawnlpe" | "_wspawnl" | "_wspawnle"
+        | "_wspawnlp" | "_wspawnlpe" | "_execl" | "_execle" | "_execlp" | "_execlpe"
+        | "_wexecl" | "_wexecle" | "_wexeclp" | "_wexeclpe" => {
+            return Some(spawn_list_body(name).into());
+        }
         "_cwait" => "RT_RET((uint64_t)rt_crt_cwait((int *)RT_P(0), (int64_t)RT_A(1)));",
         "_popen" => "RT_RET(rt_crt_popen(RT_S(0), RT_S(1)));",
         "_wpopen" => {
@@ -1738,6 +1743,28 @@ fn spawn_body(name: &str) -> String {
     )
 }
 
+/// `_spawnl*` / `_execl*`: the arguments are a NULL-terminated list of strings in the
+/// variable arguments, followed by the environment array in the `e` forms.
+fn spawn_list_body(name: &str) -> String {
+    let wide = name.starts_with("_w");
+    let core = name.trim_start_matches("_w").trim_start_matches('_');
+    let is_exec = core.starts_with("exec");
+    let search = core.ends_with('p') || core.ends_with("pe");
+    let has_env = core.ends_with('e');
+    let base = if is_exec { 0 } else { 1 };
+    let mode = if is_exec { "2" } else { "RT_I(0)" };
+    let path = if wide {
+        format!("char *path = rt_crt_w2u(RT_W({base}));")
+    } else {
+        format!("char *path = strdup(RT_S({base}));")
+    };
+    let env_out = if has_env { "&envp" } else { "NULL" };
+    format!(
+        "{path} char **envp = NULL; char **argv = rt_crt_va_argv(c, {first}, {wide}, {env_out});          int64_t r = rt_crt_spawn({mode}, path, argv, envp, {search});          rt_crt_free_strv(argv); rt_crt_free_strv(envp); free(path); RT_RET((uint64_t)r);",
+        first = base + 1,
+    )
+}
+
 fn strdate_body(name: &str) -> String {
     let date = name.ends_with("date");
     let fmt = if date {
@@ -2149,6 +2176,7 @@ mod tests {
             functions: vec![setjmp_fn],
             iat_lowerings,
             iat_patches: Default::default(),
+            dynamic_lowerings: Vec::new(),
             required_features,
             report: CompatibilityReport {
                 architecture: arch,
