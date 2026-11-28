@@ -653,7 +653,11 @@ fn decode_function_pass(
             };
             let read = |t: u32, known_base: bool| {
                 let stop_at = candidates.range(t.saturating_add(1)..).next().copied();
-                recover_jump_table(pe, t, jlo, jhi, count, stop_at, known_base)
+                // The code that turns an entry into the target names the encoding.
+                let encoding = known_base
+                    .then(|| jump_table_encoding(pe, &insns, jmp_rva, t))
+                    .flatten();
+                recover_jump_table(pe, t, jlo, jhi, count, stop_at, known_base, encoding)
             };
             let exact = jump_table_base(pe, &insns, jmp_rva)
                 .map(|t| (t, read(t, true)))
@@ -1025,6 +1029,68 @@ fn jump_table_base(pe: &PeFile, insns: &BTreeMap<u32, Instruction>, jmp_rva: u32
     None
 }
 
+/// The entry encoding the dispatch at `jmp_rva` uses for the table at `table_rva`, as an index
+/// into `recover_jump_table`'s decoders: 0 when it adds the image base (MSVC's RVA tables), 1
+/// when it adds the table's own address (GCC, Clang), 2 for `jmp [table + index*8]`. `None`
+/// when the code doesn't show it.
+fn jump_table_encoding(
+    pe: &PeFile,
+    insns: &BTreeMap<u32, Instruction>,
+    jmp_rva: u32,
+    table_rva: u32,
+) -> Option<usize> {
+    let jmp = insns.get(&jmp_rva)?;
+    if jmp.op0_kind() == OpKind::Memory {
+        return (jmp.memory_index_scale() == 8).then_some(2);
+    }
+    if jmp.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let target = jmp.op0_register().full_register();
+    let mut cur = jmp_rva;
+    let mut base = None;
+    for _ in 0..8 {
+        let (&prev_rva, prev) = insns
+            .range(..cur)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == cur)?;
+        if prev.flow_control() != FlowControl::Next {
+            return None;
+        }
+        if prev.op_count() >= 1
+            && prev.op0_kind() == OpKind::Register
+            && prev.op0_register().full_register() == target
+        {
+            match prev.mnemonic() {
+                Mnemonic::Add if prev.op1_kind() == OpKind::Register => {
+                    base = Some(prev.op1_register().full_register());
+                    break;
+                }
+                Mnemonic::Mov if prev.op1_kind() == OpKind::Memory => {
+                    return (prev.memory_index_scale() == 8).then_some(2);
+                }
+                _ => return None,
+            }
+        }
+        cur = prev_rva;
+    }
+    let base = base?;
+    let lea = insns.range(..jmp_rva).rev().find_map(|(_, i)| {
+        (i.mnemonic() == Mnemonic::Lea
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().full_register() == base)
+            .then(|| rip_relative_rva(pe, i))
+            .flatten()
+    })?;
+    if lea == table_rva {
+        Some(1)
+    } else if lea == 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Turns the bytes of one switch table entry into the RVA it jumps to.
 type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
 
@@ -1034,6 +1100,7 @@ type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
 /// indexes it) are known and no reading stays inside the function, a table whose entries all
 /// point at code, some inside the function, is taken too: GCC points cases, often the default,
 /// at the function's `.cold` partition.
+#[allow(clippy::too_many_arguments)]
 fn recover_jump_table(
     pe: &PeFile,
     table_rva: u32,
@@ -1042,6 +1109,7 @@ fn recover_jump_table(
     count: Option<usize>,
     stop_at: Option<u32>,
     known_base: bool,
+    encoding: Option<usize>,
 ) -> Vec<u32> {
     let Some(off) = pe.rva_to_offset(table_rva) else {
         return Vec::new();
@@ -1075,7 +1143,20 @@ fn recover_jump_table(
             va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap()))
         }),
     ];
-    let modes: Vec<Vec<u32>> = decoders.iter().map(|(w, d)| read(*w, *d, &in_fn)).collect();
+    // With the encoding known from the dispatch, only that reading counts: a table-relative
+    // offset can also look like an RVA of code.
+    let wanted = |i: usize| encoding.is_none_or(|e| e == i);
+    let modes: Vec<Vec<u32>> = decoders
+        .iter()
+        .enumerate()
+        .map(|(i, (w, d))| {
+            if wanted(i) {
+                read(*w, *d, &in_fn)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
     if let Some(n) = count {
         if let Some(exact) = modes.iter().find(|m| m.len() == n) {
             return exact.clone();
@@ -1084,28 +1165,26 @@ fn recover_jump_table(
         if known_base
             && let Some(split) = decoders
                 .iter()
-                .map(|(w, d)| read(*w, *d, &any_code))
+                .enumerate()
+                .filter(|(i, _)| wanted(*i))
+                .map(|(_, (w, d))| read(*w, *d, &any_code))
                 .find(|m| m.len() == n && m.iter().any(|&t| in_fn(t)))
         {
             return split;
         }
-    } else if known_base && is_exec_rva(pe, table_rva) {
+    } else if let Some(e) = encoding.filter(|_| known_base && is_exec_rva(pe, table_rva)) {
         // No bounds check next to the dispatch (MSVC can test the index in another fragment
         // of the function), but the code that indexes the table names it, and the table sits
         // in the code section as MSVC puts it. Its cases can sit in the function's other
         // .pdata fragments and its cold section, so read entries while they point at code; the
         // next table and the int3 padding after the table stop it.
+        // Only with the encoding the dispatch uses, so an ambiguous table keeps the strict
+        // reading.
         let any_code = |rva: u32| is_exec_rva(pe, rva);
-        let mut split: Vec<Vec<u32>> = decoders
-            .iter()
-            .map(|(w, d)| read(*w, *d, &any_code))
-            .collect();
-        if let Some(i) = (0..split.len()).find(|&i| {
-            split[i].len() >= 2
-                && split[i].len() > modes[i].len()
-                && split[i].iter().any(|&t| in_fn(t))
-        }) {
-            return std::mem::take(&mut split[i]);
+        let (w, d) = decoders[e];
+        let split = read(w, d, &any_code);
+        if split.len() >= 2 && split.len() > modes[e].len() && split.iter().any(|&t| in_fn(t)) {
+            return split;
         }
     }
     let min = count.unwrap_or(2).min(2);
