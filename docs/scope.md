@@ -30,6 +30,11 @@ Converted apps see the Mac's own file system, with no sandbox and no private dri
 | `GetModuleFileName` | The real path of the executable, as `C:\...` |
 | `GetTempPath` | `$TMPDIR` (or `/tmp`), as `C:\...` |
 | `HKCU\Software\...` | `NSUserDefaults` / plist in `~/Library/Preferences/` |
+| `GetWindowsDirectory` / `GetSystemDirectory` | `/usr` and `/usr/lib`, as `C:\usr` and `C:\usr\lib` (read-only system folders, as on Windows) |
+| `GetUserProfileDirectory` | `$HOME`, as `C:\...` |
+| Named pipes `\\.\pipe\name` | Unix domain sockets in `/tmp/rosettost-pipes-<uid>/` |
+| Named pagefile-backed file mappings | POSIX shared memory objects (`shm_open`), shared with other converted apps |
+| `CreateProcess` | Native Mac programs found on `PATH` (a native `tool` also answers for `tool.exe`); Windows `.exe` files fail with `ERROR_BAD_EXE_FORMAT` |
 
 Mac paths such as `/Users/you/file.txt` work too, because `\` and `/` both separate and a path starting with one is relative to the root of `C:`. Other drive letters and network paths (`\\server\share`) fail with the usual Windows errors.
 

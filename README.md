@@ -42,6 +42,7 @@ cargo run --release -p rosettost-cli -- convert path/to/app.exe -o MyApp.app --e
 - **Multi-DLL apps:** Recursive companion DLL discovery, 64 KiB-aligned single-image static linking, export forwarders, `DllMain` attach/detach lifecycle, and `LoadLibrary`/`GetProcAddress`.
 - **Win32 GUI apps:** Classic `user32`/`gdi32` windows, buttons, labels, text inputs, menus, keyboard events, timers, and painting lowered directly to Objective-C `AppKit` and `CoreGraphics`. Window positions follow Windows screen coordinates measured from the top of the screen, and Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE` so the app shuts down through its own code.
 - **Registry:** `advapi32` keys and values lowered directly to macOS `CFPreferences` plists.
+- **System APIs:** kernel objects and `WaitForMultipleObjects`, native child processes with pipes and named pipes, the Windows file system calls on the Mac's own disk, Winsock over BSD sockets, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files and serial ports. Calls that can't be done on a Mac fail with the documented Windows error.
 
 `inspect` ends with one of three statuses:
 
