@@ -11,3 +11,4 @@ GetCommandLineA
 RtlLookupFunctionEntry
 RtlVirtualUnwind
 RtlCaptureContext
+RtlUnwindEx
