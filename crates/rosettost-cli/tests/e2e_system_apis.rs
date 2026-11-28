@@ -149,6 +149,17 @@ fn kuser_shared_data_matches_the_apis() {
     };
     let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
     assert_all_checks_passed(&out, "kuser_shared_data=ok");
+    #[cfg(target_os = "linux")]
+    {
+        // Past 49.7 days of uptime GetTickCount has wrapped and the 64-bit clocks have not.
+        let shim = long_uptime_shim(&tmp);
+        let out = Command::new(&bin)
+            .current_dir(&tmp)
+            .env("LD_PRELOAD", &shim)
+            .output()
+            .unwrap();
+        assert_all_checks_passed(&out, "kuser_shared_data=ok");
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -199,6 +210,38 @@ fn kuser_shared_data_clock_reads_do_not_race() {
     assert!(!stderr.contains("ThreadSanitizer"), "{stderr}");
     assert_all_checks_passed(&out, "kuser_shared_data=ok");
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Builds an LD_PRELOAD library that adds 50 days to CLOCK_MONOTONIC, the clock behind the
+/// translated binary's tick counts on Linux.
+#[cfg(target_os = "linux")]
+fn long_uptime_shim(dir: &Path) -> PathBuf {
+    let src = dir.join("long_uptime.c");
+    fs::write(
+        &src,
+        r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <time.h>
+int clock_gettime(clockid_t id, struct timespec *ts) {
+    static int (*real)(clockid_t, struct timespec *);
+    if (!real) real = (int (*)(clockid_t, struct timespec *))dlsym(RTLD_NEXT, "clock_gettime");
+    int r = real(id, ts);
+    if (r == 0 && id == CLOCK_MONOTONIC) ts->tv_sec += 50 * 86400;
+    return r;
+}
+"#,
+    )
+    .unwrap();
+    let lib = dir.join("long_uptime.so");
+    let status = Command::new("cc")
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .arg(&lib)
+        .arg(&src)
+        .arg("-ldl")
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to build {}", src.display());
+    lib
 }
 
 #[test]

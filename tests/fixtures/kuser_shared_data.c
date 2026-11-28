@@ -166,13 +166,16 @@ void entry(void) {
     /* Tick count: the multiplier of a 15.625 ms timer, and GetTickCount from the page agrees
        with the API to within a few ticks. */
     check("tick_multiplier", KU32(0x4) == 0x0FA00000u, KU32(0x4));
-    /* GetTickCount and the page are the same clock: a reading of the page between two API
-       calls falls between their results. */
-    u64 api0 = GetTickCount();
+    /* GetTickCount64 and the page are the same clock: a reading of the page between two API
+       calls falls between their results. GetTickCount is its low 32 bits, which wrap after
+       49.7 days of uptime, so it is compared in 32-bit arithmetic. */
+    u64 api0 = GetTickCount64();
     u64 page = page_tick_ms();
-    u64 api1 = GetTickCount();
+    u64 api1 = GetTickCount64();
+    u32 api32 = GetTickCount();
     check("tick_count_not_behind", page >= api0, api0 - page);
     check("tick_count_not_ahead", page <= api1, page - api1);
+    check("get_tick_count_low_bits", (u32)(api32 - (u32)page) < 500u, api32 - (u32)page);
     /* Read a tick apart at most, in either order. */
     check("tick_count_low_deprecated", (u32)(ksystem_time(0x320) - KU32(0x0) + 1u) <= 2u, KU32(0x0));
     /* The page keeps moving: after a 200 ms sleep it has advanced by about that much. */
