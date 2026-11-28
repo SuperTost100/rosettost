@@ -1441,16 +1441,14 @@ static void rt_copy_bitmap_pixels(RtBitmap *b, RtBitmap *n) {
    per pixel otherwise; LR_MONOCHROME a monochrome bitmap; anything else a device-dependent
    bitmap. LR_COPYRETURNORG returns the source when it already fits, and LR_COPYDELETEORG
    deletes it after copying. */
-#define RT_LR_MONOCHROME 0x1u
-#define RT_LR_COPYRETURNORG 0x4u
+#define RT_LR_COPYRETURNORG 0x4u /* RT_LR_MONOCHROME and RT_LR_CREATEDIBSECTION are in res.c */
 #define RT_LR_COPYDELETEORG 0x8u
-#define RT_LR_CREATEDIB 0x2000u
 static uint64_t rt_copy_bitmap(uint64_t hsrc, int cx, int cy, uint32_t flags) {
     rt_gdi_lock();
     RtBitmap *b = rt_bmp_get(hsrc);
     if (!b) { rt_gdi_unlock(); g_last_error = 6; return 0; }
     int w = cx ? cx : b->w, h = cy ? cy : b->h;
-    bool mono = (flags & RT_LR_MONOCHROME) != 0, dib = !mono && (flags & RT_LR_CREATEDIB);
+    bool mono = (flags & RT_LR_MONOCHROME) != 0, dib = !mono && (flags & RT_LR_CREATEDIBSECTION);
     if ((flags & RT_LR_COPYRETURNORG) && w == b->w && h == b->h && (!mono || b->bpp == 1) && (!dib || b->dib)) {
         rt_gdi_unlock();
         return hsrc;
