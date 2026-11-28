@@ -3,8 +3,7 @@
    the callbacks must see DLL_PROCESS_ATTACH before the entry point, DLL_THREAD_ATTACH and
    DLL_THREAD_DETACH around every CreateThread thread (ExitThread included) and
    DLL_PROCESS_DETACH at exit. With -DWITH_DLL the exe also uses tls_dll.c, whose TLS must get
-   its own index and blocks. With -DTLS_NO_THREADS (x86, which has no CreateThread yet) only the
-   main thread runs. Prints "ok <check>" or "FAIL <check>", then "tls_static=ok" and, from the
+   its own index and blocks. With -DTLS_NO_THREADS only the main thread runs. Prints "ok <check>" or "FAIL <check>", then "tls_static=ok" and, from the
    DLL_PROCESS_DETACH callback, "process_detach=ok". */
 #include "tls_support.h"
 

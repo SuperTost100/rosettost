@@ -426,6 +426,9 @@ static bool rt_format_inserts(const char *msg, const uint64_t *args, bool ignore
                 bool wide_str = (conv == 'S') != wide_args;
                 if (strchr(spec, 'h')) wide_str = false;
                 if (strchr(spec, 'l') || strchr(spec, 'w')) wide_str = true;
+#ifdef RT_ARCH_X86
+                v = v ? (uint64_t)(uintptr_t)rt_x86_host((uint32_t)v) : 0;
+#endif
                 const char *s8 = "(null)";
                 char conv8[1024];
                 if (v && wide_str) { if (rt_utf16_to_utf8((const uint16_t*)(uintptr_t)v, conv8, sizeof(conv8))) s8 = conv8; }
@@ -445,7 +448,11 @@ static bool rt_format_inserts(const char *msg, const uint64_t *args, bool ignore
                 case 'u': snprintf(fmt, sizeof(fmt), "%%%sllu", flagw); snprintf(piece, sizeof(piece), fmt, is64 ? (unsigned long long)v : (unsigned long long)(uint32_t)v); break;
                 case 'x': case 'X': case 'o': snprintf(fmt, sizeof(fmt), "%%%sll%c", flagw, conv); snprintf(piece, sizeof(piece), fmt, is64 ? (unsigned long long)v : (unsigned long long)(uint32_t)v); break;
                 case 'c': case 'C': snprintf(piece, sizeof(piece), "%c", (char)v); break;
+#ifdef RT_ARCH_X86
+                case 'p': snprintf(piece, sizeof(piece), "%08X", (unsigned)v); break;
+#else
                 case 'p': snprintf(piece, sizeof(piece), "%016llX", (unsigned long long)v); break;
+#endif
                 default: snprintf(piece, sizeof(piece), "%llu", (unsigned long long)v); break;
                 }
             }
@@ -1154,7 +1161,11 @@ static uint64_t rt_win_wc_to_mb_cp(uint32_t cp, const uint16_t *src, int32_t sle
     if (!src || slen == 0 || dlen < 0 || kind < 0) { g_last_error = 87; return 0; }
     int n = slen; if (n < 0) { n = 0; while (src[n]) n++; n++; }
     if (kind == 0) {
-        if (def_char || used_def) { g_last_error = 87; return 0; } /* not allowed for UTF-8 */
+        /* Windows rejects a default character for CP_UTF8 and CP_UTF7 themselves. CP_ACP and
+           CP_OEMCP are single-byte code pages there, so callers pass one; here they are UTF-8,
+           which never needs it. */
+        if ((cp == 65001u || cp == 65000u) && (def_char || used_def)) { g_last_error = 87; return 0; }
+        if (used_def) *used_def = 0;
         size_t cap = (size_t)n * 3 + 4, ul = 0;
         char *tmp = (char*)malloc(cap);
         if (!tmp) { g_last_error = 8; return 0; }
