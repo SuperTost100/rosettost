@@ -35,7 +35,7 @@ The first run of an app translates it, which takes from a few seconds to a few m
 - macOS: `~/Library/Caches/rosettost`
 - Linux: `$XDG_CACHE_HOME/rosettost`, or `~/.cache/rosettost`
 
-The cache key covers the bytes of the `.exe` and its companion DLLs, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
+The cache key covers the bytes of the `.exe` and its companion DLLs, the Rosettost build, `ROSETTOST_OPT_LEVEL` and `ROSETTOST_RESUMABLE`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
 
 | Option              | What it does                                                                                            |
 | ------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -88,6 +88,7 @@ Lifting is quick next to clang, and its memory grows with the size of the progra
 | `ROSETTOST_CACHE_DIR` | The per-user cache folder above           | Where `run` keeps translations.                                                                         |
 | `ROSETTOST_JOBS`      | One per core                              | The most clang processes that run at once.                                                              |
 | `ROSETTOST_OPT_LEVEL` | `1` for more than 256 functions, else `2` | The clang optimization level for the lifted code: `0`, `1` or `2`. `0` builds fastest and runs slowest. |
+| `ROSETTOST_RESUMABLE` | Unset                                     | `1` translates an x64 program so its code can continue at any return address, for programs that switch stacks themselves (coroutine libraries). See [Programs that switch stacks](stack.md#programs-that-switch-stacks). |
 
 These help when an app misbehaves after translation:
 

@@ -13,6 +13,11 @@ typedef struct CpuState {
     uint64_t x[31];
     uint64_t sp;
     uint8_t ymmh[16][16]; /* bits 255:128 of ymm0-ymm15 (x64 AVX) */
+#ifdef RT_RESUMABLE
+    /* A lifted function entered at its start with the native stack below this returns its own
+       address instead, which unwinds the C frames to the nearest native caller (rt_run_guest). */
+    uintptr_t host_floor;
+#endif
 } CpuState;
 
 /* KUSER_SHARED_DATA (kuser_glue.rs). Windows maps it at 0x7FFE0000, which on macOS is inside the
@@ -3475,7 +3480,17 @@ static uint64_t rt_win_create_thread_ex(uint64_t start_va, uint64_t param, uint6
     uint32_t win_tid = slot->win_tid;
     pthread_mutex_init(&slot->mu, NULL);
     pthread_cond_init(&slot->cv, NULL);
+#ifdef RT_RESUMABLE
+    /* Resumable code unwinds to rt_run_guest when the native stack runs low; an 8 MB stack (a
+       Mac's other threads get 512 KB) keeps that rare. */
+    pthread_attr_t attr;
+    bool have_attr = pthread_attr_init(&attr) == 0 && pthread_attr_setstacksize(&attr, 8u << 20) == 0;
+    int created = pthread_create(&slot->tid, have_attr ? &attr : NULL, rt_thread_trampoline, slot);
+    if (have_attr) pthread_attr_destroy(&attr);
+    if (created != 0) {
+#else
     if (pthread_create(&slot->tid, NULL, rt_thread_trampoline, slot) != 0) {
+#endif
         pthread_mutex_destroy(&slot->mu);
         pthread_cond_destroy(&slot->cv);
         slot->in_use = false;

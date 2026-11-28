@@ -74,6 +74,8 @@ pub(crate) struct WrittenFunction {
     pub(crate) name: String,
     /// Bytes of C, as [`emitted_len`] counts them.
     pub(crate) len: u64,
+    /// The addresses it can be entered at besides its start, in a resumable module.
+    pub(crate) resume_points: Vec<(u32, u32)>,
 }
 
 /// Takes lifted functions one at a time (a lifter's sink) and appends their C to a scratch
@@ -114,6 +116,7 @@ impl LiftedCodeWriter {
             rva: f.rva,
             name: f.name.clone(),
             len: emitted_len(f),
+            resume_points: f.resume_points.clone(),
         });
         Ok(())
     }
@@ -207,6 +210,8 @@ mod tests {
             name: "fn_1000".to_string(),
             body_statements: vec!["return;".to_string()],
             label_rvas: Vec::new(),
+            resume_points: Vec::new(),
+            resumable: false,
         };
         let mut writer = LiftedCodeWriter::new_in(&dir).unwrap();
         writer.push(&f).unwrap();

@@ -149,10 +149,17 @@ impl CompatibilityReport {
 pub struct LiftedFunction {
     pub rva: u32,
     pub name: String,
-    /// Statements forming the body of `void fn_<rva>(CpuState *c)`.
+    /// Statements forming the body of `void fn_<rva>(CpuState *c)`, or when `resumable` of
+    /// `uint64_t fn_<rva>(CpuState *c, uint32_t at)`.
     pub body_statements: Vec<String>,
     /// Internal instruction RVAs that may be targeted by branches or local switch tables.
     pub label_rvas: Vec<u32>,
+    /// In a resumable module, the places the function can be entered at besides its start, as
+    /// `(combined RVA, module-local label RVA)`: the return address of every call it makes, and
+    /// other addresses the guest saves and jumps back to (see [`TranslatedModule::resumable`]).
+    pub resume_points: Vec<(u32, u32)>,
+    /// Whether the function was lifted for a resumable module, which every function of one is.
+    pub resumable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +212,13 @@ pub struct TranslatedModule {
     pub dynamic_lowerings: Vec<ResolvedImport>,
     pub required_features: BTreeSet<Feature>,
     pub report: CompatibilityReport,
+    /// The lifted code can continue at any return address, not only return to the C frame
+    /// that made the call. Each lifted function returns the guest address execution continues
+    /// at, a call site compares it with its own return address, and a mismatch unwinds the C
+    /// stack to the nearest native caller, which enters the function holding that address there.
+    /// Programs that switch stacks themselves need it (the Go scheduler jumps to saved
+    /// addresses on other goroutine stacks); other programs don't pay for it.
+    pub resumable: bool,
 }
 
 impl TranslatedModule {

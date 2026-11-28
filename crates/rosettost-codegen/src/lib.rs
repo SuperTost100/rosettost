@@ -19,6 +19,7 @@ mod netapi_glue;
 mod ole_shell_glue;
 mod process_glue;
 mod registry_glue;
+mod resumable;
 mod security_glue;
 mod shlwapi_glue;
 mod sync_glue;
@@ -206,6 +207,21 @@ impl<'a> Functions<'a> {
                 .functions
                 .iter()
                 .map(|f| (f.rva, f.name.as_str()))
+                .collect(),
+        }
+    }
+
+    /// Each function's C name and resume points (see `LiftedFunction::resume_points`).
+    fn resume_points(self) -> Vec<(&'a str, &'a [(u32, u32)])> {
+        match self {
+            Functions::InModule(f) => f
+                .iter()
+                .map(|f| (f.name.as_str(), f.resume_points.as_slice()))
+                .collect(),
+            Functions::Written(code) => code
+                .functions
+                .iter()
+                .map(|f| (f.name.as_str(), f.resume_points.as_slice()))
                 .collect(),
         }
     }
@@ -790,14 +806,35 @@ fn compile_chunked_binary(
 /// Length in bytes of what [`write_function`] writes for `f`.
 fn emitted_len(f: &LiftedFunction) -> u64 {
     let body: usize = f.body_statements.iter().map(|s| s.len() + 5).sum();
-    (f.name.len() + 37 + body) as u64
+    let frame = if f.resumable {
+        RESUMABLE_FN_FRAME_LEN
+    } else {
+        37
+    };
+    (f.name.len() + frame + body) as u64
 }
 
-/// Writes the C definition of one lifted function.
+/// What a resumable function adds around its name and body: the signature and the final return.
+const RESUMABLE_FN_FRAME_LEN: usize = 78;
+
+/// Writes the C definition of one lifted function. A resumable one returns the guest address
+/// execution continues at and takes the resume point to enter at (0 for the start).
 fn write_function(out: &mut dyn io::Write, f: &LiftedFunction) -> io::Result<()> {
-    writeln!(out, "void {}(CpuState *c) {{\n    (void)c;", f.name)?;
+    if f.resumable {
+        writeln!(
+            out,
+            "uint64_t {}(CpuState *c, uint32_t at) {{\n    (void)c; (void)at;",
+            f.name
+        )?;
+    } else {
+        writeln!(out, "void {}(CpuState *c) {{\n    (void)c;", f.name)?;
+    }
     for stmt in &f.body_statements {
         writeln!(out, "    {stmt}")?;
+    }
+    if f.resumable {
+        // Every path ends in a return or a trap; this keeps clang's return checks quiet.
+        out.write_all(b"    return 0;\n")?;
     }
     out.write_all(b"}\n\n")
 }
@@ -851,6 +888,23 @@ static inline void rt_x87_fprem(void) {
 }
 "#;
 
+/// What lifted code in a resumable module calls (see `TranslatedModule::resumable`).
+const RESUMABLE_H: &str = r#"/* The native stack pointer, which the entry of a lifted function compares with host_floor. */
+#if defined(__x86_64__)
+#define RT_HOST_SP() ({ uintptr_t _sp; __asm__("mov %%rsp, %0" : "=r"(_sp)); _sp; })
+#elif defined(__aarch64__)
+#define RT_HOST_SP() ({ uintptr_t _sp; __asm__("mov %0, sp" : "=r"(_sp)); _sp; })
+#else
+#define RT_HOST_SP() ((uintptr_t)__builtin_frame_address(0))
+#endif
+/* A call through a pointer that pushed ret_va, and a jump through one. Both return the guest
+   address execution continues at: ret_va when the callee returned normally. */
+uint64_t rt_resumable_call(CpuState *c, uint64_t target, uint64_t ret_va);
+uint64_t rt_resumable_jump(CpuState *c, uint64_t target);
+/* A lifted function was asked to continue at an address it has no resume point for. */
+__attribute__((noreturn)) uint64_t rt_no_resume_point(CpuState *c, uint32_t at, uint32_t fn_rva);
+"#;
+
 fn emit_common_header(
     module: &TranslatedModule,
     funcs: Functions<'_>,
@@ -863,6 +917,9 @@ fn emit_common_header(
         Architecture::X64 => out.push_str("#define RT_ARCH_X64 1\n"),
         Architecture::Arm64 => out.push_str("#define RT_ARCH_ARM64 1\n"),
         Architecture::X86 => out.push_str("#define RT_ARCH_X86 1\n"),
+    }
+    if module.resumable {
+        out.push_str("#define RT_RESUMABLE 1\n");
     }
     out.push_str("#include <stdint.h>\n");
     out.push_str("#include <limits.h>\n");
@@ -933,6 +990,9 @@ fn emit_common_header(
 
     out.push_str("void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);\n");
     out.push_str("void rt_tail_indirect(CpuState *c, uint64_t target);\n");
+    if module.resumable {
+        out.push_str(RESUMABLE_H);
+    }
     // Guest MXCSR, per thread like the real register (read by stmxcsr and cvtsd2si).
     out.push_str("extern _Thread_local uint32_t rt_mxcsr;\n");
     out.push_str(X87_HELPERS_C);
@@ -965,7 +1025,11 @@ fn emit_common_header(
     }
     // Forward declare all lifted guest functions.
     for (_, name) in funcs.rvas_and_names() {
-        writeln!(out, "void {name}(CpuState *c);").unwrap();
+        if module.resumable {
+            writeln!(out, "uint64_t {name}(CpuState *c, uint32_t at);").unwrap();
+        } else {
+            writeln!(out, "void {name}(CpuState *c);").unwrap();
+        }
     }
     out.push('\n');
     out
@@ -1396,9 +1460,13 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     }
 
     // Indirect call and tail dispatchers (architecture-aware).
-    emit_guest_fn_table(&mut out, funcs);
-    emit_indirect_dispatcher(&mut out, module, false);
-    emit_indirect_dispatcher(&mut out, module, true);
+    if module.resumable {
+        resumable::emit_dispatch(&mut out, module, funcs);
+    } else {
+        emit_guest_fn_table(&mut out, funcs);
+        emit_indirect_dispatcher(&mut out, module, false);
+        emit_indirect_dispatcher(&mut out, module, true);
+    }
 
     if module.report.relocs_stripped && module.architecture != Architecture::X86 {
         out.push_str(RT_MAP_AT_PREFERRED_BASE_C);
@@ -1858,7 +1926,17 @@ fn emit_dll_attach_and_entry(out: &mut String, module: &TranslatedModule) {
         Architecture::X86 => out
             .push_str("    cpu.rsp = (uint32_t)(cpu.rsp - 4u); wr32_x86((uint32_t)cpu.rsp, 0u);\n"),
     }
-    writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
+    if module.resumable {
+        // Like a native caller: run until the entry point returns to the null address.
+        writeln!(
+            out,
+            "    rt_run_guest(&cpu, g_image_base + 0x{:x}ULL, 0ULL, cpu.rsp + 8);",
+            module.entry_point_rva
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "    fn_{:x}(&cpu);", module.entry_point_rva).unwrap();
+    }
     writeln!(out, "    int exit_code = (int)(uint32_t){ret_reg};").unwrap();
     out.push_str("    rt_detach_dlls();\n");
     out.push_str("    return exit_code;\n}\n");
@@ -2000,6 +2078,8 @@ mod tests {
             name: format!("fn_{rva:x}"),
             body_statements: body.iter().map(|s| s.to_string()).collect(),
             label_rvas: Vec::new(),
+            resume_points: Vec::new(),
+            resumable: false,
         }
     }
 
@@ -2108,6 +2188,7 @@ mod tests {
             iat_patches: Default::default(),
             dynamic_lowerings: Vec::new(),
             required_features: Default::default(),
+            resumable: false,
             report: CompatibilityReport {
                 architecture: arch,
                 architecture_supported: true,
@@ -2205,9 +2286,15 @@ mod tests {
             lifted(0x1000, &[]),
             lifted(0x12345, &["c->rax = 1;", "return;"]),
         ] {
-            let mut c = Vec::new();
-            write_function(&mut c, &f).unwrap();
-            assert_eq!(emitted_len(&f), c.len() as u64);
+            for resumable in [false, true] {
+                let f = LiftedFunction {
+                    resumable,
+                    ..f.clone()
+                };
+                let mut c = Vec::new();
+                write_function(&mut c, &f).unwrap();
+                assert_eq!(emitted_len(&f), c.len() as u64);
+            }
         }
     }
 

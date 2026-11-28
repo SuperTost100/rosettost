@@ -2221,6 +2221,8 @@ mod tests {
                 "return;".to_string(),
             ],
             label_rvas: vec![0x1000],
+            resume_points: Vec::new(),
+            resumable: false,
         };
         TranslatedModule {
             app_name: "crt_fixture".to_string(),
@@ -2236,6 +2238,7 @@ mod tests {
             iat_patches: Default::default(),
             dynamic_lowerings: Vec::new(),
             required_features,
+            resumable: false,
             report: CompatibilityReport {
                 architecture: arch,
                 architecture_supported: true,
