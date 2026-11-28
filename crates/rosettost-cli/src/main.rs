@@ -13,8 +13,9 @@ use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 static RUN_SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -384,9 +385,14 @@ fn cmd_convert(
 /// One line that says where the conversion spent its time.
 fn timing_summary(lift: Duration, build: Duration, result: &EmitResult) -> String {
     let st = &result.stats;
-    let emit = build.saturating_sub(st.compile_time + st.link_time);
+    let emit = build.saturating_sub(st.compile_time + st.link_time + st.sign_time);
+    let sign = if st.sign_time.is_zero() {
+        String::new()
+    } else {
+        format!(", sign {:.1} s", st.sign_time.as_secs_f64())
+    };
     format!(
-        "Time: {:.1} s (read and lift {:.1} s, write C {:.1} s, clang {:.1} s for {} units on {} jobs, link {:.1} s)",
+        "Time: {:.1} s (read and lift {:.1} s, write C {:.1} s, clang {:.1} s for {} units on {} jobs, link {:.1} s{sign})",
         (lift + build).as_secs_f64(),
         lift.as_secs_f64(),
         emit.as_secs_f64(),
@@ -419,26 +425,49 @@ fn build_with_progress(
 
 /// A progress line on stderr for long conversions. It shows only when stderr is a terminal
 /// and the conversion has run for a second, so short conversions and piped or logged output
-/// get nothing extra, and it is erased when the conversion ends.
+/// get nothing extra, and it is erased when the conversion ends. A thread redraws it five
+/// times a second, so the line appears and its clock runs even while no unit finishes.
 struct Progress {
     start: Instant,
-    terminal: bool,
+    /// `None` when stderr is not a terminal.
+    line: Option<Arc<ProgressLine>>,
+    ticker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+struct ProgressLine {
+    start: Instant,
     state: Mutex<ProgressState>,
+    stop: Condvar,
 }
 
 #[derive(Default)]
 struct ProgressState {
+    text: String,
     shown: bool,
-    last_draw: Option<Instant>,
-    last_text: String,
+    stopped: bool,
 }
 
 impl Progress {
     fn new() -> Self {
-        Progress {
-            start: Instant::now(),
-            terminal: std::io::stderr().is_terminal(),
+        let start = Instant::now();
+        if !std::io::stderr().is_terminal() {
+            return Progress {
+                start,
+                line: None,
+                ticker: Mutex::new(None),
+            };
+        }
+        let line = Arc::new(ProgressLine {
+            start,
             state: Mutex::new(ProgressState::default()),
+            stop: Condvar::new(),
+        });
+        let ticker_line = Arc::clone(&line);
+        let ticker = thread::spawn(move || ticker_line.run());
+        Progress {
+            start,
+            line: Some(line),
+            ticker: Mutex::new(Some(ticker)),
         }
     }
 
@@ -447,33 +476,49 @@ impl Progress {
     }
 
     fn phase(&self, text: &str) {
-        if !self.terminal || self.start.elapsed() < Duration::from_secs(1) {
-            return;
+        if let Some(line) = &self.line {
+            let mut st = line.state.lock().unwrap();
+            st.text.clear();
+            st.text.push_str(text);
         }
-        let mut st = self.state.lock().unwrap();
-        // Redraw at most ten times a second, except when the phase itself changes.
-        let same_phase = st.last_text.split(' ').next() == text.split(' ').next();
-        if same_phase
-            && st
-                .last_draw
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
-        {
-            return;
-        }
-        let secs = self.start.elapsed().as_secs();
-        eprint!("\r\x1b[2Krosettost: {text} [{secs} s]");
-        let _ = std::io::stderr().flush();
-        st.shown = true;
-        st.last_draw = Some(Instant::now());
-        st.last_text = text.to_string();
     }
 
     fn finish(&self) {
-        let mut st = self.state.lock().unwrap();
+        let Some(line) = &self.line else {
+            return;
+        };
+        line.state.lock().unwrap().stopped = true;
+        line.stop.notify_all();
+        if let Some(ticker) = self.ticker.lock().unwrap().take() {
+            let _ = ticker.join();
+        }
+        let mut st = line.state.lock().unwrap();
         if st.shown {
             eprint!("\r\x1b[2K");
             let _ = std::io::stderr().flush();
             st.shown = false;
+        }
+    }
+}
+
+impl ProgressLine {
+    fn run(&self) {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            st = self
+                .stop
+                .wait_timeout(st, Duration::from_millis(200))
+                .unwrap()
+                .0;
+            if st.stopped {
+                return;
+            }
+            let secs = self.start.elapsed().as_secs();
+            if secs >= 1 && !st.text.is_empty() {
+                eprint!("\r\x1b[2Krosettost: {} [{secs} s]", st.text);
+                let _ = std::io::stderr().flush();
+                st.shown = true;
+            }
         }
     }
 }
@@ -786,4 +831,40 @@ fn make_private_dir(base: &Path, prefix: &str) -> Result<PathBuf> {
         }
     }
     bail!("failed to create a private directory in {}", base.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_codegen::BuildStats;
+
+    fn result(stats: BuildStats) -> EmitResult {
+        EmitResult {
+            source_path: PathBuf::new(),
+            output_path: PathBuf::new(),
+            frameworks: Vec::new(),
+            stats,
+        }
+    }
+
+    #[test]
+    fn timing_summary_keeps_signing_out_of_writing_c() {
+        let secs = Duration::from_secs;
+        let stats = BuildStats {
+            units: 30,
+            jobs: 6,
+            compile_time: secs(20),
+            link_time: secs(1),
+            sign_time: secs(3),
+        };
+        assert_eq!(
+            timing_summary(secs(2), secs(25), &result(stats)),
+            "Time: 27.0 s (read and lift 2.0 s, write C 1.0 s, clang 20.0 s for 30 units on 6 jobs, link 1.0 s, sign 3.0 s)"
+        );
+        let unsigned = BuildStats {
+            sign_time: Duration::ZERO,
+            ..stats
+        };
+        assert!(!timing_summary(secs(2), secs(22), &result(unsigned)).contains("sign"));
+    }
 }

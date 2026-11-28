@@ -74,6 +74,8 @@ pub struct BuildStats {
     pub jobs: usize,
     pub compile_time: Duration,
     pub link_time: Duration,
+    /// Ad-hoc signing of the `.app` bundle; zero for other targets.
+    pub sign_time: Duration,
 }
 
 /// What [`build_output_with_progress`] is doing.
@@ -407,9 +409,10 @@ pub fn build_output_with_progress(
             write_info_plist(&bundle_dir, &module.app_name, module.subsystem)?;
 
             let bin_path = macos_dir.join(&module.app_name);
-            let stats = compile_chunked_binary(module, &bin_path, &frameworks, true, progress)?;
+            let mut stats = compile_chunked_binary(module, &bin_path, &frameworks, true, progress)?;
 
             progress(BuildProgress::Signing);
+            let sign_start = Instant::now();
             let sign = Command::new("codesign")
                 .arg("--force")
                 .arg("--deep")
@@ -422,6 +425,7 @@ pub fn build_output_with_progress(
                     String::from_utf8_lossy(&sign.stderr).into_owned(),
                 ));
             }
+            stats.sign_time = sign_start.elapsed();
 
             Ok(EmitResult {
                 source_path: bin_path,
@@ -504,11 +508,12 @@ fn compile_chunked_binary(
             for f in &module.functions[group] {
                 src.push_str(&emit_function(f));
             }
-            // A function too big to optimize within the memory cap (about 2.8 MB of C) builds
-            // unoptimized. shortcut: no corpus function comes near (the largest is 1.7 MB of
-            // C and peaks at 370 MB at -O1); split such functions in the lifter instead if
-            // real apps hit this.
-            let opt = if build::estimate_memory(0, largest_fn) > build::UNIT_MEMORY_CAP {
+            // A unit too big to optimize within the memory cap builds unoptimized; a function
+            // of about 2.5 MB of C gets there whatever else the unit holds. shortcut: no corpus
+            // function comes near (the largest is 1.7 MB of C and peaks at 370 MB at -O1);
+            // split such functions in the lifter instead if real apps hit this.
+            let unit_bytes = group_sizes.iter().sum::<u64>() + header_bytes;
+            let opt = if !build::fits_memory_cap(unit_bytes, largest_fn) {
                 "-O0"
             } else {
                 opt_flag
@@ -609,6 +614,7 @@ fn compile_chunked_binary(
             jobs,
             compile_time,
             link_time: link_start.elapsed(),
+            sign_time: Duration::ZERO,
         })
     })();
     let _ = fs::remove_dir_all(&scratch);

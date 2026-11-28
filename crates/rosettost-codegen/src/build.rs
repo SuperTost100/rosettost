@@ -21,7 +21,7 @@ const MAX_UNIT_BYTES: u64 = 2 * MIB;
 const UNITS_PER_MODULE: u64 = 24;
 
 /// No clang process should need more memory than this.
-pub(crate) const UNIT_MEMORY_CAP: u64 = 1536 * MIB;
+const UNIT_MEMORY_CAP: u64 = 1536 * MIB;
 
 /// Memory budget when the free memory can't be read.
 const FALLBACK_BUDGET: u64 = 4096 * MIB;
@@ -44,6 +44,12 @@ pub(crate) struct Unit {
 /// how much a function needs depends on its control flow as much as on its size.
 pub(crate) fn estimate_memory(bytes: u64, largest_fn: u64) -> u64 {
     100 * MIB + bytes * 96 + largest_fn * 512
+}
+
+/// Whether a unit of `bytes` of C (shared header included) whose largest function is
+/// `largest_fn` bytes stays under [`UNIT_MEMORY_CAP`] when optimized.
+pub(crate) fn fits_memory_cap(bytes: u64, largest_fn: u64) -> bool {
+    estimate_memory(bytes, largest_fn) <= UNIT_MEMORY_CAP
 }
 
 /// Splits functions with the given C sizes into consecutive groups for translation units.
@@ -104,7 +110,8 @@ pub(crate) fn worker_count() -> usize {
 }
 
 /// Memory the running clang processes may use together: three quarters of what the system
-/// reports as available when the build starts.
+/// reports as available when the build starts, or of the room left under the memory limits
+/// of our cgroup when that is smaller.
 pub(crate) fn memory_budget() -> u64 {
     available_memory()
         .map(|m| m / 4 * 3)
@@ -114,13 +121,60 @@ pub(crate) fn memory_budget() -> u64 {
 fn available_memory() -> Option<u64> {
     if cfg!(target_os = "linux") {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-        parse_meminfo_available(&meminfo)
+        let available = parse_meminfo_available(&meminfo)?;
+        Some(cgroup_headroom().map_or(available, |room| room.min(available)))
     } else if cfg!(target_os = "macos") {
         let out = Command::new("vm_stat").output().ok()?;
         parse_vm_stat_available(&String::from_utf8_lossy(&out.stdout))
     } else {
         None
     }
+}
+
+/// Room left under the tightest `memory.max` of our cgroup and its parents (cgroup v2), for
+/// builds in a container or a systemd slice with a memory limit. Clang processes that go
+/// past that limit get killed even when the machine has memory free.
+/// shortcut: cgroup v1 limits are ignored; read `memory.limit_in_bytes` if a v1-only host
+/// needs it.
+fn cgroup_headroom() -> Option<u64> {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let root = PathBuf::from("/sys/fs/cgroup");
+    let mut dir = root.join(cgroup_v2_path(&cgroup)?.trim_start_matches('/'));
+    let mut tightest: Option<u64> = None;
+    loop {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name));
+        if let (Ok(max), Ok(current)) = (read("memory.max"), read("memory.current")) {
+            let stat = read("memory.stat").unwrap_or_default();
+            if let Some(room) = cgroup_room(&max, &current, &stat) {
+                tightest = Some(tightest.map_or(room, |t| t.min(room)));
+            }
+        }
+        if dir == root || !dir.pop() {
+            break;
+        }
+    }
+    tightest
+}
+
+/// The cgroup v2 path from `/proc/self/cgroup` (its `0::` line).
+fn cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::trim)
+}
+
+/// Room under one cgroup's `memory.max`, or `None` when it has no limit. Inactive page cache
+/// counts as free, because the kernel drops it before it kills anything.
+fn cgroup_room(max: &str, current: &str, stat: &str) -> Option<u64> {
+    let max: u64 = max.trim().parse().ok()?;
+    let current: u64 = current.trim().parse().ok()?;
+    let inactive_file: u64 = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("inactive_file "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    Some(max.saturating_sub(current.saturating_sub(inactive_file)))
 }
 
 /// `MemAvailable` from Linux `/proc/meminfo`, in bytes.
@@ -155,6 +209,17 @@ fn parse_vm_stat_available(vm_stat: &str) -> Option<u64> {
     let inactive = pages("Pages inactive").unwrap_or(0);
     let speculative = pages("Pages speculative").unwrap_or(0);
     Some((free + inactive + speculative) * page_size)
+}
+
+/// Wakes the waiting workers when a worker ends, also when `command` or `progress` panics.
+/// Without it they would wait forever and the panic would never surface. After a panic the
+/// pool's lock is poisoned, so they panic in turn and the scope passes the panic on.
+struct WakeOnExit<'a>(&'a Condvar);
+
+impl Drop for WakeOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.notify_all();
+    }
 }
 
 struct Pool {
@@ -195,6 +260,7 @@ pub(crate) fn compile_units(
     thread::scope(|s| {
         for _ in 0..jobs {
             s.spawn(|| {
+                let _wake_others = WakeOnExit(&wake);
                 loop {
                     let unit = {
                         let mut p = pool.lock().unwrap();
@@ -289,6 +355,16 @@ mod tests {
     }
 
     #[test]
+    fn memory_cap_counts_the_whole_unit() {
+        // rg's 1.7 MB function in a full unit with python312.dll's 1 MB header still fits.
+        assert!(fits_memory_cap(3 * MIB, 1700 * 1024));
+        // The function alone fits, but not with 4 MB of header and neighbours around it.
+        assert!(fits_memory_cap(2400 * 1024, 2400 * 1024));
+        assert!(!fits_memory_cap(6 * MIB, 2400 * 1024));
+        assert!(!fits_memory_cap(3 * MIB, 3 * MIB));
+    }
+
+    #[test]
     fn reads_available_memory_on_linux_and_macos() {
         let meminfo =
             "MemTotal:       22000000 kB\nMemFree:  1000 kB\nMemAvailable:   17000000 kB\n";
@@ -300,6 +376,39 @@ Pages inactive:                           20000.\n\
 Pages speculative:                         3000.\n";
         assert_eq!(parse_vm_stat_available(vm_stat), Some(33_000 * 16384));
         assert_eq!(parse_vm_stat_available("garbage"), None);
+    }
+
+    #[test]
+    fn reads_cgroup_v2_limits() {
+        let proc_self = "1:name=systemd:/x\n0::/user.slice/app.slice/agent.scope\n";
+        assert_eq!(
+            cgroup_v2_path(proc_self),
+            Some("/user.slice/app.slice/agent.scope")
+        );
+        assert_eq!(cgroup_v2_path("1:memory:/x\n"), None);
+        let stat = "anon 900\nfile 300\ninactive_file 200\nactive_file 100\n";
+        assert_eq!(cgroup_room("2000\n", "1200\n", stat), Some(1000));
+        assert_eq!(cgroup_room("1000", "1500", ""), Some(0));
+        assert_eq!(cgroup_room("max\n", "1200", stat), None);
+    }
+
+    #[test]
+    fn scheduler_passes_a_progress_panic_on_instead_of_hanging() {
+        // The budget fits one unit at a time, so the second worker waits while the first
+        // one's progress report panics.
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                let mut units: Vec<Unit> = (1..=3).map(|i| unit(i, 100)).collect();
+                let ok = |_: &Unit| Command::new("true");
+                let _ = compile_units(&mut units, 2, 100, &ok, &|_| panic!("progress failed"));
+            });
+            let _ = tx.send(result.is_err());
+        });
+        let panicked = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("compile_units hung after a panic");
+        assert!(panicked);
     }
 
     fn unit(bytes: u64, memory: u64) -> Unit {
