@@ -350,7 +350,6 @@ pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
     "rt_api_format_message_w",
     "rt_api_get_module_handle_ex_w",
     "rt_api_is_processor_feature_present",
-    "rt_api_eh_raise_exception",
     "rt_api_crt___getmainargs",
     "rt_api_crt___wgetmainargs",
     "rt_api_crt___p___argc",

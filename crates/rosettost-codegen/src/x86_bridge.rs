@@ -2031,10 +2031,6 @@ fn custom_adapter(sym: &str) -> Option<String> {
         // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4. A pending
         // operation (an overlapped ConnectNamedPipe) completes into it, so a wait polls it.
         "rt_api_get_overlapped_result" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    (void)h;\n    if (!ov_va) { g_last_error = 87; c->rax = 0; return; }\n    uint32_t *st_p = (uint32_t *)rt_x86_ptr(ov_va, 8);\n    for (;;) {\n        uint32_t st = __atomic_load_n(st_p, __ATOMIC_ACQUIRE);\n        if (st != 0x103u) {\n            if (n_va) wr32_x86(n_va, rd32_x86(ov_va + 4u));\n            if (st == 0) { c->rax = 1; return; }\n            g_last_error = rt_ntstatus_to_win32(st); c->rax = 0; return;\n        }\n        if (!wait) { g_last_error = 996; c->rax = 0; return; }\n        rt_win_sleep(1);\n    }\n".into(),
-        // shortcut: x86 guests can't dispatch exceptions yet (their fs:[0] handler chains are
-        // not modelled), so RaiseException ends the process the way an unhandled exception
-        // does, naming the code; dispatch to the guest's handlers once x86 SEH is supported.
-        "rt_api_eh_raise_exception" => "    uint32_t esp = (uint32_t)c->rsp;\n    fprintf(stderr, \"[rosettost trap] x86 guest raised exception 0x%08x (flags 0x%x); x86 exception dispatch is not supported yet\\n\", rd32_x86(esp), rd32_x86(esp + 4u));\n    _exit(125);\n".into(),
         "rt_api_get_command_line_a" => "    c->rax = g_x86_cmdline_a_va;\n".into(),
         "rt_api_get_command_line_w" => "    c->rax = g_x86_cmdline_w_va;\n".into(),
         // Win32 x86 SYSTEM_INFO is 36 bytes (not 48 bytes as on Win64).
