@@ -146,6 +146,20 @@ void entry(void) {
     HMENU bar = CreateMenu();
     HMENU file_menu = CreatePopupMenu();
     AppendMenuW(file_menu, MF_STRING, ID_MENU_EXIT, L"Quit");
+    /* An owner-drawn item with a caption, as the LCL inserts every popup item: AppKit can't
+       run the app's WM_DRAWITEM, so it shows the caption. */
+    MENUITEMINFOW od;
+    od.cbSize = sizeof od;
+    od.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_ID;
+    od.fType = MFT_OWNERDRAW;
+    od.wID = 202;
+    od.dwTypeData = L"Owner &Drawn\tCtrl+D";
+    od.cch = 0;
+    InsertMenuItemW(file_menu, 1, TRUE, &od);
+    /* the LCL's menu line: owner-drawn, captioned "-", without MFT_SEPARATOR */
+    od.wID = 203;
+    od.dwTypeData = L"-";
+    InsertMenuItemW(file_menu, 1, TRUE, &od);
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)file_menu, L"File");
     SetMenu(hwnd, bar);
 

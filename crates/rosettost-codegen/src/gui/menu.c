@@ -318,6 +318,43 @@ static bool g_in_popup = false;
 }
 @end
 
+/* The title an item shows in an NSMenu. An owner-drawn item shows the text it was given with
+   MIIM_STRING, as the LCL gives every popup item its caption; without text it stays blank.
+   shortcut: the app's own WM_DRAWITEM drawing (icons, colors) isn't shown; render it into the
+   item's image when an app's menus need it. */
+/* A separator line: MFT_SEPARATOR, or an owner-drawn item captioned "-", the caption Delphi and
+   the LCL give a menu line (the LCL clears MFT_SEPARATOR and draws the line itself). */
+static bool rt_ns_item_is_separator(const RtMenuItem *it) {
+    if (it->type & MF_SEPARATOR) return true;
+    return (it->type & MF_OWNERDRAW) && it->text && it->text[0] == '-' && it->text[1] == 0;
+}
+
+static NSString *rt_ns_item_title(const RtMenuItem *it, NSString **key, NSEventModifierFlags *mods) {
+    if ((it->type & MF_BITMAP) || ((it->type & MF_OWNERDRAW) && !it->text)) { *key = @""; *mods = 0; return @""; }
+    return rt_menu_title(it->text, key, mods);
+}
+
+/* ROSETTOST_GUI_SELFTEST: each menu bar item's title and its items' titles, as AppKit shows them. */
+static void rt_menu_selftest_print(uint64_t hmenu) {
+    RtMenu *bar = rt_menu(hmenu);
+    if (!bar) return;
+    for (int i = 0; i < bar->n; i++) {
+        NSString *key; NSEventModifierFlags mods;
+        NSMutableString *line = [NSMutableString stringWithString:rt_ns_item_title(&bar->items[i], &key, &mods)];
+        [line appendString:@":"];
+        RtMenu *sub = rt_menu(bar->items[i].sub);
+        bool first = true;
+        for (int j = 0; sub && j < sub->n; j++) {
+            if (rt_ns_item_is_separator(&sub->items[j])) continue;
+            if (!first) [line appendString:@","];
+            first = false;
+            [line appendString:rt_ns_item_title(&sub->items[j], &key, &mods)];
+        }
+        printf("[rosettost gui-selftest] menu=%s\n", [line UTF8String]);
+    }
+    fflush(stdout);
+}
+
 static void rt_ns_fill_menu(NSMenu *nm, uint64_t hmenu, RtMenuTarget *target, bool sys) {
     [nm removeAllItems];
     [nm setAutoenablesItems:NO];
@@ -325,10 +362,9 @@ static void rt_ns_fill_menu(NSMenu *nm, uint64_t hmenu, RtMenuTarget *target, bo
     if (!m) return;
     for (int i = 0; i < m->n; i++) {
         RtMenuItem *it = &m->items[i];
-        if (it->type & MF_SEPARATOR) { [nm addItem:[NSMenuItem separatorItem]]; continue; }
+        if (rt_ns_item_is_separator(it)) { [nm addItem:[NSMenuItem separatorItem]]; continue; }
         NSString *key; NSEventModifierFlags mods;
-        NSString *title = (it->type & (MF_OWNERDRAW | MF_BITMAP)) ? @"" : rt_menu_title(it->text, &key, &mods);
-        if (it->type & (MF_OWNERDRAW | MF_BITMAP)) { key = @""; mods = 0; }
+        NSString *title = rt_ns_item_title(it, &key, &mods);
         NSMenuItem *ni = [[NSMenuItem alloc] initWithTitle:title action:@selector(itemClicked:) keyEquivalent:@""];
         [ni setTarget:target];
         [ni setTag:(NSInteger)it->id];
