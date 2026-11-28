@@ -25,7 +25,8 @@ These are the official Windows builds, translated and run with `rosettost run` (
 | Lua 5.4.8 (LuaBinaries)     | x64, x86      | `lua54` runs a script with tables, string formatting, file I/O, `pcall` and coroutines; `luac54` compiles it |
 | XZ Utils 5.8.4              | x64, x86      | Compresses with `-9` and with four threads, and decompresses to the same bytes as the host's `xz`             |
 | Ninja 1.13.2                | x64           | Builds a two-step `build.ninja` whose rules run native programs, then finds nothing to do on the second run   |
-| just 1.59.0                 | x64           | Lists a justfile's recipes and runs recipes with arguments through `/bin/sh`                                  |
+| just 1.59.0                 | x64           | Lists a justfile's recipes and runs recipes with arguments through `/bin/sh`, or through `sh` found on `PATH` |
+| hyperfine 2.0.0             | x64           | Benchmarks `sleep 0.01` and a shell loop, with the user and system times of each run                        |
 | bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting                                                                     |
 | Perl 5.32 (Strawberry Perl) | x64           | `perl -e` scripts, TCP sockets, and ExifTool 13.64 reading the size and comment of a PNG                      |
 | aria2 1.37.0                | x64           | Downloads a file from a local HTTP server, over one connection and over four, to the same bytes               |
@@ -90,4 +91,4 @@ The lifted CPUID reports exactly the x64 set above, so code behind a CPUID check
 - **Static TLS** (`__declspec(thread)`, `thread_local`) gets a block per thread and module, and TLS callbacks run for process and thread attach and detach.
 - **Delay-loaded imports** are resolved at startup like normal imports.
 - **Programs that start themselves**, such as busybox for each pipeline stage, start their own translated binary.
-- **Other Windows programs** can't be started from a converted app: `CreateProcess` runs native Mac programs found on `PATH`, and a native `tool` also answers for `tool.exe`.
+- **Other Windows programs** can't be started from a converted app: `CreateProcess` runs native Mac programs found on `PATH`, and a native `tool` also answers for `tool.exe`. The guest sees `PATH` as a Windows list, and children can start suspended and be put in job objects (see [scope.md](scope.md#path-and-finding-programs)).

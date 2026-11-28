@@ -28,17 +28,28 @@ pub struct MovePlan {
     pub number_sites: Vec<(u32, String)>,
 }
 
-/// Plans the move of `pe` (an x64 image without relocations) whose virtual image is `image` and
-/// whose lifted functions are `funcs`.
-pub fn plan(pe: &PeFile, image: &[u8], funcs: &[LiftedFunction]) -> MovePlan {
-    let mut plan = MovePlan::default();
-    // The bytes of decoded instructions. Code sections also hold data (MinGW links its
-    // constructor and destructor lists into .text), and a table there can decode as code too
-    // (a pointer ending in 0xc3 is a `ret`), so aligned words are patched wherever they are:
-    // translated code never reads its own instruction bytes. Only the list of unaligned
-    // candidates skips decoded instructions, which would otherwise fill it with noise.
-    let mut in_code = vec![false; image.len()];
-    for f in funcs {
+/// Plans the move of `pe` (an x64 image without relocations) from its lifted functions, which
+/// it takes one at a time as the lifter hands them on.
+pub struct MovePlanner {
+    plan: MovePlan,
+    /// The bytes of decoded instructions. Code sections also hold data (MinGW links its
+    /// constructor and destructor lists into .text), and a table there can decode as code too
+    /// (a pointer ending in 0xc3 is a `ret`), so aligned words are patched wherever they are:
+    /// translated code never reads its own instruction bytes. Only the list of unaligned
+    /// candidates skips decoded instructions, which would otherwise fill it with noise.
+    in_code: Vec<bool>,
+}
+
+impl MovePlanner {
+    pub fn new(image_len: usize) -> Self {
+        MovePlanner {
+            plan: MovePlan::default(),
+            in_code: vec![false; image_len],
+        }
+    }
+
+    pub fn add(&mut self, pe: &PeFile, f: &LiftedFunction) {
+        let (plan, in_code) = (&mut self.plan, &mut self.in_code);
         for &rva in &f.label_rvas {
             let Some(bytes) = (1..=15).rev().find_map(|n| pe.read_bytes_at_rva(rva, n)) else {
                 continue;
@@ -82,28 +93,33 @@ pub fn plan(pe: &PeFile, image: &[u8], funcs: &[LiftedFunction]) -> MovePlan {
             }
         }
     }
-    for s in &pe.sections {
-        let start = s.virtual_address as usize;
-        let end = start
-            .saturating_add(s.virtual_size.min(s.raw_size) as usize)
-            .min(image.len());
-        let mut pos = start;
-        while pos + 8 <= end {
-            let value = u64::from_le_bytes(image[pos..pos + 8].try_into().unwrap());
-            if fixed_image_rva(pe, value).is_some() {
-                if pos.is_multiple_of(8) {
-                    plan.data_relocations.push(Relocation {
-                        rva: pos as u32,
-                        kind: RelocationKind::Dir64,
-                    });
-                } else if !in_code[pos..pos + 8].contains(&true) {
-                    plan.unaligned.push((pos as u32, value));
+
+    /// The plan, once every function of `pe` was added.
+    pub fn finish(self, pe: &PeFile, image: &[u8]) -> MovePlan {
+        let (mut plan, in_code) = (self.plan, self.in_code);
+        for s in &pe.sections {
+            let start = s.virtual_address as usize;
+            let end = start
+                .saturating_add(s.virtual_size.min(s.raw_size) as usize)
+                .min(image.len());
+            let mut pos = start;
+            while pos + 8 <= end {
+                let value = u64::from_le_bytes(image[pos..pos + 8].try_into().unwrap());
+                if fixed_image_rva(pe, value).is_some() {
+                    if pos.is_multiple_of(8) {
+                        plan.data_relocations.push(Relocation {
+                            rva: pos as u32,
+                            kind: RelocationKind::Dir64,
+                        });
+                    } else if !in_code[pos..pos + 8].contains(&true) {
+                        plan.unaligned.push((pos as u32, value));
+                    }
                 }
+                pos += 1;
             }
-            pos += 1;
         }
+        plan
     }
-    plan
 }
 
 impl MovePlan {

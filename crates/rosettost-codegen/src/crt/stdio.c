@@ -1464,7 +1464,9 @@ static int64_t rt_crt_spawn(int mode, const char *path, char **argv, char **envp
     bool has_sep = strchr(path, '/') || strchr(path, '\\') || strchr(path, ':');
     if (search && !has_sep) snprintf(host, sizeof(host), "%s", path);
     else if (!rt_crt_map_path(path, host, sizeof(host))) return -1;
-    char **env = envp ? envp : g_crt_environ;
+    /* The child gets the guest's environment with PATH back in host form. */
+    char **env = rt_env_host_vector(envp ? envp : g_crt_environ);
+    if (!env) { rt_crt_fail(RT_WENOMEM); return -1; }
     fflush(NULL);
     if (mode == 2) {
         if (search && !has_sep) {
@@ -1489,16 +1491,20 @@ static int64_t rt_crt_spawn(int mode, const char *path, char **argv, char **envp
                 if (!e) break;
                 q = e + 1;
             }
+            rt_free_env_vector(env);
             rt_crt_fail_host(last);
             return -1;
         }
         execve(host, argv, env);
-        rt_crt_fail_host(errno);
+        int e = errno;
+        rt_free_env_vector(env);
+        rt_crt_fail_host(e);
         return -1;
     }
     pid_t pid;
     int rc = (search && !has_sep) ? posix_spawnp(&pid, host, NULL, NULL, argv, env)
                                   : posix_spawn(&pid, host, NULL, NULL, argv, env);
+    rt_free_env_vector(env);
     if (rc != 0) { rt_crt_fail_host(rc); return -1; }
     if (mode == 0) {
         int st;

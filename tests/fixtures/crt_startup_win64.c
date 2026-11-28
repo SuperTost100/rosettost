@@ -78,6 +78,28 @@ int main(int argc, char **argv) {
         fputs("FAIL _execvpe returned\n", stdout);
         return 1;
     }
+    if (argc == 2 && strcmp(argv[1], "path") == 0) {
+        /* The CRT's environment has PATH in Windows form; a native child gets the host form of
+           the PATH the program set, and _spawnlp finds the native "sh" as "sh.exe". */
+        printf("crt=%s\n", getenv("PATH"));
+        printf("wide=%ls\n", _wgetenv(L"PATH"));
+        printf("pathext=%s\n", getenv("PATHEXT"));
+        _putenv("PATH=C:\\bin;C:\\usr\\bin");
+        printf("set=%s\n", getenv("PATH"));
+        fflush(stdout);
+        intptr_t rc = _spawnlp(_P_WAIT, "sh.exe", "sh", "-c", "\"echo child=$PATH\"", NULL);
+        printf("rc=%d\n", (int)rc);
+        return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "job") == 0) {
+        /* A child started with _spawnlp joins the job its parent is in. */
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        AssignProcessToJobObject(job, GetCurrentProcess());
+        intptr_t h = _spawnlp(_P_NOWAIT, "sh", "sh", "-c", "\"exit 0\"", NULL);
+        BOOL in = FALSE;
+        printf("in_job=%d\n", h != -1 && IsProcessInJob((HANDLE)h, job, &in) && in);
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "ctrl-c") == 0) {
         /* A host SIGINT runs the handler on its own thread, as Windows runs Ctrl+C handlers. */
         DWORD main_thread = GetCurrentThreadId();

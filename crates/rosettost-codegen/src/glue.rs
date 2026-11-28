@@ -341,7 +341,14 @@ static void rt_detach_dlls(void);
 /* Undoes process-wide host changes (the terminal mode set by SetConsoleMode) before the process
    ends through a path that skips atexit: ExitProcess, TerminateProcess and fatal signals. */
 static void (*volatile g_rt_exit_hook)(void) = NULL;
-static void rt_run_exit_hook(void) { void (*fn)(void) = g_rt_exit_hook; if (fn) fn(); }
+/* Ends the processes of kill-on-close job objects, whose handles close with this process. */
+static void (*volatile g_rt_job_exit_hook)(void) = NULL;
+static void rt_run_exit_hook(void) {
+    void (*fn)(void) = g_rt_exit_hook;
+    if (fn) fn();
+    void (*jobs)(void) = g_rt_job_exit_hook;
+    if (jobs) jobs();
+}
 
 static uint32_t rt_errno_to_win32(int err) {
     switch (err) {
@@ -806,6 +813,103 @@ static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
     for (size_t i = 0; i < n; i++) out[i] = (full[2 + i] == '\\') ? '/' : full[2 + i];
     out[n] = '\0';
     return true;
+}
+
+/* --- PATH in its two forms ---
+   The guest sees PATH as Windows apps expect it, folders in C:\ form separated by ';'
+   ("C:\usr\bin;C:\bin"), while the host environment keeps the Mac form ("/usr/bin:/bin") for
+   native children and native libraries. These convert a whole list. An empty host entry (the
+   current directory) becomes ".", a relative one keeps its place with '\' separators, and a
+   Windows entry that names no host folder (another drive, a network share) is dropped. Both
+   return a malloc'd string. */
+static char *rt_path_list_to_win(const char *host) {
+    size_t cap = strlen(host) * 2 + 16, o = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    const char *s = host;
+    for (;;) {
+        const char *e = strchr(s, ':');
+        size_t l = e ? (size_t)(e - s) : strlen(s);
+        char part[2048], win[2048];
+        if (l < sizeof(part)) {
+            memcpy(part, s, l); part[l] = '\0';
+            if (l == 0) snprintf(win, sizeof(win), ".");
+            else if (!rt_host_to_win_path(part, win, sizeof(win))) {
+                for (size_t i = 0; i <= l; i++) win[i] = part[i] == '/' ? '\\' : part[i];
+            }
+            size_t wl = strlen(win);
+            if (o + wl + 2 > cap) { cap = (o + wl + 2) * 2; char *n = (char *)realloc(out, cap); if (!n) { free(out); return NULL; } out = n; }
+            if (o) out[o++] = ';';
+            memcpy(out + o, win, wl); o += wl;
+        }
+        if (!e) break;
+        s = e + 1;
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/* Whether a PATH value the guest wrote is a Windows list. A value with neither ';', '\' nor a
+   drive letter but with ':' is already in host form (a portable program copied it from the host),
+   so it is kept as it is. */
+static bool rt_path_list_is_win(const char *v) {
+    if (strchr(v, ';') || strchr(v, '\\')) return true;
+    if (isalpha((unsigned char)v[0]) && v[1] == ':') return true;
+    return strchr(v, ':') == NULL;
+}
+
+static char *rt_path_list_to_host(const char *win) {
+    if (!rt_path_list_is_win(win)) return strdup(win);
+    uint32_t saved_error = g_last_error;
+    size_t cap = strlen(win) + 16, o = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return NULL;
+    const char *s = win;
+    for (;;) {
+        const char *e = strchr(s, ';');
+        size_t l = e ? (size_t)(e - s) : strlen(s);
+        char part[2048], host[2048];
+        if (l >= 2 && s[0] == '"' && s[l - 1] == '"') { s++; l -= 2; } /* "C:\Program Files\x" */
+        bool ok = false;
+        if (l > 0 && l < sizeof(part)) {
+            memcpy(part, s, l); part[l] = '\0';
+            bool rooted = rt_is_path_sep(part[0]) || (isalpha((unsigned char)part[0]) && part[1] == ':');
+            if (rooted) ok = rt_map_win_path(part, host, sizeof(host));
+            else { for (size_t i = 0; i <= l; i++) host[i] = part[i] == '\\' ? '/' : part[i]; ok = true; }
+            if (ok && strchr(host, ':')) ok = false; /* a host folder with ':' can't be listed */
+        }
+        if (ok) {
+            size_t hl = strlen(host);
+            if (o + hl + 2 > cap) { cap = (o + hl + 2) * 2; char *n = (char *)realloc(out, cap); if (!n) { free(out); return NULL; } out = n; }
+            if (o) out[o++] = ':';
+            memcpy(out + o, host, hl); o += hl;
+        }
+        if (!e) break;
+        s = e + 1;
+    }
+    out[o] = '\0';
+    g_last_error = saved_error;
+    return out;
+}
+
+/* A Windows program becomes a native one without ".exe" when it is translated, so the guest's
+   program searches see a native executable "tool" also as "tool.exe": when `host` ends in .exe,
+   names nothing, and the same path without .exe is a native executable file (not a directory,
+   not a Windows program), `out` gets that path. GetFileAttributes, SearchPath and CreateProcess
+   use this, which is how Rust's Command and other PATH searches find native programs. */
+static bool rt_native_exe_alias(const char *host, char *out, size_t cap) {
+    size_t n = strlen(host);
+    if (n <= 4 || strcasecmp(host + n - 4, ".exe") != 0 || n - 4 >= cap) return false;
+    struct stat st;
+    if (lstat(host, &st) == 0) return false;
+    memcpy(out, host, n - 4); out[n - 4] = '\0';
+    if (stat(out, &st) != 0 || !S_ISREG(st.st_mode) || access(out, X_OK) != 0) return false;
+    int fd = open(out, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char mz[2] = { 0, 0 };
+    ssize_t got = read(fd, mz, 2);
+    close(fd);
+    return !(got == 2 && mz[0] == 'M' && mz[1] == 'Z');
 }
 "#;
 
@@ -1716,6 +1820,8 @@ static bool rt_close_file_map_handle(uint64_t h);
 __attribute__((constructor)) static void rt_map_inherit_init(void) {
     const char *v = getenv("ROSETTOST_INHERITED_MAPS");
     if (!v || !*v) return;
+    /* A child created suspended is still waiting to become the program that takes them. */
+    if (getenv("ROSETTOST_SUSPENDED_EXEC")) return;
     while (*v) {
         unsigned long idx, size, prot, access;
         long fd;
@@ -2657,34 +2763,148 @@ static void rt_win_get_startup_info_w(void *buf) {
     memcpy(buf, &cb, 4);
 }
 
+/* --- The environment the guest sees ---
+   The host environment stays in Mac form, for native children and native libraries. The guest
+   reads PATH as a Windows list (see rt_path_list_to_win) and always finds a PATHEXT, as on
+   Windows; when it sets PATH, the host gets the host form. The last PATH the guest set is kept in
+   both forms, so reading it back gives exactly what the guest wrote, even entries that name no
+   host folder. Names are case-insensitive, as on Windows. */
+#define RT_DEFAULT_PATHEXT ".COM;.EXE;.BAT;.CMD"
+static pthread_mutex_t g_env_path_mu = PTHREAD_MUTEX_INITIALIZER;
+static char *g_env_path_guest = NULL, *g_env_path_host = NULL;
+
+static bool rt_env_name_is(const char *name, size_t n, const char *want) {
+    return n == strlen(want) && strncasecmp(name, want, n) == 0;
+}
+
+/* The host value of a variable, found case-insensitively; its spelling goes to `real` when set. */
+static const char *rt_env_host_get(const char *name, char *real, size_t cap) {
+    if (real && cap) snprintf(real, cap, "%s", name);
+    const char *v = getenv(name);
+    if (v || !environ) return v;
+    size_t n = strlen(name);
+    for (char **e = environ; *e; e++) {
+        if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') {
+            if (real && cap) snprintf(real, cap, "%.*s", (int)n, *e);
+            return *e + n + 1;
+        }
+    }
+    return NULL;
+}
+
+/* The guest's value of the variable `name` (n bytes) whose host value is `v`: a malloc'd string,
+   or NULL when the guest has no such variable. */
+static char *rt_env_guest_value(const char *name, size_t n, const char *v) {
+    if (v && rt_env_name_is(name, n, "PATH")) {
+        pthread_mutex_lock(&g_env_path_mu);
+        char *r = (g_env_path_host && strcmp(g_env_path_host, v) == 0) ? strdup(g_env_path_guest) : NULL;
+        pthread_mutex_unlock(&g_env_path_mu);
+        return r ? r : rt_path_list_to_win(v);
+    }
+    if (!v && rt_env_name_is(name, n, "PATHEXT")) return strdup(RT_DEFAULT_PATHEXT);
+    return v ? strdup(v) : NULL;
+}
+
+static char *rt_env_guest_get(const char *name) {
+    return rt_env_guest_value(name, strlen(name), rt_env_host_get(name, NULL, 0));
+}
+
+/* SetEnvironmentVariable and _putenv: `val` NULL removes. The variable keeps the spelling it
+   already has. Returns false (with errno) when the host refuses. */
+static bool rt_env_guest_set(const char *name, const char *val) {
+    char real[512];
+    /* A new PATH, whatever the guest's spelling ("Path" is common), is PATH for native code. */
+    if (!rt_env_host_get(name, real, sizeof(real)) && rt_env_name_is(name, strlen(name), "PATH")) snprintf(real, sizeof(real), "PATH");
+    if (!val) return unsetenv(real) == 0;
+    if (!rt_env_name_is(real, strlen(real), "PATH")) return setenv(real, val, 1) == 0;
+    char *host = rt_path_list_to_host(val);
+    char *guest = strdup(val);
+    if (!host || !guest) { free(host); free(guest); errno = ENOMEM; return false; }
+    bool ok = setenv(real, host, 1) == 0;
+    pthread_mutex_lock(&g_env_path_mu);
+    free(g_env_path_guest); free(g_env_path_host);
+    g_env_path_guest = ok ? guest : NULL;
+    g_env_path_host = ok ? host : NULL;
+    pthread_mutex_unlock(&g_env_path_mu);
+    if (!ok) { free(guest); free(host); }
+    return ok;
+}
+
+/* A malloc'd "name=value" vector of the guest's whole environment (rt_free_env_vector frees it). */
+static char **rt_env_guest_vector(void) {
+    size_t n = 0;
+    if (environ) while (environ[n]) n++;
+    char **out = (char **)calloc(n + 2, sizeof(char *));
+    if (!out) return NULL;
+    size_t k = 0;
+    bool have_pathext = false;
+    for (size_t i = 0; i < n; i++) {
+        const char *e = environ[i], *eq = strchr(e, '=');
+        if (!eq || eq == e) { out[k] = strdup(e); if (out[k]) k++; continue; }
+        size_t nl = (size_t)(eq - e);
+        if (rt_env_name_is(e, nl, "PATHEXT")) have_pathext = true;
+        char *v = rt_env_guest_value(e, nl, eq + 1);
+        if (!v) continue;
+        out[k] = (char *)malloc(nl + strlen(v) + 2);
+        if (out[k]) { memcpy(out[k], e, nl + 1); strcpy(out[k] + nl + 1, v); k++; }
+        free(v);
+    }
+    if (!have_pathext) { out[k] = strdup("PATHEXT=" RT_DEFAULT_PATHEXT); if (out[k]) k++; }
+    out[k] = NULL;
+    return out;
+}
+
+static void rt_free_env_vector(char **v) {
+    if (!v) return;
+    for (char **p = v; *p; p++) free(*p);
+    free(v);
+}
+
+/* A guest environment vector (a CreateProcess block, the C runtime's copy) as a native child
+   gets it: the same variables with PATH in host form. malloc'd, freed with rt_free_env_vector. */
+static char **rt_env_host_vector(char **guest) {
+    size_t n = 0;
+    while (guest && guest[n]) n++;
+    char **out = (char **)calloc(n + 1, sizeof(char *));
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        const char *e = guest[i], *eq = strchr(e, '=');
+        if (eq && rt_env_name_is(e, (size_t)(eq - e), "PATH")) {
+            /* Native programs look PATH up case-sensitively, so "Path=" becomes "PATH=". */
+            char *host = rt_path_list_to_host(eq + 1);
+            out[i] = host ? (char *)malloc(strlen(host) + 6) : NULL;
+            if (out[i]) { memcpy(out[i], "PATH=", 5); strcpy(out[i] + 5, host); }
+            free(host);
+        } else {
+            out[i] = strdup(e);
+        }
+        if (!out[i]) { rt_free_env_vector(out); return NULL; }
+    }
+    return out;
+}
+
 static uint64_t rt_win_get_env_a(const char *name, char *buf, uint32_t size) {
     if (!name) return 0;
-    /* Windows variable names are case-insensitive. */
-    const char *v = getenv(name);
-    if (!v && environ) {
-        size_t n = strlen(name);
-        for (char **e = environ; *e && !v; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') v = *e + n + 1;
-    }
+    char *v = rt_env_guest_get(name);
     if (!v) { g_last_error = 203; return 0; }
     size_t len = strlen(v);
-    if (buf && size > len) { memcpy(buf, v, len + 1); return (uint64_t)len; }
-    return (uint64_t)(len + 1);
+    uint64_t r;
+    if (buf && size > len) { memcpy(buf, v, len + 1); r = (uint64_t)len; }
+    else r = (uint64_t)(len + 1);
+    free(v);
+    return r;
 }
 
 static uint64_t rt_win_get_env_strings_w(void) {
+    char **env = rt_env_guest_vector();
     size_t total_u16 = 2;
-    if (environ) {
-        for (char **e = environ; *e; e++) total_u16 += rt_utf8_to_utf16_n(*e, -1, NULL, 0);
-    }
+    for (char **e = env; e && *e; e++) total_u16 += rt_utf8_to_utf16_n(*e, -1, NULL, 0);
     uint16_t *block = (uint16_t*)calloc(total_u16, sizeof(uint16_t));
-    if (!block) return 0;
+    if (!block) { rt_free_env_vector(env); return 0; }
     size_t pos = 0;
-    if (environ) {
-        for (char **e = environ; *e; e++) {
-            pos += rt_utf8_to_utf16_n(*e, -1, block + pos, total_u16 - pos);
-        }
-    }
+    for (char **e = env; e && *e; e++) pos += rt_utf8_to_utf16_n(*e, -1, block + pos, total_u16 - pos);
     block[pos] = 0;
+    rt_free_env_vector(env);
     return (uint64_t)(uintptr_t)block;
 }
 

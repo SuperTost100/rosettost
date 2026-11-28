@@ -79,6 +79,8 @@ Times for `convert --host-binary` on a 6-core Linux machine with clang 18:
 | Notepad++                   | 50.0 s |                319 MB |
 | Python with `python312.dll` | 76.5 s |                597 MB |
 
+Lifting is quick next to clang, and its memory grows with the size of the program's code. Rosettost writes each lifted function's C to a scratch file as soon as it is lifted, and `inspect` only counts the unsupported instructions in it, so neither keeps the whole program's C in memory. On the same machine, `inspect` takes 1.3 s and 29 MB for Notepad++, 42 s and 330 MB for ffmpeg (105 MB of x64 code), and 2 min 19 s and 1.9 GB for pandoc, whose GHC code has no unwind data and lifts to very large functions. `convert --emit-only` writes 3.4 GB of C for ffmpeg in 50 s with a peak of 380 MB. The scratch file sits in the folder the output goes to and is as large as the C, so that filesystem needs free space for about twice the C. It has no name in the folder, so it disappears when the conversion ends, also when you stop it with Ctrl-C.
+
 ## Environment variables
 
 | Variable              | Default                                   | What it does                                                                                            |
