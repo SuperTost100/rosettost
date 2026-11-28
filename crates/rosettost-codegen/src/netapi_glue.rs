@@ -96,7 +96,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_wnet_bad_handle" => "g_last_error = 6; c->rax = 6;",
         // WNetGetLastErrorW(lpError, lpErrorBuf, nErrorBufSize, lpNameBuf, nNameBufSize).
         "rt_api_wnet_get_last_error_w" => {
-            "if (c->rcx) wr32(c->rcx, 0); if (c->rdx && (uint32_t)c->r8) wr16(c->rdx, 0); uint64_t _nb = rd64(c->rsp + 0x20); if (c->r9 && _nb) wr16(c->r9, 0); c->rax = 0;"
+            "if (c->rcx) wr32(c->rcx, 0); if (c->rdx && (uint32_t)c->r8) wr16(c->rdx, 0); uint32_t _nb = rd32(c->rsp + 0x20); if (c->r9 && _nb) wr16(c->r9, 0); c->rax = 0;"
         }
         // NetGetDCName(servername, domainname, bufptr): a workgroup machine has no domain
         // controller to name.
