@@ -37,6 +37,7 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("wnd.c", include_str!("gui/wnd.c")),
     ("msg.c", include_str!("gui/msg.c")),
     ("cocoa.c", include_str!("gui/cocoa.c")),
+    ("script.c", include_str!("gui/script.c")),
     ("sys.c", include_str!("gui/sys.c")),
     ("menu.c", include_str!("gui/menu.c")),
     ("res.c", include_str!("gui/res.c")),

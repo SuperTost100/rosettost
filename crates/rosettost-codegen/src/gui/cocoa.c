@@ -117,6 +117,7 @@ static NSRect rt_ns_frame_for(RtWnd *w) {
 static void rt_platform_beep(void) { if (!rt_gui_headless()) NSBeep(); }
 
 static void rt_nsapp_ensure(void);
+static void rt_script_start(void); /* script.c */
 
 /* ---- the content view ---- */
 @interface RtGuiView : NSView <NSTextInputClient>
@@ -395,6 +396,7 @@ static void rt_nsapp_ensure(void) {
         if (g_gui_scale < 1) g_gui_scale = 1;
     }
     g_ns_ready = true;
+    rt_script_start();
 }
 
 static bool rt_platform_active(void) { return !rt_gui_headless() && g_ns_ready; }
