@@ -263,6 +263,49 @@ fn win_path(p: &Path) -> String {
     format!("C:{}", p.to_str().unwrap().replace('/', "\\"))
 }
 
+fn rd16(b: &[u8], at: usize) -> usize {
+    u16::from_le_bytes([b[at], b[at + 1]]) as usize
+}
+fn rd32(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+/// Two damaged copies of a PE file: in the first the RT_GROUP_ICON directory offset points far
+/// outside the image, in the second the first icon group's data does.
+fn damaged_icon_copies(exe: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let pe = rd32(exe, 0x3C) as usize;
+    let opt = pe + 24;
+    let dirs = opt + if rd16(exe, opt) == 0x20B { 112 } else { 96 };
+    let rsrc = rd32(exe, dirs + 16);
+    let sect = opt + rd16(exe, pe + 20);
+    let file_off = |rva: u32| {
+        (0..rd16(exe, pe + 6))
+            .map(|i| sect + 40 * i)
+            .find_map(|s| {
+                let (va, raw, len) = (rd32(exe, s + 12), rd32(exe, s + 20), rd32(exe, s + 16));
+                (rva >= va && rva < va + len).then(|| (raw + rva - va) as usize)
+            })
+            .expect("RVA outside the sections")
+    };
+    let root = file_off(rsrc);
+    let entry = |dir: usize, want: Option<u32>| {
+        let n = rd16(exe, dir + 12) + rd16(exe, dir + 14);
+        (0..n)
+            .map(|i| dir + 16 + 8 * i)
+            .find(|&e| want.is_none_or(|w| rd32(exe, e) == w))
+            .expect("resource entry")
+    };
+    let sub = |e: usize| root + (rd32(exe, e + 4) & 0x7FFF_FFFF) as usize;
+    let group_type = entry(root, Some(14));
+    let mut bad_dir = exe.to_vec();
+    bad_dir[group_type + 4..group_type + 8].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+    let lang = entry(sub(entry(sub(group_type), None)), None);
+    let data = sub(lang);
+    let mut bad_data = exe.to_vec();
+    bad_data[data..data + 4].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+    (bad_dir, bad_data)
+}
+
 #[test]
 fn resources_dialogs_and_shell_folders() {
     if !common::require_tool("x86_64-w64-mingw32-gcc")
@@ -302,11 +345,23 @@ fn resources_dialogs_and_shell_folders() {
         .status()
         .unwrap();
     assert!(st.success(), "windres failed");
+    // A DLL the program loads, so ExtractIconEx meets a loaded module with a file's name.
+    let implib = dir.join("libmath_helper.a");
+    let st = Command::new("x86_64-w64-mingw32-gcc")
+        .args(["-O2", "-shared", "-nostdlib", "-e", "DllMain"])
+        .arg(format!("-Wl,--out-implib,{}", implib.display()))
+        .arg(repo_root().join("tests/fixtures/math_helper_dll_win64.c"))
+        .args(["-lkernel32", "-o"])
+        .arg(dir.join("math_helper.dll"))
+        .status()
+        .unwrap();
+    assert!(st.success(), "failed to compile the DLL");
     let exe = dir.join("gui_resources_win64.exe");
     let st = Command::new("x86_64-w64-mingw32-gcc")
         .args(["-O2", "-nostdlib", "-e", "entry", "-mwindows"])
         .arg(fixture.with_extension("c"))
         .arg(&res)
+        .arg(&implib)
         .arg("-o")
         .arg(&exe)
         .args([
@@ -336,8 +391,16 @@ fn resources_dialogs_and_shell_folders() {
         String::from_utf8_lossy(&conv.stderr)
     );
 
-    // ExtractIconEx reads this copy from disk without loading it.
-    fs::copy(&exe, bin.with_file_name("icons_copy.exe")).unwrap();
+    // ExtractIconEx reads these copies from disk without loading them.
+    fs::copy(&exe, dir.join("icons_copy.exe")).unwrap();
+    for i in 0..20 {
+        fs::copy(&exe, dir.join(format!("icons_copy_{i}.exe"))).unwrap();
+    }
+    fs::create_dir_all(dir.join("other")).unwrap();
+    fs::copy(&exe, dir.join("other/math_helper.dll")).unwrap();
+    let (bad_dir, bad_data) = damaged_icon_copies(&fs::read(&exe).unwrap());
+    fs::write(dir.join("icons_bad_dir.exe"), bad_dir).unwrap();
+    fs::write(dir.join("icons_bad_data.exe"), bad_data).unwrap();
     let report = docs.join("report.txt");
     let notes = docs.join("notes.md");
     let mut run = Command::new(&bin);
