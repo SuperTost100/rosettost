@@ -1106,7 +1106,7 @@ static void rt_crt_abort(CpuState *c) {
    valid (WaitForSingleObject works on it) while the thread runs. */
 static void *rt_crt_beginthread_reaper(void *p) {
     uint64_t h = (uint64_t)(uintptr_t)p;
-    rt_win_wait_single(h, 0xFFFFFFFFu);
+    rt_thread_wait_finished(h);
     rt_close_thread_handle(h);
     return NULL;
 }

@@ -7,10 +7,6 @@
 #include <wchar.h>
 #include <errno.h>
 
-/* MinGW's startup resets the x87 FPU with fninit, which the x64 lifter does not translate yet.
-   A no-op _fpreset keeps these fixtures about the C runtime. */
-void _fpreset(void) {}
-
 static int g_fails;
 
 static void check(const char *name, int ok) {

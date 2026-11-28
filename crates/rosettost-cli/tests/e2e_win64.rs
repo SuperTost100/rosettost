@@ -262,7 +262,7 @@ fn unsupported_import_blocks_by_default_and_works_with_allow_stubs() {
     let run = Command::new(&native_bin).output().unwrap();
     assert!(run.status.success());
     assert!(String::from_utf8_lossy(&run.stdout).contains("after_stub=ok"));
-    assert!(String::from_utf8_lossy(&run.stderr).contains("Beep"));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("SetSystemPowerState"));
 
     let _ = fs::remove_dir_all(&tmp);
 }

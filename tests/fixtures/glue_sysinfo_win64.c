@@ -1,0 +1,287 @@
+/* System information: versions, memory, names and folders, FormatMessage, environment, code
+   pages, locale data, date and time formats, time conversions, Local/Global memory, atoms, INI
+   files, resources and version information, and NtReadFile/NtWriteFile. Built with
+   glue_sysinfo_win64.rc. */
+#include "glue_common.h"
+#include <winternl.h>
+
+NTSTATUS NTAPI RtlGetVersion(PRTL_OSVERSIONINFOW info);
+ULONG NTAPI RtlNtStatusToDosError(NTSTATUS status);
+NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
+NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
+
+static WCHAR g_wbuf[1024];
+static char g_buf[1024];
+
+void entry(void) {
+    g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    /* Versions: Windows 10 22H2. */
+    OSVERSIONINFOEXW vi; zero(&vi, sizeof(vi)); vi.dwOSVersionInfoSize = sizeof(vi);
+    check("version_ex", GetVersionExW((OSVERSIONINFOW *)&vi) && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0 && vi.dwBuildNumber == 19045 && vi.wProductType == VER_NT_WORKSTATION);
+    DWORD v = GetVersion();
+    check_num("get_version", (v & 0xFF) == 10 && ((v >> 16) & 0xFFFF) == 19045, v);
+    RTL_OSVERSIONINFOW rv; zero(&rv, sizeof(rv)); rv.dwOSVersionInfoSize = sizeof(rv);
+    check("rtl_get_version", RtlGetVersion(&rv) == 0 && rv.dwMajorVersion == 10 && rv.dwBuildNumber == 19045);
+    OSVERSIONINFOEXW want; zero(&want, sizeof(want)); want.dwOSVersionInfoSize = sizeof(want);
+    want.dwMajorVersion = 6; want.dwMinorVersion = 1;
+    DWORDLONG mask = VerSetConditionMask(VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL), VER_MINORVERSION, VER_GREATER_EQUAL);
+    check("verify_at_least_win7", VerifyVersionInfoW(&want, VER_MAJORVERSION | VER_MINORVERSION, mask));
+    want.dwMajorVersion = 11;
+    SetLastError(0);
+    check_num("verify_not_win11", !VerifyVersionInfoW(&want, VER_MAJORVERSION | VER_MINORVERSION, mask) && GetLastError() == ERROR_OLD_WIN_VERSION, GetLastError());
+    SYSTEM_INFO si;
+    GetNativeSystemInfo(&si);
+    check("native_system_info", si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 && si.dwNumberOfProcessors >= 1 && si.dwAllocationGranularity == 65536 && si.lpMaximumApplicationAddress != NULL);
+
+    /* Memory, names and folders. */
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof(ms);
+    check("memory_status_ex", GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0 && ms.ullAvailPhys <= ms.ullTotalPhys && ms.dwMemoryLoad <= 100);
+    ms.dwLength = 12;
+    SetLastError(0);
+    check_num("memory_status_bad_length", !GlobalMemoryStatusEx(&ms) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    DWORD sz = 2;
+    SetLastError(0);
+    check_num("computer_name_too_small", !GetComputerNameExW(ComputerNameDnsHostname, g_wbuf, &sz) && GetLastError() == ERROR_MORE_DATA && sz > 1, GetLastError());
+    sz = 1024;
+    check("computer_name", GetComputerNameExW(ComputerNameDnsHostname, g_wbuf, &sz) && sz > 0 && g_wbuf[sz] == 0);
+    check("system_directory", GetSystemDirectoryA(g_buf, sizeof(g_buf)) == 10 && seq(g_buf, "C:\\usr\\lib"));
+    check("windows_directory", GetWindowsDirectoryW(g_wbuf, 1024) == 6 && wseq(g_wbuf, L"C:\\usr"));
+    check("system_directory_size", GetSystemDirectoryA(g_buf, 3) == 11);
+    check("module_file_name_a", GetModuleFileNameA(NULL, g_buf, sizeof(g_buf)) > 3 && g_buf[1] == ':');
+    UINT old_mode = SetErrorMode(SEM_FAILCRITICALERRORS);
+    check("error_mode", SetErrorMode(old_mode) == SEM_FAILCRITICALERRORS);
+
+    /* FormatMessage. */
+    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, ERROR_FILE_NOT_FOUND, 0, g_buf, sizeof(g_buf), NULL);
+    check("format_system_message", n > 0 && seq(g_buf, "The system cannot find the file specified.\r\n"));
+    LPWSTR alloc = NULL;
+    n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_MAX_WIDTH_MASK, NULL, ERROR_ACCESS_DENIED, 0, (LPWSTR)&alloc, 0, NULL);
+    check("format_allocate_buffer", n > 0 && alloc && wseq(alloc, L"Access is denied."));
+    check("local_free_message", LocalFree(alloc) == NULL);
+    DWORD_PTR args[2] = { (DWORD_PTR)"disk", 42 };
+    n = FormatMessageA(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_ARGUMENT_ARRAY, "%1 has %2!d! items%%%n", 0, 0, g_buf, sizeof(g_buf), (va_list *)args);
+    check("format_inserts", seq(g_buf, "disk has 42 items%\r\n"));
+    if (!seq(g_buf, "disk has 42 items%\r\n")) { put("  got "); put(g_buf); put("\n"); }
+    n = FormatMessageA(FORMAT_MESSAGE_FROM_STRING | FORMAT_MESSAGE_IGNORE_INSERTS, "keep %1 as is", 0, 0, g_buf, sizeof(g_buf), NULL);
+    check("format_ignore_inserts", seq(g_buf, "keep %1 as is"));
+    SetLastError(0);
+    check_num("format_unknown_message", FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM, NULL, 0x12345, 0, g_buf, sizeof(g_buf), NULL) == 0 && GetLastError() == ERROR_MR_MID_NOT_FOUND, GetLastError());
+
+    /* Environment: names are case-insensitive. */
+    check("set_env", SetEnvironmentVariableA("RosettostVar", "x1"));
+    n = GetEnvironmentVariableW(L"ROSETTOSTVAR", g_wbuf, 1024);
+    check("env_case_insensitive", n == 2 && wseq(g_wbuf, L"x1"));
+    n = ExpandEnvironmentStringsA("%rosettostvar%-%NO_SUCH_VAR_X%", g_buf, sizeof(g_buf));
+    check("expand_env", n == 19 && seq(g_buf, "x1-%NO_SUCH_VAR_X%"));
+    check("delete_env", SetEnvironmentVariableW(L"ROSETTOSTVAR", NULL) && GetEnvironmentVariableA("RosettostVar", g_buf, sizeof(g_buf)) == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+
+    /* Code pages. */
+    WCHAR w[4];
+    check("cp1252_euro", MultiByteToWideChar(1252, 0, "\x80", 1, w, 4) == 1 && w[0] == 0x20AC);
+    char mb[8];
+    WCHAR box[2] = { 0x2500, 0 };
+    check("cp437_box", WideCharToMultiByte(437, 0, box, 1, mb, 8, NULL, NULL) == 1 && (unsigned char)mb[0] == 0xC4);
+    BOOL used = FALSE;
+    WCHAR snow[2] = { 0x2603, 0 };
+    check("cp1252_default_char", WideCharToMultiByte(1252, 0, snow, 1, mb, 8, "#", &used) == 1 && mb[0] == '#' && used);
+    SetLastError(0);
+    check_num("utf8_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xC3\x28", 2, w, 4) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION, GetLastError());
+    SetLastError(0);
+    check_num("utf8_surrogate_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xED\xA0\x80", 3, NULL, 0) == 0 && GetLastError() == ERROR_NO_UNICODE_TRANSLATION, GetLastError());
+    check("utf8_overlong_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xE0\x80\xAF", 3, w, 4) == 0);
+    check("utf8_beyond_unicode_invalid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xF4\x90\x80\x80", 4, w, 4) == 0);
+    check("utf8_four_byte_valid", MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, "\xF0\x9F\x98\x80", 4, w, 4) == 2);
+    check("utf8_size",MultiByteToWideChar(CP_UTF8, 0, "h\xC3\xA9", -1, NULL, 0) == 3);
+    check("valid_code_pages", IsValidCodePage(65001) && IsValidCodePage(1252) && !IsValidCodePage(932));
+
+    /* Locale and formats (en-US). */
+    check("locale_iso_name", GetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_SISO639LANGNAME, g_buf, sizeof(g_buf)) == 3 && seq(g_buf, "en"));
+    DWORD first_day = 99;
+    check("locale_number", GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER, (LPWSTR)&first_day, 2) == 2 && first_day == 6);
+    check("locale_ex_name", GetLocaleInfoEx(L"en-US", LOCALE_SNAME, g_wbuf, 1024) == 6 && wseq(g_wbuf, L"en-US"));
+    SYSTEMTIME st; zero(&st, sizeof(st));
+    st.wYear = 2024; st.wMonth = 3; st.wDay = 5; st.wHour = 14; st.wMinute = 7; st.wSecond = 9;
+    n = GetDateFormatA(LOCALE_USER_DEFAULT, 0, &st, "dddd, MMMM d, yyyy", g_buf, sizeof(g_buf));
+    check("date_picture", n == 23 && seq(g_buf, "Tuesday, March 5, 2024"));
+    n = GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, NULL, g_wbuf, 1024);
+    check("short_date", wseq(g_wbuf, L"3/5/2024"));
+    GetTimeFormatA(LOCALE_USER_DEFAULT, 0, &st, NULL, g_buf, sizeof(g_buf));
+    check("time_default", seq(g_buf, "2:07:09 PM"));
+    GetTimeFormatEx(NULL, TIME_NOSECONDS, &st, NULL, g_wbuf, 1024);
+    check("time_no_seconds", wseq(g_wbuf, L"2:07 PM"));
+    GetTimeFormatA(LOCALE_USER_DEFAULT, 0, &st, "HH'h'mm", g_buf, sizeof(g_buf));
+    check("time_picture_literal", seq(g_buf, "14h07"));
+    check("compare_ordinal_ci", CompareStringOrdinal(L"abc", -1, L"ABD", -1, TRUE) == CSTR_LESS_THAN && CompareStringOrdinal(L"abc", -1, L"ABC", -1, TRUE) == CSTR_EQUAL);
+
+    /* Time conversions. */
+    FILETIME ft, back, local;
+    st.wSecond = 10; /* DOS times have two-second steps */
+    SystemTimeToFileTime(&st, &ft);
+    WORD dd = 0, dt = 0;
+    check("dos_date_time", FileTimeToDosDateTime(&ft, &dd, &dt) && DosDateTimeToFileTime(dd, dt, &back) && CompareFileTime(&ft, &back) == 0);
+    check("local_round_trip", FileTimeToLocalFileTime(&ft, &local) && LocalFileTimeToFileTime(&local, &back) && CompareFileTime(&ft, &back) == 0);
+    back.dwLowDateTime++;
+    check("compare_file_time", CompareFileTime(&ft, &back) == -1 && CompareFileTime(&back, &ft) == 1);
+    SYSTEMTIME lt;
+    GetLocalTime(&lt);
+    check("local_time", lt.wYear >= 2024 && lt.wMonth >= 1 && lt.wMonth <= 12);
+
+    /* Strings. */
+    check("mul_div", MulDiv(10, 3, 4) == 8 && MulDiv(-10, 3, 4) == -8 && MulDiv(1, 2, 0) == -1);
+    check("lstrcmpi", lstrcmpiW(L"Hello", L"hello") == 0 && lstrcmpW(L"a", L"b") < 0 && lstrcmpiA("B", "a") > 0);
+    lstrcpynW(g_wbuf, L"truncate me", 6);
+    check("lstrcpyn", wseq(g_wbuf, L"trunc") && lstrlenW(g_wbuf) == 5);
+
+    /* Local and Global memory. */
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 16);
+    unsigned char *pg = (unsigned char *)GlobalLock(hg);
+    check("global_alloc_zeroed", pg && pg[0] == 0 && pg[15] == 0 && GlobalSize(hg) == 16);
+    GlobalUnlock(hg);
+    check("global_free", GlobalFree(hg) == NULL);
+    HLOCAL hl = LocalAlloc(LMEM_FIXED, 8);
+    check("local_alloc", hl && LocalSize(hl) == 8 && LocalFree(hl) == NULL);
+
+    /* Atoms. */
+    ATOM a = GlobalAddAtomW(L"rosettost-atom");
+    check("add_atom", a >= 0xC000 && GlobalFindAtomW(L"ROSETTOST-ATOM") == a);
+    check("atom_name", GlobalGetAtomNameW(a, g_wbuf, 1024) == 14 && wseq(g_wbuf, L"rosettost-atom"));
+    check("integer_atom", GlobalAddAtomA("#123") == 123);
+    GlobalDeleteAtom(a);
+    check("delete_atom", GlobalFindAtomW(L"rosettost-atom") == 0);
+
+    /* INI files. */
+    check("ini_write", WritePrivateProfileStringW(L"Main", L"Key", L"Value", L".\\fixture.ini") && WritePrivateProfileStringW(L"Main", L"Count", L"42", L".\\fixture.ini") && WritePrivateProfileStringA("Other", "x", "\"quoted\"", ".\\fixture.ini"));
+    n = GetPrivateProfileStringW(L"main", L"KEY", L"dflt", g_wbuf, 1024, L".\\fixture.ini");
+    check("ini_read_case_insensitive", n == 5 && wseq(g_wbuf, L"Value"));
+    check("ini_int", GetPrivateProfileIntW(L"Main", L"Count", 7, L".\\fixture.ini") == 42 && GetPrivateProfileIntW(L"Main", L"Nope", 7, L".\\fixture.ini") == 7);
+    GetPrivateProfileStringA("Other", "x", "", g_buf, sizeof(g_buf), ".\\fixture.ini");
+    check("ini_quotes_stripped", seq(g_buf, "quoted"));
+    n = GetPrivateProfileStringA("Main", "Missing", "  dflt  ", g_buf, sizeof(g_buf), ".\\fixture.ini");
+    check("ini_default_trimmed", n == 6 && seq(g_buf, "  dflt"));
+    n = GetPrivateProfileStringA(NULL, NULL, "", g_buf, sizeof(g_buf), ".\\fixture.ini");
+    check("ini_section_names", n == 11 && seq(g_buf, "Main") && seq(g_buf + 5, "Other"));
+    check("ini_replace", WritePrivateProfileStringA("Main", "key", "New", ".\\fixture.ini") && GetPrivateProfileStringA("Main", "Key", "", g_buf, sizeof(g_buf), ".\\fixture.ini") == 3 && seq(g_buf, "New"));
+    check("ini_delete_key", WritePrivateProfileStringA("Main", "Key", NULL, ".\\fixture.ini") && GetPrivateProfileStringA("Main", "Key", "gone", g_buf, sizeof(g_buf), ".\\fixture.ini") == 4);
+    n = GetPrivateProfileSectionW(L"Main", g_wbuf, 1024, L".\\fixture.ini");
+    check("ini_section", n == 9 && wseq(g_wbuf, L"Count=42") && g_wbuf[9] == 0);
+    check("ini_delete_section", WritePrivateProfileStringA("Other", NULL, NULL, ".\\fixture.ini") && GetPrivateProfileStringA("Other", "x", "none", g_buf, sizeof(g_buf), ".\\fixture.ini") == 4);
+
+    /* Resources and version information from this program's own image. */
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(7), (LPCWSTR)RT_RCDATA);
+    check("find_resource", r != NULL && SizeofResource(NULL, r) >= 12);
+    const char *data = (const char *)LockResource(LoadResource(NULL, r));
+    check("resource_data", data && seq(data, "fixture-data"));
+    SetLastError(0);
+    check_num("missing_resource", FindResourceA(NULL, MAKEINTRESOURCEA(99), (LPCSTR)RT_RCDATA) == NULL && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND, GetLastError());
+    GetModuleFileNameW(NULL, g_wbuf, 1024);
+    DWORD handle = 0, vsize = GetFileVersionInfoSizeW(g_wbuf, &handle);
+    static unsigned char vblock[8192];
+    check("version_info_size", vsize > 0 && vsize <= sizeof(vblock));
+    check("version_info", GetFileVersionInfoW(g_wbuf, 0, vsize, vblock));
+    VS_FIXEDFILEINFO *fixed = NULL; UINT flen = 0;
+    check("version_fixed", VerQueryValueW(vblock, L"\\", (LPVOID *)&fixed, &flen) && fixed && fixed->dwSignature == 0xFEEF04BD && fixed->dwFileVersionMS == 0x00010002 && fixed->dwFileVersionLS == 0x00030004);
+    LPWSTR product = NULL; UINT plen = 0;
+    check("version_string", VerQueryValueW(vblock, L"\\StringFileInfo\\040904B0\\ProductName", (LPVOID *)&product, &plen) && product && wseq(product, L"Rosettost Fixture"));
+    DWORD *trans = NULL; UINT tlen = 0;
+    check("version_translation", VerQueryValueW(vblock, L"\\VarFileInfo\\Translation", (LPVOID *)&trans, &tlen) && tlen == 4 && *trans == 0x04B00409);
+    SetLastError(0);
+    check_num("other_file_version", GetFileVersionInfoSizeW(L"C:\\usr\\lib", &handle) == 0 && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND, GetLastError());
+
+    /* NtWriteFile / NtReadFile. */
+    HANDLE f = CreateFileA("nt.bin", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    IO_STATUS_BLOCK io;
+    NTSTATUS s = NtWriteFile(f, NULL, NULL, NULL, &io, (PVOID)"ntdata", 6, NULL, NULL);
+    check("nt_write", s == 0 && io.Information == 6);
+    LARGE_INTEGER off; off.QuadPart = 2;
+    char rb[8] = { 0 };
+    s = NtReadFile(f, NULL, NULL, NULL, &io, rb, 8, &off, NULL);
+    check("nt_read_at_offset", s == 0 && io.Information == 4 && rb[0] == 'd');
+    off.QuadPart = 100;
+    s = NtReadFile(f, NULL, NULL, NULL, &io, rb, 8, &off, NULL);
+    check_num("nt_read_eof", (ULONG)s == 0xC0000011u && io.Information == 0, (ULONG)s);
+    check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
+    CloseHandle(f);
+
+    /* Virtual memory with real protections. */
+    SYSTEM_INFO msi; GetSystemInfo(&msi);
+    DWORD psz = msi.dwPageSize;
+    char *vr = (char *)VirtualAlloc(NULL, 16 * psz, MEM_RESERVE, PAGE_NOACCESS);
+    MEMORY_BASIC_INFORMATION mbi;
+    check("query_reserved", vr && VirtualQuery(vr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_RESERVE && mbi.AllocationBase == vr && mbi.RegionSize == 16 * psz);
+    char *vc = (char *)VirtualAlloc(vr + psz, psz, MEM_COMMIT, PAGE_READWRITE);
+    if (vc) vc[0] = 42;
+    check("query_committed", vc == vr + psz && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == psz && mbi.Type == MEM_PRIVATE);
+    DWORD oldp = 0;
+    check("protect_read_only", VirtualProtect(vc, psz, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && vc[0] == 42);
+    check("protect_back", VirtualProtect(vc, psz, PAGE_EXECUTE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    vc[1] = 1;
+    SetLastError(0);
+    check_num("protect_reserved_fails", !VirtualProtect(vr + 4 * psz, psz, PAGE_READWRITE, &oldp) && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
+    check("decommit", VirtualFree(vc, psz, MEM_DECOMMIT) && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
+    vc = (char *)VirtualAlloc(vc, psz, MEM_COMMIT, PAGE_READWRITE);
+    check("recommit_is_zeroed", vc && vc[0] == 0);
+    check("release", VirtualFree(vr, 0, MEM_RELEASE));
+    /* Read-only and back on image data and on a VirtualAlloc block, then write: sqlite's CRT does
+       this with its .fptable section at startup. */
+    static __attribute__((aligned(4096))) char image_page[4096] = { 1 };
+    check("image_to_read_only", VirtualProtect(image_page, 16, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE);
+    check("image_query_read_only", VirtualQuery(image_page, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && mbi.Type == MEM_IMAGE);
+    check("image_back_to_read_write", VirtualProtect(image_page, 16, PAGE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    image_page[1] = 2;
+    check("image_write_after_restore", image_page[1] == 2);
+    char *blk = (char *)VirtualAlloc(NULL, 2 * psz, MEM_COMMIT, PAGE_READWRITE);
+    check("commit_without_reserve", blk != NULL);
+    check("block_round_trip", blk && VirtualProtect(blk, psz, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE
+          && VirtualProtect(blk, psz, PAGE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    if (blk) { blk[0] = 9; blk[psz] = 8; }
+    check("block_write_after_restore", blk && blk[0] == 9 && blk[psz] == 8);
+    /* A 4 KiB request keeps its neighbours writable even where host pages are larger. */
+    check("partial_page_read_only", blk && VirtualProtect(blk + 4096, 4096, PAGE_READONLY, &oldp) && VirtualQuery(blk + 4096, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && mbi.RegionSize == 4096);
+    if (blk) blk[0] = 7;
+    check("neighbour_still_writable", blk && blk[0] == 7);
+    if (blk) VirtualFree(blk, 0, MEM_RELEASE);
+    check("query_image", VirtualQuery(GetModuleHandleA(NULL), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE);
+
+    /* Pagefile-backed and named file mappings share their pages between views. */
+    HANDLE m1 = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, L"rosettost-fixture-map");
+    check("named_mapping", m1 && GetLastError() == 0);
+    char *v1 = (char *)MapViewOfFile(m1, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (v1) v1[10] = 'Q';
+    HANDLE m2 = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, "rosettost-fixture-map");
+    char *v2 = m2 ? (char *)MapViewOfFile(m2, FILE_MAP_ALL_ACCESS, 0, 0, 4096) : NULL;
+    check("open_named_mapping_shares", v2 && v2[10] == 'Q');
+    HANDLE m3 = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rosettost-fixture-map");
+    check_num("named_mapping_exists", m3 && GetLastError() == ERROR_ALREADY_EXISTS, GetLastError());
+    UnmapViewOfFile(v1); UnmapViewOfFile(v2);
+    CloseHandle(m1); CloseHandle(m2); CloseHandle(m3);
+    SetLastError(0);
+    check_num("closed_mapping_gone", OpenFileMappingW(FILE_MAP_READ, FALSE, L"rosettost-fixture-map") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND, GetLastError());
+    HANDLE anon = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 8192, NULL);
+    char *a1 = (char *)MapViewOfFile(anon, FILE_MAP_WRITE, 0, 0, 0), *a2 = (char *)MapViewOfFile(anon, FILE_MAP_READ, 0, 0, 0);
+    if (a1) a1[4000] = 'z';
+    check("unnamed_mapping_views_share", a1 && a2 && a1 != a2 && a2[4000] == 'z');
+    SetLastError(0);
+    check_num("view_past_section_end", MapViewOfFile(anon, FILE_MAP_READ, 0, 0, 3 * 4096) == NULL && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+    UnmapViewOfFile(a1); UnmapViewOfFile(a2); CloseHandle(anon);
+    /* Views need the section's protection and the handle's rights. */
+    HANDLE ro = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 4096, "rosettost-fixture-ro");
+    SetLastError(0);
+    check_num("write_view_of_read_only_section", ro && MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+    HANDLE rw = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rosettost-fixture-rw");
+    HANDLE rdonly = OpenFileMappingA(FILE_MAP_READ, FALSE, "rosettost-fixture-rw");
+    SetLastError(0);
+    check_num("write_view_needs_write_right", rdonly && MapViewOfFile(rdonly, FILE_MAP_WRITE, 0, 0, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+    char *rview = rdonly ? (char *)MapViewOfFile(rdonly, FILE_MAP_READ, 0, 0, 0) : NULL;
+    check("read_view_with_read_right", rview != NULL);
+    UnmapViewOfFile(rview);
+    CloseHandle(rdonly); CloseHandle(rw); CloseHandle(ro);
+
+    /* Console calls on a redirected handle behave like Windows. */
+    SetLastError(0);
+    check_num("text_attribute_needs_console", !SetConsoleTextAttribute(g_out, FOREGROUND_RED) && GetLastError() == ERROR_INVALID_HANDLE, GetLastError());
+    check("console_output_cp", SetConsoleOutputCP(1252) && GetConsoleOutputCP() == 1252 && SetConsoleOutputCP(CP_UTF8));
+    check("no_console_window", GetConsoleWindow() == NULL);
+
+    finish("glue_sysinfo");
+}
