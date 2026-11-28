@@ -399,6 +399,15 @@ void rt_trap(const char *msg) {
     _exit(125);
 }
 
+/* Explains a call or jump to an address outside every translated module, when a glue family
+   knows what the memory there is: returns true after printing why the program can't go on.
+   Set by the virtual memory glue. */
+static bool (*g_rt_foreign_code_hook)(uint64_t addr, char *msg, size_t cap) = NULL;
+__attribute__((unused)) static void rt_foreign_code_check(uint64_t addr) {
+    char msg[320];
+    if (g_rt_foreign_code_hook && g_rt_foreign_code_hook(addr, msg, sizeof(msg))) rt_trap(msg);
+}
+
 static void rt_segv_handler(int sig, siginfo_t *info, void *uap) {
     rt_run_exit_hook();
     (void)uap;
@@ -2197,6 +2206,7 @@ static uintptr_t rt_host_page(void) {
 }
 
 typedef struct { void *addr; size_t len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx; /* pages: per 4 KiB */
+static uint32_t rt_logical_prot_locked(uintptr_t gpage);
 static RtVmapEx g_vregions[RT_MAX_VMAPS];
 
 static RtVmapEx *rt_vregion_locked(uintptr_t a) {
@@ -2483,6 +2493,21 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
     memcpy((uint8_t*)buf + 40, &type, 4);
     return 48;
 }
+
+/* A call into memory the program allocated or reprotected as executable (PAGE_EXECUTE*): code
+   it wrote while running, as a JIT compiler does. There is no translation of it. */
+static bool rt_report_generated_code(uint64_t addr, char *msg, size_t cap) {
+    uintptr_t page = (uintptr_t)addr & ~(RT_GPAGE - 1);
+    pthread_mutex_lock(&g_vmaps_mu);
+    bool tracked = rt_vregion_locked(page) != NULL || rt_prot_find_locked(page, false) != NULL;
+    uint32_t prot = rt_logical_prot_locked(page);
+    pthread_mutex_unlock(&g_vmaps_mu);
+    if (!tracked || !(prot & 0xF0u)) return false;
+    snprintf(msg, cap, "the program called code at 0x%llx that it wrote into executable memory while running, as a JIT compiler does. "
+                       "Rosettost translates a program's code before it runs, so code made at run time can't run.", (unsigned long long)addr);
+    return true;
+}
+__attribute__((constructor)) static void rt_heap_glue_init(void) { g_rt_foreign_code_hook = rt_report_generated_code; }
 "#;
 
 pub const GLUE_PROCESS_ENV_C: &str = r#"
