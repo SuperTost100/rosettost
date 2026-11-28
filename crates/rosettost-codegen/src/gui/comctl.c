@@ -863,3 +863,92 @@ RT_GUI_API(rt_api_draw_insert) {
     }
     GRET(0);
 }
+
+/* ---- icons at a size ----
+   LoadIconMetric(hinst, name, LIM_SMALL 0 / LIM_LARGE 1, HICON *) and
+   LoadIconWithScaleDown(hinst, name, cx, cy, HICON *) return an HRESULT. */
+static uint32_t rt_cc_hresult_from_last_error(void) {
+    uint32_t e = g_last_error ? g_last_error : 1813; /* ERROR_RESOURCE_TYPE_NOT_FOUND */
+    return 0x80070000u | (e & 0xFFFFu);
+}
+static uint64_t rt_cc_load_icon_sized(uint64_t hinst, uint64_t name, int cx, int cy, uint64_t out) {
+    if (!out) return 0x80070057u; /* E_INVALIDARG */
+    wr64(out, 0);
+    if (!name) return 0x80070057u;
+    uint64_t h;
+    if ((!hinst || hinst == g_image_base) && RT_IS_INTRES(name) && name >= 32512 && name <= 32662) h = rt_load_cursor_icon(hinst, name, true, false);
+    else {
+        uint16_t *w = rt_arg_wstr(name, true);
+        h = rt_load_icon_res(hinst, w, w ? 0 : (uint16_t)name, false, cx, cy);
+        free(w);
+    }
+    if (!h) return rt_cc_hresult_from_last_error();
+    wr64(out, h);
+    return 0;
+}
+RT_GUI_API(rt_api_load_icon_metric) {
+    int s = GI(2) ? 32 : 16;
+    GRET(rt_cc_load_icon_sized(GA(0), GA(1), s, s, GA(3)));
+}
+RT_GUI_API(rt_api_load_icon_with_scale_down) { GRET(rt_cc_load_icon_sized(GA(0), GA(1), GI(2), GI(3), GA(4))); }
+
+/* ---- task dialogs ----
+   shortcut: TaskDialog and TaskDialogIndirect fail with E_NOTIMPL (no dialog appears, and
+   the button out-parameters are left zero); build them on the dialog manager's
+   DialogBoxIndirect once it is merged. */
+/* TaskDialog(hwnd, hinst, title, instruction, content, buttons, icon, *pnButton) */
+RT_GUI_API(rt_api_task_dialog) {
+    if (GA(7)) wr32(GA(7), 0);
+    g_last_error = 120;
+    GRET(0x80004001u); /* E_NOTIMPL */
+}
+/* TaskDialogIndirect(config, *pnButton, *pnRadioButton, *pfVerificationFlagChecked) */
+RT_GUI_API(rt_api_task_dialog_indirect) {
+    if (GA(1)) wr32(GA(1), 0);
+    if (GA(2)) wr32(GA(2), 0);
+    if (GA(3)) wr32(GA(3), 0);
+    g_last_error = 120;
+    GRET(0x80004001u); /* E_NOTIMPL */
+}
+
+/* ---- property sheet pages ----
+   CreatePropertySheetPage copies the PROPSHEETPAGE (dwSize bytes) and calls its callback
+   with PSPCB_ADDREF, DestroyPropertySheetPage with PSPCB_RELEASE, as comctl32 does.
+   PROPSHEETPAGE: dwSize 0, dwFlags 4, ..., pfnCallback 56.
+   shortcut: PropertySheet itself fails (-1) until the dialog manager can host the pages;
+   build it on CreateDialogIndirectParam with a tab control once that is merged. */
+#define RT_PSP_USECALLBACK 0x80u
+typedef struct { uint32_t magic; uint32_t size; uint8_t *copy; } RtPsPage;
+static uint64_t rt_cc_create_page(uint64_t ppsp) {
+    const uint8_t *p = (const uint8_t *)(uintptr_t)ppsp;
+    if (!p) { g_last_error = 87; return 0; }
+    uint32_t size = rt_cc_u32(p, 0);
+    if (size < 64 || size > 4096) { g_last_error = 87; return 0; }
+    RtPsPage *pg = (RtPsPage *)rt_gui_xalloc(sizeof(RtPsPage));
+    pg->magic = 0x50535047u;
+    pg->size = size;
+    pg->copy = (uint8_t *)rt_gui_xalloc(size);
+    memcpy(pg->copy, p, size);
+    if ((rt_cc_u32(p, 4) & RT_PSP_USECALLBACK) && rt_cc_u64(p, 56)) {
+        uint64_t args[3] = { 0, 0 /* PSPCB_ADDREF */, (uint64_t)(uintptr_t)pg->copy };
+        rt_gui_call(rt_cc_u64(p, 56), 3, args);
+    }
+    return (uint64_t)(uintptr_t)pg;
+}
+RT_GUI_API(rt_api_create_property_sheet_page) { GRET(rt_cc_create_page(GA(0))); }
+RT_GUI_API(rt_api_destroy_property_sheet_page) {
+    RtPsPage *pg = (RtPsPage *)GP(0);
+    if (!pg || pg->magic != 0x50535047u) { g_last_error = 6; GRET(0); return; }
+    if ((rt_cc_u32(pg->copy, 4) & RT_PSP_USECALLBACK) && rt_cc_u64(pg->copy, 56)) {
+        uint64_t args[3] = { 0, 1 /* PSPCB_RELEASE */, (uint64_t)(uintptr_t)pg->copy };
+        rt_gui_call(rt_cc_u64(pg->copy, 56), 3, args);
+    }
+    pg->magic = 0;
+    free(pg->copy);
+    free(pg);
+    GRET(1);
+}
+RT_GUI_API(rt_api_property_sheet) {
+    g_last_error = 120;
+    GRET((uint64_t)-1);
+}

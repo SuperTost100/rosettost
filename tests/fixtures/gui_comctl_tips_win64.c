@@ -322,6 +322,34 @@ static void test_tabs(HWND parent) {
     DestroyWindow(tab);
 }
 
+/* Property sheet pages: their callback sees PSPCB_ADDREF on creation and PSPCB_RELEASE on
+   destruction; icons at a size come back as an HRESULT. (A missing icon resource can't be
+   checked yet: until resources.c lands, the icon loader returns a placeholder handle.) */
+static int g_psp_calls[3];
+static LPARAM g_psp_lparam;
+static UINT CALLBACK PageCallback(HWND hwnd, UINT msg, LPPROPSHEETPAGEW ppsp) {
+    (void)hwnd;
+    if (msg < 3) g_psp_calls[msg]++;
+    if (ppsp) g_psp_lparam = ppsp->lParam;
+    return 1;
+}
+static void test_pages_and_icons(void) {
+    PROPSHEETPAGEW psp;
+    memset(&psp, 0, sizeof(psp));
+    psp.dwSize = sizeof(psp);
+    psp.dwFlags = PSP_USECALLBACK;
+    psp.hInstance = g_hinst;
+    psp.lParam = 0x4242;
+    psp.pfnCallback = PageCallback;
+    HPROPSHEETPAGE page = CreatePropertySheetPageW(&psp);
+    CHECK(page != NULL && g_psp_calls[PSPCB_ADDREF] == 1 && g_psp_lparam == 0x4242);
+    CHECK(DestroyPropertySheetPage(page) && g_psp_calls[PSPCB_RELEASE] == 1);
+    psp.dwSize = 8;
+    CHECK(CreatePropertySheetPageW(&psp) == NULL);
+    HICON icon = NULL;
+    CHECK(LoadIconMetric(NULL, (PCWSTR)IDI_APPLICATION, LIM_SMALL, &icon) == S_OK && icon != NULL);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_hinst = GetModuleHandleW(NULL);
@@ -342,6 +370,7 @@ void entry(void) {
         DestroyWindow(parent);
     }
     test_tooltips_ansi();
+    test_pages_and_icons();
     put(g_fails ? "gui_comctl_tips=fail\n" : "gui_comctl_tips=ok\n");
     ExitProcess(g_fails ? 1 : 0);
 }
