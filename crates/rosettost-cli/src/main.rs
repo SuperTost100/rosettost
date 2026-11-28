@@ -1,15 +1,22 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rosettost_codegen::{CompileTarget, UnsupportedSites, build_output, scan_unsupported_sites};
+use rosettost_codegen::{
+    BuildProgress, CompileTarget, EmitResult, UnsupportedSites, build_output_with_progress,
+    scan_unsupported_sites,
+};
 use rosettost_ir::audit_pe_graph;
 use rosettost_lift::{
     LiftOptions, default_dll_search_dirs, discover_companion_dlls, lift_pe_with_dlls,
 };
 use rosettost_pe::PeFile;
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 static RUN_SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -306,6 +313,8 @@ fn cmd_convert(
     emit_only: bool,
     host_binary: bool,
 ) -> Result<()> {
+    let progress = Progress::new();
+    progress.phase("reading and lifting");
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
     let main_exe_name = input.file_name().and_then(|s| s.to_str());
@@ -335,8 +344,12 @@ fn cmd_convert(
         );
     };
 
-    let result = build_output(&module, output, target)
+    let lift_time = progress.elapsed();
+    let build_start = Instant::now();
+    let result = build_with_progress(&module, output, target, &progress)
         .with_context(|| format!("generating output at {}", output.display()))?;
+    let build_time = build_start.elapsed();
+    progress.finish();
 
     let dll_note = if dlls.is_empty() {
         String::new()
@@ -363,7 +376,157 @@ fn cmd_convert(
             sites.top_summary(8)
         );
     }
+    if target != CompileTarget::EmitOnly {
+        println!("{}", timing_summary(lift_time, build_time, &result));
+    }
     Ok(())
+}
+
+/// One line that says where the conversion spent its time.
+fn timing_summary(lift: Duration, build: Duration, result: &EmitResult) -> String {
+    let st = &result.stats;
+    let emit = build.saturating_sub(st.compile_time + st.link_time + st.sign_time);
+    let sign = if st.sign_time.is_zero() {
+        String::new()
+    } else {
+        format!(", sign {:.1} s", st.sign_time.as_secs_f64())
+    };
+    format!(
+        "Time: {:.1} s (read and lift {:.1} s, write C {:.1} s, clang {:.1} s for {} units on {} jobs, link {:.1} s{sign})",
+        (lift + build).as_secs_f64(),
+        lift.as_secs_f64(),
+        emit.as_secs_f64(),
+        st.compile_time.as_secs_f64(),
+        st.units,
+        st.jobs,
+        st.link_time.as_secs_f64()
+    )
+}
+
+fn build_with_progress(
+    module: &rosettost_ir::TranslatedModule,
+    output: &Path,
+    target: CompileTarget,
+    progress: &Progress,
+) -> Result<EmitResult, rosettost_codegen::CodegenError> {
+    progress.phase("writing C");
+    build_output_with_progress(module, output, target, &|p| match p {
+        BuildProgress::Compiling(c) => progress.phase(&format!(
+            "compiling {}% ({}/{} units, {} jobs)",
+            c.percent(),
+            c.done_units,
+            c.total_units,
+            c.jobs
+        )),
+        BuildProgress::Linking => progress.phase("linking"),
+        BuildProgress::Signing => progress.phase("signing"),
+    })
+}
+
+/// A progress line on stderr for long conversions. It shows only when stderr is a terminal
+/// and the conversion has run for a second, so short conversions and piped or logged output
+/// get nothing extra, and it is erased when the conversion ends. A thread redraws it five
+/// times a second, so the line appears and its clock runs even while no unit finishes.
+struct Progress {
+    start: Instant,
+    /// `None` when stderr is not a terminal.
+    line: Option<Arc<ProgressLine>>,
+    ticker: Mutex<Option<thread::JoinHandle<()>>>,
+}
+
+struct ProgressLine {
+    start: Instant,
+    state: Mutex<ProgressState>,
+    stop: Condvar,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    text: String,
+    shown: bool,
+    stopped: bool,
+}
+
+impl Progress {
+    fn new() -> Self {
+        let start = Instant::now();
+        if !std::io::stderr().is_terminal() {
+            return Progress {
+                start,
+                line: None,
+                ticker: Mutex::new(None),
+            };
+        }
+        let line = Arc::new(ProgressLine {
+            start,
+            state: Mutex::new(ProgressState::default()),
+            stop: Condvar::new(),
+        });
+        let ticker_line = Arc::clone(&line);
+        let ticker = thread::spawn(move || ticker_line.run());
+        Progress {
+            start,
+            line: Some(line),
+            ticker: Mutex::new(Some(ticker)),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn phase(&self, text: &str) {
+        if let Some(line) = &self.line {
+            let mut st = line.state.lock().unwrap();
+            st.text.clear();
+            st.text.push_str(text);
+        }
+    }
+
+    fn finish(&self) {
+        let Some(line) = &self.line else {
+            return;
+        };
+        line.state.lock().unwrap().stopped = true;
+        line.stop.notify_all();
+        if let Some(ticker) = self.ticker.lock().unwrap().take() {
+            let _ = ticker.join();
+        }
+        let mut st = line.state.lock().unwrap();
+        if st.shown {
+            eprint!("\r\x1b[2K");
+            let _ = std::io::stderr().flush();
+            st.shown = false;
+        }
+    }
+}
+
+impl ProgressLine {
+    fn run(&self) {
+        let mut st = self.state.lock().unwrap();
+        loop {
+            st = self
+                .stop
+                .wait_timeout(st, Duration::from_millis(200))
+                .unwrap()
+                .0;
+            if st.stopped {
+                return;
+            }
+            let secs = self.start.elapsed().as_secs();
+            if secs >= 1 && !st.text.is_empty() {
+                eprint!("\r\x1b[2Krosettost: {} [{secs} s]", st.text);
+                let _ = std::io::stderr().flush();
+                st.shown = true;
+            }
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 fn cmd_run(
@@ -398,6 +561,9 @@ fn cmd_run(
     };
 
     let build_into = |dir: &Path| -> Result<()> {
+        // Progress is erased when it drops here, before the translated app writes anything.
+        let progress = Progress::new();
+        progress.phase("lifting");
         let module = lift_pe_with_dlls(
             &pe,
             main_exe_name,
@@ -406,7 +572,7 @@ fn cmd_run(
             LiftOptions { allow_stubs },
         )
         .with_context(|| format!("lifting {}", input.display()))?;
-        build_output(&module, &dir.join(&out_name), target)
+        build_with_progress(&module, &dir.join(&out_name), target, &progress)
             .with_context(|| format!("building runnable output for {}", input.display()))?;
         Ok(())
     };
@@ -665,4 +831,40 @@ fn make_private_dir(base: &Path, prefix: &str) -> Result<PathBuf> {
         }
     }
     bail!("failed to create a private directory in {}", base.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_codegen::BuildStats;
+
+    fn result(stats: BuildStats) -> EmitResult {
+        EmitResult {
+            source_path: PathBuf::new(),
+            output_path: PathBuf::new(),
+            frameworks: Vec::new(),
+            stats,
+        }
+    }
+
+    #[test]
+    fn timing_summary_keeps_signing_out_of_writing_c() {
+        let secs = Duration::from_secs;
+        let stats = BuildStats {
+            units: 30,
+            jobs: 6,
+            compile_time: secs(20),
+            link_time: secs(1),
+            sign_time: secs(3),
+        };
+        assert_eq!(
+            timing_summary(secs(2), secs(25), &result(stats)),
+            "Time: 27.0 s (read and lift 2.0 s, write C 1.0 s, clang 20.0 s for 30 units on 6 jobs, link 1.0 s, sign 3.0 s)"
+        );
+        let unsigned = BuildStats {
+            sign_time: Duration::ZERO,
+            ..stats
+        };
+        assert!(!timing_summary(secs(2), secs(22), &result(unsigned)).contains("sign"));
+    }
 }
