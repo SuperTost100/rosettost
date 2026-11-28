@@ -192,6 +192,8 @@ pub struct TranslatedModule {
     pub virtual_image: Vec<u8>,
     pub relocations: Vec<Relocation>,
     pub loaded_modules: Vec<LoadedModule>,
+    /// Every lifted function, in address order. Empty when the lifter handed them to a sink
+    /// instead (`rosettost_lift::lift_pe_to_sink`), as the CLI does.
     pub functions: Vec<LiftedFunction>,
     /// Maps each combined PE IAT slot RVA to its resolved native API lowering (or stub).
     pub iat_lowerings: BTreeMap<u32, ResolvedImport>,

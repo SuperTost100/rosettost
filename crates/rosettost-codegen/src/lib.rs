@@ -12,6 +12,7 @@ mod idn_glue;
 mod iphlp_rpc_glue;
 mod kuser_glue;
 mod ldap_glue;
+mod lifted_code;
 mod loader_glue;
 mod net_glue;
 mod netapi_glue;
@@ -27,11 +28,13 @@ mod x64_simd_glue;
 mod x86_bridge;
 mod x86_custom;
 
-use rosettost_ir::{Feature, TranslatedModule};
+use rosettost_ir::{Feature, LiftedFunction, TranslatedModule};
 use rosettost_pe::{Architecture, RelocationKind, Subsystem};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, BufWriter, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,8 +42,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub use build::CompileProgress;
+pub use lifted_code::{LiftedCode, LiftedCodeWriter};
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Error)]
 pub enum CodegenError {
@@ -132,31 +136,103 @@ pub fn scan_unsupported_sites(module: &TranslatedModule) -> UnsupportedSites {
     scan_functions(&module.functions)
 }
 
-fn scan_functions(functions: &[rosettost_ir::LiftedFunction]) -> UnsupportedSites {
-    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-    let mut report = UnsupportedSites::default();
+fn scan_functions(functions: &[LiftedFunction]) -> UnsupportedSites {
+    let mut scanner = SiteScanner::default();
     for f in functions {
+        scanner.add(f);
+    }
+    scanner.finish()
+}
+
+/// [`scan_unsupported_sites`] one function at a time, for functions that are not kept.
+#[derive(Debug, Default)]
+pub struct SiteScanner {
+    counts: BTreeMap<String, usize>,
+    total_sites: usize,
+    functions: usize,
+}
+
+impl SiteScanner {
+    pub fn add(&mut self, f: &LiftedFunction) {
         let mut in_fn = 0usize;
         for stmt in &f.body_statements {
             for (pos, _) in stmt.match_indices("rt_trap(\"") {
                 let msg = &stmt[pos + "rt_trap(\"".len()..];
                 let msg = msg.split("\")").next().unwrap_or(msg);
                 if let Some(group) = classify_trap_message(msg) {
-                    *counts.entry(group).or_default() += 1;
+                    *self.counts.entry(group).or_default() += 1;
                     in_fn += 1;
                 }
             }
         }
         if in_fn > 0 {
-            report.functions += 1;
-            report.total_sites += in_fn;
+            self.functions += 1;
+            self.total_sites += in_fn;
         }
     }
-    report.by_mnemonic = counts.into_iter().collect();
-    report
-        .by_mnemonic
-        .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    report
+
+    pub fn finish(self) -> UnsupportedSites {
+        let mut by_mnemonic: Vec<(String, usize)> = self.counts.into_iter().collect();
+        by_mnemonic.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        UnsupportedSites {
+            total_sites: self.total_sites,
+            functions: self.functions,
+            by_mnemonic,
+        }
+    }
+}
+
+/// The lifted functions codegen emits: the module's own, or the ones written to a
+/// [`LiftedCode`] file while lifting, in which case `TranslatedModule::functions` is empty.
+#[derive(Clone, Copy)]
+enum Functions<'a> {
+    InModule(&'a [LiftedFunction]),
+    Written(&'a LiftedCode),
+}
+
+impl<'a> Functions<'a> {
+    fn len(self) -> usize {
+        match self {
+            Functions::InModule(f) => f.len(),
+            Functions::Written(code) => code.len(),
+        }
+    }
+
+    /// Each function's RVA and C name, in emission order.
+    fn rvas_and_names(self) -> Vec<(u32, &'a str)> {
+        match self {
+            Functions::InModule(f) => f.iter().map(|f| (f.rva, f.name.as_str())).collect(),
+            Functions::Written(code) => code
+                .functions
+                .iter()
+                .map(|f| (f.rva, f.name.as_str()))
+                .collect(),
+        }
+    }
+
+    /// Bytes of C each function emits.
+    fn emitted_lens(self) -> Vec<u64> {
+        match self {
+            Functions::InModule(f) => f.iter().map(emitted_len).collect(),
+            Functions::Written(code) => code.functions.iter().map(|f| f.len).collect(),
+        }
+    }
+
+    /// Writes the C of the functions in `range`.
+    fn write_c(self, range: Range<usize>, out: &mut dyn io::Write) -> io::Result<()> {
+        match self {
+            Functions::InModule(f) => f[range].iter().try_for_each(|f| write_function(out, f)),
+            Functions::Written(code) => code.copy_to(range, out),
+        }
+    }
+
+    /// Whether any function reads or writes the ARM64 FPSR.
+    fn touches_fpsr(self) -> bool {
+        match self {
+            Functions::InModule(f) => f.iter().any(lifted_code::touches_fpsr),
+            Functions::Written(code) => code.touches_fpsr,
+        }
+    }
 }
 
 /// Maps one `rt_trap` message to the group it is reported under, or `None` when the trap
@@ -352,14 +428,22 @@ fn arm64_simd_class(w: u32) -> String {
 
 /// Generates a single self-contained C file (used for `--emit-only` inspection).
 pub fn emit_c_source(module: &TranslatedModule) -> String {
-    let mut out = String::with_capacity(64 * 1024);
-    out.push_str(&emit_common_header(module, true));
-    out.push_str(&emit_image_c(module, true));
-    out.push_str(&emit_runtime_c(module, true));
-    for f in &module.functions {
-        out.push_str(&emit_function(f));
-    }
-    out
+    let mut out = Vec::with_capacity(64 * 1024);
+    write_c_source(module, Functions::InModule(&module.functions), &mut out)
+        .expect("writing to memory");
+    String::from_utf8(out).expect("the generated C is UTF-8")
+}
+
+/// What [`emit_c_source`] returns, written to `out` with the functions from `funcs`.
+fn write_c_source(
+    module: &TranslatedModule,
+    funcs: Functions<'_>,
+    out: &mut dyn io::Write,
+) -> io::Result<()> {
+    out.write_all(emit_common_header(module, funcs, true).as_bytes())?;
+    write_image_c(module, true, out)?;
+    out.write_all(emit_runtime_c(module, funcs, true).as_bytes())?;
+    funcs.write_c(0..funcs.len(), out)
 }
 
 pub fn build_output(
@@ -373,6 +457,41 @@ pub fn build_output(
 /// [`build_output`] that reports each step to `progress`, from the worker threads.
 pub fn build_output_with_progress(
     module: &TranslatedModule,
+    output_path: &Path,
+    target: CompileTarget,
+    progress: &(dyn Fn(BuildProgress) + Sync),
+) -> Result<EmitResult, CodegenError> {
+    build_functions(
+        module,
+        Functions::InModule(&module.functions),
+        output_path,
+        target,
+        progress,
+    )
+}
+
+/// [`build_output_with_progress`] for a module whose functions were lifted into `code`
+/// (`lift_pe_to_sink` into a [`LiftedCodeWriter`]). The output is the same as for a module
+/// that holds those functions.
+pub fn build_output_from_code(
+    module: &TranslatedModule,
+    code: &LiftedCode,
+    output_path: &Path,
+    target: CompileTarget,
+    progress: &(dyn Fn(BuildProgress) + Sync),
+) -> Result<EmitResult, CodegenError> {
+    build_functions(
+        module,
+        Functions::Written(code),
+        output_path,
+        target,
+        progress,
+    )
+}
+
+fn build_functions(
+    module: &TranslatedModule,
+    funcs: Functions<'_>,
     output_path: &Path,
     target: CompileTarget,
     progress: &(dyn Fn(BuildProgress) + Sync),
@@ -396,7 +515,9 @@ pub fn build_output_with_progress(
                 "translated.c"
             };
             let source_path = src_dir.join(src_ext);
-            fs::write(&source_path, emit_c_source(module))?;
+            let mut out = BufWriter::with_capacity(1 << 20, fs::File::create(&source_path)?);
+            write_c_source(module, funcs, &mut out)?;
+            out.flush()?;
 
             Ok(EmitResult {
                 source_path,
@@ -415,7 +536,8 @@ pub fn build_output_with_progress(
             write_info_plist(&bundle_dir, &module.app_name, module.subsystem)?;
 
             let bin_path = macos_dir.join(&module.app_name);
-            let mut stats = compile_chunked_binary(module, &bin_path, &frameworks, true, progress)?;
+            let mut stats =
+                compile_chunked_binary(module, funcs, &bin_path, &frameworks, true, progress)?;
 
             progress(BuildProgress::Signing);
             let sign_start = Instant::now();
@@ -446,7 +568,8 @@ pub fn build_output_with_progress(
             {
                 fs::create_dir_all(parent)?;
             }
-            let stats = compile_chunked_binary(module, output_path, &frameworks, false, progress)?;
+            let stats =
+                compile_chunked_binary(module, funcs, output_path, &frameworks, false, progress)?;
 
             Ok(EmitResult {
                 source_path: output_path.to_path_buf(),
@@ -483,6 +606,7 @@ pub(crate) fn syntax_check_args(module: &TranslatedModule) -> Vec<&'static str> 
 
 fn compile_chunked_binary(
     module: &TranslatedModule,
+    funcs: Functions<'_>,
     bin_path: &Path,
     frameworks: &[&'static str],
     macos_arm64: bool,
@@ -490,15 +614,23 @@ fn compile_chunked_binary(
 ) -> Result<BuildStats, CodegenError> {
     let scratch = make_scratch_dir()?;
     let res = (|| -> Result<BuildStats, CodegenError> {
-        let header = emit_common_header(module, false);
+        let header = emit_common_header(module, funcs, false);
         fs::write(scratch.join("rt_common.h"), &header)?;
         let header_bytes = header.len() as u64;
 
         let mut units: Vec<build::Unit> = Vec::new();
-        let mut add_unit = |name: &str, src: String, opt: &'static str, largest_fn: u64| {
+        // Each unit is written straight to its file: the image alone is hundreds of MB of C in
+        // big programs.
+        let mut add_unit = |name: &str,
+                            write: &dyn Fn(&mut dyn io::Write) -> io::Result<()>,
+                            opt: &'static str,
+                            largest_fn: u64| {
             let path = scratch.join(name);
-            let bytes = src.len() as u64 + header_bytes;
-            fs::write(&path, src)?;
+            let mut out = BufWriter::with_capacity(1 << 20, fs::File::create(&path)?);
+            write(&mut out)?;
+            out.flush()?;
+            drop(out);
+            let bytes = fs::metadata(&path)?.len() + header_bytes;
             units.push(build::Unit {
                 obj: path.with_extension("o"),
                 src: path,
@@ -509,7 +641,12 @@ fn compile_chunked_binary(
             Ok::<(), CodegenError>(())
         };
 
-        add_unit("rt_image.c", emit_image_c(module, false), "-O0", 0)?;
+        add_unit(
+            "rt_image.c",
+            &|out| write_image_c(module, false, out),
+            "-O0",
+            0,
+        )?;
 
         let use_objc = runtime_is_objc(module, macos_arm64);
         let rt_name = if use_objc {
@@ -517,25 +654,25 @@ fn compile_chunked_binary(
         } else {
             "rt_runtime.c"
         };
-        add_unit(rt_name, emit_runtime_c(module, false), "-O2", 0)?;
+        add_unit(
+            rt_name,
+            &|out| out.write_all(emit_runtime_c(module, funcs, false).as_bytes()),
+            "-O2",
+            0,
+        )?;
 
         let opt_flag = match std::env::var("ROSETTOST_OPT_LEVEL").as_deref() {
             Ok("0") => "-O0",
             Ok("1") => "-O1",
             Ok("2") => "-O2",
-            _ if module.functions.len() > 256 => "-O1",
+            _ if funcs.len() > 256 => "-O1",
             _ => "-O2",
         };
 
-        let sizes: Vec<u64> = module.functions.iter().map(emitted_len).collect();
+        let sizes: Vec<u64> = funcs.emitted_lens();
         for (idx, group) in build::partition(&sizes).into_iter().enumerate() {
             let group_sizes = &sizes[group.clone()];
             let largest_fn = group_sizes.iter().copied().max().unwrap_or(0);
-            let mut src = String::with_capacity(group_sizes.iter().sum::<u64>() as usize + 32);
-            src.push_str("#include \"rt_common.h\"\n\n");
-            for f in &module.functions[group] {
-                src.push_str(&emit_function(f));
-            }
             // A unit too big to optimize within the memory cap builds unoptimized; a function
             // of about 2.5 MB of C gets there whatever else the unit holds. shortcut: no corpus
             // function comes near (the largest is 1.7 MB of C and peaks at 370 MB at -O1);
@@ -546,21 +683,22 @@ fn compile_chunked_binary(
             } else {
                 opt_flag
             };
-            add_unit(&format!("rt_code_{idx:03}.c"), src, opt, largest_fn)?;
+            add_unit(
+                &format!("rt_code_{idx:03}.c"),
+                &|out| {
+                    out.write_all(b"#include \"rt_common.h\"\n\n")?;
+                    funcs.write_c(group.clone(), out)
+                },
+                opt,
+                largest_fn,
+            )?;
         }
 
         // An ARM64 guest that touches FPSR reads the host exception flags, which clang only keeps
         // exact (no folding or removal of FP operations that raise them) with
         // -ffp-exception-behavior=strict. Rounding-mode changes (FPCR) are covered by the
         // -frounding-math that every TU gets below.
-        let arm64_uses = |helper: &str| {
-            module.architecture == Architecture::Arm64
-                && module
-                    .functions
-                    .iter()
-                    .any(|f| f.body_statements.iter().any(|s| s.contains(helper)))
-        };
-        let fp_exceptions = arm64_uses("rt_a64_get_fpsr(") || arm64_uses("rt_a64_set_fpsr(");
+        let fp_exceptions = module.architecture == Architecture::Arm64 && funcs.touches_fpsr();
 
         let command = |unit: &build::Unit| {
             let mut cmd = Command::new("clang");
@@ -649,21 +787,19 @@ fn compile_chunked_binary(
     res
 }
 
-/// Length in bytes of what [`emit_function`] writes for `f`.
-fn emitted_len(f: &rosettost_ir::LiftedFunction) -> u64 {
+/// Length in bytes of what [`write_function`] writes for `f`.
+fn emitted_len(f: &LiftedFunction) -> u64 {
     let body: usize = f.body_statements.iter().map(|s| s.len() + 5).sum();
     (f.name.len() + 37 + body) as u64
 }
 
-/// The C definition of one lifted function.
-fn emit_function(f: &rosettost_ir::LiftedFunction) -> String {
-    let mut out = String::with_capacity(emitted_len(f) as usize);
-    writeln!(out, "void {}(CpuState *c) {{\n    (void)c;", f.name).unwrap();
+/// Writes the C definition of one lifted function.
+fn write_function(out: &mut dyn io::Write, f: &LiftedFunction) -> io::Result<()> {
+    writeln!(out, "void {}(CpuState *c) {{\n    (void)c;", f.name)?;
     for stmt in &f.body_statements {
-        writeln!(out, "    {stmt}").unwrap();
+        writeln!(out, "    {stmt}")?;
     }
-    out.push_str("}\n\n");
-    out
+    out.write_all(b"}\n\n")
 }
 
 /// Guest x87 state for the modelled subset (fld, fstp, fprem, fnstsw, fnclex). It is per
@@ -715,7 +851,11 @@ static inline void rt_x87_fprem(void) {
 }
 "#;
 
-fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
+fn emit_common_header(
+    module: &TranslatedModule,
+    funcs: Functions<'_>,
+    single_file: bool,
+) -> String {
     let mut out = String::with_capacity(16 * 1024);
     out.push_str("/* Generated by Rosettost (v0.4.0-alpha) - static AOT translation */\n");
     out.push_str("#define _GNU_SOURCE\n");
@@ -824,8 +964,8 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
         }
     }
     // Forward declare all lifted guest functions.
-    for f in &module.functions {
-        writeln!(out, "void {}(CpuState *c);", f.name).unwrap();
+    for (_, name) in funcs.rvas_and_names() {
+        writeln!(out, "void {name}(CpuState *c);").unwrap();
     }
     out.push('\n');
     out
@@ -863,51 +1003,63 @@ fn system_dll_names(module: &TranslatedModule) -> Vec<String> {
     dlls
 }
 
+#[cfg(test)]
 fn emit_image_c(module: &TranslatedModule, single_file: bool) -> String {
-    let mut out = String::with_capacity(module.virtual_image.len() * 2 + 2048);
+    let mut out = Vec::new();
+    write_image_c(module, single_file, &mut out).expect("writing to memory");
+    String::from_utf8(out).expect("the image C is ASCII")
+}
+
+/// Writes the C that defines the guest image bytes.
+fn write_image_c(
+    module: &TranslatedModule,
+    single_file: bool,
+    out: &mut dyn io::Write,
+) -> io::Result<()> {
     if !single_file {
-        out.push_str("#include <stdint.h>\n#include <stddef.h>\n\n");
+        out.write_all(b"#include <stdint.h>\n#include <stddef.h>\n\n")?;
     }
     writeln!(
         out,
         "const uint64_t g_pe_preferred_base = 0x{:x}ULL;",
         module.image_base
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "const size_t g_pe_image_size = {};",
         module.virtual_image.len()
-    )
-    .unwrap();
+    )?;
     let image = &module.virtual_image;
     if image.is_empty() {
-        out.push_str("const uint8_t g_pe_image_bytes[1] = {0};\n\n");
-        return out;
+        return out.write_all(b"const uint8_t g_pe_image_bytes[1] = {0};\n\n");
     }
     // One string literal rather than an array of byte initializers: clang parses it about
     // fifty times faster and in a seventh of the memory (6.5 s and 790 MB for python312.dll
     // before). The array keeps its full size, so the trailing zeros left out of the literal
     // are still there, and without room for the literal's NUL C drops it.
-    writeln!(out, "const uint8_t g_pe_image_bytes[{}] =", image.len()).unwrap();
-    out.push_str(&c_string_literal(image));
-    out.push_str(";\n\n");
-    out
+    writeln!(out, "const uint8_t g_pe_image_bytes[{}] =", image.len())?;
+    write_c_string_literal(image, out)?;
+    out.write_all(b";\n\n")
 }
 
-/// `bytes` without its trailing zeros as a C string literal, split over lines. Printable
+/// Writes `bytes` without its trailing zeros as a C string literal, split over lines. Printable
 /// characters stay as they are and the rest become octal escapes, which end after three
 /// digits, so a digit that follows one can't be read as part of it.
-fn c_string_literal(bytes: &[u8]) -> String {
+fn write_c_string_literal(bytes: &[u8], w: &mut dyn io::Write) -> io::Result<()> {
     let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let bytes = &bytes[..end];
-    let mut out = String::with_capacity(bytes.len() * 2 + 16);
+    // Written out in pieces of about 64 KB.
+    let mut out = String::with_capacity(70_000);
     out.push('"');
     let mut line_len = 0;
     for (i, &b) in bytes.iter().enumerate() {
         if line_len >= 120 {
             out.push_str("\"\n\"");
             line_len = 0;
+            if out.len() >= 65_536 {
+                w.write_all(out.as_bytes())?;
+                out.clear();
+            }
         }
         let start = out.len();
         // `?` is escaped too, so no `??x` trigraph can form.
@@ -921,10 +1073,10 @@ fn c_string_literal(bytes: &[u8]) -> String {
         line_len += out.len() - start;
     }
     out.push('"');
-    out
+    w.write_all(out.as_bytes())
 }
 
-fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
+fn emit_runtime_c(module: &TranslatedModule, funcs: Functions<'_>, single_file: bool) -> String {
     let mut out = String::with_capacity(64 * 1024);
     if !single_file {
         out.push_str("#include \"rt_common.h\"\n\n");
@@ -1244,7 +1396,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     }
 
     // Indirect call and tail dispatchers (architecture-aware).
-    emit_guest_fn_table(&mut out, module);
+    emit_guest_fn_table(&mut out, funcs);
     emit_indirect_dispatcher(&mut out, module, false);
     emit_indirect_dispatcher(&mut out, module, true);
 
@@ -1628,13 +1780,9 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
 /// used a `switch` over every function before, which costs about the same at run time but
 /// took clang minutes at -O2 in big apps (86 s and 900 MB for python312.dll). A sorted table
 /// searched by halving was cheap to compile but made sqlite 5% slower.
-fn emit_guest_fn_table(out: &mut String, module: &TranslatedModule) {
+fn emit_guest_fn_table(out: &mut String, funcs: Functions<'_>) {
     out.push_str("typedef void (*RtGuestFn)(CpuState *);\n");
-    let mut fns: Vec<(u32, &str)> = module
-        .functions
-        .iter()
-        .map(|f| (f.rva, f.name.as_str()))
-        .collect();
+    let mut fns: Vec<(u32, &str)> = funcs.rvas_and_names();
     fns.sort_unstable();
     fns.dedup_by_key(|f| f.0);
     if fns.is_empty() {
@@ -2053,7 +2201,9 @@ mod tests {
             lifted(0x1000, &[]),
             lifted(0x12345, &["c->rax = 1;", "return;"]),
         ] {
-            assert_eq!(emitted_len(&f), emit_function(&f).len() as u64);
+            let mut c = Vec::new();
+            write_function(&mut c, &f).unwrap();
+            assert_eq!(emitted_len(&f), c.len() as u64);
         }
     }
 
@@ -2100,7 +2250,7 @@ mod tests {
             )
             .unwrap();
         }
-        emit_guest_fn_table(&mut program, &module);
+        emit_guest_fn_table(&mut program, Functions::InModule(&module.functions));
         program.push_str(
             "int main(void) {\n\
     const uint32_t present[] = {0x1000u, 0x2000u, 0x2010u, 0x3000u};\n\
@@ -2117,9 +2267,48 @@ mod tests {
         let mut empty = String::from(
             "#include <stdint.h>\n#include <stddef.h>\ntypedef struct CpuState CpuState;\n",
         );
-        emit_guest_fn_table(&mut empty, &module);
+        emit_guest_fn_table(&mut empty, Functions::InModule(&module.functions));
         empty.push_str("int main(void) { return rt_guest_fn_at(0x1000u) != NULL; }\n");
         assert!(run_c(&empty).success());
+    }
+
+    #[test]
+    fn written_functions_emit_the_same_c_as_the_module() {
+        let mut module = module_with_dll(Architecture::Arm64);
+        module.functions = vec![
+            lifted(0x1000, &["c->x[0] = 1;", "return;"]),
+            lifted(
+                0x1010,
+                &["rt_trap(\"unsupported ARM64 instruction 0x1e602820 at RVA 0x1010\");"],
+            ),
+            lifted(0x1020, &[]),
+            lifted(0x2000, &["rt_a64_set_fpsr(c, 0);", "return;"]),
+        ];
+        let mut writer = LiftedCodeWriter::new().unwrap();
+        for f in &module.functions {
+            writer.push(f).unwrap();
+        }
+        let code = writer.finish().unwrap();
+        let functions = std::mem::take(&mut module.functions);
+        let (kept, written) = (Functions::InModule(&functions), Functions::Written(&code));
+
+        let mut from_file = Vec::new();
+        write_c_source(&module, written, &mut from_file).unwrap();
+        module.functions = functions.clone();
+        assert_eq!(
+            String::from_utf8(from_file).unwrap(),
+            emit_c_source(&module)
+        );
+
+        // A code unit's share of the functions.
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        kept.write_c(1..3, &mut a).unwrap();
+        written.write_c(1..3, &mut b).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(kept.emitted_lens(), written.emitted_lens());
+        assert_eq!(kept.rvas_and_names(), written.rvas_and_names());
+        assert!(kept.touches_fpsr() && written.touches_fpsr());
+        assert_eq!(code.unsupported_sites(), &scan_functions(&functions));
     }
 
     #[test]
