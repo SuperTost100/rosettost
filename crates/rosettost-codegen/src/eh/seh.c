@@ -284,14 +284,16 @@ static void rt_eh_cxx_terminate(CpuState *c);
 
 /* Unwinds from the caller of the runtime (registers in c, return address `here`) to
    `end_frame`, calling the termination handlers on the way, then continues at target_ip with
-   rax = retval. With end_frame 0 (an exit unwind) it unwinds the whole stack and returns. */
+   rax = retval. With end_frame 0 (an exit unwind) it unwinds the whole stack and returns.
+   `scratch` is the caller's CONTEXT; the unwind works in a local one and stores into it only
+   the part Windows writes. */
 static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint64_t target_ip, RtExcRec *rec,
-                            uint64_t retval, RtCtx *context, uint64_t history) {
+                            uint64_t retval, RtCtx *scratch, uint64_t history) {
     _Alignas(16) RtCtx local_ctx, new_ctx;
     RtExcRec local_rec;
     RtDispCtx d;
     RtEhCall *k;
-    if (!context) context = &local_ctx;
+    RtCtx *context = &local_ctx;
     rt_eh_capture(c, here, context);
     RT_EH_CTX_MARK_CALL(context);
     new_ctx = *context;
@@ -355,11 +357,13 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
                 && rec->ExceptionInformation[10] == UINT64_MAX)
                 rec->ExceptionInformation[10] = RT_P2U(&context->X[19]);
 #endif
+            if (scratch) rt_eh_store_ctx(scratch, context);
             rt_eh_restore(c, here, context, rec);
             return;
         }
         *context = new_ctx;
     }
+    if (scratch) rt_eh_store_ctx(scratch, context);
     if (end_frame) {
         /* The target frame is not on the stack. */
         rt_eh_raise_status(c, here, RT_STATUS_INVALID_UNWIND_TARGET, rec);
@@ -622,15 +626,9 @@ static void rt_eh_restore(CpuState *c, uint64_t here, RtCtx *ctx, RtExcRec *rec)
 static void rt_eh_api_capture_context(CpuState *c) {
     uint64_t here = RT_EH_HERE(c);
     if (!c->rcx) return;
-    /* Windows writes ContextFlags through the end of the XMM save area (0x30 to 0x300) but not
-       the debug registers (0x48 to 0x78), the home area or the AVX part. Free Pascal captures
-       into a smaller buffer, so writing the whole CONTEXT overwrote its stack frame. */
     RtCtx full;
     rt_eh_capture(c, here, &full);
-    unsigned char *dst = RT_U2P(unsigned char, c->rcx);
-    const unsigned char *src = (const unsigned char *)&full;
-    memcpy(dst + 0x30, src + 0x30, 0x48 - 0x30);
-    memcpy(dst + 0x78, src + 0x78, 0x300 - 0x78);
+    rt_eh_store_ctx(RT_U2P(RtCtx, c->rcx), &full);
 }
 static void rt_eh_api_lookup_function_entry(CpuState *c) {
     uint64_t base = 0, fe = rt_eh_lookup(c->rcx, &base);

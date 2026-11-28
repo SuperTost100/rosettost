@@ -42,6 +42,7 @@ int fpc_catchall(int mode);
 int fpc_typed(int mode);
 int fpc_finally(int mode);
 int fpc_implicit(int mode);
+int fpc_exit_finally(void);
 
 static void put(const char *s) {
     DWORD n = 0, w;
@@ -103,6 +104,8 @@ void entry(void) {
     check(fpc_finally(1) == 5 && g_finally == 1, "finally procedure runs before the outer except");
     g_finally = 0;
     check(fpc_implicit(2) == 0x72 && g_finally == 1, "implicit finally runs, then resumes at its end");
+    g_finally = 0;
+    check(fpc_exit_finally() == 9 && g_finally == 1, "a local unwind with a short CONTEXT buffer runs the finally");
     put(failures ? "eh_fpc=FAIL\n" : "eh_fpc=ok\n");
     ExitProcess(failures ? 1 : 0);
 }

@@ -131,6 +131,59 @@ im_after:
         .text
         .seh_endproc
 
+# fpc_exit_finally(): try exit(9) finally inc(g_finally) end. Leaving the try block calls
+# fpc_local_unwind, which runs the finally procedure and continues at ex_target.
+        .globl fpc_exit_finally
+        .def fpc_exit_finally; .scl 2; .type 32; .endef
+        .seh_proc fpc_exit_finally
+        .seh_handler fpc_handler, @unwind, @except
+fpc_exit_finally:
+        push rbx
+        .seh_pushreg rbx
+        sub rsp, 0x20
+        .seh_stackalloc 0x20
+        .seh_endprologue
+        mov ebx, 9
+ex_start:
+        mov rcx, rsp
+        lea rdx, [rip + ex_target]
+        call fpc_local_unwind
+        nop
+ex_end:
+        xor ebx, ebx
+ex_target:
+        mov eax, ebx
+        add rsp, 0x20
+        pop rbx
+        ret
+        .seh_handlerdata
+        .long 1
+        .long 0
+        .rva ex_start, ex_end, fpc_finally_proc
+        .text
+        .seh_endproc
+
+# _FPC_local_unwind(frame, target): RtlUnwindEx(frame, target, NULL, 0, &context, NULL) with a
+# 0x478-byte CONTEXT buffer, smaller than the 0x4D0-byte CONTEXT, as Free Pascal's RTL has it.
+        .def fpc_local_unwind; .scl 3; .type 32; .endef
+        .seh_proc fpc_local_unwind
+fpc_local_unwind:
+        lea rsp, [rsp - 0x4a8]
+        .seh_stackalloc 0x4a8
+        .seh_endprologue
+        mov rax, rcx
+        mov qword ptr [rsp + 0x28], 0
+        lea rcx, [rsp + 0x30]
+        mov [rsp + 0x20], rcx
+        mov rcx, rax
+        xor r9, r9
+        xor r8, r8
+        call qword ptr [rip + __imp_RtlUnwindEx]
+        nop
+        lea rsp, [rsp + 0x4a8]
+        ret
+        .seh_endproc
+
 # The finally procedure: only the handler calls it, with the frame in rcx.
         .def fpc_finally_proc; .scl 3; .type 32; .endef
         .seh_proc fpc_finally_proc
