@@ -1948,10 +1948,17 @@ static uint64_t rt_win_heap_size(void *ptr) {
     return (h->magic == RT_HEAP_MAGIC) ? (uint64_t)h->size : ~0ULL;
 }
 
-/* VirtualAlloc regions: reserved pages are PROT_NONE, committed pages get the protection asked
-   for. Each region keeps a per-page record (0 = reserved, else the PAGE_* value) so VirtualQuery
-   and VirtualProtect can answer like Windows. Execute rights map to read access: translated code
-   never runs from these pages. */
+/* Virtual memory keeps a logical protection for every 4 KiB Windows page: VirtualAlloc regions
+   record theirs (0 = reserved), and pages elsewhere (the image, stacks, mapped views) that
+   VirtualProtect changed are kept in a hash table, the rest being read-write. Each host page then
+   gets the most permissive protection among the Windows pages on it, so a request that covers
+   only part of a 16 KiB Mac page never takes write access from its neighbours.
+   shortcut: on a 16 KiB host page, a 4 KiB page made read-only stays writable while another page
+   on the same host page is writable (reported protections stay exact); use 4 KiB host pages or
+   fault-and-check emulation if an app relies on the trap. Execute rights map to read access:
+   translated code never runs from these pages. */
+#define RT_GPAGE ((uintptr_t)4096u)
+
 static int rt_page_prot(uint32_t protect, bool *ok) {
     *ok = true;
     switch (protect & 0xFFu) {
@@ -1962,7 +1969,12 @@ static int rt_page_prot(uint32_t protect, bool *ok) {
     }
 }
 
-typedef struct { void *addr; size_t len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx;
+static uintptr_t rt_host_page(void) {
+    uintptr_t p = (uintptr_t)sysconf(_SC_PAGESIZE);
+    return p < RT_GPAGE ? RT_GPAGE : p;
+}
+
+typedef struct { void *addr; size_t len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx; /* pages: per 4 KiB */
 static RtVmapEx g_vregions[RT_MAX_VMAPS];
 
 static RtVmapEx *rt_vregion_locked(uintptr_t a) {
@@ -1974,10 +1986,9 @@ static RtVmapEx *rt_vregion_locked(uintptr_t a) {
 }
 
 static bool rt_vregion_add_locked(void *p, size_t len, uint32_t protect) {
-    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
     for (int i = 0; i < RT_MAX_VMAPS; i++) {
         if (!g_vregions[i].addr) {
-            uint32_t *pages = (uint32_t*)calloc(len / page + 1, sizeof(uint32_t));
+            uint32_t *pages = (uint32_t*)calloc(len / RT_GPAGE + 1, sizeof(uint32_t));
             if (!pages) return false;
             g_vregions[i].addr = p; g_vregions[i].len = len; g_vregions[i].alloc_protect = protect; g_vregions[i].pages = pages;
             return true;
@@ -1986,18 +1997,78 @@ static bool rt_vregion_add_locked(void *p, size_t len, uint32_t protect) {
     return false;
 }
 
-/* Commit [lo, hi) inside region r with the given protection. */
-static bool rt_vcommit_locked(RtVmapEx *r, uintptr_t lo, uintptr_t hi, uint32_t protect) {
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-    bool ok;
-    int prot = rt_page_prot(protect, &ok);
-    if (mprotect((void*)lo, hi - lo, prot) != 0) { g_last_error = rt_errno_to_win32(errno); return false; }
-    for (uintptr_t a = lo; a < hi; a += page) r->pages[(a - (uintptr_t)r->addr) / page] = protect & 0xFFu;
+/* Protections VirtualProtect set on pages outside VirtualAlloc regions (open addressing). */
+typedef struct { uintptr_t page; uint32_t prot; } RtProtRec;
+static RtProtRec *g_prot_recs = NULL;
+static size_t g_prot_cap = 0, g_prot_count = 0;
+
+static RtProtRec *rt_prot_find_locked(uintptr_t page, bool insert) {
+    if (insert && (g_prot_count + 1) * 2 > g_prot_cap) {
+        size_t ncap = g_prot_cap ? g_prot_cap * 2 : 1024;
+        RtProtRec *n = (RtProtRec*)calloc(ncap, sizeof(RtProtRec));
+        if (!n) return NULL;
+        for (size_t i = 0; i < g_prot_cap; i++) {
+            if (!g_prot_recs[i].page) continue;
+            size_t j = (g_prot_recs[i].page / RT_GPAGE) & (ncap - 1);
+            while (n[j].page) j = (j + 1) & (ncap - 1);
+            n[j] = g_prot_recs[i];
+        }
+        free(g_prot_recs);
+        g_prot_recs = n; g_prot_cap = ncap;
+    }
+    if (!g_prot_cap) return NULL;
+    size_t j = (page / RT_GPAGE) & (g_prot_cap - 1);
+    while (g_prot_recs[j].page && g_prot_recs[j].page != page) j = (j + 1) & (g_prot_cap - 1);
+    if (g_prot_recs[j].page == page) return &g_prot_recs[j];
+    if (!insert) return NULL;
+    g_prot_recs[j].page = page;
+    g_prot_count++;
+    return &g_prot_recs[j];
+}
+
+/* The logical protection of a 4 KiB page: 0 for reserved region pages. */
+static uint32_t rt_logical_prot_locked(uintptr_t gpage) {
+    RtVmapEx *r = rt_vregion_locked(gpage);
+    if (r) return r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE];
+    RtProtRec *e = rt_prot_find_locked(gpage, false);
+    return e ? e->prot : 0x04u;
+}
+
+static bool rt_set_logical_prot_locked(uintptr_t gpage, uint32_t prot) {
+    RtVmapEx *r = rt_vregion_locked(gpage);
+    if (r) { r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE] = prot; return true; }
+    RtProtRec *e = rt_prot_find_locked(gpage, true);
+    if (!e) { g_last_error = 8; return false; }
+    e->prot = prot;
     return true;
 }
 
+/* Give every host page that overlaps [lo, hi) the most permissive protection of its pages. */
+static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) {
+    const uintptr_t hp = rt_host_page();
+    for (uintptr_t h = lo & ~(hp - 1); h < hi; h += hp) {
+        int rank = 0;
+        for (uintptr_t g = h; g < h + hp; g += RT_GPAGE) {
+            uint32_t lp = rt_logical_prot_locked(g);
+            bool ok;
+            int p = lp ? rt_page_prot(lp, &ok) : PROT_NONE;
+            int r = p == (PROT_READ | PROT_WRITE) ? 2 : p == PROT_READ ? 1 : 0;
+            if (r > rank) rank = r;
+        }
+        int prot = rank == 2 ? (PROT_READ | PROT_WRITE) : rank == 1 ? PROT_READ : PROT_NONE;
+        if (mprotect((void*)h, hp, prot) != 0) { g_last_error = (errno == ENOMEM) ? 487u : rt_errno_to_win32(errno); return false; }
+    }
+    return true;
+}
+
+/* Commit [lo, hi) (4 KiB aligned) inside a region with the given protection. */
+static bool rt_vcommit_locked(uintptr_t lo, uintptr_t hi, uint32_t protect) {
+    for (uintptr_t a = lo; a < hi; a += RT_GPAGE) rt_set_logical_prot_locked(a, protect & 0xFFu);
+    return rt_apply_host_prot_locked(lo, hi);
+}
+
 static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uint32_t protect) {
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t hp = rt_host_page();
     const uintptr_t granularity = 0x10000u; /* reservations start on 64 KB boundaries */
     bool reserve = (type & 0x2000u) != 0;   /* MEM_RESERVE */
     bool commit = (type & 0x1000u) != 0;    /* MEM_COMMIT */
@@ -2006,40 +2077,46 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uin
     rt_page_prot(protect, &ok);
     if (size == 0 || (!reserve && !commit && !reset) || (!ok && !reset)) { g_last_error = 87; return 0; }
     if (type & 0x20000000u) { g_last_error = 1314; return 0; } /* MEM_LARGE_PAGES needs SeLockMemoryPrivilege */
+    if (!addr && commit) reserve = true; /* committing at no address reserves the region too */
     if (addr) {
         uintptr_t a = (uintptr_t)addr;
-        if (size > UINTPTR_MAX - a - page) { g_last_error = 87; return 0; }
-        uintptr_t lo = a & ~(page - 1);
-        uintptr_t hi = (a + size + page - 1) & ~(page - 1);
+        if (size > UINTPTR_MAX - a - granularity) { g_last_error = 87; return 0; }
+        uintptr_t lo = a & ~(RT_GPAGE - 1);
+        uintptr_t hi = (a + size + RT_GPAGE - 1) & ~(RT_GPAGE - 1);
         /* Committing or resetting pages inside a region this process reserved keeps them in place. */
         pthread_mutex_lock(&g_vmaps_mu);
         RtVmapEx *r = rt_vregion_locked(lo);
         if (r) {
             bool fits = hi <= (uintptr_t)r->addr + r->len;
             if (!fits || reserve) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS */
-            if (reset) { madvise((void*)lo, hi - lo, MADV_DONTNEED); pthread_mutex_unlock(&g_vmaps_mu); return (uint64_t)lo; }
-            bool done = rt_vcommit_locked(r, lo, hi, protect);
+            if (reset) {
+                uintptr_t rlo = (lo + hp - 1) & ~(hp - 1), rhi = hi & ~(hp - 1);
+                if (rhi > rlo) madvise((void*)rlo, rhi - rlo, MADV_DONTNEED);
+                pthread_mutex_unlock(&g_vmaps_mu);
+                return (uint64_t)lo;
+            }
+            bool done = rt_vcommit_locked(lo, hi, protect);
             pthread_mutex_unlock(&g_vmaps_mu);
             return done ? (uint64_t)lo : 0;
         }
         pthread_mutex_unlock(&g_vmaps_mu);
         if (!reserve) { g_last_error = 487; return 0; } /* committing memory that was never reserved */
         /* A new region at a chosen address: ask for it, and fail if the kernel puts it elsewhere. */
-        lo = a & ~(granularity - 1);
-        size_t len = (size_t)(hi - lo);
-        void *p = mmap((void*)lo, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        uintptr_t base = a & ~(granularity - 1);
+        uintptr_t end = (a + size + hp - 1) & ~(hp - 1);
+        size_t len = (size_t)(end - base);
+        void *p = mmap((void*)base, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
-        if ((uintptr_t)p != lo) { munmap(p, len); g_last_error = 487; return 0; }
+        if ((uintptr_t)p != base) { munmap(p, len); g_last_error = 487; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
         bool added = rt_vregion_add_locked(p, len, protect);
-        r = added ? rt_vregion_locked(lo) : NULL;
-        bool done = added && (!commit || rt_vcommit_locked(r, (uintptr_t)a & ~(page - 1), hi, protect));
+        bool done = added && (!commit || rt_vcommit_locked(lo, hi, protect));
         pthread_mutex_unlock(&g_vmaps_mu);
         if (!added) { munmap(p, len); g_last_error = 8; return 0; }
-        return done ? (uint64_t)lo : 0;
+        return done ? (uint64_t)base : 0;
     }
     if (!reserve) { g_last_error = 487; return 0; }
-    size_t len = (size + page - 1) & ~(size_t)(page - 1);
+    size_t len = (size + hp - 1) & ~(size_t)(hp - 1);
     if (len > SIZE_MAX - granularity) { g_last_error = 8; return 0ULL; } /* ERROR_NOT_ENOUGH_MEMORY */
     /* Like Windows, start every new region on a 64 KB boundary: map extra and trim both ends. */
     void *raw = mmap(NULL, len + granularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -2051,7 +2128,9 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uin
     void *p = (void*)start;
     pthread_mutex_lock(&g_vmaps_mu);
     bool added = rt_vregion_add_locked(p, len, protect);
-    bool done = added && (!commit || rt_vcommit_locked(rt_vregion_locked(start), start, start + len, protect));
+    uintptr_t chi = start + ((size + RT_GPAGE - 1) & ~(size_t)(RT_GPAGE - 1));
+    bool done = added && (!commit || rt_vcommit_locked(start, chi, protect));
+    if (added && !done) { RtVmapEx *r = rt_vregion_locked(start); free(r->pages); memset(r, 0, sizeof(*r)); }
     pthread_mutex_unlock(&g_vmaps_mu);
     if (!added) { munmap(p, len); g_last_error = 8; return 0; }
     if (!done) { munmap(p, len); return 0; }
@@ -2060,7 +2139,7 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uin
 
 static uint64_t rt_win_virtual_free(void *addr, size_t size, uint32_t free_type) {
     if (!addr) { g_last_error = 87; return 0; }
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t hp = rt_host_page();
     if (free_type & 0x8000u) { /* MEM_RELEASE: the whole region, by its base address */
         if (size != 0 || (free_type & 0x4000u)) { g_last_error = 87; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
@@ -2075,58 +2154,71 @@ static uint64_t rt_win_virtual_free(void *addr, size_t size, uint32_t free_type)
     if (free_type & 0x4000u) { /* MEM_DECOMMIT: back to reserved, contents gone */
         pthread_mutex_lock(&g_vmaps_mu);
         RtVmapEx *r = rt_vregion_locked((uintptr_t)addr);
-        uintptr_t lo = (uintptr_t)addr & ~(page - 1);
-        uintptr_t hi = size ? (((uintptr_t)addr + size + page - 1) & ~(page - 1)) : (r ? (uintptr_t)r->addr + r->len : 0);
+        uintptr_t lo = (uintptr_t)addr & ~(RT_GPAGE - 1);
+        uintptr_t hi = size ? (((uintptr_t)addr + size + RT_GPAGE - 1) & ~(RT_GPAGE - 1)) : (r ? (uintptr_t)r->addr + r->len : 0);
         if (!r || (size == 0 && r->addr != addr) || hi > (uintptr_t)r->addr + r->len) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
-        void *p = mmap((void*)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
-        if (p == MAP_FAILED) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = rt_errno_to_win32(errno); return 0; }
-        for (uintptr_t a = lo; a < hi; a += page) r->pages[(a - (uintptr_t)r->addr) / page] = 0;
+        /* Zero the pages (writable for a moment), then let their host pages drop access. */
+        uintptr_t hlo = lo & ~(hp - 1), hhi = (hi + hp - 1) & ~(hp - 1);
+        if (mprotect((void*)hlo, hhi - hlo, PROT_READ | PROT_WRITE) != 0) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = rt_errno_to_win32(errno); return 0; }
+        memset((void*)lo, 0, hi - lo);
+        for (uintptr_t a = lo; a < hi; a += RT_GPAGE) rt_set_logical_prot_locked(a, 0);
+        bool done = rt_apply_host_prot_locked(hlo, hhi);
         pthread_mutex_unlock(&g_vmaps_mu);
-        return 1;
+        return done ? 1 : 0;
     }
     g_last_error = 87;
     return 0;
 }
 
-/* VirtualProtect on committed pages of a VirtualAlloc region, or on other memory (the image,
-   stacks), which is read-write. */
+/* VirtualProtect: committed pages of a VirtualAlloc region, or any other mapped memory (the
+   image, stacks, mapped views). Reports the old logical protection of the first page. */
 static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect, uint32_t *old) {
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
     bool ok;
-    int prot = rt_page_prot(protect, &ok);
+    rt_page_prot(protect, &ok);
     if (!ok || !old || size == 0) { g_last_error = ok ? 998u : 87u; return 0; }
-    uintptr_t lo = (uintptr_t)addr & ~(page - 1);
-    uintptr_t hi = ((uintptr_t)addr + size + page - 1) & ~(page - 1);
+    uintptr_t lo = (uintptr_t)addr & ~(RT_GPAGE - 1);
+    uintptr_t hi = ((uintptr_t)addr + size + RT_GPAGE - 1) & ~(RT_GPAGE - 1);
     pthread_mutex_lock(&g_vmaps_mu);
     RtVmapEx *r = rt_vregion_locked(lo);
     if (r) {
         if (hi > (uintptr_t)r->addr + r->len) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
-        for (uintptr_t a = lo; a < hi; a += page) {
-            if (!r->pages[(a - (uintptr_t)r->addr) / page]) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* not committed */
+        for (uintptr_t a = lo; a < hi; a += RT_GPAGE) {
+            if (!r->pages[(a - (uintptr_t)r->addr) / RT_GPAGE]) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* not committed */
         }
-        *old = r->pages[(lo - (uintptr_t)r->addr) / page];
-        bool done = rt_vcommit_locked(r, lo, hi, protect);
-        pthread_mutex_unlock(&g_vmaps_mu);
-        return done ? 1 : 0;
+    } else {
+        for (uintptr_t a = lo; a < hi; a += RT_GPAGE) {
+            if (rt_vregion_locked(a)) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* runs into a region */
+        }
+    }
+    uint32_t first = rt_logical_prot_locked(lo);
+    uint32_t saved[64];
+    size_t n = (hi - lo) / RT_GPAGE;
+    for (size_t i = 0; i < n && i < 64; i++) saved[i] = rt_logical_prot_locked(lo + i * RT_GPAGE);
+    bool done = true;
+    for (uintptr_t a = lo; a < hi && done; a += RT_GPAGE) done = rt_set_logical_prot_locked(a, protect & 0xFFu);
+    if (done) done = rt_apply_host_prot_locked(lo, hi);
+    if (!done && n <= 64) { /* unmapped memory: put the records back */
+        uint32_t err = g_last_error;
+        for (size_t i = 0; i < n; i++) rt_set_logical_prot_locked(lo + i * RT_GPAGE, saved[i]);
+        g_last_error = err;
     }
     pthread_mutex_unlock(&g_vmaps_mu);
-    *old = 0x04u; /* PAGE_READWRITE: how the runtime maps everything else */
-    if (prot == (PROT_READ | PROT_WRITE)) return 1;
-    if (mprotect((void*)lo, hi - lo, prot) != 0) { g_last_error = (errno == ENOMEM) ? 487u : rt_errno_to_win32(errno); return 0; }
+    if (!done) return 0;
+    *old = first;
     return 1;
 }
 
 static bool rt_page_mapped(uintptr_t a) {
     unsigned char v;
-    return mincore((void*)a, 1, (void*)&v) == 0 || errno != ENOMEM;
+    uintptr_t hp = rt_host_page();
+    return mincore((void*)(a & ~(hp - 1)), 1, (void*)&v) == 0 || errno != ENOMEM;
 }
 
 /* MEMORY_BASIC_INFORMATION (48 bytes): BaseAddress, AllocationBase, AllocationProtect,
-   RegionSize, State, Protect, Type. */
+   RegionSize, State, Protect, Type. Pages are reported in 4 KiB units. */
 static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
     if (!buf || len < 48) { g_last_error = 24; return 0; }
-    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
-    uintptr_t base = (uintptr_t)addr & ~(page - 1);
+    uintptr_t base = (uintptr_t)addr & ~(RT_GPAGE - 1);
     if (base < 0x10000u || base >= 0x7FFFFFFF0000ULL) { g_last_error = 87; return 0; }
     uint64_t alloc_base = 0, region = 0;
     uint32_t alloc_prot = 0, state, prot = 0, type = 0;
@@ -2134,28 +2226,28 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
     RtVmapEx *r = rt_vregion_locked(base);
     if (r) {
         uintptr_t rb = (uintptr_t)r->addr, re = rb + r->len;
-        uint32_t first = r->pages[(base - rb) / page];
+        uint32_t first = r->pages[(base - rb) / RT_GPAGE];
         uintptr_t a = base;
-        while (a < re && r->pages[(a - rb) / page] == first) a += page;
+        while (a < re && r->pages[(a - rb) / RT_GPAGE] == first) a += RT_GPAGE;
         alloc_base = rb; alloc_prot = r->alloc_protect; region = a - base;
         state = first ? 0x1000u : 0x2000u; prot = first; type = 0x20000u; /* MEM_PRIVATE */
     } else {
-        pthread_mutex_unlock(&g_vmaps_mu);
         bool in_image = base >= g_image_base && base < g_image_base + g_pe_image_size;
         bool mapped = in_image || rt_page_mapped(base);
+        uint32_t first = rt_logical_prot_locked(base);
+        uintptr_t end = in_image ? ((g_image_base + g_pe_image_size + RT_GPAGE - 1) & ~(RT_GPAGE - 1)) : UINTPTR_MAX;
         uintptr_t a = base;
         int steps = 0;
-        if (in_image) a = (g_image_base + g_pe_image_size + page - 1) & ~(page - 1);
-        else while (steps++ < 4096 && rt_page_mapped(a) == mapped) a += page;
+        while (a < end && steps++ < 16384 && !rt_vregion_locked(a) && (in_image || rt_page_mapped(a) == mapped)
+               && (!mapped || rt_logical_prot_locked(a) == first)) a += RT_GPAGE;
         region = a - base;
         if (mapped) {
-            state = 0x1000u; prot = 0x04u; alloc_prot = 0x04u;
+            state = 0x1000u; prot = first; alloc_prot = 0x04u;
             alloc_base = in_image ? g_image_base : base;
             type = in_image ? 0x1000000u : 0x20000u; /* MEM_IMAGE : MEM_PRIVATE */
         } else {
             state = 0x10000u; /* MEM_FREE */
         }
-        pthread_mutex_lock(&g_vmaps_mu);
     }
     pthread_mutex_unlock(&g_vmaps_mu);
     memset(buf, 0, 48);

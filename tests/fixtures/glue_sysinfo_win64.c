@@ -217,6 +217,25 @@ void entry(void) {
     vc = (char *)VirtualAlloc(vc, psz, MEM_COMMIT, PAGE_READWRITE);
     check("recommit_is_zeroed", vc && vc[0] == 0);
     check("release", VirtualFree(vr, 0, MEM_RELEASE));
+    /* Read-only and back on image data and on a VirtualAlloc block, then write: sqlite's CRT does
+       this with its .fptable section at startup. */
+    static __attribute__((aligned(4096))) char image_page[4096] = { 1 };
+    check("image_to_read_only", VirtualProtect(image_page, 16, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE);
+    check("image_query_read_only", VirtualQuery(image_page, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && mbi.Type == MEM_IMAGE);
+    check("image_back_to_read_write", VirtualProtect(image_page, 16, PAGE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    image_page[1] = 2;
+    check("image_write_after_restore", image_page[1] == 2);
+    char *blk = (char *)VirtualAlloc(NULL, 2 * psz, MEM_COMMIT, PAGE_READWRITE);
+    check("commit_without_reserve", blk != NULL);
+    check("block_round_trip", blk && VirtualProtect(blk, psz, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE
+          && VirtualProtect(blk, psz, PAGE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    if (blk) { blk[0] = 9; blk[psz] = 8; }
+    check("block_write_after_restore", blk && blk[0] == 9 && blk[psz] == 8);
+    /* A 4 KiB request keeps its neighbours writable even where host pages are larger. */
+    check("partial_page_read_only", blk && VirtualProtect(blk + 4096, 4096, PAGE_READONLY, &oldp) && VirtualQuery(blk + 4096, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && mbi.RegionSize == 4096);
+    if (blk) blk[0] = 7;
+    check("neighbour_still_writable", blk && blk[0] == 7);
+    if (blk) VirtualFree(blk, 0, MEM_RELEASE);
     check("query_image", VirtualQuery(GetModuleHandleA(NULL), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE);
 
     /* Pagefile-backed and named file mappings share their pages between views. */
