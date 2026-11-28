@@ -420,11 +420,12 @@ static void rt_ldap_drop(RtLdap *ld) { if (ld->fd >= 0) { close(ld->fd); ld->fd 
 /* Connects on the first operation, as Windows does: to each host of the space-separated list
    in turn ("host", "host:port", "[v6]:port"). */
 static uint32_t rt_ldap_connect(RtLdap *ld) {
-    if (ld->fd >= 0) return 0;
-    /* shortcut: there is no TLS on this path, so an ldaps session (ldap_sslinit with secure=1,
-       or LDAP_OPT_SSL on) fails at its first operation with LDAP_NOT_SUPPORTED instead of
-       talking in clear text; add TLS through Network.framework when an app needs ldaps. */
+    /* shortcut: there is no TLS on this path, so an ldaps session (ldap_sslinit with secure=1)
+       fails at its first operation with LDAP_NOT_SUPPORTED instead of talking in clear text,
+       and LDAP_OPT_SSL can't be turned on; add TLS through Network.framework when an app needs
+       ldaps. */
     if (ld->secure) return 0x5c;
+    if (ld->fd >= 0) return 0;
     /* Windows finds a domain controller for a NULL host; a Mac has no domain to look in. */
     if (!ld->host || !*ld->host) return 0x51;
     char list[1024];
@@ -645,7 +646,9 @@ static uint32_t rt_ldap_set_option(RtLdap *ld, int32_t opt, const void *v) {
     /* shortcut: referrals are recorded but never chased (search references are skipped); follow
        them with a new session when an app depends on referral chasing. */
     case 0x08: ld->referrals = rt_ldap_opt_flag(v); break;                                             /* LDAP_OPT_REFERRALS */
-    case 0x0A: ld->secure = rt_ldap_opt_flag(v) != 0; break;                                           /* LDAP_OPT_SSL */
+    /* LDAP_OPT_SSL: there is no TLS here, so turning it on fails instead of leaving the caller
+       believing a plaintext connection is protected. */
+    case 0x0A: if (rt_ldap_opt_flag(v)) e = 0x5c; else ld->secure = false; break;
     case 0x10: rt_ldap_put32(ld->pub + RT_LDAP_O_REFHOPLIMIT, u); break;                               /* LDAP_OPT_REFERRAL_HOP_LIMIT */
     case 0x11: if (u != 2 && u != 3) e = 0x59; else rt_ldap_put32(ld->pub + RT_LDAP_O_VERSION, u); break; /* LDAP_OPT_PROTOCOL_VERSION */
     /* Connection housekeeping that changes nothing on a plain TCP connection: keep-alive pings,

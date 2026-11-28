@@ -10,6 +10,13 @@
 
 static int child_main(int argc, char **argv) {
     /* argv: <argv0> map <handle> | argv0 args... */
+    if (argc == 3 && strcmp(argv[1], "leak") == 0) {
+        /* A handle the parent did not make inheritable must not reach this process. */
+        HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 16);
+        DWORD n = 0;
+        WriteFile(h, "LEAK", 4, &n, NULL);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[1], "map") == 0) {
         HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 16);
         char *view = (char *)MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 0);
@@ -74,6 +81,58 @@ int main(int argc, char **argv) {
     check_str("child_wrote_mapping", view, "written-by-child");
     UnmapViewOfFile(view);
     CloseHandle(map);
+
+    /* 1b. A non-inheritable file handle stays out of a child started with bInheritHandles. */
+    HANDLE secret = CreateFileA("secret.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    flags = 1;
+    check("file_handle_not_inheritable", secret != INVALID_HANDLE_VALUE && GetHandleInformation(secret, &flags) && !(flags & HANDLE_FLAG_INHERIT));
+    sprintf(cmd, "kid leak %llx", (unsigned long long)(ULONG_PTR)secret);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    started = CreateProcessA(self, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    if (started) { WaitForSingleObject(pi.hProcess, INFINITE); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    CloseHandle(secret);
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    check("non_inheritable_file_stays_out", started && GetFileAttributesExA("secret.txt", GetFileExInfoStandard, &fad) && fad.nFileSizeLow == 0);
+
+    /* 1c. OpenFileMapping with bInheritHandle hands its handle to a child. */
+    HANDLE named = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rt_self_spawn_named");
+    char *nview = (char *)MapViewOfFile(named, FILE_MAP_WRITE, 0, 0, 0);
+    if (nview) strcpy(nview, "named-ok");
+    HANDLE opened = OpenFileMappingA(FILE_MAP_ALL_ACCESS, TRUE, "rt_self_spawn_named");
+    check("open_mapping_inheritable", opened && GetHandleInformation(opened, &flags) && (flags & HANDLE_FLAG_INHERIT));
+    sprintf(cmd, "kid map %llx", (unsigned long long)(ULONG_PTR)opened);
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    code = 0;
+    started = CreateProcessA(self, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    if (started) { WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    check_int("opened_mapping_reaches_child", code, 7);
+    check_str("child_wrote_opened_mapping", nview ? nview : "", "written-by-child");
+
+    /* 1d. PROC_THREAD_ATTRIBUTE_HANDLE_LIST: an inheritable handle left off the list stays out. */
+    SIZE_T asz = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &asz);
+    static char attr_buf[256];
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)attr_buf;
+    HANDLE listed[1] = { GetStdHandle(STD_OUTPUT_HANDLE) };
+    BOOL attr_ok = asz <= sizeof(attr_buf) && InitializeProcThreadAttributeList(attrs, 1, 0, &asz)
+                   && UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, listed, sizeof(listed), NULL, NULL);
+    check("handle_list_built", attr_ok);
+    HANDLE hl_map = CreateFileMappingA(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, 4096, NULL);
+    sprintf(cmd, "kid map %llx", (unsigned long long)(ULONG_PTR)hl_map);
+    STARTUPINFOEXA six;
+    memset(&six, 0, sizeof(six));
+    six.StartupInfo.cb = sizeof(six);
+    six.lpAttributeList = attrs;
+    code = 0;
+    started = attr_ok && CreateProcessA(self, cmd, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT, NULL, NULL, &six.StartupInfo, &pi);
+    if (started) { WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &code); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    check_int("handle_list_keeps_mapping_out", code, 3);
+    CloseHandle(hl_map);
+    if (nview) UnmapViewOfFile(nview);
+    CloseHandle(opened);
+    CloseHandle(named);
 
     /* 2. _spawnv: arguments joined with spaces, split again by the child; a process handle. */
     fflush(stdout);

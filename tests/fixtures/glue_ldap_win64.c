@@ -306,6 +306,15 @@ void entry(void) {
     check_num("bind_negotiate_anonymous", ld && ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NEGOTIATE) == LDAP_SUCCESS, LdapGetLastError());
     check("bind_simple_w", ld && ldap_simple_bind_sW(ld, L"cn=admin,dc=example,dc=org", L"secret") == LDAP_SUCCESS);
     check("bind_sasl_unsupported", ld && ldap_bind_s(ld, NULL, "x", LDAP_AUTH_SASL) == LDAP_AUTH_METHOD_NOT_SUPPORTED);
+    /* Asking for SSL on the connected plaintext session must fail: there is no TLS to give. */
+    ULONG on = 1;
+    check("ssl_on_connected_session_refused", ld && ldap_set_option(ld, LDAP_OPT_SSL, &on) == LDAP_NOT_SUPPORTED);
+    ULONG off = 0;
+    check("ssl_off_allowed", ld && ldap_set_option(ld, LDAP_OPT_SSL, &off) == LDAP_SUCCESS);
+    if (ld) ldap_unbind_s(ld);
+    /* Nor on a session that has not connected yet. */
+    ld = ldap_init("127.0.0.1", port);
+    check("ssl_on_before_connect_refused", ld && ldap_set_option(ld, LDAP_OPT_SSL, &on) == LDAP_NOT_SUPPORTED);
     if (ld) ldap_unbind_s(ld);
 
     /* A port nobody listens on. */

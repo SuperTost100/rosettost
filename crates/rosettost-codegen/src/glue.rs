@@ -1002,6 +1002,19 @@ static bool rt_try_close_typed_handle(uint64_t h) {
     return false;
 }
 
+/* HANDLE_FLAG_INHERIT of a descriptor handle is its close-on-exec flag: a child started with
+   bInheritHandles gets the descriptors that don't have it. kernel32 handles start
+   non-inheritable, as on Windows; C runtime descriptors start inheritable unless opened with
+   _O_NOINHERIT, as msvcrt's do. */
+static void rt_fd_set_inherit(int fd, bool inherit) {
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) fcntl(fd, F_SETFD, inherit ? (fl & ~FD_CLOEXEC) : (fl | FD_CLOEXEC));
+}
+static bool rt_fd_inheritable(int fd) {
+    int fl = fcntl(fd, F_GETFD);
+    return fl >= 0 && !(fl & FD_CLOEXEC);
+}
+
 static int rt_handle_to_fd(uint64_t h) {
     if (h == RT_INVALID_HANDLE || h < RT_HANDLE_FD_OFFSET || h >= RT_HANDLE_FD_OFFSET + RT_MAX_HANDLE_FD) return -1;
     int fd = (int)(h - RT_HANDLE_FD_OFFSET);
@@ -1112,7 +1125,7 @@ static uint64_t rt_win_create_file_ex(const char *path, uint32_t access, uint32_
 
     const char *device = rt_device_path(path);
     if (device) {
-        int dfd = open(device, (flags & O_ACCMODE) | O_NOCTTY);
+        int dfd = open(device, (flags & O_ACCMODE) | O_NOCTTY | O_CLOEXEC);
         if (dfd < 0) { g_last_error = (errno == ENXIO) ? 6u : rt_errno_to_win32(errno); return RT_INVALID_HANDLE; }
         g_last_error = 0;
         return RT_HANDLE_FD_OFFSET + (uint64_t)dfd;
@@ -1170,6 +1183,7 @@ static uint64_t rt_win_create_file_ex(const char *path, uint32_t access, uint32_
         return RT_INVALID_HANDLE;
     }
 
+    rt_fd_set_inherit(fd, false);
     struct stat post_st;
     bool have_st = fstat(fd, &post_st) == 0;
     if (have_st && !open_link && S_ISDIR(post_st.st_mode) && !(fattr & 0x02000000u)) {
@@ -1294,7 +1308,7 @@ static uint64_t rt_win_close_handle(uint64_t h) {
 static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
     int fd = rt_handle_to_fd(src);
     if (fd < 0 || !dst_out) { g_last_error = 6; return 0; }
-    int nfd = dup(fd);
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0); /* bInheritHandle decides, after the call */
     if (nfd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     pthread_mutex_lock(&g_open_files_mu);
     for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
@@ -1554,14 +1568,20 @@ static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t g_map_handle_flags[RT_MAX_FILE_MAPS];
 
 /* The inheritable mappings for a child: "ROSETTOST_INHERITED_MAPS=idx:fd:size:prot:access;..."
-   in env (empty when there are none) and their descriptors in fds. Returns the count. */
-static int rt_map_inherit_list(char *env, size_t cap, int *fds, int max) {
+   in env (empty when there are none) and their descriptors in fds. With `only`, just the
+   mappings among its `nonly` handles. Returns the count. */
+static int rt_map_inherit_list(char *env, size_t cap, int *fds, int max, const uint64_t *only, int nonly) {
     int n = 0;
     size_t len = 0;
     env[0] = '\0';
     pthread_mutex_lock(&g_maps_mu);
     for (size_t i = 0; i < RT_MAX_FILE_MAPS && n < max; i++) {
         if (!g_file_maps[i].in_use || g_file_maps[i].fd < 0 || !(g_map_handle_flags[i] & 1u)) continue;
+        if (only) {
+            bool listed = false;
+            for (int k = 0; k < nonly && !listed; k++) listed = only[k] == RT_HANDLE_MAP_OFFSET + i;
+            if (!listed) continue;
+        }
         int w = snprintf(env + len, cap - len, "%s%zu:%d:%llu:%u:%u", n ? ";" : "ROSETTOST_INHERITED_MAPS=", i,
                          g_file_maps[i].fd, (unsigned long long)g_file_maps[i].size, g_file_maps[i].prot, g_file_maps[i].access);
         if (w < 0 || (size_t)w >= cap - len) break;
@@ -1573,14 +1593,19 @@ static int rt_map_inherit_list(char *env, size_t cap, int *fds, int max) {
     return n;
 }
 
-/* bInheritHandle of the SECURITY_ATTRIBUTES (x64 layout) a mapping was created with. */
-static void rt_map_inherit_from_sa(uint64_t h, uint64_t sa) {
+/* The inherit flag of a mapping handle CreateFileMapping or OpenFileMapping returned. */
+static void rt_map_set_inherit(uint64_t h, bool inherit) {
     if (h < RT_HANDLE_MAP_OFFSET || h >= RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS) return;
-    uint32_t inherit = 0;
-    if (sa) memcpy(&inherit, (const void *)(uintptr_t)(sa + 16u), 4);
     pthread_mutex_lock(&g_maps_mu);
     g_map_handle_flags[h - RT_HANDLE_MAP_OFFSET] = inherit ? 1u : 0u;
     pthread_mutex_unlock(&g_maps_mu);
+}
+
+/* bInheritHandle of the SECURITY_ATTRIBUTES (x64 layout) a mapping was created with. */
+static void rt_map_inherit_from_sa(uint64_t h, uint64_t sa) {
+    uint32_t inherit = 0;
+    if (sa) memcpy(&inherit, (const void *)(uintptr_t)(sa + 16u), 4);
+    rt_map_set_inherit(h, inherit != 0);
 }
 
 static bool rt_close_file_map_handle(uint64_t h);
