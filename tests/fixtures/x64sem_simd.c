@@ -37,7 +37,7 @@ typedef struct {
     u64 fl;
 } St;
 
-static unsigned char mem[256] __attribute__((aligned(32)));
+static unsigned char mem[1024] __attribute__((aligned(64)));
 
 #define LOAD                                                                                  \
     "vmovdqu 0(%0), %%ymm0\n vmovdqu 32(%0), %%ymm1\n vmovdqu 64(%0), %%ymm2\n"             \
@@ -74,7 +74,7 @@ static const Case cases[] = {
 
 #define NIN 5
 static St inputs[NIN];
-static unsigned char mems[NIN][256];
+static unsigned char mems[NIN][1024];
 
 static u64 rng = 0x9E3779B97F4A7C15ULL;
 static unsigned char rnd8(void) {
@@ -113,7 +113,7 @@ static void make_inputs(void) {
     for (int k = 0; k < NIN; k++) {
         unsigned char *v = &inputs[k].v[0][0];
         for (int i = 0; i < 128; i++) v[i] = rnd8();
-        for (int i = 0; i < 256; i++) mems[k][i] = rnd8();
+        for (int i = 0; i < 1024; i++) mems[k][i] = rnd8();
         for (int i = 0; i < 3; i++) {
             u64 g = 0;
             for (int b = 0; b < 8; b++) g = (g << 8) | rnd8();
@@ -183,7 +183,7 @@ static void run(void) {
                 continue;
             }
             St s = inputs[k];
-            for (int b = 0; b < 256; b++) mem[b] = mems[k][b];
+            for (int b = 0; b < 1024; b++) mem[b] = mems[k][b];
             cases[i].fn(&s);
             s.fl &= cases[i].mask;
             pos = 0;

@@ -735,15 +735,20 @@ static inline uint64_t rt_pext(uint64_t src, uint64_t mask) {
 static inline void rt_cpuid(CpuState *c) {
     uint32_t leaf = (uint32_t)c->rax, sub = (uint32_t)c->rcx, a = 0, b = 0, cx = 0, d = 0;
     switch (leaf) {
-    case 0: a = 7; b = 0x756e6547u; d = 0x49656e69u; cx = 0x6c65746eu; break; /* GenuineIntel */
+    case 0: a = 0xD; b = 0x756e6547u; d = 0x49656e69u; cx = 0x6c65746eu; break; /* GenuineIntel */
     case 1:
         a = 0x00090672u; b = 0x00000800u; /* 64-byte CLFLUSH line */
-        /* SSE3 PCLMULQDQ SSSE3 FMA SSE4.1 SSE4.2 MOVBE POPCNT AES OSXSAVE AVX F16C */
-        cx = 0x3AD81203u;
-        d = 0x078BFBFFu;
+        /* SSE3 PCLMULQDQ SSSE3 FMA SSE4.1 SSE4.2 MOVBE POPCNT AES XSAVE OSXSAVE AVX F16C */
+        cx = 0x3ED81203u;
+        /* FPU TSC CX8 CMOV CLFSH FXSR SSE SSE2 and system bits; MMX is not lifted, so it is off. */
+        d = 0x070BFBFFu;
         break;
     case 7:
         if (sub == 0) b = 0x20080128u; /* BMI1 AVX2 BMI2 ADX SHA */
+        break;
+    case 0xD: /* XSAVE: x87, SSE and AVX in the standard layout, no XSAVEOPT/XSAVEC/XSAVES */
+        if (sub == 0) { a = 7; b = 832; cx = 832; }
+        else if (sub == 2) { a = 256; b = 576; }
         break;
     case 0x80000000u: a = 0x80000004u; break;
     case 0x80000001u: cx = 0x00000121u; d = 0x20100000u; break; /* LAHF ABM PREFETCHW, NX LM */
@@ -767,5 +772,193 @@ static inline uint64_t rt_rflags(const CpuState *c) {
 static inline void rt_set_rflags(CpuState *c, uint64_t f) {
     c->cf = f & 1u; c->pf = (f >> 2) & 1u; c->zf = (f >> 6) & 1u; c->sf = (f >> 7) & 1u; c->df = (f >> 10) & 1u; c->of = (f >> 11) & 1u;
     rt_rflags_rest = f & 0x240010u;
+}
+
+/* ---- x87 (x64 guests). ST(i) are doubles (see X87_HELPERS_C): Windows runs the x87 at 53-bit
+   precision. Arithmetic and integer stores round with the x87 control word, not MXCSR.
+   shortcut: precision control and the tag word are not modelled (results are always
+   double precision, every register reads as valid); model them if a guest depends on
+   64-bit long double precision or on fxam reporting empty registers. ---- */
+#define RT_ST(i) rt_x87[(rt_x87_top + (i)) & 7]
+static inline void rt_x87_push(double v) { rt_x87_top = (rt_x87_top - 1) & 7; rt_x87[rt_x87_top] = v; }
+static inline void rt_x87_pop(void) { rt_x87_top = (rt_x87_top + 1) & 7; }
+static inline int rt_x87_fe(void) {
+    switch ((rt_x87_fpcw >> 10) & 3u) { case 0: return FE_TONEAREST; case 1: return FE_DOWNWARD; case 2: return FE_UPWARD; default: return FE_TOWARDZERO; }
+}
+/* A NaN operand is the result, quieted; with two NaNs the larger significand wins. */
+static inline double rt_x87_nan(double a, double b) {
+    const uint64_t q = 0x0008000000000000ULL, s = 0x000FFFFFFFFFFFFFULL;
+    uint64_t x = rt_d2u(a) | q, y = rt_d2u(b) | q;
+    if (b == b) return rt_u2d(x);
+    if (a == a) return rt_u2d(y);
+    return rt_u2d((x & s) > (y & s) ? x : (x & s) < (y & s) ? y : (x & y));
+}
+/* op: 0 add, 1 sub, 2 mul, 3 div, under the x87 rounding mode. */
+static inline double rt_x87_arith(double a, double b, int op) {
+    if (a != a || b != b) return rt_x87_nan(a, b);
+    int m = fegetround(), want = rt_x87_fe();
+    if (m != want) fesetround(want);
+    double r = op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b;
+    if (m != want) fesetround(m);
+    if (r != r) r = RT_DNAND; /* invalid operation: the x87 indefinite */
+    return r;
+}
+static inline double rt_x87_sqrt(double a) {
+    int m = fegetround(), want = rt_x87_fe();
+    if (m != want) fesetround(want);
+    double r = a < 0 ? RT_DNAND : __builtin_sqrt(a);
+    if (m != want) fesetround(m);
+    return r;
+}
+static inline double rt_x87_rint(double v) {
+    if (v != v) return v;
+    return rt_rintd(v, (int)((rt_x87_fpcw >> 10) & 3u));
+}
+/* fist/fistp/fisttp: out of range and NaN store the integer indefinite. */
+static inline uint64_t rt_x87_to_int(double v, int bits, int trunc) {
+    double t = trunc ? __builtin_trunc(v) : rt_x87_rint(v);
+    double lim = bits == 16 ? 32768.0 : bits == 32 ? 2147483648.0 : 9223372036854775808.0;
+    if (t >= -lim && t < lim) return (uint64_t)(int64_t)t;
+    return bits == 16 ? 0x8000u : bits == 32 ? 0x80000000u : 0x8000000000000000ULL;
+}
+static inline double rt_x87_from80(uint64_t a) {
+    uint64_t m; uint16_t se;
+    memcpy(&m, (const void *)(uintptr_t)a, 8); memcpy(&se, (const void *)(uintptr_t)(a + 8), 2);
+    int neg = se >> 15, e = se & 0x7FFF;
+    double r;
+    if (e == 0x7FFF) {
+        if ((m << 1) == 0) r = __builtin_inf();
+        else r = rt_u2d(0x7FF8000000000000ULL | ((m >> 11) & 0x000FFFFFFFFFFFFFULL));
+    } else if (m == 0) {
+        r = 0.0;
+    } else {
+        r = __builtin_ldexp((double)m, e - 16383 - 63);
+    }
+    return neg ? -r : r;
+}
+static inline void rt_x87_to80(uint64_t a, double v) {
+    uint64_t u = rt_d2u(v), m; uint16_t se = (uint16_t)((u >> 48) & 0x8000u);
+    if (v != v) { m = 0xC000000000000000ULL | ((u & 0x000FFFFFFFFFFFFFULL) << 11); se |= 0x7FFF; }
+    else if (__builtin_isinf(v)) { m = 0x8000000000000000ULL; se |= 0x7FFF; }
+    else if (v == 0) { m = 0; }
+    else {
+        int k; double f = __builtin_frexp(__builtin_fabs(v), &k);
+        m = (uint64_t)__builtin_ldexp(f, 64);
+        se |= (uint16_t)(k - 1 + 16383);
+    }
+    memcpy((void *)(uintptr_t)a, &m, 8); memcpy((void *)(uintptr_t)(a + 8), &se, 2);
+}
+/* fcom/fucom/ficom/ftst: C3 C2 C0 = 000 greater, 001 less, 100 equal, 111 unordered. */
+static inline void rt_x87_compare(double a, double b) {
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    if (a != a || b != b) rt_x87_sw |= 0x4500u;
+    else if (a < b) rt_x87_sw |= 0x0100u;
+    else if (a == b) rt_x87_sw |= 0x4000u;
+}
+static inline void rt_x87_fxam(double v) {
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    if (rt_d2u(v) >> 63) rt_x87_sw |= 0x0200u;
+    if (v != v) rt_x87_sw |= 0x0100u;                        /* NaN: C0 */
+    else if (__builtin_isinf(v)) rt_x87_sw |= 0x0500u;        /* infinity: C2 C0 */
+    else if (v == 0) rt_x87_sw |= 0x4000u;                    /* zero: C3 */
+    else if (__builtin_fpclassify(0, 0, 0, 1, 0, v)) rt_x87_sw |= 0x4400u; /* denormal: C3 C2 */
+    else rt_x87_sw |= 0x0400u;                                /* normal: C2 */
+}
+static inline void rt_x87_fprem1(void) {
+    double a = RT_ST(0), b = RT_ST(1);
+    rt_x87_sw &= (uint16_t)~0x4700u;
+    RT_ST(0) = (a != a || b != b) ? (a != a ? rt_qnand(a) : rt_qnand(b)) : (b == 0 || __builtin_isinf(a)) ? RT_DNAND : __builtin_remainder(a, b);
+}
+static inline double rt_x87_scale(double a, double b) {
+    if (a != a || b != b) return a != a ? rt_qnand(a) : rt_qnand(b);
+    double t = __builtin_trunc(b);
+    int n = t > 100000.0 ? 100000 : t < -100000.0 ? -100000 : (int)t;
+    return __builtin_ldexp(a, n);
+}
+/* fnstenv/fldenv, 28-byte protected-mode layout: control, status and tag words. */
+static inline void rt_x87_fnstenv(uint64_t a) {
+    uint32_t env[7] = {rt_x87_fpcw, (uint32_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11)), 0xFFFFu, 0, 0, 0, 0};
+    memcpy((void *)(uintptr_t)a, env, 28);
+    rt_x87_fpcw |= 0x3Fu; /* fnstenv masks all exceptions afterwards */
+}
+static inline void rt_x87_fldenv(uint64_t a) {
+    uint32_t env[3];
+    memcpy(env, (const void *)(uintptr_t)a, 12);
+    rt_x87_fpcw = (uint16_t)env[0]; rt_x87_sw = (uint16_t)(env[1] & ~0x3800u); rt_x87_top = (env[1] >> 11) & 7u;
+}
+
+/* rcl/rcr: rotate the (bits + 1)-bit value CF:x. OF is defined for a count of 1. */
+static inline uint64_t rt_rcx(CpuState *c, uint64_t x, uint64_t cnt, int bits, int left) {
+    uint64_t top = 1ULL << (bits - 1), mask = bits == 64 ? ~0ULL : (top << 1) - 1;
+    unsigned n = (unsigned)(cnt & (bits == 64 ? 63u : 31u));
+    if (bits < 32) n %= (unsigned)(bits + 1);
+    if (n == 0) return x & mask;
+    x &= mask;
+    if (!left && n == 1) c->of = (uint8_t)(((x & top) != 0) ^ c->cf);
+    for (unsigned i = 0; i < n; i++) {
+        uint8_t cf = c->cf;
+        if (left) { c->cf = (x & top) != 0; x = ((x << 1) | cf) & mask; }
+        else { c->cf = (uint8_t)(x & 1u); x = (x >> 1) | (cf ? top : 0); }
+    }
+    if (left && n == 1) c->of = (uint8_t)(((x & top) != 0) ^ c->cf);
+    return x;
+}
+
+/* fxsave/fxrstor and xsave/xrstor in the standard (non-compacted) layout: x87 and SSE in the
+   512-byte legacy area, the XSAVE header at 512 and the upper ymm halves at 576.
+   shortcut: x87 tags read as all valid and the last-instruction pointers as zero; track them
+   if a guest inspects a saved image instead of only restoring it. */
+static inline void rt_set_mxcsr(uint32_t m) {
+    unsigned rc = (m >> 13) & 3u;
+    rt_mxcsr = m;
+    fesetround(rc == 0 ? FE_TONEAREST : rc == 1 ? FE_DOWNWARD : rc == 2 ? FE_UPWARD : FE_TOWARDZERO);
+}
+static inline void rt_save_x87(uint64_t a) {
+    uint8_t *p = (uint8_t *)(uintptr_t)a;
+    uint16_t fsw = (uint16_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11));
+    memset(p, 0, 24); memset(p + 32, 0, 128);
+    memcpy(p, &rt_x87_fpcw, 2); memcpy(p + 2, &fsw, 2); p[4] = 0xFF;
+    for (int i = 0; i < 8; i++) rt_x87_to80(a + 32 + 16 * (uint64_t)i, RT_ST(i));
+}
+static inline void rt_load_x87(uint64_t a) {
+    const uint8_t *p = (const uint8_t *)(uintptr_t)a;
+    uint16_t fsw;
+    memcpy(&rt_x87_fpcw, p, 2); memcpy(&fsw, p + 2, 2);
+    rt_x87_sw = (uint16_t)(fsw & ~0x3800u); rt_x87_top = (fsw >> 11) & 7u;
+    for (int i = 0; i < 8; i++) RT_ST(i) = rt_x87_from80(a + 32 + 16 * (uint64_t)i);
+}
+static inline void rt_save_mxcsr(uint64_t a) { uint32_t m[2] = {rt_mxcsr, 0xFFFFu}; memcpy((void *)(uintptr_t)(a + 24), m, 8); }
+static inline void rt_fxsave(CpuState *c, uint64_t a) {
+    rt_save_x87(a); rt_save_mxcsr(a);
+    for (int i = 0; i < 16; i++) memcpy((void *)(uintptr_t)(a + 160 + 16 * (uint64_t)i), c->xmm[i], 16);
+}
+static inline void rt_fxrstor(CpuState *c, uint64_t a) {
+    rt_load_x87(a); rt_set_mxcsr(rd32(a + 24));
+    for (int i = 0; i < 16; i++) memcpy(c->xmm[i], (const void *)(uintptr_t)(a + 160 + 16 * (uint64_t)i), 16);
+}
+static inline void rt_xsave(CpuState *c, uint64_t a, uint64_t rfbm) {
+    rfbm &= 7u;
+    if (rfbm & 1) rt_save_x87(a);
+    if (rfbm & 6) rt_save_mxcsr(a);
+    if (rfbm & 2) for (int i = 0; i < 16; i++) memcpy((void *)(uintptr_t)(a + 160 + 16 * (uint64_t)i), c->xmm[i], 16);
+    if (rfbm & 4) memcpy((void *)(uintptr_t)(a + 576), c->ymmh, 256);
+    wr64(a + 512, (rd64(a + 512) & ~rfbm) | rfbm);
+}
+static inline void rt_xrstor(CpuState *c, uint64_t a, uint64_t rfbm) {
+    uint64_t bv = rd64(a + 512);
+    rfbm &= 7u;
+    if (rfbm & 1) {
+        if (bv & 1) rt_load_x87(a);
+        else { rt_x87_fpcw = 0x037F; rt_x87_sw = 0; rt_x87_top = 0; for (int i = 0; i < 8; i++) rt_x87[i] = 0.0; }
+    }
+    if (rfbm & 6) rt_set_mxcsr(rd32(a + 24));
+    if (rfbm & 2) {
+        if (bv & 2) for (int i = 0; i < 16; i++) memcpy(c->xmm[i], (const void *)(uintptr_t)(a + 160 + 16 * (uint64_t)i), 16);
+        else memset(c->xmm, 0, sizeof c->xmm);
+    }
+    if (rfbm & 4) {
+        if (bv & 4) memcpy(c->ymmh, (const void *)(uintptr_t)(a + 576), 256);
+        else memset(c->ymmh, 0, sizeof c->ymmh);
+    }
 }
 "##;

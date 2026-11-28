@@ -222,8 +222,8 @@ fn lifted_cpuid_reports_the_implemented_extensions() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "max=7 vendor=GenuineIntel\n\
-         leaf1.ecx=3ad81203 leaf1.edx=078bfbff\n\
+        "max=13 vendor=GenuineIntel\n\
+         leaf1.ecx=3ed81203 leaf1.edx=070bfbff\n\
          leaf7.ebx=20080128 leaf7.ecx=00000000 leaf7.edx=00000000\n\
          ext.ecx=00000121 ext.edx=20100000\n\
          xcr0=00000007\n"

@@ -373,6 +373,101 @@ c("stc\n lahf")
 c("mov $0xd5, %%ah\n sahf")
 c("mov $0x00, %%ah\n sahf")
 
+# x87. Each case first sets the Windows control word (53-bit precision, round to nearest) or a
+# rounding variant, so the native run on Linux rounds like a Windows thread. Results go to
+# memory; status words are masked to the condition codes, since the exception flags are not
+# modelled. The transcendental instructions are not bit-exact (they use the C library) and
+# are not listed.
+def cw(v):
+    return f"pushq ${v}\n fldcw (%%rsp)\n lea 8(%%rsp), %%rsp\n "
+
+
+W = cw("0x27f")
+for rc in ["0x27f", "0x67f", "0xa7f", "0xe7f"]:
+    p = cw(rc)
+    c(f"{p}fldl (%1)\n fistpl 16(%1)")
+    c(f"{p}fldl (%1)\n fistps 16(%1)")
+    c(f"{p}fldl (%1)\n fistpll 16(%1)")
+    c(f"{p}fldl 8(%1)\n fistl 16(%1)\n fstpl 24(%1)")
+    c(f"{p}fldl (%1)\n frndint\n fstpl 16(%1)")
+    c(f"{p}fldl (%1)\n faddl 8(%1)\n fstpl 16(%1)")
+    c(f"{p}fldl (%1)\n fdivl 8(%1)\n fstps 16(%1)")
+    c(f"{p}flds (%1)\n fmuls 4(%1)\n fstpl 16(%1)")
+    c(f"{p}fnstcw 16(%1)")
+c(f"{W}fldl (%1)\n fisttpl 16(%1)")
+c(f"{W}fldl (%1)\n fisttpll 16(%1)")
+c(f"{W}fldl (%1)\n fisttps 16(%1)")
+c(f"{W}filds (%1)\n fildl 4(%1)\n fildll 8(%1)\n fstpl 16(%1)\n fstpl 24(%1)\n fstpl 32(%1)")
+c(f"{W}fldl (%1)\n fstpt 16(%1)\n fldt 16(%1)\n fstpl 32(%1)")
+c(f"{W}flds (%1)\n fstpt 16(%1)")
+c(f"{W}fldl (%1)\n fsts 16(%1)\n fstl 24(%1)\n fstpl 32(%1)")
+for op in ["fadd", "fsub", "fsubr", "fmul", "fdiv", "fdivr"]:
+    c(f"{W}fldl (%1)\n {op}l 8(%1)\n fstpl 16(%1)")
+    c(f"{W}fldl (%1)\n {op}s 8(%1)\n fstpl 16(%1)")
+    c(f"{W}fldl (%1)\n fldl 8(%1)\n {op} %%st(1), %%st\n fstpl 16(%1)\n fstpl 24(%1)")
+    c(f"{W}fldl (%1)\n fldl 8(%1)\n {op} %%st, %%st(1)\n fstpl 16(%1)\n fstpl 24(%1)")
+    c(f"{W}fldl (%1)\n fldl 8(%1)\n {op}p %%st, %%st(1)\n fstpl 16(%1)")
+    c(f"{W}fldl (%1)\n fi{op[1:]}l 8(%1)\n fstpl 16(%1)")
+    c(f"{W}fldl (%1)\n fi{op[1:]}s 8(%1)\n fstpl 16(%1)")
+c(f"{W}fldl (%1)\n fldl 8(%1)\n fxch\n fstpl 16(%1)\n fstpl 24(%1)")
+c(f"{W}fldl (%1)\n fldl 8(%1)\n fldl 16(%1)\n fxch %%st(2)\n fstpl 32(%1)\n fstpl 40(%1)\n fstpl 48(%1)")
+for op in ["fchs", "fabs", "fsqrt"]:
+    c(f"{W}fldl (%1)\n {op}\n fstpl 16(%1)")
+c(f"{W}fldl 8(%1)\n fldl (%1)\n fscale\n fstpl 16(%1)\n fstpl 24(%1)")
+# fprem1 reduces huge exponent gaps in steps (C2 set); software loops until C2 clears.
+c(f"{W}fldl 8(%1)\n fldl (%1)\n 1: fprem1\n fnstsw %%ax\n test $4, %%ah\n jnz 1b\n xor %%eax, %%eax\n fstpl 16(%1)\n fstpl 24(%1)", 0)
+for k in ["fld1", "fldz", "fldpi", "fldl2e", "fldln2", "fldl2t", "fldlg2"]:
+    c(f"{W}{k}\n fstpl 16(%1)")
+for op in ["fcom", "fucom"]:
+    c(f"{W}fldl 8(%1)\n fldl (%1)\n {op} %%st(1)\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)\n fstpl 24(%1)")
+    c(f"{W}fldl 8(%1)\n fldl (%1)\n {op}p %%st(1)\n fnstsw %%ax\n and $0x7f00, %%eax\n fstpl 16(%1)")
+    c(f"{W}fldl 8(%1)\n fldl (%1)\n {op}pp\n fnstsw %%ax\n and $0x7f00, %%eax")
+c(f"{W}fldl (%1)\n fcoml 8(%1)\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)")
+c(f"{W}fldl (%1)\n ficoml 8(%1)\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)")
+c(f"{W}fldl (%1)\n ftst\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)")
+c(f"{W}fldl (%1)\n fxam\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)")
+c(f"{W}flds (%1)\n fxam\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)")
+for op in ["fcomi", "fucomi"]:
+    c(f"{W}fldl 8(%1)\n fldl (%1)\n {op} %%st(1), %%st\n fstpl 16(%1)\n fstpl 24(%1)")
+    c(f"{W}fldl 8(%1)\n fldl (%1)\n {op}p %%st(1), %%st\n fstpl 16(%1)")
+for cc in ["b", "e", "be", "u", "nb", "ne", "nbe", "nu"]:
+    c(f"{W}fldl 8(%1)\n fldl (%1)\n fucomi %%st(1), %%st\n fcmov{cc} %%st(1), %%st\n fstpl 16(%1)\n fstpl 24(%1)")
+c(f"{W}fldl (%1)\n fldl 8(%1)\n fnstsw %%ax\n and $0x3800, %%eax\n fstpl 16(%1)\n fstpl 24(%1)")
+
+# Integer division with 8- and 16-bit operands, kept away from #DE. The flags are undefined.
+c("movzbl %%al, %%eax\n or $1, %%cl\n div %%cl", 0)
+c("cbw\n and $0x3f, %%cl\n or $2, %%cl\n idiv %%cl", 0)
+c("xor %%edx, %%edx\n or $1, %%cx\n div %%cx", 0)
+c("and $0x3fff, %%cx\n or $2, %%cx\n cwd\n idiv %%cx", 0)
+c("movzbl %%al, %%eax\n orb $1, (%1)\n divb (%1)", 0)
+c("and $0x7fff, %%dx\n orw $0x8000, (%1)\n divw (%1)", 0)
+# rcl/rcr through every width and count class; OF is only defined for a count of 1.
+for w, r in [("b", "al"), ("w", "ax"), ("l", "eax"), ("q", "rax")]:
+    for pre in ["clc", "stc"]:
+        for k in ["1", "5", "%%cl"]:
+            mask = FULL if k == "1" else 0x1
+            c(f"{pre}\n rcl{w} ${k}, %%{r}".replace("$%%cl", "%%cl"), mask)
+            c(f"{pre}\n rcr{w} ${k}, %%{r}".replace("$%%cl", "%%cl"), mask)
+c("stc\n rcrq $1, (%1)")
+c("mov $17, %%cl\n stc\n rclw %%cl, %%ax", 0x1)
+c("mov $9, %%cl\n clc\n rcrb %%cl, %%al", 0x1)
+# cmpxchg8b, equal and not equal.
+# rbx is not loaded by the harness, so the cases set it (and restore the caller's).
+B = "push %%rbx\n mov %%rcx, %%rbx\n not %%rbx\n "
+c(f"{B}mov (%1), %%eax\n mov 4(%1), %%edx\n cmpxchg8b (%1)\n pop %%rbx", 0x40)
+c(f"{B}cmpxchg8b (%1)\n pop %%rbx", 0x40)
+c(f"{B}mov (%1), %%eax\n mov 4(%1), %%edx\n lock cmpxchg8b (%1)\n pop %%rbx", 0x40)
+# State images: save, clobber and restore, so only architectural state is compared.
+c("fxsave 512(%1)\n vpxor %%ymm1, %%ymm1, %%ymm1\n vpxor %%ymm2, %%ymm2, %%ymm2\n fxrstor 512(%1)")
+c("vpxor %%xmm4, %%xmm4, %%xmm4\n vmovdqu %%ymm4, 512(%1)\n vmovdqu %%ymm4, 544(%1)\n"
+  " mov $7, %%eax\n xor %%edx, %%edx\n xsave (%1)\n vpxor %%ymm1, %%ymm1, %%ymm1\n"
+  " vpxor %%ymm2, %%ymm2, %%ymm2\n xrstor (%1)\n vmovdqu %%ymm4, (%1)\n vmovdqu %%ymm4, 32(%1)")
+c("vpxor %%xmm4, %%xmm4, %%xmm4\n vmovdqu %%ymm4, 512(%1)\n vmovdqu %%ymm4, 544(%1)\n"
+  " mov $2, %%eax\n xor %%edx, %%edx\n xsave (%1)\n vpxor %%ymm1, %%ymm1, %%ymm1\n"
+  " mov $6, %%eax\n xrstor (%1)\n vmovdqu %%ymm4, (%1)\n vmovdqu %%ymm4, 32(%1)")
+# rdssp is a NOP without CET shadow stacks.
+c("rdsspq %%rax")
+
 out = []
 out.append("/* Generated case list for x64sem_simd.c: one instruction form per line. */")
 for i, (body, mask) in enumerate(cases):

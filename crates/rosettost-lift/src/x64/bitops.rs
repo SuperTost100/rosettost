@@ -1,7 +1,7 @@
-//! BMI1, BMI2, ADX, CRC32, MOVBE and LAHF/SAHF. Flags the manuals leave undefined are left
-//! as they were.
+//! BMI1, BMI2, ADX, CRC32, MOVBE, LAHF/SAHF, RCL/RCR, CMPXCHG8B and the FXSAVE/XSAVE state
+//! images. Flags the manuals leave undefined are left as they were.
 
-use super::{mask_for_bits, op_bit_width, read_op, write_op};
+use super::{mask_for_bits, mem_addr_expr, op_bit_width, read_op, write_op};
 use iced_x86::{Instruction, Mnemonic};
 use rosettost_pe::PeFile;
 
@@ -168,6 +168,49 @@ pub(super) fn lift_bitops(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
                 "_r",
                 out,
             );
+        }
+        Mnemonic::Rcl | Mnemonic::Rcr => {
+            let (a, cnt) = (read_op(pe, instr, 0), read_op(pe, instr, 1));
+            let left = u8::from(m == Mnemonic::Rcl);
+            push(
+                format!("{{ uint64_t _r = rt_rcx(c, {a}, {cnt}, {bits}, {left});"),
+                "_r",
+                out,
+            );
+        }
+        Mnemonic::Cmpxchg8b => {
+            let addr = mem_addr_expr(pe, instr);
+            let expected = "((c->rdx & 0xFFFFFFFFULL) << 32) | (c->rax & 0xFFFFFFFFULL)";
+            let desired = "((c->rcx & 0xFFFFFFFFULL) << 32) | (c->rbx & 0xFFFFFFFFULL)";
+            let swap = if instr.has_lock_prefix() {
+                format!(
+                    "uint64_t _old = _exp; c->zf = __atomic_compare_exchange_n((uint64_t*)(uintptr_t)({addr}), &_old, {desired}, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);"
+                )
+            } else {
+                format!(
+                    "uint64_t _old = rd64({addr}); c->zf = (_old == _exp); if (c->zf) wr64({addr}, {desired});"
+                )
+            };
+            out.push(format!(
+                "{{ uint64_t _exp = {expected}; {swap} if (!c->zf) {{ c->rax = (uint32_t)_old; c->rdx = (uint32_t)(_old >> 32); }} }}"
+            ));
+        }
+        Mnemonic::Fxsave | Mnemonic::Fxsave64 => {
+            out.push(format!("rt_fxsave(c, {});", mem_addr_expr(pe, instr)))
+        }
+        Mnemonic::Fxrstor | Mnemonic::Fxrstor64 => {
+            out.push(format!("rt_fxrstor(c, {});", mem_addr_expr(pe, instr)))
+        }
+        Mnemonic::Xsave | Mnemonic::Xsave64 | Mnemonic::Xrstor | Mnemonic::Xrstor64 => {
+            let f = if matches!(m, Mnemonic::Xsave | Mnemonic::Xsave64) {
+                "rt_xsave"
+            } else {
+                "rt_xrstor"
+            };
+            out.push(format!(
+                "{f}(c, {}, ((c->rdx & 0xFFFFFFFFULL) << 32) | (c->rax & 0xFFFFFFFFULL));",
+                mem_addr_expr(pe, instr)
+            ));
         }
         // shortcut: AF is not modelled, so lahf stores 0 for it and sahf drops it; upgrade if
         // a guest ever relies on BCD adjust semantics through AH.

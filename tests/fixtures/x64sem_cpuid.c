@@ -19,7 +19,8 @@ void entry(void) {
     unsigned r[4];
     cpuid(0, 0, r);
     put_str("max=");
-    buf[pos++] = (char)('0' + r[0]);
+    if (r[0] >= 10) buf[pos++] = (char)('0' + r[0] / 10);
+    buf[pos++] = (char)('0' + r[0] % 10);
     put_str(" vendor=");
     unsigned v[3] = {r[1], r[3], r[2]};
     for (int i = 0; i < 12; i++) buf[pos++] = (char)(v[i / 4] >> (8 * (i % 4)));

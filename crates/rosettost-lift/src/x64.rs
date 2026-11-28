@@ -1,7 +1,6 @@
 use crate::{LiftError, Lifter};
 use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic, OpKind,
-    Register,
+    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
 };
 use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
@@ -9,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod bitops;
 mod simd;
+mod x87;
 
 pub struct X64Lifter;
 
@@ -867,7 +867,7 @@ fn lift_instruction(
     let has_unmodelled_reg = (0..instr.op_count()).any(|op| {
         instr.op_kind(op) == OpKind::Register && {
             let reg = instr.op_register(op);
-            !(reg.is_gpr() || reg.is_xmm() || reg.is_ymm() || (reg.is_st() && is_modelled_x87(m)))
+            !(reg.is_gpr() || reg.is_xmm() || reg.is_ymm() || (reg.is_st() && x87::handles(m)))
         }
     });
     if has_unmodelled_reg {
@@ -876,12 +876,23 @@ fn lift_instruction(
         ));
         return Ok(());
     }
-    if bitops::lift_bitops(pe, instr, out) || simd::lift_vector(pe, instr, out) {
+    if bitops::lift_bitops(pe, instr, out)
+        || simd::lift_vector(pe, instr, out)
+        || x87::lift_x87(pe, rva, instr, out)
+    {
         return Ok(());
     }
 
     match m {
-        Mnemonic::Nop | Mnemonic::Endbr64 | Mnemonic::Endbr32 | Mnemonic::Fnop => {}
+        // Without CET shadow stacks (CPUID does not report them) rdssp and incssp are NOPs.
+        Mnemonic::Nop
+        | Mnemonic::Endbr64
+        | Mnemonic::Endbr32
+        | Mnemonic::Fnop
+        | Mnemonic::Rdsspd
+        | Mnemonic::Rdsspq
+        | Mnemonic::Incsspd
+        | Mnemonic::Incsspq => {}
         Mnemonic::Int3 | Mnemonic::Ud2 => {
             out.push(format!(
                 "rt_trap(\"guest trap at RVA 0x{rva:x}: {instr}\");"
@@ -2098,65 +2109,6 @@ fn lift_instruction(
             out.push(format!("c->xmm[{d}][{lane}] = (uint8_t)({src});"));
         }
 
-        // --- x87 subset (the MSVC CRT fmod fallback: fld, fprem loop, fnstsw, fstp) ---
-        Mnemonic::Fld => {
-            let val = match instr.op0_kind() {
-                OpKind::Register => st_expr(instr.op0_register()),
-                _ => match instr.memory_size() {
-                    MemorySize::Float32 => {
-                        format!("(double)rt_rd_f32({})", mem_addr_expr(pe, instr))
-                    }
-                    MemorySize::Float64 => format!("rt_rd_f64({})", mem_addr_expr(pe, instr)),
-                    _ => {
-                        out.push(format!(
-                            "rt_trap(\"unsupported x87 load at RVA 0x{rva:x}: {instr}\");"
-                        ));
-                        return Ok(());
-                    }
-                },
-            };
-            out.push(format!(
-                "{{ double _v = {val}; rt_x87_top = (rt_x87_top - 1) & 7; rt_x87[rt_x87_top] = _v; }}"
-            ));
-        }
-        Mnemonic::Fstp => {
-            let store = match instr.op0_kind() {
-                OpKind::Register => format!("{} = _v;", st_expr(instr.op0_register())),
-                _ => match instr.memory_size() {
-                    MemorySize::Float32 => format!(
-                        "float _f = rt_x87_to_f32(_v); memcpy((void*)(uintptr_t)({}), &_f, 4);",
-                        mem_addr_expr(pe, instr)
-                    ),
-                    MemorySize::Float64 => format!(
-                        "memcpy((void*)(uintptr_t)({}), &_v, 8);",
-                        mem_addr_expr(pe, instr)
-                    ),
-                    _ => {
-                        out.push(format!(
-                            "rt_trap(\"unsupported x87 store at RVA 0x{rva:x}: {instr}\");"
-                        ));
-                        return Ok(());
-                    }
-                },
-            };
-            out.push(format!(
-                "{{ double _v = rt_x87[rt_x87_top]; {store} rt_x87_top = (rt_x87_top + 1) & 7; }}"
-            ));
-        }
-        Mnemonic::Fprem => out.push("rt_x87_fprem();".to_string()),
-        Mnemonic::Fnstsw => {
-            write_op(
-                pe,
-                instr,
-                0,
-                "(uint64_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11))",
-                out,
-            );
-        }
-        Mnemonic::Fnclex => {
-            out.push("rt_x87_sw &= 0x7F00u;".to_string());
-        }
-
         Mnemonic::Int => {
             let n = instr.immediate8();
             out.push(format!("rt_trap(\"guest int 0x{n:02x}\");"));
@@ -2263,19 +2215,6 @@ fn emit_bit_test_mem(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
         ));
     }
     out.push("c->cf = (uint8_t)((_v >> _b) & 1u); }".to_string());
-}
-
-fn is_modelled_x87(m: Mnemonic) -> bool {
-    matches!(
-        m,
-        Mnemonic::Fld | Mnemonic::Fstp | Mnemonic::Fprem | Mnemonic::Fnstsw | Mnemonic::Fnclex
-    )
-}
-
-/// The per-thread x87 slot for ST(i).
-fn st_expr(reg: Register) -> String {
-    let i = reg as usize - Register::ST0 as usize;
-    format!("rt_x87[(rt_x87_top + {i}) & 7]")
 }
 
 fn emit_cond_branch(
@@ -2618,7 +2557,20 @@ fn emit_div(pe: &PeFile, instr: &Instruction, signed: bool, out: &mut Vec<String
         (false, 32) => out.push(format!(
             "{{ uint64_t _n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; uint32_t _d = (uint32_t)({src}); c->rax = (uint32_t)(_n / _d); c->rdx = (uint32_t)(_n % _d); }}"
         )),
-        _ => out.push("rt_trap(\"unsupported 8/16-bit div/idiv\");".to_string()),
+        // The 8- and 16-bit forms check what the CPU raises #DE for: a zero divisor and a
+        // quotient that does not fit.
+        (true, 16) => out.push(format!(
+            "{{ int32_t _n = (int32_t)(((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax); int32_t _d = (int16_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); int32_t _q = _n / _d; if (_q > 32767 || _q < -32768) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_n % _d); }}"
+        )),
+        (false, 16) => out.push(format!(
+            "{{ uint32_t _n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax; uint32_t _d = (uint16_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); uint32_t _q = _n / _d; if (_q > 0xFFFFu) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q; c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_n % _d); }}"
+        )),
+        (true, _) => out.push(format!(
+            "{{ int32_t _n = (int16_t)c->rax; int32_t _d = (int8_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); int32_t _q = _n / _d; if (_q > 127 || _q < -128) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)_q | ((uint64_t)(uint8_t)(_n % _d) << 8); }}"
+        )),
+        (false, _) => out.push(format!(
+            "{{ uint32_t _n = (uint16_t)c->rax; uint32_t _d = (uint8_t)({src}); if (_d == 0) rt_trap(\"guest integer divide error\"); uint32_t _q = _n / _d; if (_q > 0xFFu) rt_trap(\"guest integer divide error\"); c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)_q | ((uint64_t)(uint8_t)(_n % _d) << 8); }}"
+        )),
     }
 }
 
