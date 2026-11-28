@@ -1072,11 +1072,20 @@ static void rt_caret_toggle(void) {
     if (!w || !rt_wnd_visible(w)) { g_caret.on = false; return; }
     uint64_t hdc = rt_wnd_get_dc(g_caret.hwnd, false, NULL, false);
     if (!hdc) return;
+    /* A bitmap caret is XORed onto the window (SRCINVERT): its black pixels change nothing. */
+    uint64_t mem = 0;
+    if (g_caret.bitmap > 1) {
+        mem = rt_gdi_create_compatible_dc(hdc);
+        if (mem && !rt_gdi_select(mem, g_caret.bitmap)) { rt_gdi_lock(); rt_dc_free(mem); rt_gdi_unlock(); mem = 0; }
+    }
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(hdc);
     if (dc) {
         RtRect r = rt_rect(g_caret.x, g_caret.y, g_caret.x + RT_MAX(1, g_caret.w), g_caret.y + RT_MAX(1, g_caret.h));
-        if (g_caret.bitmap == 1) {
+        RtDC *src = mem ? rt_dc_get(mem) : NULL;
+        if (src) {
+            rt_gdi_stretch_blt(dc, r.l, r.t, r.r - r.l, r.b - r.t, src, 0, 0, r.r - r.l, r.b - r.t, 0x00660046u);
+        } else if (g_caret.bitmap == 1) {
             /* a gray caret: invert every other pixel */
             for (int y = r.t; y < r.b; y++) for (int x = r.l; x < r.r; x++) if (((x + y) & 1) == 0) {
                 RtRect p = rt_rect(x, y, x + 1, y + 1);
@@ -1088,6 +1097,7 @@ static void rt_caret_toggle(void) {
             rt_fill_px(dc, rt_dc_dev_to_px(dc, r), &pt, 7); /* R2_XORPEN with white inverts */
         }
     }
+    if (mem) rt_dc_free(mem);
     rt_gdi_unlock();
     rt_wnd_release_dc(g_caret.hwnd, hdc);
     g_caret.on = !g_caret.on;
@@ -1107,6 +1117,13 @@ static bool rt_caret_create(uint64_t hwnd, uint64_t bmp, int w, int h) {
     if (!rt_wnd(hwnd)) { g_last_error = 1400; return false; }
     if (g_caret.hwnd) { rt_caret_off(); }
     g_caret.hwnd = hwnd; g_caret.bitmap = bmp; g_caret.w = w ? w : 1; g_caret.h = h ? h : 16;
+    if (bmp > 1) {
+        /* a bitmap caret has the bitmap's size; the width and height arguments are ignored */
+        rt_gdi_lock();
+        RtBitmap *b = rt_bmp_get(bmp);
+        if (b) { g_caret.w = b->w; g_caret.h = b->h; }
+        rt_gdi_unlock();
+    }
     g_caret.x = g_caret.y = 0; g_caret.hide = 1; g_caret.on = false; g_caret.next_ns = 0;
     return true;
 }

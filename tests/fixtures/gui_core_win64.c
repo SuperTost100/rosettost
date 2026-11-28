@@ -472,6 +472,50 @@ static void test_default_paint(void) {
     DestroyWindow(h);
 }
 
+/* Pump messages for `ms` and report whether the pixel at (x, y) ever stopped being white. */
+static int caret_changes_pixel(HWND h, int x, int y, DWORD ms) {
+    int changed = 0;
+    DWORD start = GetTickCount();
+    while (GetTickCount() - start < ms) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        HDC dc = GetDC(h);
+        if (GetPixel(dc, x, y) != RGB(255, 255, 255)) changed = 1;
+        ReleaseDC(h, dc);
+        Sleep(10);
+    }
+    return changed;
+}
+
+/* A caret made from a bitmap is XORed onto the window, so an all-black bitmap is invisible. */
+static void test_caret(void) {
+    WNDCLASSW wc;
+    zero(&wc, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"RtCaret";
+    wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, L"RtCaret", L"caret", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 120, 80, NULL, NULL,
+                             GetModuleHandleW(NULL), NULL);
+    UpdateWindow(h);
+    SetFocus(h);
+    static const BYTE zeros[32];
+    HBITMAP black = CreateBitmap(8, 12, 1, 1, zeros);
+    CreateCaret(h, black, 0, 0);
+    SetCaretPos(5, 5);
+    ShowCaret(h);
+    check("bitmap_caret_invisible", !caret_changes_pixel(h, 5, 9, 1200));
+    DestroyCaret();
+    CreateCaret(h, NULL, 8, 12);
+    SetCaretPos(5, 5);
+    ShowCaret(h);
+    check("solid_caret_blinks", caret_changes_pixel(h, 7, 9, 1200));
+    DestroyCaret();
+    DeleteObject(black);
+    DestroyWindow(h);
+}
+
 /* WSAAsyncSelect: socket events as window messages, with the re-enabling rules */
 #define WM_SOCK (WM_APP + 20)
 static int g_sock_n;
@@ -550,6 +594,7 @@ void entry(void) {
     test_queue();
     test_default_paint();
     test_async_select();
+    test_caret();
     test_dialog();
     test_text();
     test_pixels();
