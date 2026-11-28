@@ -1340,12 +1340,14 @@ pub const RUNTIME_IMPORT_BASE: u32 = 0xFF00_0000;
 
 /// APIs an image may load at run time with `GetProcAddress`: NUL-terminated identifiers in
 /// its bytes that name a function a [`SYSTEM_DLLS`] entry exports and Rosettost lowers, minus
-/// `skip` (names it imports already). The C runtime DLLs are left out: their lowerings bring
-/// in the whole CRT. Returns (dll, name, spec).
+/// `skip` (lowercase DLL and name pairs it has already). A name several DLLs export (such as
+/// `VerSetConditionMask` in kernel32 and ntdll) gets one entry per DLL, so `GetProcAddress`
+/// finds it through each. The C runtime DLLs are left out: their lowerings bring in the whole
+/// CRT. Returns (dll, name, spec).
 pub fn runtime_imports(
     arch: Architecture,
     raw: &[u8],
-    skip: &BTreeSet<String>,
+    skip: &BTreeSet<(String, String)>,
 ) -> Vec<(&'static str, String, ApiSpec)> {
     let mut names = BTreeSet::new();
     let mut start = None;
@@ -1370,14 +1372,13 @@ pub fn runtime_imports(
     }
     let mut out = Vec::new();
     for name in names {
-        if skip.contains(name) {
-            continue;
-        }
         let sym = ImportSymbol::ByName(name.to_string());
         for &dll in SYSTEM_DLLS {
+            if skip.contains(&(dll.to_string(), name.to_string())) {
+                continue;
+            }
             if let Some(spec) = lookup_api_for_arch(arch, dll, &sym) {
                 out.push((dll, name.to_string(), spec));
-                break;
             }
         }
     }

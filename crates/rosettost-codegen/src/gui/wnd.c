@@ -633,10 +633,12 @@ static bool rt_msg_has_text_lp(RtWnd *w, uint32_t msg) { return rt_ctl_string_ms
 #define RT_WM_PRIVATE_FIRST 0x7FFE0000u
 #define RT_WM_PRIVATE_LAST 0x7FFEFFFFu
 static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp); /* cocoa.c */
+static void rt_wnd_update_now(uint64_t hwnd, bool children); /* msg.c */
 
 static uint64_t rt_wnd_deliver(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) return 0;
+    if (msg == 0x7FFE0010u) { rt_wnd_update_now(hwnd, wp != 0); return 0; } /* RT_WM_UPDATE_NOW (msg.c) */
     if (msg >= RT_WM_PRIVATE_FIRST && msg <= RT_WM_PRIVATE_LAST) return rt_platform_private_msg(hwnd, msg, wp, lp);
     uint64_t proc = w->proc;
     bool pu = w->unicode;
@@ -1246,19 +1248,26 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
         if (fl & 0x4u) rt_msg_send(hwnd, WM_PRINTCLIENT, wp, fl, true);      /* PRF_CLIENT */
         if (fl & 0x10u) {                                                     /* PRF_CHILDREN */
             /* bottom of the z-order first, each with the DC moved to its client origin */
-            uint64_t kids[256]; RtRect at[256]; int n = 0;
+            uint64_t kids[256]; RtRect at[256], box[256]; int n = 0;
             rt_wnd_lock();
             RtWnd *pw = rt_wnd(hwnd);
             for (int k = pw ? pw->first_child : -1; k >= 0 && n < 256; k = g_wnds[k].next_sibling) {
                 if (!(g_wnds[k].style & WS_VISIBLE)) continue;
-                kids[n] = g_wnds[k].hwnd; at[n] = g_wnds[k].cr; n++;
+                kids[n] = g_wnds[k].hwnd; at[n] = g_wnds[k].cr; box[n] = g_wnds[k].wr; n++;
             }
             rt_wnd_unlock();
             for (int k = n - 1; k >= 0; k--) {
                 rt_gdi_lock();
                 RtDC *dc = rt_dc_get(wp);
                 int saved = dc ? rt_gdi_save_dc(dc) : 0;
-                if (dc) { dc->st.vp_org_x += at[k].l; dc->st.vp_org_y += at[k].t; }
+                if (dc) {
+                    /* each child draws only inside its own rectangle, in device units */
+                    RtRect r = rt_rect_offset(box[k], dc->st.vp_org_x, dc->st.vp_org_y);
+                    if (dc->st.has_clip) rt_rgn_and_rect(&dc->st.clip, r);
+                    else { rt_rgn_set_rect(&dc->st.clip, r); dc->st.has_clip = true; }
+                    rt_dc_invalidate_clip(dc);
+                    dc->st.vp_org_x += at[k].l; dc->st.vp_org_y += at[k].t;
+                }
                 rt_gdi_unlock();
                 if (!saved) break;
                 rt_msg_send(kids[k], 0x0317u, wp, fl, true);

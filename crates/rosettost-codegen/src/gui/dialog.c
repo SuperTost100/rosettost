@@ -390,10 +390,13 @@ static uint64_t rt_dlg_create(uint64_t hinst, const uint8_t *tmpl, uint64_t owne
                                       RT_DLU_X(ix), RT_DLU_Y(iy), RT_DLU_X(icx), RT_DLU_Y(icy), hdlg, id, hinst,
                                       (uint64_t)(uintptr_t)data, true, 0, 0);
         if (!hctl) {
-            if (!(style & DS_NOFAILCREATE)) {
-                RT_GUI_TRACE("dialog control %u (class %s) failed to create", (unsigned)id, cls ? "named" : "atom");
-            }
-            continue;
+            if (style & DS_NOFAILCREATE) continue;
+            /* without DS_NOFAILCREATE the whole dialog fails, as on Windows */
+            uint32_t err = g_last_error;
+            RT_GUI_TRACE("dialog control %u (class %s) failed to create", (unsigned)id, cls ? "named" : "atom");
+            rt_wnd_destroy(hdlg);
+            g_last_error = err;
+            return 0;
         }
         if (font) rt_msg_send(hctl, WM_SETFONT, font, 0, true);
         /* the first default push button is the dialog's default */

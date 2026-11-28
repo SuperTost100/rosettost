@@ -35,7 +35,9 @@ typedef struct RtQueue {
     bool is_main;
     RtQMsg *post_h, *post_t, *in_h, *in_t;
     RtSentMsg *sent_h, *sent_t;
-    RtSentMsg *cur_sent;
+    RtSentMsg *done_h, *done_t;      /* SendMessageCallback replies whose completion runs here */
+    RtSentMsg *cur_sent;             /* the sent message being delivered; not touched once replied */
+    uint32_t cur_ismex;              /* InSendMessageEx flags of cur_sent */
     bool quit; int quit_code;
     uint32_t msg_time; int32_t msg_x, msg_y; uint64_t extra_info;
     uint32_t qs_new;                 /* QS_* bits that arrived since GetQueueStatus */
@@ -141,30 +143,72 @@ static void rt_msg_post_input(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t
 
 static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint32_t timeout_ms, bool *timed_out);
 
-/* Deliver sent messages waiting for this thread. Returns whether any ran. */
+/* The receiver's last touch of a sent message (g_q_mu held): a waiting sender takes the result
+   and frees it, a SendMessageCallback goes back to the sender's queue, which runs the
+   completion, and a SendNotifyMessage (or a send whose sender stopped waiting) is freed. */
+static void rt_sent_complete_locked(RtSentMsg *s, uint64_t r) {
+    s->result = r;
+    if (s->callback && s->from) {
+        RtQueue *f = s->from;
+        s->next = NULL;
+        if (f->done_t) f->done_t->next = s; else f->done_h = s;
+        f->done_t = s;
+        rt_queue_wake_locked(f, 0x40u);
+    } else if (s->notify) {
+        free(s);
+    } else {
+        s->done = true;
+        rt_queue_wake_locked(s->from, 0x40u);
+    }
+}
+
+/* Deliver sent messages waiting for this thread, and run the SendMessageCallback completions
+   of messages this thread sent. Returns whether any ran. */
 static bool rt_queue_deliver_sent(RtQueue *q) {
     bool any = false;
     for (;;) {
         pthread_mutex_lock(&g_q_mu);
-        RtSentMsg *s = q->sent_h;
+        RtSentMsg *d = q->done_h;
+        if (d) { q->done_h = d->next; if (!q->done_h) q->done_t = NULL; }
+        RtSentMsg *s = d ? NULL : q->sent_h;
         if (s) { q->sent_h = s->next; if (!q->sent_h) q->sent_t = NULL; }
         pthread_mutex_unlock(&g_q_mu);
+        if (d) {
+            any = true;
+            rt_gui_call4(d->callback, d->hwnd, d->msg, d->cb_data, d->result);
+            free(d);
+            continue;
+        }
         if (!s) return any;
         any = true;
         RtSentMsg *prev = q->cur_sent;
+        uint32_t prev_ismex = q->cur_ismex;
         q->cur_sent = s;
+        q->cur_ismex = s->callback ? 0x4u : s->notify ? 0x2u : 0x1u; /* ISMEX_CALLBACK, ISMEX_NOTIFY, ISMEX_SEND */
         uint64_t r = rt_wnd_deliver(s->hwnd, s->msg, s->wp, s->lp, s->unicode);
+        bool replied = (q->cur_ismex & 0x8u) != 0; /* ISMEX_REPLIED: ReplyMessage completed it */
         q->cur_sent = prev;
+        q->cur_ismex = prev_ismex;
+        if (replied) continue;
         pthread_mutex_lock(&g_q_mu);
-        s->result = r;
-        s->done = true;
-        if (s->from) rt_queue_wake_locked(s->from, 0x40u);
-        bool free_it = s->notify;
+        rt_sent_complete_locked(s, r);
         pthread_mutex_unlock(&g_q_mu);
-        if (s->callback) rt_gui_call4(s->callback, s->hwnd, s->msg, s->cb_data, r);
-        if (free_it) free(s);
     }
 }
+
+/* ReplyMessage: the sender of the message being delivered gets `r` now, while the window
+   procedure goes on. */
+static bool rt_reply_message(uint64_t r) {
+    RtQueue *q = rt_myq();
+    if (!q->cur_sent || (q->cur_ismex & 0x8u)) return false;
+    pthread_mutex_lock(&g_q_mu);
+    rt_sent_complete_locked(q->cur_sent, r);
+    pthread_mutex_unlock(&g_q_mu);
+    q->cur_ismex |= 0x8u;
+    return true;
+}
+
+static void rt_nsapp_ensure(void); /* cocoa.c: start AppKit on the main thread */
 
 static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint32_t timeout_ms, bool *timed_out) {
     if (timed_out) *timed_out = false;
@@ -191,14 +235,15 @@ static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
         pthread_mutex_lock(&g_q_mu);
         if (s->done) { pthread_mutex_unlock(&g_q_mu); break; }
         if (rt_monotonic_ns() >= deadline) {
-            /* Timed out: the receiver still delivers it later, and frees it then. */
+            /* Timed out: as on Windows, the receiver still delivers it later (and frees it). */
             s->notify = true; s->from = NULL;
             pthread_mutex_unlock(&g_q_mu);
             if (timed_out) *timed_out = true;
             g_last_error = 1460; /* ERROR_TIMEOUT */
             return 0;
         }
-        if (!me->sent_h) {
+        if (!me->sent_h && !me->done_h) {
+            if (me->is_main) { pthread_mutex_unlock(&g_q_mu); rt_nsapp_ensure(); pthread_mutex_lock(&g_q_mu); }
             if (me->is_main && rt_platform_active()) {
                 /* The main thread keeps AppKit's queue moving: worker threads may be waiting
                    on blocks queued with dispatch_sync. */
@@ -236,6 +281,7 @@ static bool rt_msg_send_notify(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
     RtSentMsg *s = (RtSentMsg *)rt_gui_xalloc(sizeof(RtSentMsg));
     s->hwnd = hwnd; s->msg = msg; s->wp = wp; s->lp = lp; s->unicode = unicode; s->notify = true;
     s->callback = cb; s->cb_data = data;
+    if (cb) s->from = me; /* the completion runs on this thread */
     pthread_mutex_lock(&g_q_mu);
     if (tq->sent_t) tq->sent_t->next = s; else tq->sent_h = s;
     tq->sent_t = s;
@@ -252,7 +298,7 @@ typedef struct {
 #define RT_MAX_TIMERS 512
 static RtTimer g_timers[RT_MAX_TIMERS];
 static pthread_mutex_t g_timer_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_next_timer_id = 0x7F00;
+static uint64_t g_next_timer_id = 0x7F01;
 
 static uint64_t rt_timer_set(uint64_t hwnd, uint64_t id, uint32_t ms, uint64_t proc, bool system) {
     if (hwnd && !rt_wnd(hwnd)) { g_last_error = 1400; return 0; }
@@ -272,8 +318,18 @@ static uint64_t rt_timer_set(uint64_t hwnd, uint64_t id, uint32_t ms, uint64_t p
         RtTimer *t = &g_timers[i];
         if (t->used) continue;
         t->used = true; t->hwnd = hwnd; t->tid = tid; t->proc = proc; t->system = system;
-        /* With no window, Windows picks the ID (and ignores the one given). */
-        t->id = hwnd ? id : (g_next_timer_id++ | 0x1u);
+        /* With no window, Windows picks an ID of its own, unique among the windowless timers. */
+        if (hwnd) t->id = id;
+        else {
+            bool taken;
+            do {
+                t->id = g_next_timer_id++;
+                if (g_next_timer_id > 0xFFFFu) g_next_timer_id = 0x7F01;
+                taken = false;
+                for (int k = 0; k < RT_MAX_TIMERS; k++)
+                    if (&g_timers[k] != t && g_timers[k].used && !g_timers[k].hwnd && g_timers[k].id == t->id) taken = true;
+            } while (taken);
+        }
         t->interval_ns = (uint64_t)ms * 1000000ULL; t->due_ns = now + t->interval_ns;
         r = t->id ? t->id : 1;
     }
@@ -792,7 +848,8 @@ static bool rt_peek_once(RtQueue *q, uint8_t *out, uint64_t fh, uint32_t lo, uin
     pthread_mutex_lock(&g_q_mu);
     RtQMsg *m = NULL;
     if (!qs || (qs & 0x8u)) m = rt_take_from(&q->post_h, &q->post_t, fh, lo, hi, remove);
-    if (!m && q->quit && (!qs || (qs & 0x8u)) && rt_filter_msg(lo, hi, WM_QUIT)) {
+    /* WM_QUIT comes back whatever range and window the call filters on */
+    if (!m && q->quit && (!qs || (qs & 0x8u))) {
         if (remove) q->quit = false;
         rt_write_msg(out, 0, WM_QUIT, (uint64_t)(int64_t)q->quit_code, 0, rt_msg_now(), g_cursor_x, g_cursor_y);
         pthread_mutex_unlock(&g_q_mu);
@@ -836,14 +893,26 @@ static bool rt_peek_once(RtQueue *q, uint8_t *out, uint64_t fh, uint32_t lo, uin
     return false;
 }
 
-/* Wait until something may be ready for this thread, or until `deadline`. */
-static void rt_queue_wait(RtQueue *q, uint64_t deadline) {
+/* Whether the queue holds something a GetMessage with these filters takes (g_q_mu held): sent
+   messages and completions always count, posted and input messages only when they match. */
+static bool rt_queue_ready_locked(RtQueue *q, uint64_t fh, uint32_t lo, uint32_t hi) {
+    if (q->sent_h || q->done_h || q->quit) return true;
+    return rt_take_from(&q->post_h, &q->post_t, fh, lo, hi, false) || rt_take_from(&q->in_h, &q->in_t, fh, lo, hi, false);
+}
+
+/* Wait until something may be ready for this thread, or until `deadline`. Messages the filters
+   leave out don't end the wait, so the main thread keeps reading AppKit events for the ones they
+   take. */
+static void rt_queue_wait(RtQueue *q, uint64_t deadline, uint64_t fh, uint32_t lo, uint32_t hi) {
     uint64_t t = rt_timer_next_due(q->tid);
     if (g_caret.hwnd && g_caret.next_ns && g_caret.next_ns < t) t = g_caret.next_ns;
     if (t < deadline) deadline = t;
+    /* AppKit starts when the main thread first waits: a worker creating the first window waits
+       for the main thread to run AppKit's queue */
+    if (q->is_main) rt_nsapp_ensure();
     if (q->is_main && rt_platform_active()) {
         pthread_mutex_lock(&g_q_mu);
-        bool pending = q->sent_h || q->post_h || q->in_h || q->quit;
+        bool pending = rt_queue_ready_locked(q, fh, lo, hi);
         q->waiting = !pending;
         pthread_mutex_unlock(&g_q_mu);
         if (!pending) rt_platform_pump(deadline);
@@ -851,7 +920,7 @@ static void rt_queue_wait(RtQueue *q, uint64_t deadline) {
         return;
     }
     pthread_mutex_lock(&g_q_mu);
-    if (!q->sent_h && !q->post_h && !q->in_h && !q->quit) {
+    if (!rt_queue_ready_locked(q, fh, lo, hi)) {
         q->waiting = true;
         rt_cond_wait_until(&q->cv, &g_q_mu, deadline == UINT64_MAX ? rt_monotonic_ns() + 1000000000ULL : deadline);
         q->waiting = false;
@@ -903,13 +972,14 @@ static bool rt_get_message(uint8_t *out, uint64_t fh, uint32_t lo, uint32_t hi) 
                 }
             }
         }
-        rt_queue_wait(q, rt_gui_headless() && q->is_main ? rt_monotonic_ns() + 20000000ULL : UINT64_MAX);
+        rt_queue_wait(q, rt_gui_headless() && q->is_main ? rt_monotonic_ns() + 20000000ULL : UINT64_MAX, fh, lo, hi);
     }
 }
 
 static bool rt_peek_message(uint8_t *out, uint64_t fh, uint32_t lo, uint32_t hi, uint32_t flags) {
     RtQueue *q = rt_myq();
     rt_caret_tick();
+    if (q->is_main) rt_nsapp_ensure();
     if (q->is_main && rt_platform_active()) rt_platform_pump(0);
     if (rt_peek_once(q, out, fh, lo, hi, flags)) {
         uint32_t m; memcpy(&m, out + 8, 4);
@@ -926,7 +996,7 @@ static void rt_wait_message(void) {
     RtQueue *q = rt_myq();
     uint8_t tmp[48];
     if (rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
-    rt_queue_wait(q, UINT64_MAX);
+    rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
 }
 
 /* GetQueueStatus / GetInputState */
@@ -947,7 +1017,7 @@ static uint32_t rt_queue_status(uint32_t flags) {
     pthread_mutex_unlock(&g_q_mu);
     if (rt_find_paint(q->tid, 0)) cur |= 0x20u;
     if (rt_timer_next_due(q->tid) <= rt_monotonic_ns()) cur |= 0x10u;
-    return ((nw & flags) << 16) | (cur & flags);
+    return ((cur & flags) << 16) | (nw & flags); /* high word: in the queue; low word: new since the last call */
 }
 
 /* ROSETTOST_GUI_DUMP=<dir>: after each WM_PAINT, write the top-level window's surface to
@@ -997,9 +1067,12 @@ static uint64_t rt_dispatch_message(const uint8_t *m, bool unicode) {
 }
 
 /* UpdateWindow / RedrawWindow(RDW_UPDATENOW): paint now. */
+#define RT_WM_UPDATE_NOW 0x7FFE0010u /* private: UpdateWindow for another thread's window */
 static void rt_wnd_update_now(uint64_t hwnd, bool children) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w || !rt_wnd_visible(w)) return;
+    /* the window procedure paints on the window's own thread, which the caller waits for */
+    if (w->tid != (uint32_t)rt_thread_id()) { rt_msg_send(hwnd, RT_WM_UPDATE_NOW, children, 0, true); return; }
     if (w->upd_frame && !w->upd.n) { w->upd_frame = false; rt_msg_send(hwnd, WM_NCPAINT, 1, 0, true); }
     w = rt_wnd(hwnd);
     if (w && (w->upd.n || w->internal_paint)) {
@@ -1155,5 +1228,5 @@ static bool rt_caret_show(uint64_t hwnd, bool show) {
 
 /* ---- MsgWaitForMultipleObjects ---- */
 static bool rt_gui_queue_has_input(uint32_t wake_mask) {
-    return (rt_queue_status(wake_mask) & 0xFFFFu) != 0;
+    return (rt_queue_status(wake_mask) >> 16) != 0;
 }

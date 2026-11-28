@@ -333,7 +333,7 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
             if (still) rt_msg_send(target, smsg, (uint64_t)code, ctl_lp, true);
             next = now + 50000000ULL;
         }
-        rt_queue_wait(q, next);
+        rt_queue_wait(q, next, 0, 0, 0);
     }
     w = rt_wnd(hwnd);
     s = w ? rt_scroll_of(w, bar) : NULL;

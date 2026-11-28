@@ -53,7 +53,9 @@ static void rt_wsp_put_w(RtWspOut *o, const uint16_t *s, int n) {
 
 /* The text of one string or character argument as UTF-16 (caller frees). `wide_arg` says
    whether the argument is UTF-16 or ANSI. */
-static uint16_t *rt_wsp_text(uint64_t p, bool wide_arg, bool is_char, int *len) {
+/* The text of a %s or %c argument. A string is read up to `max` units (-1: to its NUL), so a
+   precision bounds the read of a field without a terminator. */
+static uint16_t *rt_wsp_text(uint64_t p, bool wide_arg, bool is_char, int max, int *len) {
     uint16_t *w;
     if (is_char) {
         if (wide_arg) { w = rt_gui_xalloc(4); w[0] = (uint16_t)p; }
@@ -66,8 +68,20 @@ static uint16_t *rt_wsp_text(uint64_t p, bool wide_arg, bool is_char, int *len) 
         return w;
     }
     if (!p) w = rt_gui_wdup((const uint16_t *)u"(null)", -1);
-    else if (wide_arg) w = rt_gui_wdup((const uint16_t *)(uintptr_t)p, -1);
-    else w = rt_gui_a2w((const char *)(uintptr_t)p, -1);
+    else if (wide_arg) {
+        const uint16_t *src = (const uint16_t *)(uintptr_t)p;
+        int n = 0;
+        while ((max < 0 || n < max) && src[n]) n++;
+        w = rt_gui_wdup(src, n);
+    } else {
+        const char *src = (const char *)(uintptr_t)p;
+        int n = 0;
+        while ((max < 0 || n < max) && src[n]) n++;
+        char *tmp = (char *)rt_gui_xalloc((size_t)n + 1);
+        memcpy(tmp, src, (size_t)n);
+        w = rt_gui_a2w(tmp, -1);
+        free(tmp);
+    }
     *len = (int)rt_wcslen16(w);
     return w;
 }
@@ -116,7 +130,7 @@ static int rt_wsprintf(void *dst, bool wide, const void *fmt_p, RtWspArgs *args)
             bool wide_arg = text_size == 2 ? true : text_size == 1 ? false : (upper ? !wide : wide);
             bool is_char = type == 'c' || type == 'C';
             int len = 0;
-            uint16_t *t = rt_wsp_text(rt_wsp_arg(args), wide_arg, is_char, &len);
+            uint16_t *t = rt_wsp_text(rt_wsp_arg(args), wide_arg, is_char, is_char ? -1 : prec, &len);
             if (!is_char && prec >= 0 && len > prec) len = prec;
             int pad = width > len ? width - len : 0;
             if (!left) for (int k = 0; k < pad; k++) rt_wsp_put(&o, ' ');
@@ -464,6 +478,13 @@ RT_GUI_API(rt_api_show_owned_popups) {
     if (!rt_wnd(owner)) { g_last_error = 1400; GRET(0); return; }
     uint64_t tops[512];
     int n = rt_wnd_toplevels(tops, 512);
+    /* forget the hidden popups that have been destroyed since */
+    pthread_mutex_lock(&g_owned_hidden_mu);
+    for (int k = 0; k < g_owned_hidden_n;) {
+        if (!rt_wnd(g_owned_hidden[k])) g_owned_hidden[k] = g_owned_hidden[--g_owned_hidden_n];
+        else k++;
+    }
+    pthread_mutex_unlock(&g_owned_hidden_mu);
     for (int i = 0; i < n; i++) {
         RtWnd *w = rt_wnd(tops[i]);
         if (!w || w->owner != owner || !(w->style & WS_POPUP)) continue;
