@@ -123,6 +123,47 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 }
 
+static UINT wlen(const wchar_t *s) { UINT n = 0; while (s[n]) n++; return n; }
+/* The LCL's win32 menu calls (lcl/interfaces/win32/win32wsmenus.pp). AttachMenu inserts an
+   item as MFT_OWNERDRAW with its caption, plus MFT_SEPARATOR and MFS_DISABLED for a line. */
+static void lcl_attach(HMENU m, UINT id, const wchar_t *caption, BOOL line) {
+    MENUITEMINFOW mi = {0};
+    mi.cbSize = sizeof mi;
+    mi.fMask = MIIM_ID | MIIM_DATA | MIIM_STATE | MIIM_FTYPE | MIIM_STRING;
+    mi.wID = id;
+    mi.fType = MFT_OWNERDRAW | (line ? MFT_SEPARATOR : 0);
+    mi.fState = line ? MFS_DISABLED : MFS_ENABLED;
+    mi.dwTypeData = (wchar_t *)caption;
+    mi.cch = wlen(caption);
+    InsertMenuItemW(m, (UINT)GetMenuItemCount(m), TRUE, &mi);
+}
+/* UpdateCaption, which SetCaption, SetCheck and SetShortCut call, including its use of
+   MIIM_STRING (0x40) as a type bit. */
+static void lcl_update_caption(HMENU m, UINT id, const wchar_t *caption, BOOL enabled) {
+    MENUITEMINFOW mi = {0};
+    mi.cbSize = sizeof mi;
+    mi.fMask = MIIM_FTYPE | MIIM_STATE;
+    GetMenuItemInfoW(m, id, FALSE, &mi);
+    if (!(caption[0] == '-' && caption[1] == 0)) {
+        mi.fType = (mi.fType | MIIM_STRING) & ~(MFT_SEPARATOR | MFT_OWNERDRAW);
+        mi.fState = enabled ? MFS_ENABLED : MFS_GRAYED;
+        mi.dwTypeData = (wchar_t *)caption;
+        mi.cch = wlen(caption);
+        mi.fMask |= MIIM_STRING;
+    } else {
+        mi.fType = (mi.fType & ~MIIM_STRING) | MFT_SEPARATOR;
+        mi.fType &= ~MFT_OWNERDRAW;
+        mi.fState = MFS_DISABLED;
+    }
+    SetMenuItemInfoW(m, id, FALSE, &mi);
+    mi.fMask = MIIM_BITMAP;
+    mi.dwTypeData = NULL;
+    SetMenuItemInfoW(m, id, FALSE, &mi);
+    mi.fMask = MIIM_FTYPE;
+    mi.fType = (mi.fType | MFT_OWNERDRAW) & ~(MIIM_STRING | MFT_SEPARATOR);
+    SetMenuItemInfoW(m, id, FALSE, &mi);
+}
+
 void entry(void) {
     HINSTANCE hinst = GetModuleHandleW(NULL);
 
@@ -146,20 +187,22 @@ void entry(void) {
     HMENU bar = CreateMenu();
     HMENU file_menu = CreatePopupMenu();
     AppendMenuW(file_menu, MF_STRING, ID_MENU_EXIT, L"Quit");
-    /* An owner-drawn item with a caption, as the LCL inserts every popup item: AppKit can't
-       run the app's WM_DRAWITEM, so it shows the caption. */
-    MENUITEMINFOW od;
-    od.cbSize = sizeof od;
-    od.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_ID;
-    od.fType = MFT_OWNERDRAW;
-    od.wID = 202;
-    od.dwTypeData = L"Owner &Drawn\tCtrl+D";
-    od.cch = 0;
-    InsertMenuItemW(file_menu, 1, TRUE, &od);
-    /* the LCL's menu line: owner-drawn, captioned "-", without MFT_SEPARATOR */
-    od.wID = 203;
-    od.dwTypeData = L"-";
-    InsertMenuItemW(file_menu, 1, TRUE, &od);
+    /* Owner-drawn items as the LCL inserts every popup item (AttachMenu): AppKit can't run the
+       app's WM_DRAWITEM, so it shows the caption. The shortcut after the tab is the app's
+       label, not a key equivalent. */
+    lcl_attach(file_menu, 202, L"Owner &Drawn\tAlt+X", FALSE);
+    /* a menu line, then a check or shortcut update (UpdateCaption), which leaves it plain
+       MFT_OWNERDRAW: still a separator */
+    lcl_attach(file_menu, 203, L"-", TRUE);
+    lcl_update_caption(file_menu, 203, L"-", FALSE);
+    /* an item whose caption changes to "-" becomes a separator, and a line whose caption
+       changes to text becomes a command */
+    lcl_attach(file_menu, 204, L"Copy", FALSE);
+    lcl_update_caption(file_menu, 204, L"-", TRUE);
+    lcl_attach(file_menu, 205, L"-", TRUE);
+    lcl_update_caption(file_menu, 205, L"Paste", TRUE);
+    /* an enabled owner-drawn command captioned "-", never a separator, stays a command */
+    lcl_attach(file_menu, 206, L"-", FALSE);
     AppendMenuW(bar, MF_POPUP, (UINT_PTR)file_menu, L"File");
     SetMenu(hwnd, bar);
 

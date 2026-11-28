@@ -17,6 +17,7 @@ typedef struct {
     uint16_t *text;
     uint64_t data;    /* dwItemData */
     uint64_t bmp;     /* hbmpItem */
+    bool line;        /* last given MFT_SEPARATOR and no caption since (see rt_ns_item_is_separator) */
 } RtMenuItem;
 
 typedef struct {
@@ -322,33 +323,39 @@ static bool g_in_popup = false;
    MIIM_STRING, as the LCL gives every popup item its caption; without text it stays blank.
    shortcut: the app's own WM_DRAWITEM drawing (icons, colors) isn't shown; render it into the
    item's image when an app's menus need it. */
-/* A separator line: MFT_SEPARATOR, or an owner-drawn item captioned "-", the caption Delphi and
-   the LCL give a menu line (the LCL clears MFT_SEPARATOR and draws the line itself). */
+/* A separator line: MFT_SEPARATOR, or an owner-drawn item whose last type change before
+   becoming owner-drawn was MFT_SEPARATOR. The LCL inserts its menu lines as MFT_OWNERDRAW |
+   MFT_SEPARATOR, and every caption, check or shortcut update sets MFT_SEPARATOR and then plain
+   MFT_OWNERDRAW without a caption, so on Windows it draws the line itself. */
 static bool rt_ns_item_is_separator(const RtMenuItem *it) {
-    if (it->type & MF_SEPARATOR) return true;
-    return (it->type & MF_OWNERDRAW) && it->text && it->text[0] == '-' && it->text[1] == 0;
+    return (it->type & MF_SEPARATOR) || ((it->type & MF_OWNERDRAW) && it->line);
 }
 
+/* An owner-drawn item's shortcut text (after the tab) is the app's own label: it isn't bound as
+   a key equivalent, which would let AppKit take keys such as Option+X from the focused control.
+   shortcut: the label isn't shown either; draw it into an attributed title when apps need it. */
 static NSString *rt_ns_item_title(const RtMenuItem *it, NSString **key, NSEventModifierFlags *mods) {
     if ((it->type & MF_BITMAP) || ((it->type & MF_OWNERDRAW) && !it->text)) { *key = @""; *mods = 0; return @""; }
-    return rt_menu_title(it->text, key, mods);
+    NSString *title = rt_menu_title(it->text, key, mods);
+    if (it->type & MF_OWNERDRAW) { *key = @""; *mods = 0; }
+    return title;
 }
 
-/* ROSETTOST_GUI_SELFTEST: each menu bar item's title and its items' titles, as AppKit shows them. */
-static void rt_menu_selftest_print(uint64_t hmenu) {
-    RtMenu *bar = rt_menu(hmenu);
-    if (!bar) return;
-    for (int i = 0; i < bar->n; i++) {
-        NSString *key; NSEventModifierFlags mods;
-        NSMutableString *line = [NSMutableString stringWithString:rt_ns_item_title(&bar->items[i], &key, &mods)];
-        [line appendString:@":"];
-        RtMenu *sub = rt_menu(bar->items[i].sub);
-        bool first = true;
-        for (int j = 0; sub && j < sub->n; j++) {
-            if (rt_ns_item_is_separator(&sub->items[j])) continue;
-            if (!first) [line appendString:@","];
-            first = false;
-            [line appendString:rt_ns_item_title(&sub->items[j], &key, &mods)];
+/* ROSETTOST_GUI_SELFTEST: the installed Mac menu bar after the application menu, one line per
+   menu: its title, then each item's title, "<sep>" for a separator line and "[key]" after an
+   item with a key equivalent. */
+static void rt_menu_selftest_print(void) {
+    NSMenu *bar = [NSApp mainMenu];
+    for (NSInteger i = 1; i < [bar numberOfItems]; i++) {
+        NSMenuItem *top = [bar itemAtIndex:i];
+        NSMutableString *line = [NSMutableString stringWithFormat:@"%@:", [top title]];
+        NSMenu *sub = [top submenu];
+        for (NSInteger j = 0; j < [sub numberOfItems]; j++) {
+            NSMenuItem *ni = [sub itemAtIndex:j];
+            if (j) [line appendString:@","];
+            if ([ni isSeparatorItem]) { [line appendString:@"<sep>"]; continue; }
+            [line appendString:[ni title]];
+            if ([[ni keyEquivalent] length]) [line appendFormat:@"[%@]", [ni keyEquivalent]];
         }
         printf("[rosettost gui-selftest] menu=%s\n", [line UTF8String]);
     }
@@ -573,6 +580,7 @@ static bool rt_modify_menu(uint64_t hm, uint32_t pos, uint32_t flags, uint64_t i
     RtMenuItem *it = rt_menu_find(rt_menu(hm), pos, (flags & MF_BYPOSITION) != 0, &owner, &idx);
     if (!it) { g_last_error = 1456; return false; } /* ERROR_MENU_ITEM_NOT_FOUND */
     free(it->text); it->text = NULL;
+    it->line = false;
     it->type = flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR | MF_MENUBREAK | MF_MENUBARBREAK | MF_RIGHTJUSTIFY | MFT_RADIOCHECK | MF_POPUP);
     it->state = flags & (MF_GRAYED | MF_DISABLED | MF_CHECKED | MF_DEFAULT);
     if (flags & MF_POPUP) it->sub = id;
@@ -726,7 +734,12 @@ static bool rt_menu_item_info(uint64_t hm, uint32_t item, bool by_pos, uint8_t *
         uint32_t type, state; uint64_t id, sub, data, text, bmp;
         memcpy(&type, p + 8, 4); memcpy(&state, p + 12, 4); memcpy(&id, p + 16, 4); id &= 0xFFFFFFFFu;
         memcpy(&sub, p + 24, 8); memcpy(&data, p + 48, 8); memcpy(&text, p + 56, 8); memcpy(&bmp, p + 72, 8);
-        if (mask & (MIIM_FTYPE | MIIM_TYPE)) it->type = (it->type & MF_POPUP) | (type & ~MF_POPUP);
+        if (mask & (MIIM_FTYPE | MIIM_TYPE)) {
+            it->type = (it->type & MF_POPUP) | (type & ~MF_POPUP);
+            /* MFT_SEPARATOR makes the item a line until a string or bitmap type, or a new caption */
+            if (type & MF_SEPARATOR) it->line = true;
+            else if (!(type & MF_OWNERDRAW)) it->line = false;
+        }
         if (mask & MIIM_STATE) it->state = state;
         if (mask & MIIM_ID) it->id = id;
         if (mask & MIIM_SUBMENU) { it->sub = sub; if (sub) { it->type |= MF_POPUP; RtMenu *s = rt_menu(sub); if (s) s->popup = true; } else it->type &= ~MF_POPUP; }
@@ -735,6 +748,7 @@ static bool rt_menu_item_info(uint64_t hm, uint32_t item, bool by_pos, uint8_t *
         if ((mask & MIIM_STRING) || ((mask & MIIM_TYPE) && !(type & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR)))) {
             free(it->text);
             it->text = text ? rt_arg_wstr(text, wide) : NULL;
+            if (!(type & MF_SEPARATOR) || !(mask & (MIIM_FTYPE | MIIM_TYPE))) it->line = false; /* a new caption */
         }
         return true;
     }
