@@ -305,5 +305,20 @@ void entry(void) {
     cert_store_checks();
 
     FreeSid(everyone);
+    /* The pseudo token of GetCurrentProcessToken(), which Rust's std::env::home_dir passes. */
+    WCHAR prof[MAX_PATH];
+    DWORD prof_len = MAX_PATH;
+    check("profile_dir_pseudo_token", GetUserProfileDirectoryW((HANDLE)(LONG_PTR)-4, prof, &prof_len) && prof[1] == L':');
+    BYTE tu[256];
+    DWORD tu_len = 0;
+    check("token_user_pseudo_token", GetTokenInformation((HANDLE)(LONG_PTR)-4, TokenUser, tu, sizeof(tu), &tu_len) && tu_len > 0);
+
+    /* IsWellKnownSid against SIDs built for well-known types. */
+    BYTE wk[SECURITY_MAX_SID_SIZE];
+    DWORD wk_len = sizeof(wk);
+    check("well_known_world", CreateWellKnownSid(WinWorldSid, NULL, wk, &wk_len) && IsWellKnownSid(wk, WinWorldSid) && !IsWellKnownSid(wk, WinBuiltinAdministratorsSid));
+    wk_len = sizeof(wk);
+    check("well_known_admins", CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, wk, &wk_len) && IsWellKnownSid(wk, WinBuiltinAdministratorsSid) && !IsWellKnownSid(wk, WinWorldSid));
+
     finish("glue_security");
 }

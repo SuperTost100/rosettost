@@ -42,7 +42,7 @@ pub enum LiftError {
     #[error("PE entry point RVA 0x{0:x} is missing or not inside an executable section")]
     InvalidEntryPoint(u32),
     #[error(
-        "PE has IMAGE_FILE_RELOCS_STRIPPED and can't be placed at its preferred base (only x86 executables whose image fits there are supported)"
+        "PE has IMAGE_FILE_RELOCS_STRIPPED and can't be placed at its preferred base (a DLL without relocations, or an x86 executable whose image does not fit there)"
     )]
     RelocsStrippedUnsupported,
     #[error("combined multi-module image exceeds maximum size ({0} bytes)")]
@@ -669,6 +669,7 @@ const DYNAMIC_DLLS: &[&str] = &[
     "uxtheme.dll",
     "dwmapi.dll",
     "msimg32.dll",
+    "bcryptprimitives.dll",
 ];
 
 /// Lowered system APIs that `GetProcAddress` can return although nothing imports them.

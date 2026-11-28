@@ -104,8 +104,9 @@ pub struct CompatibilityReport {
     pub is_dll: bool,
     pub is_dotnet: bool,
     pub relocs_stripped: bool,
-    /// A module without relocations can't be placed at its preferred base: only an x86 main
-    /// executable whose whole combined image fits at its preferred base is supported.
+    /// A module without relocations can't be placed at its preferred base. A main executable
+    /// without relocations is supported: x64 and ARM64 ones are mapped at their preferred base
+    /// when the program starts, and an x86 one when its combined image fits there in the arena.
     pub relocs_stripped_unsupported: bool,
     pub has_tls: bool,
     pub has_delay_imports: bool,
@@ -238,6 +239,9 @@ pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
 fn normalize_dll(dll_lower: &str) -> &str {
     if is_crt_dll(dll_lower) {
         "crt"
+    } else if dll_lower == "combase.dll" || dll_lower.starts_with("api-ms-win-core-com-l") {
+        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase.
+        "ole32.dll"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
     } else {
@@ -1155,6 +1159,11 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
         ("crt", other) => crt_catalog::lookup_crt(dll_lower, other),
         ("msvcp60.dll", other) => crt_catalog::lookup_msvcp60(other),
+        // ntdll exports the C language handler too, and kernel32 forwards to it; older MinGW
+        // import libraries bind it there instead of to the C runtime.
+        ("kernel32.dll" | "ntdll.dll", "__C_specific_handler") => {
+            crt_catalog::lookup_crt("vcruntime140.dll", name)
+        }
 
         _ => None,
     }
@@ -1226,11 +1235,11 @@ pub fn audit_pe_graph(
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
         || (pe.relocs_stripped
-            && (pe.architecture != Architecture::X86
-                || u64::from(x86_image_va(
-                    pe.image_base,
-                    combined_image_size(pe, companion_dlls),
-                )) != pe.image_base));
+            && pe.architecture == Architecture::X86
+            && u64::from(x86_image_va(
+                pe.image_base,
+                combined_image_size(pe, companion_dlls),
+            )) != pe.image_base);
     let any_tls = pe.has_tls || companion_dlls.iter().any(|(_, d)| d.has_tls);
     let any_delay = pe.has_delay_imports || companion_dlls.iter().any(|(_, d)| d.has_delay_imports);
     let total_imports = supported_details.len() + unsupported_imports.len();

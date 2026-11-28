@@ -69,11 +69,15 @@ static uint64_t rt_guest_call4(CpuState *c, uint64_t fn, uint64_t a0, uint64_t a
 
 #define RT_HANDLE_KOBJ_OFFSET 0x400000ULL
 #define RT_MAX_KHANDLES 8192
+/* Handles are multiples of 4 and the kernel ignores their two low bits, as on Windows: an
+   OVERLAPPED's hEvent uses bit 0 to ask for no completion port packet. */
+#define RT_KH_IN_RANGE(h) ((h) >= RT_HANDLE_KOBJ_OFFSET && (h) < RT_HANDLE_KOBJ_OFFSET + 4ULL * RT_MAX_KHANDLES)
+#define RT_KH_SLOT(h) ((size_t)(((h) - RT_HANDLE_KOBJ_OFFSET) >> 2))
 #define RT_MAX_KOBJS 4096
 #define RT_PSEUDO_PROCESS (~0ULL)
 #define RT_PSEUDO_THREAD ((uint64_t)-2LL)
 enum { RT_KO_FREE = 0, RT_KO_EVENT, RT_KO_MUTEX, RT_KO_SEMAPHORE, RT_KO_TIMER, RT_KO_PROCESS,
-       RT_KO_THREAD_REF, RT_KO_TOKEN, RT_KO_OTHER };
+       RT_KO_THREAD_REF, RT_KO_TOKEN, RT_KO_OTHER, RT_KO_IOCP };
 
 typedef struct {
     uint8_t type;
@@ -126,8 +130,8 @@ static void rt_ko_broadcast(void) {
 }
 
 static RtKObj *rt_ko_get_locked(uint64_t h) {
-    if (h < RT_HANDLE_KOBJ_OFFSET || h >= RT_HANDLE_KOBJ_OFFSET + RT_MAX_KHANDLES) return NULL;
-    int32_t o = g_khandle_obj[h - RT_HANDLE_KOBJ_OFFSET];
+    if (!RT_KH_IN_RANGE(h)) return NULL;
+    int32_t o = g_khandle_obj[RT_KH_SLOT(h)];
     return o > 0 ? &g_kobjs[o - 1] : NULL;
 }
 
@@ -138,7 +142,7 @@ static uint64_t rt_ko_add_handle_locked(RtKObj *o) {
             g_khandle_flags[i] = 0;
             g_khandle_access[i] = 0x1FFFFFu;
             o->refs++;
-            return RT_HANDLE_KOBJ_OFFSET + i;
+            return RT_HANDLE_KOBJ_OFFSET + 4ULL * i;
         }
     }
     g_last_error = 4; /* ERROR_TOO_MANY_OPEN_FILES */
@@ -147,9 +151,9 @@ static uint64_t rt_ko_add_handle_locked(RtKObj *o) {
 
 /* The rights a handle was opened with (pseudo handles and non-object handles have all). */
 static uint32_t rt_ko_handle_access(uint64_t h) {
-    if (h < RT_HANDLE_KOBJ_OFFSET || h >= RT_HANDLE_KOBJ_OFFSET + RT_MAX_KHANDLES) return 0x1FFFFFu;
+    if (!RT_KH_IN_RANGE(h)) return 0x1FFFFFu;
     pthread_mutex_lock(&g_ko_mu);
-    uint32_t a = g_khandle_obj[h - RT_HANDLE_KOBJ_OFFSET] ? g_khandle_access[h - RT_HANDLE_KOBJ_OFFSET] : 0x1FFFFFu;
+    uint32_t a = g_khandle_obj[RT_KH_SLOT(h)] ? g_khandle_access[RT_KH_SLOT(h)] : 0x1FFFFFu;
     pthread_mutex_unlock(&g_ko_mu);
     return a;
 }
@@ -237,9 +241,9 @@ static uint64_t rt_ko_open(uint8_t type, const char *name) {
 }
 
 static bool rt_ko_close(uint64_t h) {
-    if (h < RT_HANDLE_KOBJ_OFFSET || h >= RT_HANDLE_KOBJ_OFFSET + RT_MAX_KHANDLES) return false;
+    if (!RT_KH_IN_RANGE(h)) return false;
     pthread_mutex_lock(&g_ko_mu);
-    size_t i = (size_t)(h - RT_HANDLE_KOBJ_OFFSET);
+    size_t i = RT_KH_SLOT(h);
     int32_t o = g_khandle_obj[i];
     if (o <= 0) { pthread_mutex_unlock(&g_ko_mu); return false; }
     g_khandle_obj[i] = 0;
@@ -256,19 +260,27 @@ static const char *rt_ko_name_w(const uint16_t *wname, char *buf, size_t cap, bo
     return buf;
 }
 
-/* An OVERLAPPED that completed synchronously signals its event (hEvent at offset 24; its low bit
-   only asks for no completion port notification). */
-static void rt_ko_ov_complete(void *ov) {
-    uint64_t ev = 0;
-    memcpy(&ev, (uint8_t*)ov + 24, 8);
-    ev &= ~1ULL;
-    if (!ev) return;
-    pthread_mutex_lock(&g_ko_mu);
-    RtKObj *o = rt_ko_get_locked(ev);
-    if (o && o->type == RT_KO_EVENT) { o->signaled = true; rt_ko_broadcast_locked(); }
-    pthread_mutex_unlock(&g_ko_mu);
-}
 #if defined(RT_HANDLE_FD_OFFSET)
+static void rt_iocp_post_for_fd(int fd, const uint8_t *ov, uint64_t status, uint64_t bytes);
+/* An OVERLAPPED that completed synchronously signals its event (hEvent at offset 24; its low bit
+   asks for no completion port packet) and, on success, queues a packet when the descriptor is
+   associated with a port and FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is not set, as on Windows.
+   A synchronous failure queues nothing. */
+static void rt_ko_ov_complete(int fd, void *ov) {
+    uint64_t ev = 0, status = 0, bytes = 0;
+    memcpy(&ev, (uint8_t*)ov + 24, 8);
+    memcpy(&status, ov, 8);
+    memcpy(&bytes, (uint8_t*)ov + 8, 8);
+    bool no_port = (ev & 1ULL) != 0;
+    ev &= ~1ULL;
+    if (ev) {
+        pthread_mutex_lock(&g_ko_mu);
+        RtKObj *o = rt_ko_get_locked(ev);
+        if (o && o->type == RT_KO_EVENT) { o->signaled = true; rt_ko_broadcast_locked(); }
+        pthread_mutex_unlock(&g_ko_mu);
+    }
+    if (!no_port && status == 0 && fd >= 0 && fd < 4096 && !(g_fd_iocp_modes[fd] & 1u)) rt_iocp_post_for_fd(fd, (const uint8_t*)ov, 0, bytes);
+}
 __attribute__((constructor)) static void rt_kobj_glue_init(void) { g_rt_ov_complete_hook = rt_ko_ov_complete; }
 #endif
 
@@ -740,7 +752,7 @@ static uint64_t rt_win_duplicate_handle_any(uint64_t src_proc, uint64_t src, uin
         pthread_mutex_lock(&g_ko_mu);
         RtKObj *o = rt_ko_get_locked(src);
         if (o) out = rt_ko_add_handle_locked(o);
-        if (out) g_khandle_access[out - RT_HANDLE_KOBJ_OFFSET] = g_khandle_access[src - RT_HANDLE_KOBJ_OFFSET]; /* same access */
+        if (out) g_khandle_access[RT_KH_SLOT(out)] = g_khandle_access[RT_KH_SLOT(src)]; /* same access */
         pthread_mutex_unlock(&g_ko_mu);
         if (!o) {
 #ifdef RT_HAVE_THREADS
@@ -768,7 +780,7 @@ static uint8_t g_fd_handle_flags[4096];
 static uint64_t rt_win_handle_info(uint64_t h, bool set, uint32_t mask, uint32_t flags, uint32_t *out) {
     uint8_t *slot = NULL;
     pthread_mutex_lock(&g_ko_mu);
-    if (rt_ko_get_locked(h)) slot = &g_khandle_flags[h - RT_HANDLE_KOBJ_OFFSET];
+    if (rt_ko_get_locked(h)) slot = &g_khandle_flags[RT_KH_SLOT(h)];
 #if defined(RT_HANDLE_FD_OFFSET)
     if (!slot) { int fd = rt_handle_to_fd(h); if (fd >= 0 && fd < 4096) slot = &g_fd_handle_flags[fd]; }
 #endif
@@ -954,6 +966,187 @@ static uint64_t rt_win_depth_slist(void *head) {
     pthread_mutex_unlock(&g_slist_mu);
     return n;
 }
+
+#if defined(RT_HANDLE_FD_OFFSET)
+/* --- I/O completion ports: a queue of packets {bytes, key, OVERLAPPED*, status} --- */
+static uint32_t rt_ntstatus_to_win32(uint64_t st);
+typedef struct { uint64_t key, ov, status; uint32_t bytes; } RtIocpPacket;
+typedef struct { RtIocpPacket *q; size_t head, len, cap; } RtIocp;
+
+static void rt_iocp_free(void *p) {
+    RtIocp *io = (RtIocp*)p;
+    free(io->q);
+    free(io);
+}
+
+static RtKObj *rt_iocp_get_locked(uint64_t h) {
+    RtKObj *o = rt_ko_get_locked(h);
+    return (o && o->type == RT_KO_IOCP) ? o : NULL;
+}
+
+static bool rt_iocp_push_locked(RtKObj *o, uint64_t key, uint64_t ov, uint64_t status, uint32_t bytes) {
+    RtIocp *io = (RtIocp*)o->ext;
+    if (io->len == io->cap) {
+        size_t cap = io->cap ? io->cap * 2 : 64;
+        RtIocpPacket *q = (RtIocpPacket*)malloc(cap * sizeof(RtIocpPacket));
+        if (!q) return false;
+        for (size_t i = 0; i < io->len; i++) q[i] = io->q[(io->head + i) % io->cap];
+        free(io->q);
+        io->q = q; io->head = 0; io->cap = cap;
+    }
+    io->q[(io->head + io->len) % io->cap] = (RtIocpPacket){ key, ov, status, bytes };
+    io->len++;
+    rt_ko_broadcast_locked();
+    return true;
+}
+
+/* Queues the packet of an overlapped operation on `fd` that completed with `status`, when the
+   descriptor is associated with a port. */
+static void rt_iocp_post_for_fd(int fd, const uint8_t *ov, uint64_t status, uint64_t bytes) {
+    if (fd < 0 || fd >= 4096) return;
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = g_fd_iocp_port[fd] ? rt_iocp_get_locked(g_fd_iocp_port[fd]) : NULL;
+    if (o) rt_iocp_push_locked(o, g_fd_iocp_key[fd], (uint64_t)(uintptr_t)ov, status, (uint32_t)bytes);
+    pthread_mutex_unlock(&g_ko_mu);
+}
+
+/* CreateIoCompletionPort(file, port, key, threads): a new port when `port` is NULL, and the file
+   (unless INVALID_HANDLE_VALUE) associated with the port under `key`. */
+static uint64_t rt_win_create_io_completion_port(uint64_t file, uint64_t port, uint64_t key) {
+    int fd = -1;
+    if (file != RT_INVALID_HANDLE) {
+        fd = rt_handle_to_fd(file);
+        /* shortcut: only file, pipe and socket handles (descriptors) can be associated; widen
+           this if an app associates another handle type. */
+        if (fd < 0 || fd >= 4096) { g_last_error = 6; return 0; }
+        if (g_fd_iocp_port[fd]) { g_last_error = 87; return 0; } /* already associated */
+    } else if (port) {
+        g_last_error = 87; return 0;
+    }
+    uint64_t h = port;
+    if (!port) {
+        RtIocp *io = (RtIocp*)calloc(1, sizeof(RtIocp));
+        if (!io) { g_last_error = 8; return 0; }
+        RtKObj *o = NULL;
+        h = rt_ko_create(RT_KO_IOCP, NULL, &o, NULL);
+        if (!h) { free(io); return 0; }
+        pthread_mutex_lock(&g_ko_mu);
+        o->ext = io; o->ext_free = rt_iocp_free;
+        pthread_mutex_unlock(&g_ko_mu);
+    } else {
+        pthread_mutex_lock(&g_ko_mu);
+        bool ok = rt_iocp_get_locked(port) != NULL;
+        pthread_mutex_unlock(&g_ko_mu);
+        if (!ok) { g_last_error = 6; return 0; }
+    }
+    if (fd >= 0) { g_fd_iocp_key[fd] = key; g_fd_iocp_port[fd] = h; }
+    g_last_error = 0;
+    return h;
+}
+
+static uint64_t rt_win_post_queued_completion_status(uint64_t port, uint32_t bytes, uint64_t key, uint64_t ov) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_iocp_get_locked(port);
+    bool ok = o && rt_iocp_push_locked(o, key, ov, 0, bytes);
+    pthread_mutex_unlock(&g_ko_mu);
+    if (!ok) { g_last_error = o ? 8 : 6; return 0; }
+    return 1;
+}
+
+/* Dequeues up to `max` packets into `out`, waiting up to `ms`. Returns the count, or 0 with the
+   Win32 error set: WAIT_TIMEOUT, WAIT_IO_COMPLETION after running APCs (alertable), or
+   ERROR_ABANDONED_WAIT_0 when the port was closed. */
+static uint32_t rt_iocp_dequeue(CpuState *c, uint64_t port, RtIocpPacket *out, uint32_t max, uint32_t ms, bool alertable) {
+    uint64_t deadline = rt_deadline_after_ms(ms);
+    uint32_t me = (uint32_t)rt_thread_id();
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_iocp_get_locked(port);
+    if (!o) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    o->refs++; /* the object outlives a CloseHandle while this thread waits */
+    uint32_t n = 0;
+    for (;;) {
+        if (rt_ko_get_locked(port) != o) { g_last_error = 735; break; } /* ERROR_ABANDONED_WAIT_0 */
+        RtIocp *io = (RtIocp*)o->ext;
+        while (n < max && io->len > 0) {
+            out[n++] = io->q[io->head];
+            io->head = (io->head + 1) % io->cap;
+            io->len--;
+        }
+        if (n > 0) break;
+        if (alertable && rt_apc_pending_locked(me)) {
+            rt_ko_unref_locked(o);
+            pthread_mutex_unlock(&g_ko_mu);
+            rt_apc_run_all(c);
+            g_last_error = RT_WAIT_IO_COMPLETION;
+            return 0;
+        }
+        if (rt_monotonic_ns() >= deadline) { g_last_error = RT_WAIT_TIMEOUT; break; }
+        rt_cond_wait_until(&g_ko_cv, &g_ko_mu, deadline);
+    }
+    rt_ko_unref_locked(o);
+    pthread_mutex_unlock(&g_ko_mu);
+    return n;
+}
+
+/* GetQueuedCompletionStatus: TRUE for a packet of a successful operation; FALSE with the packet
+   filled in and the operation's error for a failed one; FALSE with *ov = NULL when nothing came. */
+static uint64_t rt_win_get_queued_completion_status(CpuState *c, uint64_t port, uint32_t *bytes, uint64_t *key, uint64_t *ov, uint32_t ms) {
+    if (!bytes || !key || !ov) { g_last_error = 998; return 0; }
+    RtIocpPacket p;
+    if (rt_iocp_dequeue(c, port, &p, 1, ms, false) == 0) { *ov = 0; return 0; }
+    *bytes = p.bytes; *key = p.key; *ov = p.ov;
+    if (p.status != 0) { g_last_error = rt_ntstatus_to_win32((uint32_t)p.status); return 0; }
+    return 1;
+}
+
+/* GetQueuedCompletionStatusEx: OVERLAPPED_ENTRY is {key, OVERLAPPED*, Internal, bytes}. */
+static uint64_t rt_win_get_queued_completion_status_ex(CpuState *c, uint64_t port, uint8_t *entries, uint32_t max, uint32_t *removed, uint32_t ms, bool alertable) {
+    if (!entries || !removed || max == 0) { g_last_error = 87; return 0; }
+    RtIocpPacket p[64];
+    uint32_t n = rt_iocp_dequeue(c, port, p, max < 64 ? max : 64, ms, alertable);
+    *removed = n;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t *e = entries + (size_t)i * 32;
+        uint64_t b = p[i].bytes;
+        memcpy(e, &p[i].key, 8); memcpy(e + 8, &p[i].ov, 8); memcpy(e + 16, &p[i].status, 8); memcpy(e + 24, &b, 8);
+    }
+    return n > 0 ? 1 : 0;
+}
+
+/* SetFileCompletionNotificationModes: FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1) and
+   FILE_SKIP_SET_EVENT_ON_HANDLE (2). */
+static uint64_t rt_win_set_file_completion_notification_modes(uint64_t h, uint32_t flags) {
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0 || fd >= 4096) { g_last_error = 6; return 0; }
+    if (flags & ~3u) { g_last_error = 87; return 0; }
+    g_fd_iocp_modes[fd] = (uint8_t)flags;
+    return 1;
+}
+
+#endif
+
+/* CompareObjectHandles: whether two handles name the same kernel object. Kernel objects compare
+   by object. Two descriptors are the same object when they share their open file description,
+   which POSIX cannot ask directly. shortcut: descriptors compare by file identity, access mode
+   and offset, so two separate opens of one file at the same offset compare equal; use kcmp on
+   Linux or F_GETPATH plus a probe on macOS if an app depends on that. */
+static uint64_t rt_win_compare_object_handles(uint64_t a, uint64_t b) {
+    if (a == b) return 1;
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *oa = rt_ko_get_locked(a), *ob = rt_ko_get_locked(b);
+    pthread_mutex_unlock(&g_ko_mu);
+    if (oa || ob) return oa == ob;
+#if defined(RT_HANDLE_FD_OFFSET)
+    int fa = rt_handle_to_fd(a), fb = rt_handle_to_fd(b);
+    struct stat sa, sb;
+    if (fa < 0 || fb < 0 || fstat(fa, &sa) != 0 || fstat(fb, &sb) != 0) return 0;
+    if (sa.st_dev != sb.st_dev || sa.st_ino != sb.st_ino) return 0;
+    if ((fcntl(fa, F_GETFL) & O_ACCMODE) != (fcntl(fb, F_GETFL) & O_ACCMODE)) return 0;
+    return lseek(fa, 0, SEEK_CUR) == lseek(fb, 0, SEEK_CUR);
+#else
+    return 0;
+#endif
+}
 "#;
 
 /// Thread pool work items, emitted after the threading glue they start threads with.
@@ -1128,6 +1321,21 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_wait_for_multiple_objects_ex" => {
             "uint32_t _n = (uint32_t)c->rcx; c->rax = (_n == 0) ? (g_last_error = 87, 0xFFFFFFFFu) : rt_ko_wait(c, _n, (const uint64_t*)(uintptr_t)c->rdx, (uint32_t)c->r8 != 0, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20) != 0);"
         }
+        "rt_api_create_io_completion_port" => {
+            "c->rax = rt_win_create_io_completion_port(c->rcx, c->rdx, c->r8);"
+        }
+        "rt_api_post_queued_completion_status" => {
+            "c->rax = rt_win_post_queued_completion_status(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);"
+        }
+        "rt_api_get_queued_completion_status" => {
+            "c->rax = rt_win_get_queued_completion_status(c, c->rcx, (uint32_t*)(uintptr_t)c->rdx, (uint64_t*)(uintptr_t)c->r8, (uint64_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_get_queued_completion_status_ex" => {
+            "c->rax = rt_win_get_queued_completion_status_ex(c, c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28) != 0);"
+        }
+        "rt_api_set_file_completion_notification_modes" => {
+            "c->rax = rt_win_set_file_completion_notification_modes(c->rcx, (uint32_t)c->rdx);"
+        }
         "rt_api_signal_object_and_wait" => {
             "c->rax = rt_win_signal_and_wait(c, c->rcx, c->rdx, (uint32_t)c->r8, (uint32_t)c->r9 != 0);"
         }
@@ -1137,6 +1345,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_queue_user_apc" => "c->rax = rt_win_queue_user_apc(c->rcx, c->rdx, c->r8);",
         // DuplicateHandle(hSourceProcess, hSource, hTargetProcess, lpTarget, dwDesiredAccess,
         // bInheritHandle at [rsp+0x28], dwOptions at [rsp+0x30]).
+        "rt_api_compare_object_handles" => {
+            "c->rax = rt_win_compare_object_handles(c->rcx, c->rdx);"
+        }
         "rt_api_duplicate_handle" => {
             "c->rax = rt_win_duplicate_handle_any(c->rcx, c->rdx, c->r8, (uint64_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x30)); if (c->rax && c->r9) rt_win_handle_info(rd64(c->r9), true, 1u, (uint32_t)rd64(c->rsp + 0x28) ? 1u : 0u, NULL);"
         }

@@ -610,6 +610,10 @@ fail:
 pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
         // BSTRs. SysAllocString(psz), SysAllocStringLen(str, cch), SysAllocStringByteLen(psz, cb).
+        // No COM object sets error information, so there is never any to return.
+        "rt_api_get_error_info" => {
+            "uint64_t *_pp = (uint64_t*)(uintptr_t)c->rdx; if ((uint32_t)c->rcx != 0 || !_pp) c->rax = 0x80070057u; /* E_INVALIDARG */ else { *_pp = 0; c->rax = 1; /* S_FALSE */ }"
+        }
         "rt_api_sys_alloc_string" => {
             "c->rax = c->rcx ? rt_bstr_alloc(c->rcx, 2u * (uint64_t)rt_ole_wlen(c->rcx)) : 0;"
         }

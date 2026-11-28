@@ -22,12 +22,29 @@ These are the official Windows builds, translated and run with `rosettost run` (
 | BusyBox (busybox-w32)       | x86           | `sh`, `ls`, `sort`, `wc`, `sha256sum` and `tar` as single commands. Pipelines don't work on x86 yet           |
 | plink and pscp (PuTTY 0.85) | x64           | Print their versions, and plink completes an SSH key exchange with a local server                             |
 | 7-Zip (`7za`, `7zr`)        | ARM64, x86    | Create, list, test and extract `.7z` archives, and report a missing file or a wrong password with exit code 2 |
+| Lua 5.4.8 (LuaBinaries)     | x64, x86      | `lua54` runs a script with tables, string formatting, file I/O, `pcall` and coroutines; `luac54` compiles it |
+| XZ Utils 5.8.4              | x64, x86      | Compresses with `-9` and with four threads, and decompresses to the same bytes as the host's `xz`             |
+| Ninja 1.13.2                | x64           | Builds a two-step `build.ninja` whose rules run native programs, then finds nothing to do on the second run   |
+| just 1.59.0                 | x64           | Lists a justfile's recipes and runs recipes with arguments through `/bin/sh`                                  |
+| bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting (with `--allow-stubs`, see below)                                   |
+| Perl 5.32 (Strawberry Perl) | x64           | `perl -e` scripts, and ExifTool 13.64 reading the size and comment of a PNG (with `--allow-stubs`, see below) |
 
 Python loads its extension modules by name, so pass the ones a script needs with `--load-dll`:
 
 ```bash
 rosettost run --load-dll python/_socket.pyd --load-dll python/_sqlite3.pyd --load-dll python/select.pyd --load-dll python/unicodedata.pyd python/python.exe -- script.py
 ```
+
+Perl does the same with its XS modules, which ExifTool's package keeps in `exiftool_files/lib/auto/`. ExifTool's own `exiftool(-k).exe` only starts `perl.exe`, which a converted app can't do (see [Programs and DLLs](#programs-and-dlls)), so run the translated `perl.exe` on `exiftool.pl`:
+
+```bash
+E=exiftool_files
+DLLS=""
+for m in Fcntl POSIX File/Glob List/Util Cwd Encode Time/HiRes Data/Dumper Digest/MD5 MIME/Base64 IO Storable Compress/Raw/Zlib re mro; do DLLS="$DLLS --load-dll $E/lib/auto/$m/${m##*/}.xs.dll"; done
+rosettost run --allow-stubs $DLLS $E/perl.exe -- $E/exiftool.pl photo.png
+```
+
+bat and Perl import a few calls that belong to the GUI lowerings, which don't have them yet: `user32` keyboard-layout and window-owner queries in bat (`GetKeyboardLayout`, `ToUnicodeEx`, `GetWindowThreadProcessId`), and `InitCommonControls`, `CallMsgFilterA` and `PostThreadMessageA` in Perl, which also imports `WSCEnumProtocols` and msvcrt's `__pioinfo` table. `--allow-stubs` links them as stubs, and neither app calls them for the tasks above.
 
 ### GUI apps
 
@@ -60,12 +77,13 @@ The lifted CPUID reports exactly the x64 set above, so code behind a CPUID check
 
 - **C runtime.** About 1,100 exports of `msvcrt.dll` (MinGW apps), the UCRT (`ucrtbase.dll` and the `api-ms-win-crt-*` DLLs of MSVC `/MD` apps) and `vcruntime140.dll`: startup and exit handlers, stdio with the Windows `FILE` layout, file descriptors, the Windows `printf` and `scanf` rules, strings, wide strings, locale, time, math, threads, signals and `setjmp`/`longjmp`. Details in [scope.md](scope.md#the-c-runtime).
 - **Exceptions.** Structured exceptions (`__try`/`__except`/`__finally`, `RaiseException`, vectored handlers, the unhandled-exception filter) and C++ exceptions work on x64, ARM64 and x86, both when the handlers are guest code (MinGW, MSVC `/MT`) and when they are C runtime imports (`/MD`, `__CxxFrameHandler3` and `__CxxFrameHandler4`). Divide errors, `int3`, `ud2` and ARM64 `brk` raise the matching Windows exception. Details in [scope.md](scope.md#exceptions).
-- **System APIs.** Kernel objects and `WaitForMultipleObjects`, native child processes with pipes, named pipes and inherited handles, the Windows file calls on the Mac's own disk, Winsock over BSD sockets, the system root certificates through crypt32, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files, serial ports and the `KUSER_SHARED_DATA` page. Calls that can't work on a Mac fail with the documented Windows error.
+- **System APIs.** Kernel objects and `WaitForMultipleObjects`, I/O completion ports, native child processes with pipes (also the unnamed pipes Rust makes with `NtCreateNamedPipeFile`), named pipes and inherited handles, the Windows file calls on the Mac's own disk, Winsock over BSD sockets, the system root certificates through crypt32, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files, serial ports and the `KUSER_SHARED_DATA` page. Calls that can't work on a Mac fail with the documented Windows error.
 - **Registry.** `advapi32` keys and values go to `CFPreferences` plists in `~/Library/Preferences/`.
 - **Classic Win32 GUI.** A window manager and GDI rasterizer of Rosettost's own, written against Windows behaviour and drawn into AppKit windows: messages and timers, dialogs from resources, the standard controls, the comctl32 controls (tree view, list view, toolbar, status bar, tabs and others), the common file dialogs as Mac open and save panels, the clipboard on `NSPasteboard`, and menus in the Mac menu bar. Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE`, so the app shuts down through its own code. Apps draw the classic Windows look, because there are no visual styles, and printing fails as it does with no printer installed.
 
 ## Programs and DLLs
 
+- **Executables without base relocations** (old MinGW builds such as the official Lua and Perl ones) load at their preferred base, which their code and data hold as constants. A Mac reserves the low 4 GB of every process, so there only executables based above 4 GB can load; this hasn't been checked on a Mac yet.
 - **Companion DLLs** next to the `.exe` are found recursively and linked into one image, with export forwarders, `DllMain` attach and detach (thread notifications included), and `LoadLibrary` and `GetProcAddress`. A DLL the program only loads by name goes in with `--load-dll`.
 - **Static TLS** (`__declspec(thread)`, `thread_local`) gets a block per thread and module, and TLS callbacks run for process and thread attach and detach.
 - **Delay-loaded imports** are resolved at startup like normal imports.

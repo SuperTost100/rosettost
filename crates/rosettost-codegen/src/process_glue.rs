@@ -574,10 +574,10 @@ static uint64_t rt_win_get_exit_code_process(uint64_t h, uint32_t *code) {
 /* OpenProcess: the handle keeps the rights asked for (GENERIC_ALL and MAXIMUM_ALLOWED give all).
    IDs that are not positive host PIDs name no process: kill() would read them as groups. */
 static void rt_set_handle_access(uint64_t h, uint32_t access) {
-    if (!h || h < RT_HANDLE_KOBJ_OFFSET) return;
+    if (!RT_KH_IN_RANGE(h)) return;
     if (access & 0x12000000u) access = 0x1FFFFFu;
     pthread_mutex_lock(&g_ko_mu);
-    g_khandle_access[h - RT_HANDLE_KOBJ_OFFSET] = access;
+    g_khandle_access[RT_KH_SLOT(h)] = access;
     pthread_mutex_unlock(&g_ko_mu);
 }
 
@@ -815,6 +815,104 @@ static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const ui
     return 1;
 }
 
+/* --- Anonymous pipes through the NT calls, as Rust's std makes them: NtOpenFile opens the pipe
+   file system (\??\PIPE\), NtCreateNamedPipeFile under it with no name creates an unnamed pipe,
+   and NtOpenFile relative to that pipe with no name opens its other end. --- */
+static const char g_pipefs_tag = 0;
+static int g_anon_pipe_peer[4096]; /* the unopened other end of an unnamed pipe, plus 1 */
+static pthread_mutex_t g_anon_pipe_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* OBJECT_ATTRIBUTES: Length, RootDirectory at 8, ObjectName (UNICODE_STRING*) at 16, Attributes
+   at 24. The name is converted to UTF-8 in `name` (empty when there is none). */
+static bool rt_nt_object_attrs(const uint8_t *oa, uint64_t *root, char *name, size_t cap, uint32_t *attrs) {
+    if (!oa) return false;
+    uint64_t us = 0; uint32_t a = 0;
+    memcpy(root, oa + 8, 8); memcpy(&us, oa + 16, 8); memcpy(&a, oa + 24, 4);
+    *attrs = a;
+    name[0] = 0;
+    if (!us) return true;
+    uint16_t len = 0; uint64_t buf = 0;
+    memcpy(&len, (const void*)(uintptr_t)us, 2); memcpy(&buf, (const uint8_t*)(uintptr_t)us + 8, 8);
+    size_t n = len / 2u;
+    if (n == 0) return true;
+    if (!buf) return false;
+    uint16_t *w = (uint16_t*)malloc((n + 1) * 2);
+    if (!w) return false;
+    memcpy(w, (const void*)(uintptr_t)buf, n * 2); w[n] = 0;
+    bool ok = rt_utf16_to_utf8(w, name, cap);
+    free(w);
+    return ok;
+}
+
+static bool rt_is_pipefs_handle(uint64_t h) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_ko_get_locked(h);
+    bool yes = o && o->type == RT_KO_OTHER && o->ext == (void*)&g_pipefs_tag;
+    pthread_mutex_unlock(&g_ko_mu);
+    return yes;
+}
+
+static void rt_nt_iosb(uint8_t *iosb, uint32_t status, uint64_t info) {
+    if (!iosb) return;
+    uint64_t st = status;
+    memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8);
+}
+
+/* NtOpenFile. shortcut: only the pipe file system and the other end of an unnamed pipe open here;
+   other names fail with STATUS_NOT_SUPPORTED until an app needs NtOpenFile on files. */
+static uint32_t rt_nt_open_file(uint64_t *out, const uint8_t *oa, uint8_t *iosb) {
+    if (!out || !oa) return 0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    uint64_t root = 0; uint32_t attrs = 0; char name[1024];
+    if (!rt_nt_object_attrs(oa, &root, name, sizeof(name), &attrs)) return 0xC0000033u; /* OBJECT_NAME_INVALID */
+    bool inherit = (attrs & 0x2u) != 0; /* OBJ_INHERIT */
+    if (!root && (strcasecmp(name, "\\??\\PIPE\\") == 0 || strcasecmp(name, "\\Device\\NamedPipe\\") == 0)) {
+        RtKObj *o = NULL;
+        uint64_t h = rt_ko_create(RT_KO_OTHER, NULL, &o, NULL);
+        if (!h) return 0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
+        pthread_mutex_lock(&g_ko_mu);
+        o->ext = (void*)&g_pipefs_tag;
+        pthread_mutex_unlock(&g_ko_mu);
+        *out = h;
+        rt_nt_iosb(iosb, 0, 1); /* FILE_OPENED */
+        return 0;
+    }
+    int fd = root ? rt_handle_to_fd(root) : -1;
+    if (fd >= 0 && fd < 4096 && name[0] == 0) {
+        pthread_mutex_lock(&g_anon_pipe_mu);
+        int peer = g_anon_pipe_peer[fd] - 1;
+        g_anon_pipe_peer[fd] = 0;
+        pthread_mutex_unlock(&g_anon_pipe_mu);
+        if (peer < 0) return 0xC00000ACu; /* STATUS_PIPE_NOT_AVAILABLE */
+        rt_fd_set_inherit(peer, inherit);
+        *out = RT_HANDLE_FD_OFFSET + (uint64_t)peer;
+        rt_nt_iosb(iosb, 0, 1);
+        return 0;
+    }
+    return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+}
+
+/* NtCreateNamedPipeFile under the pipe file system with no name: an unnamed byte pipe, readable
+   or writable from this end as DesiredAccess asks. shortcut: named pipes are made with
+   CreateNamedPipe only; this call fails with STATUS_NOT_SUPPORTED for a name. */
+static uint32_t rt_nt_create_named_pipe_file(uint64_t *out, uint32_t access, const uint8_t *oa, uint8_t *iosb) {
+    if (!out || !oa) return 0xC000000Du;
+    uint64_t root = 0; uint32_t attrs = 0; char name[1024];
+    if (!rt_nt_object_attrs(oa, &root, name, sizeof(name), &attrs)) return 0xC0000033u;
+    if (!root || name[0] != 0 || !rt_is_pipefs_handle(root)) return 0xC00000BBu;
+    bool readable = (access & (0x80000000u | 0x1u)) != 0; /* GENERIC_READ, FILE_READ_DATA */
+    uint64_t r = 0, w = 0;
+    if (!rt_win_create_pipe_ex(&r, &w, NULL)) return 0xC000009Au;
+    int ours = (int)((readable ? r : w) - RT_HANDLE_FD_OFFSET), theirs = (int)((readable ? w : r) - RT_HANDLE_FD_OFFSET);
+    if (ours >= 4096 || theirs >= 4096) { rt_win_close_handle(r); rt_win_close_handle(w); return 0xC000009Au; }
+    rt_fd_set_inherit(ours, (attrs & 0x2u) != 0);
+    pthread_mutex_lock(&g_anon_pipe_mu);
+    g_anon_pipe_peer[ours] = theirs + 1;
+    pthread_mutex_unlock(&g_anon_pipe_mu);
+    *out = RT_HANDLE_FD_OFFSET + (uint64_t)ours;
+    rt_nt_iosb(iosb, 0, 2); /* FILE_CREATED */
+    return 0;
+}
+
 static uint64_t rt_win_peek_pipe(uint64_t h, void *buf, uint32_t size, uint32_t *read_out, uint32_t *avail_out, uint32_t *left_out) {
     int fd = rt_handle_to_fd(h);
     if (fd < 0) { g_last_error = 6; return 0; }
@@ -988,6 +1086,7 @@ static bool rt_close_pipe_instance(uint64_t h) {
     if (!srv) { pthread_mutex_unlock(&g_pipe_mu); return false; }
     g_pipe_inst[fd].srv = NULL;
     rt_mark_win_pipe(fd, false);
+    rt_fd_iocp_forget(fd);
     close(fd);
     if (--srv->instances == 0) {
         close(srv->listen_fd);
@@ -1064,6 +1163,10 @@ static void *rt_pipe_connect_thread(void *p) {
     RT_OV_SET_INFO(j->ov, 0);
     RT_OV_SET_STATUS(j->ov, status);
     ev = RT_OV_EVENT(j->ov);
+    /* An asynchronous completion queues a packet whatever its status, unless the event's low bit
+       asks for none. */
+    if (!(ev & 1ULL)) rt_iocp_post_for_fd(j->fd, j->ov, status, 0);
+    ev &= ~1ULL;
     if (ev) rt_win_event_op(ev, 0); else rt_ko_broadcast();
     free(j);
     return NULL;
@@ -1476,6 +1579,12 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_create_pipe" => {
             "c->rax = rt_win_create_pipe_ex((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_nt_open_file" => {
+            "c->rax = rt_nt_open_file((uint64_t*)(uintptr_t)c->rcx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9);"
+        }
+        "rt_api_nt_create_named_pipe_file" => {
+            "c->rax = rt_nt_create_named_pipe_file((uint64_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9);"
         }
         "rt_api_peek_named_pipe" => {
             "c->rax = rt_win_peek_pipe(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28));"

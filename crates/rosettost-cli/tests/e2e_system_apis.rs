@@ -115,6 +115,19 @@ fn child_processes_pipes_and_named_pipes() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// ninja reads its subprocess pipes through a completion port, and Rust's std makes its pipes
+/// with NtCreateNamedPipeFile and NtOpenFile.
+#[test]
+fn completion_ports_and_nt_pipes_behave_like_windows() {
+    let tmp = fresh_dir("iocp");
+    let Some(bin) = build_fixture(&tmp, "glue_iocp_win64", &["-lntdll"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_iocp=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn file_system_calls_follow_windows_rules() {
     let tmp = fresh_dir("files");
@@ -279,6 +292,70 @@ fn console_program_helpers_behave_like_windows() {
         .output()
         .unwrap();
     assert_all_checks_passed(&out, "glue_console_apps=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Cursor visibility, the window rectangle and WriteConsoleOutput on a real terminal: the fixture
+/// runs under `script` on an 80x24 pseudo-terminal.
+#[cfg(target_os = "linux")]
+#[test]
+fn console_cells_and_cursor_on_a_terminal() {
+    if Command::new("script")
+        .arg("--version")
+        .output()
+        .map(|o| !o.status.success())
+        .unwrap_or(true)
+    {
+        eprintln!("skipping: util-linux script not installed");
+        return;
+    }
+    let tmp = fresh_dir("console_cells");
+    let Some(bin) = build_fixture(&tmp, "glue_console_cells_win64", &[]) else {
+        return;
+    };
+    let out = Command::new("script")
+        .arg("-qfec")
+        .arg(format!("stty cols 80 rows 24; {}", bin.display()))
+        .arg("/dev/null")
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !text.contains("FAIL") && text.contains("glue_console_cells=ok"),
+        "console cell checks failed:\n{text}"
+    );
+    // Cursor hidden then shown again, and "Hi" written at row 2, column 3 in bright green with
+    // the cursor saved and restored around it.
+    for want in [
+        "\x1b[?25l",
+        "\x1b[?25h",
+        "\x1b7\x1b[2;3H\x1b[0;92;40mHi",
+        "\x1b[4;79H\x1b[0;37;40mzz\x1b[0m\x1b8",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text:?}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn raise_fail_fast_exception_ends_the_process_at_once() {
+    let tmp = fresh_dir("fail_fast");
+    let Some(bin) = build_fixture(&tmp, "glue_fail_fast_win64", &[]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout == "before\n" && stderr.contains("0xE0001234"),
+        "stdout {stdout:?}, stderr {stderr:?}"
+    );
+    #[cfg(unix)]
+    {
+        // The exit status keeps the low byte of the code, as a Unix process can.
+        assert_eq!(out.status.code(), Some(0x34), "{:?}", out.status);
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 
