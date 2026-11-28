@@ -56,8 +56,55 @@ static DWORD WINAPI pipe_server(LPVOID p) {
     return 0;
 }
 
+/* Activation contexts, as the SDK's ISOLATION_AWARE_ENABLED wrappers use them: the module's
+   context from QueryActCtxW, activation and deactivation by cookie, contexts from a manifest. */
+static void activation_contexts(void) {
+    ACTIVATION_CONTEXT_BASIC_INFORMATION bi;
+    SIZE_T need = 0;
+    zero(&bi, sizeof bi);
+    check("query_module_actctx", QueryActCtxW(QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS | QUERY_ACTCTX_FLAG_NO_ADDREF, (HANDLE)GetModuleHandleW(NULL), NULL,
+                                              ActivationContextBasicInformation, &bi, sizeof bi, &need) &&
+                                     bi.hActCtx != NULL && need == sizeof bi);
+    SetLastError(0);
+    check_num("query_actctx_small_buffer", !QueryActCtxW(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, NULL, NULL, ActivationContextBasicInformation, &bi, 4, &need) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == sizeof bi, GetLastError());
+    HANDLE cur = (HANDLE)1;
+    check("no_active_actctx", GetCurrentActCtx(&cur) && cur == NULL);
+    ULONG_PTR cookie = 0, cookie2 = 0;
+    check("activate_actctx", ActivateActCtx(bi.hActCtx, &cookie) && cookie != 0 && GetCurrentActCtx(&cur) && cur == bi.hActCtx);
+    zero(&bi, sizeof bi);
+    check("query_active_actctx", QueryActCtxW(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, NULL, NULL, ActivationContextBasicInformation, &bi, sizeof bi, NULL) && bi.hActCtx == cur);
+    check("activate_nested", ActivateActCtx(cur, &cookie2) && cookie2 != cookie);
+    check("deactivate_actctx", DeactivateActCtx(0, cookie2) && DeactivateActCtx(0, cookie) && GetCurrentActCtx(&cur) && cur == NULL);
+    /* a manifest that isn't there; one that is */
+    ACTCTXW ac;
+    zero(&ac, sizeof ac);
+    ac.cbSize = sizeof ac;
+    ac.lpSource = L"C:\\no\\such\\app.manifest";
+    SetLastError(0);
+    HANDLE missing = CreateActCtxW(&ac);
+    check_num("create_actctx_missing_file", missing == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, GetLastError());
+    HANDLE mf = CreateFileA("app.manifest", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD wr;
+    static const char manifest[] = "<?xml version=\"1.0\"?><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"/>";
+    WriteFile(mf, manifest, sizeof manifest - 1, &wr, NULL);
+    CloseHandle(mf);
+    ac.lpSource = L"app.manifest";
+    HANDLE made = CreateActCtxW(&ac);
+    check("create_actctx", made != INVALID_HANDLE_VALUE && made != NULL && ActivateActCtx(made, &cookie) && DeactivateActCtx(0, cookie));
+    if (made != INVALID_HANDLE_VALUE) ReleaseActCtx(made);
+    /* no assembly redirects a DLL here */
+    ACTCTX_SECTION_KEYED_DATA kd;
+    zero(&kd, sizeof kd);
+    kd.cbSize = sizeof kd;
+    SetLastError(0);
+    check_num("find_actctx_section_string", !FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"comctl32.dll", &kd) &&
+              GetLastError() == ERROR_SXS_KEY_NOT_FOUND, GetLastError());
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    activation_contexts();
     char out[512];
     DWORD broken = 0;
 

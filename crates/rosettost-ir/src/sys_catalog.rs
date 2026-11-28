@@ -383,6 +383,13 @@ sys_table! {
     "kernel32": "SearchPathA" => FileIo, "rt_api_search_path_a", "program folder, cwd, PATH";
     "kernel32": "SearchPathW" => FileIo, "rt_api_search_path_w", "program folder, cwd, PATH";
     "kernel32": "SetSearchPathMode" => FileIo, "rt_api_set_search_path_mode", "safe search mode, until made permanent";
+    "kernel32": "CreateActCtxW" => SystemInfo, "rt_api_create_act_ctx_w", "a context handle for an existing manifest";
+    "kernel32": "QueryActCtxW" => SystemInfo, "rt_api_query_act_ctx_w", "ActivationContextBasicInformation";
+    "kernel32": "ActivateActCtx" => SystemInfo, "rt_api_activate_act_ctx", "per-thread stack of cookies";
+    "kernel32": "DeactivateActCtx" => SystemInfo, "rt_api_deactivate_act_ctx", "per-thread stack of cookies";
+    "kernel32": "GetCurrentActCtx" => SystemInfo, "rt_api_get_current_act_ctx", "the top of the thread's stack";
+    "kernel32": "ReleaseActCtx" | "AddRefActCtx" => SystemInfo, "rt_api_release_act_ctx", "contexts hold nothing to free";
+    "kernel32": "FindActCtxSectionStringW" => SystemInfo, "rt_api_find_act_ctx_section_string_w", "ERROR_SXS_KEY_NOT_FOUND: no assembly redirections";
     "kernel32": "NeedCurrentDirectoryForExePathA" => FileIo, "rt_api_need_current_dir_for_exe_path", "NoDefaultCurrentDirectoryInExePath";
     "kernel32": "NeedCurrentDirectoryForExePathW" => FileIo, "rt_api_need_current_dir_for_exe_path", "NoDefaultCurrentDirectoryInExePath";
     "kernel32": "MoveFileA" => FileIo, "rt_api_move_file_a", "rename (copy across volumes)";
