@@ -84,7 +84,11 @@ fn assert_all_checks_passed(out: &Output, done_marker: &str) {
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(out.status.success(), "exit {:?}: {stdout}", out.status.code());
+    assert!(
+        out.status.success(),
+        "exit {:?}: {stdout}",
+        out.status.code()
+    );
 }
 
 fn run_headless(bin: &Path) -> Output {

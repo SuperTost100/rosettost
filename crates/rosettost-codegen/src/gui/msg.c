@@ -883,7 +883,10 @@ static bool rt_get_message(uint8_t *out, uint64_t fh, uint32_t lo, uint32_t hi) 
         }
         if (rt_gui_headless() || !(q->is_main && rt_platform_active())) {
             if (rt_gui_headless() && q->is_main) {
-                if (++idle_rounds > 1 && !rt_headless_idle_close(q)) {
+                /* shortcut: "idle" is one second with nothing queued for this thread, which a
+                   worker that takes longer to post its result would cut short; give headless
+                   runs an explicit end signal if an app needs longer. */
+                if (++idle_rounds > 50 && !rt_headless_idle_close(q)) {
                     uint64_t tops[512]; int n = rt_wnd_toplevels(tops, 512), mine = 0;
                     for (int i = 0; i < n; i++) { RtWnd *w = rt_wnd(tops[i]); if (w && w->tid == q->tid) mine++; }
                     if (!mine && !rt_timer_any(q->tid)) { rt_write_msg(out, 0, WM_QUIT, 0, 0, rt_msg_now(), 0, 0); return false; }

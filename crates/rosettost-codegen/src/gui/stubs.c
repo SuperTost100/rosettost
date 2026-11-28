@@ -23,11 +23,11 @@ static void rt_platform_menus_changed(uint64_t hwnd) { (void)hwnd; }
 #endif
 #endif
 
-#ifndef RT_GUI_HAVE_RESOURCES
-static bool rt_draw_icon_ex(uint64_t hdc, int x, int y, uint64_t hicon, int cx, int cy) { (void)hdc; (void)x; (void)y; (void)hicon; (void)cx; (void)cy; return false; }
-static uint64_t rt_load_icon_res(uint64_t hinst, const uint16_t *name, uint16_t id, bool cursor, int cx, int cy) {
-    (void)hinst; (void)name; (void)cx; (void)cy;
-    /* until resources.c: a generic handle */
-    return (cursor ? 0x05000000ULL | 32512u : 0x06000000ULL | 32512u) | (id ? 0 : 0);
+/* Icons drawn by the static and button controls. */
+#ifdef RT_GUI_HAVE_RESOURCES
+static bool rt_draw_icon_ex(uint64_t hdc, int x, int y, uint64_t hicon, int cx, int cy) {
+    return rt_icon_draw(hdc, x, y, hicon, cx, cy, 0, RT_DI_MASK | RT_DI_IMAGE);
 }
+#else
+static bool rt_draw_icon_ex(uint64_t hdc, int x, int y, uint64_t hicon, int cx, int cy) { (void)hdc; (void)x; (void)y; (void)hicon; (void)cx; (void)cy; return false; }
 #endif
