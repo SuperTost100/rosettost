@@ -1,15 +1,21 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use rosettost_codegen::{CompileTarget, UnsupportedSites, build_output, scan_unsupported_sites};
+use rosettost_codegen::{
+    BuildProgress, CompileTarget, EmitResult, UnsupportedSites, build_output_with_progress,
+    scan_unsupported_sites,
+};
 use rosettost_ir::audit_pe_graph;
 use rosettost_lift::{
     LiftOptions, default_dll_search_dirs, discover_companion_dlls, lift_pe_with_dlls,
 };
 use rosettost_pe::PeFile;
 use std::fs;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static RUN_SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -306,6 +312,8 @@ fn cmd_convert(
     emit_only: bool,
     host_binary: bool,
 ) -> Result<()> {
+    let progress = Progress::new();
+    progress.phase("reading and lifting");
     let bytes = fs::read(input).with_context(|| format!("reading {}", input.display()))?;
     let pe = PeFile::parse(bytes).with_context(|| format!("parsing PE {}", input.display()))?;
     let main_exe_name = input.file_name().and_then(|s| s.to_str());
@@ -335,8 +343,12 @@ fn cmd_convert(
         );
     };
 
-    let result = build_output(&module, output, target)
+    let lift_time = progress.elapsed();
+    let build_start = Instant::now();
+    let result = build_with_progress(&module, output, target, &progress)
         .with_context(|| format!("generating output at {}", output.display()))?;
+    let build_time = build_start.elapsed();
+    progress.finish();
 
     let dll_note = if dlls.is_empty() {
         String::new()
@@ -363,7 +375,113 @@ fn cmd_convert(
             sites.top_summary(8)
         );
     }
+    if target != CompileTarget::EmitOnly {
+        println!("{}", timing_summary(lift_time, build_time, &result));
+    }
     Ok(())
+}
+
+/// One line that says where the conversion spent its time.
+fn timing_summary(lift: Duration, build: Duration, result: &EmitResult) -> String {
+    let st = &result.stats;
+    let emit = build.saturating_sub(st.compile_time + st.link_time);
+    format!(
+        "Time: {:.1} s (read and lift {:.1} s, write C {:.1} s, clang {:.1} s for {} units on {} jobs, link {:.1} s)",
+        (lift + build).as_secs_f64(),
+        lift.as_secs_f64(),
+        emit.as_secs_f64(),
+        st.compile_time.as_secs_f64(),
+        st.units,
+        st.jobs,
+        st.link_time.as_secs_f64()
+    )
+}
+
+fn build_with_progress(
+    module: &rosettost_ir::TranslatedModule,
+    output: &Path,
+    target: CompileTarget,
+    progress: &Progress,
+) -> Result<EmitResult, rosettost_codegen::CodegenError> {
+    progress.phase("writing C");
+    build_output_with_progress(module, output, target, &|p| match p {
+        BuildProgress::Compiling(c) => progress.phase(&format!(
+            "compiling {}% ({}/{} units, {} jobs)",
+            c.percent(),
+            c.done_units,
+            c.total_units,
+            c.jobs
+        )),
+        BuildProgress::Linking => progress.phase("linking"),
+        BuildProgress::Signing => progress.phase("signing"),
+    })
+}
+
+/// A progress line on stderr for long conversions. It shows only when stderr is a terminal
+/// and the conversion has run for a second, so short conversions and piped or logged output
+/// get nothing extra, and it is erased when the conversion ends.
+struct Progress {
+    start: Instant,
+    terminal: bool,
+    state: Mutex<ProgressState>,
+}
+
+#[derive(Default)]
+struct ProgressState {
+    shown: bool,
+    last_draw: Option<Instant>,
+    last_text: String,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Progress {
+            start: Instant::now(),
+            terminal: std::io::stderr().is_terminal(),
+            state: Mutex::new(ProgressState::default()),
+        }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn phase(&self, text: &str) {
+        if !self.terminal || self.start.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        // Redraw at most ten times a second, except when the phase itself changes.
+        let same_phase = st.last_text.split(' ').next() == text.split(' ').next();
+        if same_phase
+            && st
+                .last_draw
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(100))
+        {
+            return;
+        }
+        let secs = self.start.elapsed().as_secs();
+        eprint!("\r\x1b[2Krosettost: {text} [{secs} s]");
+        let _ = std::io::stderr().flush();
+        st.shown = true;
+        st.last_draw = Some(Instant::now());
+        st.last_text = text.to_string();
+    }
+
+    fn finish(&self) {
+        let mut st = self.state.lock().unwrap();
+        if st.shown {
+            eprint!("\r\x1b[2K");
+            let _ = std::io::stderr().flush();
+            st.shown = false;
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 fn cmd_run(
@@ -398,6 +516,9 @@ fn cmd_run(
     };
 
     let build_into = |dir: &Path| -> Result<()> {
+        // Progress is erased when it drops here, before the translated app writes anything.
+        let progress = Progress::new();
+        progress.phase("lifting");
         let module = lift_pe_with_dlls(
             &pe,
             main_exe_name,
@@ -406,7 +527,7 @@ fn cmd_run(
             LiftOptions { allow_stubs },
         )
         .with_context(|| format!("lifting {}", input.display()))?;
-        build_output(&module, &dir.join(&out_name), target)
+        build_with_progress(&module, &dir.join(&out_name), target, &progress)
             .with_context(|| format!("building runnable output for {}", input.display()))?;
         Ok(())
     };
