@@ -171,8 +171,9 @@ fn security_tokens_descriptors_and_hashes() {
 
 #[test]
 fn serial_port_calls_on_a_terminal() {
-    // util-linux `script` gives the fixture a pseudo-terminal, which takes termios like a
-    // serial device does.
+    // `script` gives the fixture a pseudo-terminal, which takes termios like a serial device
+    // does. util-linux takes the command after -c and the log file last; BSD `script` on macOS
+    // takes the log file first and the command after it.
     if !common::require_tool("script") {
         return;
     }
@@ -180,10 +181,13 @@ fn serial_port_calls_on_a_terminal() {
     let Some(bin) = build_fixture(&tmp, "glue_comm_win64", &[]) else {
         return;
     };
-    let out = Command::new("script")
-        .arg("-qfec")
-        .arg(&bin)
-        .arg("/dev/null")
+    let mut cmd = Command::new("script");
+    if cfg!(target_os = "macos") {
+        cmd.arg("-q").arg("/dev/null").arg(&bin);
+    } else {
+        cmd.arg("-qfec").arg(&bin).arg("/dev/null");
+    }
+    let out = cmd
         .current_dir(&tmp)
         .stdin(std::process::Stdio::null())
         .output()
