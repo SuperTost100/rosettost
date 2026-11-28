@@ -220,5 +220,10 @@ void entry(void) {
     loader_checks();
     shell_checks();
     char_checks();
+    /* No COM object leaves error information behind. */
+    IErrorInfo *err_info = (IErrorInfo *)1;
+    check("get_error_info_none", GetErrorInfo(0, &err_info) == S_FALSE && err_info == NULL);
+    check("get_error_info_reserved", GetErrorInfo(1, &err_info) == E_INVALIDARG);
+
     finish("glue_ole");
 }

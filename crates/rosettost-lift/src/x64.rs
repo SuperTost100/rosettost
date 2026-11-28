@@ -97,6 +97,27 @@ impl Lifter for X64Lifter {
                 }
             }
         }
+        // An image linked without relocations has no list of its pointers, so look for them in
+        // its data instead: every 8-byte window, at any offset because packed structs hold
+        // unaligned pointers, that holds an address in an executable section. Such a match is
+        // only a weak candidate, which decoding drops when it is not code.
+        if pe.relocs_stripped {
+            for s in pe.sections.iter().filter(|s| !s.executable) {
+                let start = s.raw_offset as usize;
+                let end = start.saturating_add(s.raw_size as usize).min(pe.raw.len());
+                let mut pos = start;
+                while pos + 8 <= end {
+                    let va = u64::from_le_bytes(pe.raw[pos..pos + 8].try_into().unwrap());
+                    if let Some(target_rva) = va_to_rva(pe, va)
+                        && is_exec_rva(pe, target_rva)
+                        && !is_strictly_inside_pdata(&pdata_ranges, target_rva)
+                    {
+                        func_queue.push_back((target_rva, true));
+                    }
+                    pos += 1;
+                }
+            }
+        }
 
         // First pass: discover all reachable functions and their decoded instructions + local
         // switch targets. A weak candidate rejected here is still lifted if real code later
@@ -1808,7 +1829,16 @@ fn lift_instruction(
         }
         _ if instr.condition_code() != ConditionCode::None && is_setcc(m) => {
             let cond = cond_expr(instr.condition_code());
-            write_op(pe, instr, 0, &format!("({cond}) ? 1ULL : 0ULL"), out);
+            match (instr.op0_kind(), reg_field(instr.op0_register())) {
+                // A byte store instead of masking the whole register: clang 18's x86 backend
+                // crashes ("Cannot select ... trunc to i64") on the masked form inside carry
+                // chains, which multi-precision code is full of. The hosts are little-endian,
+                // so the first byte of the field is the low byte of the register.
+                (OpKind::Register, Some((field, RegSlice::Low8))) => out.push(format!(
+                    "*(uint8_t *)&c->{field} = (uint8_t)(({cond}) ? 1u : 0u);"
+                )),
+                _ => write_op(pe, instr, 0, &format!("({cond}) ? 1ULL : 0ULL"), out),
+            }
         }
 
         // --- Counter-based branches (loop / loope / loopne / jrcxz / jecxz) ---

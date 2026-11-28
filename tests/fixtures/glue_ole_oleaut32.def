@@ -11,3 +11,4 @@ VariantClear @9 NONAME
 VariantCopy @10 NONAME
 SysStringByteLen @149 NONAME
 SysAllocStringByteLen @150 NONAME
+GetErrorInfo @200 NONAME

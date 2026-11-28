@@ -9,6 +9,9 @@ NTSTATUS NTAPI RtlGetVersion(PRTL_OSVERSIONINFOW info);
 ULONG NTAPI RtlNtStatusToDosError(NTSTATUS status);
 NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
 NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG, PLARGE_INTEGER, PULONG);
+PPEB NTAPI RtlGetCurrentPeb(void);
+HRESULT WINAPI WerSetFlags(DWORD flags);
+HRESULT WINAPI WerGetFlags(HANDLE process, PDWORD flags);
 
 static WCHAR g_wbuf[1024];
 static char g_buf[1024];
@@ -282,6 +285,66 @@ void entry(void) {
     check_num("text_attribute_needs_console", !SetConsoleTextAttribute(g_out, FOREGROUND_RED) && GetLastError() == ERROR_INVALID_HANDLE, GetLastError());
     check("console_output_cp", SetConsoleOutputCP(1252) && GetConsoleOutputCP() == 1252 && SetConsoleOutputCP(CP_UTF8));
     check("no_console_window", GetConsoleWindow() == NULL);
+    CONSOLE_CURSOR_INFO cci = { 25, TRUE };
+    SetLastError(0);
+    check_num("cursor_info_needs_console", !SetConsoleCursorInfo(g_out, &cci) && GetLastError() == ERROR_INVALID_HANDLE, GetLastError());
+
+    /* CPU time of the whole machine: the kernel time includes the idle time, as on Windows. */
+    FILETIME idle, kern, user, idle2, kern2, user2;
+    check("system_times", GetSystemTimes(&idle, &kern, &user));
+    Sleep(30);
+    GetSystemTimes(&idle2, &kern2, &user2);
+    ULONGLONG i1 = ((ULONGLONG)idle.dwHighDateTime << 32) | idle.dwLowDateTime, k1 = ((ULONGLONG)kern.dwHighDateTime << 32) | kern.dwLowDateTime;
+    ULONGLONG i2 = ((ULONGLONG)idle2.dwHighDateTime << 32) | idle2.dwLowDateTime, k2 = ((ULONGLONG)kern2.dwHighDateTime << 32) | kern2.dwLowDateTime;
+    check("system_times_kernel_includes_idle", k1 >= i1 && k2 >= k1 && i2 >= i1);
+
+    /* Windows Error Reporting flags and the priority boost are kept for their getters. */
+    DWORD wer = 0;
+    check("wer_flags", WerSetFlags(4 /* WER_FAULT_REPORTING_NO_UI */) == S_OK && WerGetFlags(GetCurrentProcess(), &wer) == S_OK && wer == 4);
+    BOOL boost_off = FALSE;
+    check("priority_boost", SetProcessPriorityBoost(GetCurrentProcess(), TRUE) && GetProcessPriorityBoost(GetCurrentProcess(), &boost_off) && boost_off);
+
+    /* The PEB, from ntdll and from the TEB. */
+    check("current_peb", RtlGetCurrentPeb() != NULL && RtlGetCurrentPeb() == NtCurrentTeb()->ProcessEnvironmentBlock);
+
+    /* The thread's stack: one reservation that VirtualQuery and the TEB agree on. */
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    check("stack_query", VirtualQuery(&mbi, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT);
+    char *lo = (char *)mbi.AllocationBase, *probe = (char *)&mbi;
+    check("stack_allocation_base", lo && lo < probe && probe - lo < (64 << 20) && (char *)tib->StackLimit == lo && (char *)tib->StackBase > probe);
+    /* A stack page VirtualProtect changed reports its own protection, in a region of its own. */
+    char *guard = lo + 2 * 4096;
+    DWORD old_prot = 0;
+    check("protect_stack_page", VirtualProtect(guard, 4096, PAGE_READONLY, &old_prot) && old_prot == PAGE_READWRITE);
+    MEMORY_BASIC_INFORMATION gm;
+    check_num("stack_page_protection", VirtualQuery(guard, &gm, sizeof(gm)) == sizeof(gm) && gm.Protect == PAGE_READONLY
+              && gm.RegionSize == 4096 && gm.AllocationBase == lo, gm.Protect * 100000ull + gm.RegionSize);
+    VirtualProtect(guard, 4096, PAGE_READWRITE, &old_prot);
+    check("stack_page_restored", VirtualQuery(guard, &gm, sizeof(gm)) == sizeof(gm) && gm.Protect == PAGE_READWRITE && gm.RegionSize > 4096);
+
+    /* Drive C: is the only DOS device. */
+    WCHAR dev[64];
+    DWORD dn = QueryDosDeviceW(L"C:", dev, 64);
+    check_num("dos_device_c", dn == 25 && wstarts(dev, L"\\Device\\HarddiskVolume") && dev[23] == 0 && dev[24] == 0, dn);
+    SetLastError(0);
+    check_num("dos_device_unknown", QueryDosDeviceA("Q:", g_buf, sizeof(g_buf)) == 0 && GetLastError() == ERROR_FILE_NOT_FOUND, GetLastError());
+    SetLastError(0);
+    check_num("dos_device_small_buffer", QueryDosDeviceW(L"C:", dev, 4) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER, GetLastError());
+
+    /* GetBinaryType: this program is a 64-bit PE; a text file is no program. */
+    DWORD kind = 99;
+    GetModuleFileNameA(NULL, g_buf, sizeof(g_buf));
+    check_num("binary_type_self", GetBinaryTypeA(g_buf, &kind) && kind == SCS_64BIT_BINARY, kind);
+    HANDLE tf = CreateFileA("not_a_program.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD tw; WriteFile(tf, "hello", 5, &tw, NULL); CloseHandle(tf);
+    SetLastError(0);
+    check_num("binary_type_text_file", !GetBinaryTypeW(L"not_a_program.txt", &kind) && GetLastError() == ERROR_BAD_EXE_FORMAT, GetLastError());
+    DeleteFileA("not_a_program.txt");
+    /* The test makes "binary_type_fifo" a FIFO with no writer: probing it must not wait for one. */
+    if (GetFileAttributesA("binary_type_fifo") != INVALID_FILE_ATTRIBUTES) {
+        SetLastError(0);
+        check_num("binary_type_fifo", !GetBinaryTypeA("binary_type_fifo", &kind) && GetLastError() == ERROR_BAD_EXE_FORMAT, GetLastError());
+    }
 
     finish("glue_sysinfo");
 }

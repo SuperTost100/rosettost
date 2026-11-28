@@ -392,6 +392,41 @@ uint64_t rt_teb_base(void) {
     return self;
 }
 
+/* Guest stacks (the main thread's and each CreateThread thread's). VirtualQuery reports one as
+   a single reservation, as Windows does, and the thread's TEB holds its StackBase (+0x08) and
+   StackLimit (+0x10). 64-bit guests only: x86 TEBs live in the arena. */
+#define RT_MAX_STACKS 1024
+static uint64_t g_stacks[RT_MAX_STACKS][2];
+static pthread_mutex_t g_stacks_mu = PTHREAD_MUTEX_INITIALIZER;
+__attribute__((unused)) static void rt_stack_register(uint64_t lo, uint64_t hi) {
+    pthread_mutex_lock(&g_stacks_mu);
+    for (size_t i = 0; i < RT_MAX_STACKS; i++) {
+        if (!g_stacks[i][1]) { g_stacks[i][0] = lo; g_stacks[i][1] = hi; break; }
+    }
+    pthread_mutex_unlock(&g_stacks_mu);
+    /* Not through rt_teb_base: before DLL_THREAD_ATTACH it would give the thread a second set of
+       TLS blocks. */
+    memcpy(g_teb_buf + 0x08, &hi, 8);
+    memcpy(g_teb_buf + 0x10, &lo, 8);
+}
+__attribute__((unused)) static void rt_stack_unregister(uint64_t lo) {
+    pthread_mutex_lock(&g_stacks_mu);
+    for (size_t i = 0; i < RT_MAX_STACKS; i++) {
+        if (g_stacks[i][1] && g_stacks[i][0] == lo) { g_stacks[i][0] = g_stacks[i][1] = 0; break; }
+    }
+    pthread_mutex_unlock(&g_stacks_mu);
+}
+/* The registered stack holding `a`, as [*lo, *hi). */
+__attribute__((unused)) static bool rt_stack_find(uint64_t a, uint64_t *lo, uint64_t *hi) {
+    bool found = false;
+    pthread_mutex_lock(&g_stacks_mu);
+    for (size_t i = 0; i < RT_MAX_STACKS && !found; i++) {
+        if (g_stacks[i][1] && a >= g_stacks[i][0] && a < g_stacks[i][1]) { *lo = g_stacks[i][0]; *hi = g_stacks[i][1]; found = true; }
+    }
+    pthread_mutex_unlock(&g_stacks_mu);
+    return found;
+}
+
 void rt_trap(const char *msg) {
     fprintf(stderr, "[rosettost trap] %s\n", msg);
     /* ROSETTOST_TRACE_CRASH=1 adds the native stack, whose fn_<rva> frames name the guest code */
@@ -789,9 +824,27 @@ static void rt_mark_win_pipe(int fd, bool on) {
 static bool rt_is_win_pipe(int fd) {
     return fd >= 0 && fd < 4096 && __atomic_load_n(&g_fd_win_pipe[fd], __ATOMIC_ACQUIRE) != 0;
 }
-/* Completes an OVERLAPPED that finished synchronously (signals its event); set by the kernel
-   object glue when it is compiled in. */
-static void (*g_rt_ov_complete_hook)(void *ov) = NULL;
+/* Completes an OVERLAPPED that finished synchronously on descriptor `fd` (signals its event and
+   queues the completion port packet); set by the kernel object glue when it is compiled in. */
+static void (*g_rt_ov_complete_hook)(int fd, void *ov) = NULL;
+/* The I/O completion port each descriptor is associated with (CreateIoCompletionPort), its
+   completion key, and its SetFileCompletionNotificationModes flags. Closing the handle ends the
+   association. */
+static uint64_t g_fd_iocp_port[4096]; /* the port object (RtKObj*), which the association holds a reference to */
+static uint64_t g_fd_iocp_key[4096];
+static uint8_t g_fd_iocp_modes[4096];
+/* Take and drop a reference to a port object; set by the kernel object glue. */
+static void (*g_rt_iocp_retain_hook)(uint64_t port) = NULL;
+static void (*g_rt_iocp_release_hook)(uint64_t port) = NULL;
+static void rt_fd_iocp_forget(int fd) {
+    if (fd < 0 || fd >= 4096) return;
+    uint64_t port = g_fd_iocp_port[fd];
+    g_fd_iocp_port[fd] = 0; g_fd_iocp_key[fd] = 0; g_fd_iocp_modes[fd] = 0;
+    if (port && g_rt_iocp_release_hook) g_rt_iocp_release_hook(port);
+}
+/* Starts an overlapped read that can't complete yet on a handle opened for overlapped I/O, and
+   returns true when it did (the caller reports ERROR_IO_PENDING). Set by the pipe glue. */
+static bool (*g_rt_async_read_hook)(int fd, void *buf, uint32_t len, void *ov) = NULL;
 /* Cancels pending I/O that a family keeps on its own threads (overlapped ConnectNamedPipe): on
    descriptor `fd`, only the request using `ov` when it is set, only requests issued by thread
    `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
@@ -1258,10 +1311,10 @@ static uint64_t rt_win_create_file_w(const uint16_t *wpath, uint32_t access, uin
 }
 
 /* An OVERLAPPED operation that completed at once: Internal (status) and InternalHigh (bytes). */
-static void rt_ov_done(void *ov, uint64_t status, uint64_t bytes) {
+static void rt_ov_done(int fd, void *ov, uint64_t status, uint64_t bytes) {
     memcpy((uint8_t*)ov + 8, &bytes, 8);
     memcpy(ov, &status, 8);
-    if (g_rt_ov_complete_hook) g_rt_ov_complete_hook(ov);
+    if (g_rt_ov_complete_hook) g_rt_ov_complete_hook(fd, ov);
 }
 
 static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uint32_t *written, void *ov) {
@@ -1278,7 +1331,7 @@ static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uin
         int fl = fcntl(fd, F_GETFL);
         n = (fl >= 0 && (fl & O_APPEND)) ? write(fd, buf, (size_t)len) : pwrite(fd, buf, (size_t)len, off);
         if (n < 0 && errno == ESPIPE) n = write(fd, buf, (size_t)len); /* pipes and sockets have no offset */
-        if (n >= 0) rt_ov_done(ov, 0, (uint64_t)n);
+        if (n >= 0) rt_ov_done(fd, ov, 0, (uint64_t)n);
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_write(fd, (const char*)buf, (size_t)len) ? (ssize_t)len : -1;
     } else {
@@ -1298,17 +1351,24 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         memcpy(&off_lo, (const uint8_t*)ov + 16, 4);
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
+        if (len > 0 && g_rt_async_read_hook && g_rt_async_read_hook(fd, buf, len, ov)) { g_last_error = 997; return 0; } /* ERROR_IO_PENDING */
         n = pread(fd, buf, (size_t)len, off);
         bool seekable = true;
         if (n < 0 && errno == ESPIPE) { seekable = false; n = read(fd, buf, (size_t)len); } /* pipes and sockets have no offset */
         if (n == 0 && len > 0 && seekable) {
             /* A read at or past the end through an OVERLAPPED fails with ERROR_HANDLE_EOF. */
-            rt_ov_done(ov, 0xC0000011ULL, 0); /* STATUS_END_OF_FILE */
+            rt_ov_done(fd, ov, 0xC0000011ULL, 0); /* STATUS_END_OF_FILE */
             if (got) *got = 0;
             g_last_error = 38;
             return 0;
         }
-        if (n >= 0) rt_ov_done(ov, 0, (uint64_t)n);
+        if (len > 0 && rt_is_win_pipe(fd) && (n == 0 || (n < 0 && errno == ECONNRESET))) {
+            /* The writer is gone: the read fails at once, so no completion packet is queued. */
+            rt_ov_done(fd, ov, 0xC000014BULL, 0); /* STATUS_PIPE_BROKEN */
+            g_last_error = 109;
+            return 0;
+        }
+        if (n >= 0) rt_ov_done(fd, ov, 0, (uint64_t)n);
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_read_line(fd, (char*)buf, (size_t)len);
     } else {
@@ -1332,6 +1392,7 @@ static uint64_t rt_win_close_handle(uint64_t h) {
     }
     pthread_mutex_unlock(&g_open_files_mu);
     rt_mark_win_pipe(fd, false);
+    rt_fd_iocp_forget(fd);
     rt_delete_on_close(fd);
     if (rt_close_fd(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
@@ -1342,6 +1403,13 @@ static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
     if (fd < 0 || !dst_out) { g_last_error = 6; return 0; }
     int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0); /* bInheritHandle decides, after the call */
     if (nfd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    /* The duplicate names the same file, so it shares its completion port association.
+       shortcut: a duplicate made before CreateIoCompletionPort doesn't share it; track open file
+       identities across duplicates if an app associates a handle after duplicating it. */
+    if (fd < 4096 && nfd < 4096 && g_fd_iocp_port[fd]) {
+        if (g_rt_iocp_retain_hook) g_rt_iocp_retain_hook(g_fd_iocp_port[fd]);
+        g_fd_iocp_port[nfd] = g_fd_iocp_port[fd]; g_fd_iocp_key[nfd] = g_fd_iocp_key[fd]; g_fd_iocp_modes[nfd] = g_fd_iocp_modes[fd];
+    }
     pthread_mutex_lock(&g_open_files_mu);
     for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
         if (g_open_files[i].in_use && g_open_files[i].fd == fd) {
@@ -2463,6 +2531,14 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
         while (a < re && r->pages[(a - rb) / RT_GPAGE] == first) a += RT_GPAGE;
         alloc_base = rb; alloc_prot = r->alloc_protect; region = a - base;
         state = first ? 0x1000u : 0x2000u; prot = first; type = 0x20000u; /* MEM_PRIVATE */
+    } else if (rt_stack_find(base, &alloc_base, &region)) {
+        /* A guest stack: one committed read-write reservation, whose pages keep the protection
+           VirtualProtect gave them. */
+        uintptr_t hi = (uintptr_t)region, a = base;
+        prot = rt_logical_prot_locked(base);
+        while (a < hi && rt_logical_prot_locked(a) == prot) a += RT_GPAGE;
+        region = a - base;
+        alloc_prot = 0x04u; state = 0x1000u; type = 0x20000u;
     } else {
         bool in_image = base >= g_image_base && base < g_image_base + g_pe_image_size;
         bool mapped = in_image || rt_page_mapped(base);
@@ -3065,7 +3141,11 @@ static _Thread_local RtX86Thread g_cur_x86_thread;
 #endif
 static void rt_win_exit_thread(uint32_t code) {
     rt_loader_exit_thread();
-    if (g_cur_guest_stack) { munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE); g_cur_guest_stack = NULL; }
+    if (g_cur_guest_stack) {
+        rt_stack_unregister((uint64_t)(uintptr_t)g_cur_guest_stack);
+        munmap(g_cur_guest_stack, RT_GUEST_STACK_SIZE);
+        g_cur_guest_stack = NULL;
+    }
 #ifdef RT_ARCH_X86
     rt_x86_thread_leave(&g_cur_x86_thread);
 #endif
@@ -3111,6 +3191,7 @@ static void *rt_thread_trampoline(void *p) {
     g_cur_thread_id = slot->win_tid;
     g_cur_thread_slot = slot;
     g_cur_guest_stack = stack;
+    rt_stack_register((uint64_t)(uintptr_t)stack, (uint64_t)(uintptr_t)stack + stack_size);
     fesetround(FE_TONEAREST); /* Windows starts threads with the default MXCSR (rt_mxcsr 0x1F80). */
 #ifdef RT_ARCH_ARM64
     rt_a64_thread_start();
@@ -3135,6 +3216,7 @@ static void *rt_thread_trampoline(void *p) {
 #endif
     slot->exit_code = (uint32_t)ret_val;
     rt_loader_thread_detach(rt_guest_stack_top(stack));
+    rt_stack_unregister((uint64_t)(uintptr_t)stack);
     munmap(stack, stack_size);
     g_cur_guest_stack = NULL;
     g_cur_thread_slot = NULL;

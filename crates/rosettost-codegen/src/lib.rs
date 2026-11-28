@@ -1247,6 +1247,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     emit_indirect_dispatcher(&mut out, module, false);
     emit_indirect_dispatcher(&mut out, module, true);
 
+    if module.report.relocs_stripped && module.architecture != Architecture::X86 {
+        out.push_str(RT_MAP_AT_PREFERRED_BASE_C);
+    }
     // Native entry point `main`.
     out.push_str("int main(int argc, char **argv) {\n");
     out.push_str("    rt_install_crash_handler();\n");
@@ -1306,9 +1309,20 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         return out;
     }
 
-    out.push_str(
-        "    void *img = mmap(NULL, g_pe_image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n",
-    );
+    if module.report.relocs_stripped {
+        // No relocations: the image works only at its preferred base, whose addresses its code
+        // and data hold as constants.
+        writeln!(
+            out,
+            "    void *img = rt_map_at_preferred_base(0x{:x}ULL, g_pe_image_size);",
+            module.image_base
+        )
+        .unwrap();
+    } else {
+        out.push_str(
+            "    void *img = mmap(NULL, g_pe_image_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n",
+        );
+    }
     out.push_str("    if (img == MAP_FAILED) { perror(\"mmap image\"); return 1; }\n");
     out.push_str("    memcpy(img, g_pe_image_bytes, g_pe_image_size);\n");
     out.push_str("    g_image_base = (uint64_t)(uintptr_t)img;\n");
@@ -1345,6 +1359,7 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         "    void *stack = mmap(NULL, stack_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);\n",
     );
     out.push_str("    if (stack == MAP_FAILED) { perror(\"mmap stack\"); return 1; }\n");
+    out.push_str("    rt_stack_register((uint64_t)(uintptr_t)stack, (uint64_t)(uintptr_t)stack + stack_size);\n");
     out.push_str("    CpuState cpu;\n");
     out.push_str("    memset(&cpu, 0, sizeof(cpu));\n");
 
@@ -1361,6 +1376,31 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     emit_dll_attach_and_entry(&mut out, module);
     out
 }
+
+/// Maps an image that has no relocations at its preferred base, or fails with a message when
+/// that range is in use. macOS reserves the low 4 GB of every 64-bit process (`__PAGEZERO`), so
+/// an image based below that, such as an old MinGW build at 0x400000, can't load on a Mac.
+const RT_MAP_AT_PREFERRED_BASE_C: &str = r#"
+static void *rt_map_at_preferred_base(uint64_t base, size_t size) {
+    int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_FIXED_NOREPLACE
+    flags |= MAP_FIXED_NOREPLACE;
+#endif
+    void *p = mmap((void*)(uintptr_t)base, size, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (p != MAP_FAILED && (uint64_t)(uintptr_t)p != base) { munmap(p, size); p = MAP_FAILED; }
+    if (p == MAP_FAILED) {
+#ifdef __APPLE__
+        const char *why = base < 0x100000000ULL ? " (macOS reserves the low 4 GB)" : "";
+#else
+        const char *why = "";
+#endif
+        fprintf(stderr, "[rosettost] this program has no relocations and must load at 0x%llx, but that address range is not free%s\n",
+                (unsigned long long)base, why);
+        errno = EADDRINUSE;
+    }
+    return p;
+}
+"#;
 
 /// The statement that hands an x86 exception lowering its guest return address: the caller's
 /// return address for a call, and the one above the popped slot for a tail jump.
@@ -1506,6 +1546,9 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
             "        fprintf(stderr, \"[rosettost trap] x86 indirect {kind} target 0x%08x\\n\", t32); rt_trap(\"x86 indirect {kind} target outside guest image\");\n    }}"
         )
         .unwrap();
+    } else if arch == Architecture::X64 {
+        // Through rt_trap, which adds the native stack under ROSETTOST_TRACE_CRASH=1.
+        out.push_str("        char _m[160]; snprintf(_m, sizeof(_m), \"indirect call target 0x%llx outside guest image (caller ret RVA 0x%llx)\", (unsigned long long)target, (unsigned long long)(ret_va - g_image_base)); rt_trap(_m);\n    }\n");
     } else {
         writeln!(
             out,
