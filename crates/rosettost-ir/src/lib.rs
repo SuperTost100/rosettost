@@ -660,10 +660,11 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "munmap",
             "rt_api_virtual_free"
         ),
-        ("kernel32.dll", "VirtualProtect") => direct!(
+        ("kernel32.dll", "VirtualProtect") => glue!(
             "kernel32!VirtualProtect",
-            "mprotect / no-op on translated code",
-            "rt_api_return_one"
+            Feature::Heap,
+            "mprotect with per-page protection records",
+            "rt_api_virtual_protect"
         ),
         ("kernel32.dll", "VirtualQuery") => glue!(
             "kernel32!VirtualQuery",

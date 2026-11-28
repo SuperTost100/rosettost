@@ -134,7 +134,16 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
 
         // --- File Mapping ---
         "rt_api_create_file_mapping_w" => {
-            "c->rax = rt_win_create_file_mapping(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x28); if (_wn && !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 206; c->rax = 0; } else c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), _wn ? _n : NULL);"
+        }
+        "rt_api_create_file_mapping_a" => {
+            "c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (const char*)(uintptr_t)rd64(c->rsp + 0x28));"
+        }
+        "rt_api_open_file_mapping_a" => {
+            "c->rax = rt_win_open_file_mapping((const char*)(uintptr_t)c->r8);"
+        }
+        "rt_api_open_file_mapping_w" => {
+            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)c->r8; if (!_wn || !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else c->rax = rt_win_open_file_mapping(_n);"
         }
         "rt_api_map_view_of_file" => {
             "c->rax = rt_win_map_view_of_file(c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, (size_t)rd64(c->rsp + 0x20));"
@@ -155,10 +164,13 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_heap_free" => "c->rax = rt_win_heap_free((void*)(uintptr_t)c->r8);",
         "rt_api_heap_size" => "c->rax = rt_win_heap_size((void*)(uintptr_t)c->r8);",
         "rt_api_virtual_alloc" => {
-            "c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8);"
+            "c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9);"
         }
         "rt_api_virtual_free" => {
             "c->rax = rt_win_virtual_free((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8);"
+        }
+        "rt_api_virtual_protect" => {
+            "c->rax = rt_win_virtual_protect((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9);"
         }
         "rt_api_virtual_query" => {
             "c->rax = rt_win_virtual_query((const void*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx, (size_t)c->r8);"

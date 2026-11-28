@@ -198,6 +198,47 @@ void entry(void) {
     check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
     CloseHandle(f);
 
+    /* Virtual memory with real protections. */
+    SYSTEM_INFO msi; GetSystemInfo(&msi);
+    DWORD psz = msi.dwPageSize;
+    char *vr = (char *)VirtualAlloc(NULL, 16 * psz, MEM_RESERVE, PAGE_NOACCESS);
+    MEMORY_BASIC_INFORMATION mbi;
+    check("query_reserved", vr && VirtualQuery(vr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_RESERVE && mbi.AllocationBase == vr && mbi.RegionSize == 16 * psz);
+    char *vc = (char *)VirtualAlloc(vr + psz, psz, MEM_COMMIT, PAGE_READWRITE);
+    if (vc) vc[0] = 42;
+    check("query_committed", vc == vr + psz && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == psz && mbi.Type == MEM_PRIVATE);
+    DWORD oldp = 0;
+    check("protect_read_only", VirtualProtect(vc, psz, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && vc[0] == 42);
+    check("protect_back", VirtualProtect(vc, psz, PAGE_EXECUTE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    vc[1] = 1;
+    SetLastError(0);
+    check_num("protect_reserved_fails", !VirtualProtect(vr + 4 * psz, psz, PAGE_READWRITE, &oldp) && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
+    check("decommit", VirtualFree(vc, psz, MEM_DECOMMIT) && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
+    vc = (char *)VirtualAlloc(vc, psz, MEM_COMMIT, PAGE_READWRITE);
+    check("recommit_is_zeroed", vc && vc[0] == 0);
+    check("release", VirtualFree(vr, 0, MEM_RELEASE));
+    check("query_image", VirtualQuery(GetModuleHandleA(NULL), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE);
+
+    /* Pagefile-backed and named file mappings share their pages between views. */
+    HANDLE m1 = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, L"rosettost-fixture-map");
+    check("named_mapping", m1 && GetLastError() == 0);
+    char *v1 = (char *)MapViewOfFile(m1, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (v1) v1[10] = 'Q';
+    HANDLE m2 = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, "rosettost-fixture-map");
+    char *v2 = m2 ? (char *)MapViewOfFile(m2, FILE_MAP_ALL_ACCESS, 0, 0, 4096) : NULL;
+    check("open_named_mapping_shares", v2 && v2[10] == 'Q');
+    HANDLE m3 = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rosettost-fixture-map");
+    check_num("named_mapping_exists", m3 && GetLastError() == ERROR_ALREADY_EXISTS, GetLastError());
+    UnmapViewOfFile(v1); UnmapViewOfFile(v2);
+    CloseHandle(m1); CloseHandle(m2); CloseHandle(m3);
+    SetLastError(0);
+    check_num("closed_mapping_gone", OpenFileMappingW(FILE_MAP_READ, FALSE, L"rosettost-fixture-map") == NULL && GetLastError() == ERROR_FILE_NOT_FOUND, GetLastError());
+    HANDLE anon = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 8192, NULL);
+    char *a1 = (char *)MapViewOfFile(anon, FILE_MAP_WRITE, 0, 0, 0), *a2 = (char *)MapViewOfFile(anon, FILE_MAP_READ, 0, 0, 0);
+    if (a1) a1[4000] = 'z';
+    check("unnamed_mapping_views_share", a1 && a2 && a1 != a2 && a2[4000] == 'z');
+    UnmapViewOfFile(a1); UnmapViewOfFile(a2); CloseHandle(anon);
+
     /* Console calls on a redirected handle behave like Windows. */
     SetLastError(0);
     check_num("text_attribute_needs_console", !SetConsoleTextAttribute(g_out, FOREGROUND_RED) && GetLastError() == ERROR_INVALID_HANDLE, GetLastError());

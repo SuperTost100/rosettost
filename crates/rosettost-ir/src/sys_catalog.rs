@@ -387,6 +387,9 @@ sys_table! {
     "kernel32": "FindCloseChangeNotification" => FileIo, "rt_api_find_change_notification_op", "ERROR_INVALID_HANDLE";
     "kernel32": "SetFileApisToOEM" => FileIo, "rt_api_set_file_apis_codepage", "file names are UTF-8 either way";
     "kernel32": "SetFileApisToANSI" => FileIo, "rt_api_set_file_apis_codepage", "file names are UTF-8 either way";
+    "kernel32": "CreateFileMappingA" => FileMapping, "rt_api_create_file_mapping_a", "file or POSIX shared memory section";
+    "kernel32": "OpenFileMappingA" => FileMapping, "rt_api_open_file_mapping_a", "named section (shm_open)";
+    "kernel32": "OpenFileMappingW" => FileMapping, "rt_api_open_file_mapping_w", "named section (shm_open)";
     // --- System information, versions, environment, time ---
     "kernel32": "GetVersion" => SystemInfo, "rt_api_get_version", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetVersionExA" => SystemInfo, "rt_api_get_version_ex_a", "Windows 10 22H2 (10.0.19045)";

@@ -1463,7 +1463,10 @@ static uint64_t rt_win_unlock_file_ex(uint64_t h, uint32_t len_lo, uint32_t len_
 pub const GLUE_FILE_MAPPING_C: &str = r#"
 #define RT_HANDLE_MAP_OFFSET 0x200000ULL
 #define RT_MAX_FILE_MAPS 64
-typedef struct { bool in_use; int fd; uint32_t prot; size_t size; } RtFileMap;
+/* Pagefile-backed mappings (no file) are POSIX shared memory objects, so every view of one
+   mapping sees the same pages. Named ones keep their shm name ("/rt<uid><hash>"), which lets
+   other converted processes open them; unnamed ones are unlinked at once. */
+typedef struct { bool in_use; int fd; uint32_t prot; size_t size; char name[256]; char shm[40]; } RtFileMap;
 typedef struct { void *addr; size_t len; } RtMapView;
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
@@ -1478,16 +1481,142 @@ static bool rt_close_file_map_handle(uint64_t h) {
         if (g_file_maps[idx].fd >= 0) rt_close_fd(g_file_maps[idx].fd);
         g_file_maps[idx].in_use = false;
         g_file_maps[idx].fd = -1;
+        if (g_file_maps[idx].shm[0]) {
+            bool last = true;
+            for (size_t i = 0; i < RT_MAX_FILE_MAPS; i++)
+                if (g_file_maps[i].in_use && strcmp(g_file_maps[i].shm, g_file_maps[idx].shm) == 0) last = false;
+            if (last) shm_unlink(g_file_maps[idx].shm);
+            g_file_maps[idx].shm[0] = '\0';
+        }
+        g_file_maps[idx].name[0] = '\0';
     }
     pthread_mutex_unlock(&g_maps_mu);
     return ok;
+}
+
+static void rt_map_shm_name(const char *name, char *out, size_t cap) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char *p = name; *p; p++) { h ^= (uint8_t)*p; h *= 1099511628211ULL; }
+    snprintf(out, cap, "/rt%x-%016llx", (unsigned)getuid() & 0xFFFFu, (unsigned long long)h);
+}
+
+static uint64_t rt_map_add_locked(int fd, uint32_t prot, size_t size, const char *name, const char *shm) {
+    for (size_t i = 0; i < RT_MAX_FILE_MAPS; i++) {
+        if (!g_file_maps[i].in_use) {
+            g_file_maps[i].in_use = true;
+            g_file_maps[i].fd = fd;
+            g_file_maps[i].prot = prot;
+            g_file_maps[i].size = size;
+            snprintf(g_file_maps[i].name, sizeof(g_file_maps[i].name), "%s", name ? name : "");
+            snprintf(g_file_maps[i].shm, sizeof(g_file_maps[i].shm), "%s", shm ? shm : "");
+            return RT_HANDLE_MAP_OFFSET + i;
+        }
+    }
+    g_last_error = 8;
+    return 0;
+}
+
+/* A second handle to a named mapping this process already has, or 0. */
+static uint64_t rt_map_find_named_locked(const char *name) {
+    for (size_t i = 0; i < RT_MAX_FILE_MAPS; i++) {
+        if (g_file_maps[i].in_use && g_file_maps[i].name[0] && strcmp(g_file_maps[i].name, name) == 0) {
+            int fd = dup(g_file_maps[i].fd);
+            if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+            uint64_t h = rt_map_add_locked(fd, g_file_maps[i].prot, g_file_maps[i].size, name, g_file_maps[i].shm);
+            if (!h) close(fd);
+            return h;
+        }
+    }
+    return 0;
+}
+
+static const char *rt_map_strip_ns(const char *name) {
+    if (name && (strncmp(name, "Local\\", 6) == 0)) return name + 6;
+    return name;
+}
+
+static uint64_t rt_win_create_file_mapping(uint64_t hfile, uint32_t fl_protect, uint32_t max_hi, uint32_t max_lo);
+static uint64_t rt_win_create_file_mapping_ex(uint64_t hfile, uint32_t fl_protect, uint32_t max_hi, uint32_t max_lo, const char *name) {
+    name = rt_map_strip_ns(name);
+    if (name && !*name) name = NULL;
+    size_t req_size = (size_t)(((uint64_t)max_hi << 32) | max_lo);
+    if (name) {
+        rt_register_typed_closer(rt_close_file_map_handle);
+        pthread_mutex_lock(&g_maps_mu);
+        uint64_t h = rt_map_find_named_locked(name);
+        pthread_mutex_unlock(&g_maps_mu);
+        if (h) { g_last_error = 183; return h; } /* ERROR_ALREADY_EXISTS */
+    }
+    if (hfile != RT_INVALID_HANDLE || !name) {
+        uint64_t h = rt_win_create_file_mapping(hfile, fl_protect, max_hi, max_lo);
+        if (h && name) {
+            pthread_mutex_lock(&g_maps_mu);
+            snprintf(g_file_maps[h - RT_HANDLE_MAP_OFFSET].name, sizeof(g_file_maps[0].name), "%s", name);
+            pthread_mutex_unlock(&g_maps_mu);
+        }
+        if (h) g_last_error = 0;
+        return h;
+    }
+    char shm[40];
+    rt_map_shm_name(name, shm, sizeof(shm));
+    bool existed = false;
+    int fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd < 0 && errno == EEXIST) { existed = true; fd = shm_open(shm, O_RDWR, 0600); }
+    if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct stat st;
+    if (existed && fstat(fd, &st) == 0) req_size = (size_t)st.st_size;
+    else if (req_size == 0 || ftruncate(fd, (off_t)req_size) != 0) {
+        close(fd); shm_unlink(shm); g_last_error = req_size == 0 ? 87u : rt_errno_to_win32(errno); return 0;
+    }
+    rt_register_typed_closer(rt_close_file_map_handle);
+    pthread_mutex_lock(&g_maps_mu);
+    uint64_t h = rt_map_add_locked(fd, fl_protect, req_size, name, shm);
+    pthread_mutex_unlock(&g_maps_mu);
+    if (!h) { close(fd); if (!existed) shm_unlink(shm); return 0; }
+    g_last_error = existed ? 183u : 0u;
+    return h;
+}
+
+/* OpenFileMapping: a mapping of this process, or a pagefile-backed one another process made. */
+static uint64_t rt_win_open_file_mapping(const char *name) {
+    name = rt_map_strip_ns(name);
+    if (!name || !*name) { g_last_error = 87; return 0; }
+    rt_register_typed_closer(rt_close_file_map_handle);
+    pthread_mutex_lock(&g_maps_mu);
+    uint64_t h = rt_map_find_named_locked(name);
+    pthread_mutex_unlock(&g_maps_mu);
+    if (h) return h;
+    char shm[40];
+    rt_map_shm_name(name, shm, sizeof(shm));
+    int fd = shm_open(shm, O_RDWR, 0600);
+    if (fd < 0) { g_last_error = (errno == ENOENT) ? 2u : rt_errno_to_win32(errno); return 0; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct stat st;
+    size_t size = fstat(fd, &st) == 0 ? (size_t)st.st_size : 0;
+    pthread_mutex_lock(&g_maps_mu);
+    h = rt_map_add_locked(fd, 0x04u, size, name, shm);
+    pthread_mutex_unlock(&g_maps_mu);
+    if (!h) close(fd);
+    return h;
 }
 
 static uint64_t rt_win_create_file_mapping(uint64_t hfile, uint32_t fl_protect, uint32_t max_hi, uint32_t max_lo) {
     rt_register_typed_closer(rt_close_file_map_handle);
     int owned_fd = -1;
     size_t req_size = (size_t)(((uint64_t)max_hi << 32) | max_lo);
-    if (hfile != RT_INVALID_HANDLE) {
+    if (hfile == RT_INVALID_HANDLE) {
+        /* An unnamed pagefile-backed section: shared memory unlinked at once. */
+        if (req_size == 0) { g_last_error = 87; return 0; }
+        char shm[40];
+        static uint32_t serial = 0;
+        snprintf(shm, sizeof(shm), "/rta%x-%x-%x", (unsigned)getpid(), __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED), (unsigned)(rt_monotonic_ns() & 0xFFFFFu));
+        owned_fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (owned_fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+        shm_unlink(shm);
+        fcntl(owned_fd, F_SETFD, FD_CLOEXEC);
+        if (ftruncate(owned_fd, (off_t)req_size) != 0) { close(owned_fd); g_last_error = rt_errno_to_win32(errno); return 0; }
+    } else {
         int src_fd = rt_handle_to_fd(hfile);
         if (src_fd < 0) { g_last_error = 6; return 0; }
         owned_fd = dup(src_fd);
@@ -1772,8 +1901,6 @@ static uint64_t rt_win_read_console_w(uint64_t h, uint16_t *wbuf, uint32_t max_c
 
 pub const GLUE_HEAP_C: &str = r#"
 #define RT_MAX_VMAPS 256
-typedef struct { void *addr; size_t len; } RtVmap;
-static RtVmap g_vmaps[RT_MAX_VMAPS];
 static pthread_mutex_t g_vmaps_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Prefix each HeapAlloc block with its 16-byte aligned header so HeapSize is O(1) and exact. */
@@ -1821,46 +1948,101 @@ static uint64_t rt_win_heap_size(void *ptr) {
     return (h->magic == RT_HEAP_MAGIC) ? (uint64_t)h->size : ~0ULL;
 }
 
-/* Memory is always mapped read-write: VirtualProtect is a no-op here, so pages an app reserves or
-   commits with another protection must still be usable once it changes them. */
-static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type) {
+/* VirtualAlloc regions: reserved pages are PROT_NONE, committed pages get the protection asked
+   for. Each region keeps a per-page record (0 = reserved, else the PAGE_* value) so VirtualQuery
+   and VirtualProtect can answer like Windows. Execute rights map to read access: translated code
+   never runs from these pages. */
+static int rt_page_prot(uint32_t protect, bool *ok) {
+    *ok = true;
+    switch (protect & 0xFFu) {
+    case 0x01: return PROT_NONE;                 /* PAGE_NOACCESS */
+    case 0x02: case 0x10: case 0x20: return PROT_READ; /* READONLY, EXECUTE, EXECUTE_READ */
+    case 0x04: case 0x08: case 0x40: case 0x80: return PROT_READ | PROT_WRITE; /* READWRITE, WRITECOPY, EXECUTE_READWRITE/WRITECOPY */
+    default: *ok = false; return PROT_NONE;
+    }
+}
+
+typedef struct { void *addr; size_t len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx;
+static RtVmapEx g_vregions[RT_MAX_VMAPS];
+
+static RtVmapEx *rt_vregion_locked(uintptr_t a) {
+    for (int i = 0; i < RT_MAX_VMAPS; i++) {
+        uintptr_t b = (uintptr_t)g_vregions[i].addr;
+        if (b && a >= b && a < b + g_vregions[i].len) return &g_vregions[i];
+    }
+    return NULL;
+}
+
+static bool rt_vregion_add_locked(void *p, size_t len, uint32_t protect) {
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < RT_MAX_VMAPS; i++) {
+        if (!g_vregions[i].addr) {
+            uint32_t *pages = (uint32_t*)calloc(len / page + 1, sizeof(uint32_t));
+            if (!pages) return false;
+            g_vregions[i].addr = p; g_vregions[i].len = len; g_vregions[i].alloc_protect = protect; g_vregions[i].pages = pages;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Commit [lo, hi) inside region r with the given protection. */
+static bool rt_vcommit_locked(RtVmapEx *r, uintptr_t lo, uintptr_t hi, uint32_t protect) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    bool ok;
+    int prot = rt_page_prot(protect, &ok);
+    if (mprotect((void*)lo, hi - lo, prot) != 0) { g_last_error = rt_errno_to_win32(errno); return false; }
+    for (uintptr_t a = lo; a < hi; a += page) r->pages[(a - (uintptr_t)r->addr) / page] = protect & 0xFFu;
+    return true;
+}
+
+static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uint32_t protect) {
     const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
     const uintptr_t granularity = 0x10000u; /* reservations start on 64 KB boundaries */
     bool reserve = (type & 0x2000u) != 0;   /* MEM_RESERVE */
+    bool commit = (type & 0x1000u) != 0;    /* MEM_COMMIT */
+    bool reset = (type & 0x80000u) != 0;    /* MEM_RESET */
+    bool ok;
+    rt_page_prot(protect, &ok);
+    if (size == 0 || (!reserve && !commit && !reset) || (!ok && !reset)) { g_last_error = 87; return 0; }
+    if (type & 0x20000000u) { g_last_error = 1314; return 0; } /* MEM_LARGE_PAGES needs SeLockMemoryPrivilege */
     if (addr) {
         uintptr_t a = (uintptr_t)addr;
         if (size > UINTPTR_MAX - a - page) { g_last_error = 87; return 0; }
         uintptr_t lo = a & ~(page - 1);
         uintptr_t hi = (a + size + page - 1) & ~(page - 1);
-        if (hi == lo) hi = lo + page;
         /* Committing or resetting pages inside a region this process reserved keeps them in place. */
         pthread_mutex_lock(&g_vmaps_mu);
-        for (int i = 0; i < RT_MAX_VMAPS; i++) {
-            uintptr_t base = (uintptr_t)g_vmaps[i].addr;
-            if (!g_vmaps[i].addr || lo < base || lo >= base + g_vmaps[i].len) continue;
-            bool fits = hi <= base + g_vmaps[i].len;
+        RtVmapEx *r = rt_vregion_locked(lo);
+        if (r) {
+            bool fits = hi <= (uintptr_t)r->addr + r->len;
+            if (!fits || reserve) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS */
+            if (reset) { madvise((void*)lo, hi - lo, MADV_DONTNEED); pthread_mutex_unlock(&g_vmaps_mu); return (uint64_t)lo; }
+            bool done = rt_vcommit_locked(r, lo, hi, protect);
             pthread_mutex_unlock(&g_vmaps_mu);
-            if (!fits || reserve) { g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS */
-            return (uint64_t)lo;
+            return done ? (uint64_t)lo : 0;
         }
         pthread_mutex_unlock(&g_vmaps_mu);
         if (!reserve) { g_last_error = 487; return 0; } /* committing memory that was never reserved */
         /* A new region at a chosen address: ask for it, and fail if the kernel puts it elsewhere. */
         lo = a & ~(granularity - 1);
         size_t len = (size_t)(hi - lo);
-        void *p = mmap((void*)lo, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        void *p = mmap((void*)lo, len, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
         if ((uintptr_t)p != lo) { munmap(p, len); g_last_error = 487; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
-        for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
+        bool added = rt_vregion_add_locked(p, len, protect);
+        r = added ? rt_vregion_locked(lo) : NULL;
+        bool done = added && (!commit || rt_vcommit_locked(r, (uintptr_t)a & ~(page - 1), hi, protect));
         pthread_mutex_unlock(&g_vmaps_mu);
-        return (uint64_t)lo;
+        if (!added) { munmap(p, len); g_last_error = 8; return 0; }
+        return done ? (uint64_t)lo : 0;
     }
+    if (!reserve) { g_last_error = 487; return 0; }
     size_t len = (size + page - 1) & ~(size_t)(page - 1);
-    if (len == 0) len = page;
     if (len > SIZE_MAX - granularity) { g_last_error = 8; return 0ULL; } /* ERROR_NOT_ENOUGH_MEMORY */
     /* Like Windows, start every new region on a 64 KB boundary: map extra and trim both ends. */
-    void *raw = mmap(NULL, len + granularity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    void *raw = mmap(NULL, len + granularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (raw == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0ULL; }
     uintptr_t start = ((uintptr_t)raw + granularity - 1) & ~(granularity - 1);
     if (start > (uintptr_t)raw) munmap(raw, start - (uintptr_t)raw);
@@ -1868,40 +2050,123 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type) {
     if (tail > 0) munmap((void*)(start + len), tail);
     void *p = (void*)start;
     pthread_mutex_lock(&g_vmaps_mu);
-    for (int i = 0; i < RT_MAX_VMAPS; i++) if (!g_vmaps[i].addr) { g_vmaps[i].addr = p; g_vmaps[i].len = len; break; }
+    bool added = rt_vregion_add_locked(p, len, protect);
+    bool done = added && (!commit || rt_vcommit_locked(rt_vregion_locked(start), start, start + len, protect));
     pthread_mutex_unlock(&g_vmaps_mu);
+    if (!added) { munmap(p, len); g_last_error = 8; return 0; }
+    if (!done) { munmap(p, len); return 0; }
     return (uint64_t)(uintptr_t)p;
 }
 
 static uint64_t rt_win_virtual_free(void *addr, size_t size, uint32_t free_type) {
     if (!addr) { g_last_error = 87; return 0; }
-    if (free_type & 0x8000u) {
-        if (size != 0) { g_last_error = 87; return 0; }
-        size_t len = 0;
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    if (free_type & 0x8000u) { /* MEM_RELEASE: the whole region, by its base address */
+        if (size != 0 || (free_type & 0x4000u)) { g_last_error = 87; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
-        for (int i = 0; i < RT_MAX_VMAPS; i++) {
-            if (g_vmaps[i].addr == addr) { len = g_vmaps[i].len; g_vmaps[i].addr = NULL; g_vmaps[i].len = 0; break; }
-        }
+        RtVmapEx *r = rt_vregion_locked((uintptr_t)addr);
+        if (!r || r->addr != addr) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
+        size_t len = r->len;
+        free(r->pages);
+        memset(r, 0, sizeof(*r));
         pthread_mutex_unlock(&g_vmaps_mu);
-        if (len == 0) { g_last_error = 87; return 0; }
         return (munmap(addr, len) == 0) ? 1ULL : 0ULL;
     }
-    return 1ULL;
+    if (free_type & 0x4000u) { /* MEM_DECOMMIT: back to reserved, contents gone */
+        pthread_mutex_lock(&g_vmaps_mu);
+        RtVmapEx *r = rt_vregion_locked((uintptr_t)addr);
+        uintptr_t lo = (uintptr_t)addr & ~(page - 1);
+        uintptr_t hi = size ? (((uintptr_t)addr + size + page - 1) & ~(page - 1)) : (r ? (uintptr_t)r->addr + r->len : 0);
+        if (!r || (size == 0 && r->addr != addr) || hi > (uintptr_t)r->addr + r->len) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
+        void *p = mmap((void*)lo, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        if (p == MAP_FAILED) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = rt_errno_to_win32(errno); return 0; }
+        for (uintptr_t a = lo; a < hi; a += page) r->pages[(a - (uintptr_t)r->addr) / page] = 0;
+        pthread_mutex_unlock(&g_vmaps_mu);
+        return 1;
+    }
+    g_last_error = 87;
+    return 0;
 }
 
+/* VirtualProtect on committed pages of a VirtualAlloc region, or on other memory (the image,
+   stacks), which is read-write. */
+static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect, uint32_t *old) {
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    bool ok;
+    int prot = rt_page_prot(protect, &ok);
+    if (!ok || !old || size == 0) { g_last_error = ok ? 998u : 87u; return 0; }
+    uintptr_t lo = (uintptr_t)addr & ~(page - 1);
+    uintptr_t hi = ((uintptr_t)addr + size + page - 1) & ~(page - 1);
+    pthread_mutex_lock(&g_vmaps_mu);
+    RtVmapEx *r = rt_vregion_locked(lo);
+    if (r) {
+        if (hi > (uintptr_t)r->addr + r->len) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
+        for (uintptr_t a = lo; a < hi; a += page) {
+            if (!r->pages[(a - (uintptr_t)r->addr) / page]) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* not committed */
+        }
+        *old = r->pages[(lo - (uintptr_t)r->addr) / page];
+        bool done = rt_vcommit_locked(r, lo, hi, protect);
+        pthread_mutex_unlock(&g_vmaps_mu);
+        return done ? 1 : 0;
+    }
+    pthread_mutex_unlock(&g_vmaps_mu);
+    *old = 0x04u; /* PAGE_READWRITE: how the runtime maps everything else */
+    if (prot == (PROT_READ | PROT_WRITE)) return 1;
+    if (mprotect((void*)lo, hi - lo, prot) != 0) { g_last_error = (errno == ENOMEM) ? 487u : rt_errno_to_win32(errno); return 0; }
+    return 1;
+}
+
+static bool rt_page_mapped(uintptr_t a) {
+    unsigned char v;
+    return mincore((void*)a, 1, (void*)&v) == 0 || errno != ENOMEM;
+}
+
+/* MEMORY_BASIC_INFORMATION (48 bytes): BaseAddress, AllocationBase, AllocationProtect,
+   RegionSize, State, Protect, Type. */
 static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
-    if (!buf || len < 48) return 0;
+    if (!buf || len < 48) { g_last_error = 24; return 0; }
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t base = (uintptr_t)addr & ~(page - 1);
+    if (base < 0x10000u || base >= 0x7FFFFFFF0000ULL) { g_last_error = 87; return 0; }
+    uint64_t alloc_base = 0, region = 0;
+    uint32_t alloc_prot = 0, state, prot = 0, type = 0;
+    pthread_mutex_lock(&g_vmaps_mu);
+    RtVmapEx *r = rt_vregion_locked(base);
+    if (r) {
+        uintptr_t rb = (uintptr_t)r->addr, re = rb + r->len;
+        uint32_t first = r->pages[(base - rb) / page];
+        uintptr_t a = base;
+        while (a < re && r->pages[(a - rb) / page] == first) a += page;
+        alloc_base = rb; alloc_prot = r->alloc_protect; region = a - base;
+        state = first ? 0x1000u : 0x2000u; prot = first; type = 0x20000u; /* MEM_PRIVATE */
+    } else {
+        pthread_mutex_unlock(&g_vmaps_mu);
+        bool in_image = base >= g_image_base && base < g_image_base + g_pe_image_size;
+        bool mapped = in_image || rt_page_mapped(base);
+        uintptr_t a = base;
+        int steps = 0;
+        if (in_image) a = (g_image_base + g_pe_image_size + page - 1) & ~(page - 1);
+        else while (steps++ < 4096 && rt_page_mapped(a) == mapped) a += page;
+        region = a - base;
+        if (mapped) {
+            state = 0x1000u; prot = 0x04u; alloc_prot = 0x04u;
+            alloc_base = in_image ? g_image_base : base;
+            type = in_image ? 0x1000000u : 0x20000u; /* MEM_IMAGE : MEM_PRIVATE */
+        } else {
+            state = 0x10000u; /* MEM_FREE */
+        }
+        pthread_mutex_lock(&g_vmaps_mu);
+    }
+    pthread_mutex_unlock(&g_vmaps_mu);
     memset(buf, 0, 48);
-    uint64_t base = ((uint64_t)(uintptr_t)addr) & ~0xFFFULL;
-    uint64_t rsz = 0x10000ULL;
-    uint32_t state = 0x1000u, prot = 0x04u, ty = 0x20000u;
-    memcpy((uint8_t*)buf + 0, &base, 8);
-    memcpy((uint8_t*)buf + 8, &base, 8);
-    memcpy((uint8_t*)buf + 16, &prot, 4);
-    memcpy((uint8_t*)buf + 24, &rsz, 8);
+    uint64_t b64 = base;
+    memcpy((uint8_t*)buf + 0, &b64, 8);
+    memcpy((uint8_t*)buf + 8, &alloc_base, 8);
+    memcpy((uint8_t*)buf + 16, &alloc_prot, 4);
+    memcpy((uint8_t*)buf + 24, &region, 8);
     memcpy((uint8_t*)buf + 32, &state, 4);
     memcpy((uint8_t*)buf + 36, &prot, 4);
-    memcpy((uint8_t*)buf + 40, &ty, 4);
+    memcpy((uint8_t*)buf + 40, &type, 4);
     return 48;
 }
 "#;
