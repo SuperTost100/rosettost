@@ -127,13 +127,15 @@ static void rt_loader_unlock(void) { pthread_mutex_unlock(&g_loader_mu); }
 /* DisableThreadLibraryCalls: rows whose DllMain gets no DLL_THREAD_ATTACH or DETACH. */
 static bool g_mod_no_thread_calls[RT_MOD_INIT_COUNT + 1];
 
-/* DisableThreadLibraryCalls(hLibModule). As in the Windows loader, a module with static TLS
-   keeps its thread notifications (its TLS blocks depend on them), and the call still succeeds.
-   An address that is no loaded module fails with ERROR_MOD_NOT_FOUND. */
+/* DisableThreadLibraryCalls(hLibModule). Windows documents that the call fails for a DLL with
+   static TLS, which keeps its thread notifications (its TLS blocks depend on them); it names no
+   error code, so ERROR_NOT_SUPPORTED stands for it. An address that is no loaded module fails
+   with ERROR_MOD_NOT_FOUND. */
 static uint64_t rt_win_disable_thread_library_calls(uint64_t hmod) {
     for (int i = 0; i < RT_MOD_INIT_COUNT; i++) {
         if (RT_MOD_VA(g_mod_inits[i].mod_offset) != hmod) continue;
-        if (g_mod_inits[i].tls < 0) __atomic_store_n(&g_mod_no_thread_calls[i], true, __ATOMIC_RELEASE);
+        if (g_mod_inits[i].tls >= 0) { g_last_error = 50; return 0; }
+        __atomic_store_n(&g_mod_no_thread_calls[i], true, __ATOMIC_RELEASE);
         return 1;
     }
     /* A module with neither DllMain nor TLS has no row and gets no notifications anyway. */
