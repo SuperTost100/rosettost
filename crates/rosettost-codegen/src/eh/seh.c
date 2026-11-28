@@ -216,8 +216,27 @@ static unsigned rt_eh_opcode_slots(uint16_t code) {
     }
 }
 
+/* Whether a jmp at pc ends an epilog: an indirect jump (FF /4, a tail call through the IAT or
+   a pointer) or a direct one leaving the function. *inside gets a direct jump's target when
+   it stays in the function (a jump to shared epilog code). */
+static int rt_eh_epilog_jump(uint64_t pc, uint64_t base, uint64_t fe, uint64_t *inside) {
+    uint8_t op = rd8(pc);
+    uint64_t target;
+    *inside = 0;
+    if (op == 0xff) return ((rd8(pc + 1) >> 3) & 7) == 4;
+    if (op == 0xe9) target = pc + 5 + (uint64_t)(int64_t)(int32_t)rd32(pc + 1);
+    else if (op == 0xeb) target = pc + 2 + (uint64_t)(int64_t)(int8_t)rd8(pc + 1);
+    else return 0;
+    if (target - base >= rd32(fe) && target - base < rd32(fe + 4)) {
+        *inside = target;
+        return 0;
+    }
+    return 1;
+}
+
 /* Whether pc is in an epilog: an optional `add rsp, n` or `lea rsp, [reg+n]`, pops of 8-byte
-   registers, then ret (or a jmp within the function to more of the same). */
+   registers, then ret or a tail jump (a jmp within the function continues to more of the
+   same). The x64 ABI allows a jump out of a function only at the end of an epilog. */
 static int rt_eh_in_epilog(uint64_t pc, uint64_t base, uint64_t fe) {
     uint8_t b0 = rd8(pc);
     if ((b0 & 0xf8) == 0x48) {
@@ -237,31 +256,29 @@ static int rt_eh_in_epilog(uint64_t pc, uint64_t base, uint64_t fe) {
     }
     for (int n = 0; n < 64; n++) {
         uint8_t op = rd8(pc);
+        uint64_t inside;
         if ((op & 0xf0) == 0x40) { pc++; op = rd8(pc); }
         switch (op) {
         case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
             pc++;
             continue;
         case 0xc2: case 0xc3: return 1;
-        case 0xe9: {
-            pc += 5 + (uint64_t)(int64_t)(int32_t)rd32(pc + 1);
-            if (pc - base >= rd32(fe) && pc - base < rd32(fe + 4)) continue;
-            return 0;
-        }
-        case 0xeb:
-            pc += 2 + (uint64_t)(int64_t)(int8_t)rd8(pc + 1);
-            if (pc - base >= rd32(fe) && pc - base < rd32(fe + 4)) continue;
-            return 0;
         case 0xf3: return rd8(pc + 1) == 0xc3;
+        case 0xe9: case 0xeb: case 0xff:
+            if (rt_eh_epilog_jump(pc, base, fe, &inside)) return 1;
+            if (!inside) return 0;
+            pc = inside;
+            continue;
         default: return 0;
         }
     }
     return 0;
 }
 
-static void rt_eh_run_epilog(uint64_t pc, RtCtx *x, uint64_t ptrs) {
+static void rt_eh_run_epilog(uint64_t pc, uint64_t base, uint64_t fe, RtCtx *x, uint64_t ptrs) {
     for (int n = 0; n < 64; n++) {
         uint8_t rex = 0, op = rd8(pc);
+        uint64_t inside;
         if ((op & 0xf0) == 0x40) { rex = op & 0x0f; pc++; op = rd8(pc); }
         switch (op) {
         case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
@@ -292,8 +309,15 @@ static void rt_eh_run_epilog(uint64_t pc, RtCtx *x, uint64_t ptrs) {
             x->Rip = rd64(RT_RSP(x));
             RT_RSP(x) += 8;
             return;
-        case 0xe9: pc += 5 + (uint64_t)(int64_t)(int32_t)rd32(pc + 1); continue;
-        case 0xeb: pc += 2 + (uint64_t)(int64_t)(int8_t)rd8(pc + 1); continue;
+        case 0xe9: case 0xeb: case 0xff:
+            if (!rt_eh_epilog_jump(pc, base, fe, &inside) && inside) {
+                pc = inside;
+                continue;
+            }
+            /* A tail call: the frame is gone and the return address is on top. */
+            x->Rip = rd64(RT_RSP(x));
+            RT_RSP(x) += 8;
+            return;
         default: return;
         }
     }
@@ -323,7 +347,7 @@ static uint64_t rt_eh_virtual_unwind_fn(uint32_t type, uint64_t base, uint64_t p
         } else {
             prolog_off = 0xffffffffu;
             if (count && rt_eh_in_epilog(pc, base, fe)) {
-                rt_eh_run_epilog(pc, x, ptrs);
+                rt_eh_run_epilog(pc, base, fe, x, ptrs);
                 *frame_out = frame;
                 return 0;
             }
@@ -443,7 +467,7 @@ static void rt_sj_drop_below(const void *limit);
 
 /* Forget every frame record deeper on the native stack than `limit`: their C frames are gone. */
 void rt_eh_drop_native_below(const void *limit) {
-    while (rt_eh_top && (const void *)rt_eh_top < limit) rt_eh_top = rt_eh_top->outer;
+    while (rt_eh_top && (rt_eh_top->low ? rt_eh_top->low : (const void *)rt_eh_top) < limit) rt_eh_top = rt_eh_top->outer;
     while (g_eh_calls && (const void *)g_eh_calls < limit) g_eh_calls = g_eh_calls->outer;
 }
 
@@ -478,9 +502,10 @@ __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
         fprintf(stderr, "[eh] resume at %s rsp=0x%llx\n", at, (unsigned long long)RT_RSP(ctx));
     }
     rt_eh_load(f->cpu, ctx);
-    rt_eh_drop_native_below(f);
+    const void *limit = f->low ? f->low : (const void *)f;
+    rt_eh_drop_native_below(limit);
 #ifdef RT_CRT_GLUE
-    rt_sj_drop_below(f);
+    rt_sj_drop_below(limit);
 #endif
     f->resume = ctx->Rip;
     _longjmp(f->jb, 1); /* pairs with the _setjmp in the lifted function */
@@ -664,7 +689,10 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
 }
 
 /* ---- vectored handlers and the top-level filter ---- */
-typedef struct RtEhVeh { struct RtEhVeh *next; uint64_t fn; uint64_t magic; } RtEhVeh;
+/* A registration stays in its list while a dispatch is calling it (refs counts the list's
+   own reference plus the calls in progress), so removing a handler from inside another one is
+   safe, and a removed handler is not called afterwards. */
+typedef struct RtEhVeh { struct RtEhVeh *next; uint64_t fn; uint32_t refs; uint32_t removed; } RtEhVeh;
 static RtEhVeh *g_eh_veh = NULL, *g_eh_vch = NULL;
 static pthread_mutex_t g_eh_veh_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_eh_top_filter = 0;
@@ -673,43 +701,60 @@ static uint64_t rt_eh_add_vectored(RtEhVeh **list, uint32_t first, uint64_t fn) 
     RtEhVeh *v = (RtEhVeh *)calloc(1, sizeof(RtEhVeh));
     if (!v) return 0;
     v->fn = fn;
-    v->magic = 0x52544548564543ULL;
+    v->refs = 1;
     pthread_mutex_lock(&g_eh_veh_mu);
     if (first || !*list) { v->next = *list; *list = v; }
     else { RtEhVeh *t = *list; while (t->next) t = t->next; t->next = v; }
     pthread_mutex_unlock(&g_eh_veh_mu);
     return RT_P2U(v);
 }
+/* Drops one reference (with the mutex held); the last one unlinks and frees the entry. */
+static void rt_eh_veh_unref(RtEhVeh **list, RtEhVeh *v) {
+    if (--v->refs) return;
+    for (RtEhVeh **pp = list; *pp; pp = &(*pp)->next)
+        if (*pp == v) { *pp = v->next; break; }
+    free(v);
+}
 static uint32_t rt_eh_remove_vectored(RtEhVeh **list, uint64_t h) {
+    uint32_t found = 0;
     pthread_mutex_lock(&g_eh_veh_mu);
-    for (RtEhVeh **pp = list; *pp; pp = &(*pp)->next) {
-        if (RT_P2U(*pp) == h) {
-            RtEhVeh *v = *pp;
-            *pp = v->next;
-            pthread_mutex_unlock(&g_eh_veh_mu);
-            free(v);
-            return 1;
+    for (RtEhVeh *v = *list; v; v = v->next) {
+        if (RT_P2U(v) == h && !v->removed) {
+            v->removed = 1;
+            rt_eh_veh_unref(list, v);
+            found = 1;
+            break;
         }
     }
     pthread_mutex_unlock(&g_eh_veh_mu);
-    return 0;
+    return found;
 }
-/* Calls the handlers of a list until one returns EXCEPTION_CONTINUE_EXECUTION (-1). */
+/* Calls the handlers of a list until one returns EXCEPTION_CONTINUE_EXECUTION (-1).
+   shortcut: a handler that leaves by unwinding (it throws and an outer frame catches) keeps
+   its reference, so a later removal of it never frees the entry; count calls per thread if
+   an app churns through such handlers. */
 static int rt_eh_call_vectored(CpuState *c, RtEhVeh **list, RtExcRec *rec, RtCtx *ctx) {
-    uint64_t fns[64];
-    int n = 0;
-    pthread_mutex_lock(&g_eh_veh_mu);
-    for (RtEhVeh *v = *list; v && n < 64; v = v->next) fns[n++] = v->fn;
-    pthread_mutex_unlock(&g_eh_veh_mu);
     uint64_t ptrs[2] = { RT_P2U(rec), RT_P2U(ctx) };
-    for (int i = 0; i < n; i++) {
+    int handled = 0;
+    pthread_mutex_lock(&g_eh_veh_mu);
+    RtEhVeh *v = *list;
+    while (v && !handled) {
+        if (v->removed) { v = v->next; continue; }
+        v->refs++;
+        uint64_t fn = v->fn;
+        pthread_mutex_unlock(&g_eh_veh_mu);
         RtEhCall k;
         memset(&k, 0, sizeof(k));
         k.kind = RT_EH_CALL_PLAIN;
         k.ctx = ctx;
-        if ((int32_t)(uint32_t)rt_eh_call(c, fns[i], RT_P2U(ptrs), 0, 0, 0, &k) == -1) return 1;
+        handled = (int32_t)(uint32_t)rt_eh_call(c, fn, RT_P2U(ptrs), 0, 0, 0, &k) == -1;
+        pthread_mutex_lock(&g_eh_veh_mu);
+        RtEhVeh *next = v->next;
+        rt_eh_veh_unref(list, v);
+        v = next;
     }
-    return 0;
+    pthread_mutex_unlock(&g_eh_veh_mu);
+    return handled;
 }
 
 /* ---- first pass: RtlDispatchException ---- */

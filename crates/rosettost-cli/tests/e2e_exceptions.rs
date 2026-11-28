@@ -104,20 +104,22 @@ fn find_lld_link() -> Option<PathBuf> {
     candidates.into_iter().find(|c| runs(c, "--version"))
 }
 
-/// Builds `fixture` with clang for the MSVC ABI and links it with lld-link against import
-/// libraries made from `eh_kernel32.def` and `eh_vcruntime.def`. None when the toolchain is
-/// missing and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
-fn build_msvc(dir: &Path, fixture: &str, cxx: bool) -> Option<PathBuf> {
-    let compiler = if cxx { "clang++" } else { "clang" };
-    if !common::require_tool(compiler) {
-        return None;
+/// Builds `sources` (C, C++ or assembly in `tests/fixtures`) with clang for the MSVC ABI and
+/// links them with lld-link against import libraries made from `eh_kernel32.def`,
+/// `eh_vcruntime.def` and `eh_msvcrt.def`. The first source names the program. None when the
+/// toolchain is missing and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
+fn build_msvc(dir: &Path, sources: &[&str], extra_flags: &[&str]) -> Option<PathBuf> {
+    for tool in ["clang", "clang++"] {
+        if !common::require_tool(tool) {
+            return None;
+        }
     }
     let Some(lld_link) = find_lld_link() else {
         common::tool_missing("lld-link");
         return None;
     };
     let mut libs = Vec::new();
-    for def in ["eh_kernel32", "eh_vcruntime"] {
+    for def in ["eh_kernel32", "eh_vcruntime", "eh_msvcrt"] {
         let lib = dir.join(format!("{def}.lib"));
         let out = Command::new(&lld_link)
             .arg("/lib")
@@ -132,33 +134,42 @@ fn build_msvc(dir: &Path, fixture: &str, cxx: bool) -> Option<PathBuf> {
         assert_ok("lld-link /lib", &out);
         libs.push(lib);
     }
-    let stem = fixture.split('.').next().unwrap();
-    let obj = dir.join(format!("{stem}.obj"));
-    // MSVC gives every non-leaf function unwind data; clang needs asking for it.
-    let mut cc = Command::new(compiler);
-    cc.arg("--target=x86_64-pc-windows-msvc").args([
-        "-O2",
-        "-ffreestanding",
-        "-fno-builtin",
-        "-fno-stack-protector",
-        "-fasynchronous-unwind-tables",
-        "-Wall",
-        "-c",
-    ]);
-    if cxx {
-        cc.args(["-fexceptions", "-fcxx-exceptions"]);
+    let mut objs = Vec::new();
+    for source in sources {
+        let (stem, ext) = source.rsplit_once('.').unwrap();
+        let obj = dir.join(format!("{stem}.obj"));
+        let compiler = if ext == "cpp" { "clang++" } else { "clang" };
+        let mut cc = Command::new(compiler);
+        cc.args(["--target=x86_64-pc-windows-msvc", "-c"]);
+        if ext != "s" {
+            // MSVC gives every non-leaf function unwind data; clang needs asking for it.
+            cc.args([
+                "-O2",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-fasynchronous-unwind-tables",
+                "-Wall",
+            ])
+            .args(extra_flags);
+        }
+        if ext == "cpp" {
+            cc.args(["-fexceptions", "-fcxx-exceptions"]);
+        }
+        let out = cc
+            .arg(fixtures().join(source))
+            .arg("-o")
+            .arg(&obj)
+            .output()
+            .unwrap();
+        assert_ok(compiler, &out);
+        objs.push(obj);
     }
-    let out = cc
-        .arg(fixtures().join(fixture))
-        .arg("-o")
-        .arg(&obj)
-        .output()
-        .unwrap();
-    assert_ok(compiler, &out);
+    let stem = sources[0].rsplit_once('.').unwrap().0;
     let exe = dir.join(format!("{stem}.exe"));
     let link = Command::new(&lld_link)
         .args(["/entry:entry", "/subsystem:console", "/nodefaultlib"])
-        .arg(&obj)
+        .args(&objs)
         .args(&libs)
         .arg(format!("/out:{}", exe.display()))
         .output()
@@ -212,7 +223,7 @@ fn mingw_cxx_exceptions_unwind_through_the_lowered_ntdll_primitives() {
 #[test]
 fn msvc_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers() {
     let dir = fresh_dir("msvc_seh");
-    let Some(bin) = build_msvc(&dir, "eh_seh_msvc.c", false) else {
+    let Some(bin) = build_msvc(&dir, &["eh_seh_msvc.c"], &[]) else {
         return;
     };
     let out = run(&bin, &[]);
@@ -253,7 +264,7 @@ fn msvc_structured_exceptions_run_filters_finally_blocks_and_vectored_handlers()
 #[test]
 fn msvc_cxx_exceptions_go_through_the_vcruntime_frame_handler() {
     let dir = fresh_dir("msvc_cxx");
-    let Some(bin) = build_msvc(&dir, "eh_cxx_msvc.cpp", true) else {
+    let Some(bin) = build_msvc(&dir, &["eh_cxx_msvc.cpp"], &[]) else {
         return;
     };
     let out = run(&bin, &[]);
@@ -269,5 +280,34 @@ fn msvc_cxx_exceptions_go_through_the_vcruntime_frame_handler() {
         "stderr: {stderr}"
     );
     assert_eq!(out.status.code(), Some(0x63));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Cases from the review: continuing after int3 and `int 0x2c` (which used to break the
+/// translation), vectored handlers removed by an earlier handler, unwinding at an epilog's
+/// tail jump.
+#[test]
+fn exception_edge_cases_in_c() {
+    let dir = fresh_dir("regress_c");
+    let Some(bin) = build_msvc(&dir, &["eh_regress_msvc.c", "eh_regress_tail.s"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_regress");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Cases from the review: a structured exception caught by `catch(...)` under /EHa, and a
+/// longjmp after an exception was caught in the function that called setjmp.
+#[test]
+fn exception_edge_cases_in_cxx() {
+    let dir = fresh_dir("regress_cxx");
+    let Some(bin) = build_msvc(&dir, &["eh_regress_msvc.cpp"], &["-fasync-exceptions"]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_regress_cxx");
+    assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
 }

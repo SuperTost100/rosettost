@@ -92,7 +92,7 @@ typedef struct RtCxxCatch {
     uint32_t try_index;
     RtExcRec *rec;    /* the C++ exception being handled (for `throw;`) */
     RtCtx *ctx;       /* its context (__current_exception_context) */
-    int rethrown;
+    uint64_t saved_exc, saved_ctx; /* the CRT's current exception before this catch began */
 } RtCxxCatch;
 static _Thread_local RtCxxCatch *g_cxx_catches = NULL;
 static _Thread_local int g_cxx_uncaught = 0;
@@ -258,7 +258,10 @@ static void rt_cxx_build_catch_object(CpuState *c, const RtExcRec *rec, uint64_t
     }
 }
 
+/* Destroys a caught C++ exception object. A structured exception caught by catch(...) has no
+   object: its parameters are the application's data. */
 static void rt_cxx_destroy_object(CpuState *c, const RtExcRec *rec, const RtCtx *self) {
+    if (!rt_eh_is_cxx(rec)) return;
     uint64_t obj = rec->ExceptionInformation[1], ti = rec->ExceptionInformation[2];
     uint64_t base = rec->NumberParameters >= 4 ? rec->ExceptionInformation[3] : 0;
     if (!obj || !ti || !rd32(ti + 4)) return;
@@ -283,12 +286,30 @@ static const RtExcRec *rt_cxx_inflight(const RtExcRec *rec) {
 /* An exception left a running catch block: it ends, and the object it caught is destroyed
    unless that same object is what is being thrown on. The destructor runs on the guest stack
    of the unwind (c), below everything still in use. */
-static void rt_cxx_catch_left(CpuState *c, RtEhCall *k, RtExcRec *rec) {
-    RtCxxCatch *cc = (RtCxxCatch *)k->arg;
+/* Whether a running catch block still holds the exception object of `rec`: after `throw;` a
+   nested catch gets the same object as the catch it is nested in. */
+static int rt_cxx_object_held(const RtExcRec *rec) {
+    if (!rt_eh_is_cxx(rec)) return 0;
+    for (RtCxxCatch *cc = g_cxx_catches; cc; cc = cc->outer)
+        if (rt_eh_is_cxx(cc->rec) && cc->rec->ExceptionInformation[1] == rec->ExceptionInformation[1]) return 1;
+    return 0;
+}
+
+static void rt_cxx_catch_end(RtCxxCatch *cc) {
     for (RtCxxCatch **pp = &g_cxx_catches; *pp; pp = &(*pp)->outer)
         if (*pp == cc) { *pp = cc->outer; break; }
+#ifdef RT_CRT_GLUE
+    g_crt_cur_exception = cc->saved_exc;
+    g_crt_cur_exception_ctx = cc->saved_ctx;
+#endif
+}
+
+static void rt_cxx_catch_left(CpuState *c, RtEhCall *k, RtExcRec *rec) {
+    RtCxxCatch *cc = (RtCxxCatch *)k->arg;
+    rt_cxx_catch_end(cc);
     const RtExcRec *now = rt_cxx_inflight(rec);
-    if (rt_eh_is_cxx(now) && now->ExceptionInformation[1] == cc->rec->ExceptionInformation[1]) return;
+    if (rt_eh_is_cxx(now) && rt_eh_is_cxx(cc->rec) && now->ExceptionInformation[1] == cc->rec->ExceptionInformation[1]) return;
+    if (rt_cxx_object_held(cc->rec)) return;
     rt_cxx_destroy_object(c, cc->rec, k->ctx);
 }
 
@@ -307,7 +328,8 @@ static uint64_t rt_eh_native_consolidate(CpuState *c, RtExcRec *crec, RtCtx *tar
     cc.outer = g_cxx_catches;
     g_cxx_catches = &cc;
 #ifdef RT_CRT_GLUE
-    uint64_t saved_exc = g_crt_cur_exception, saved_ctx = g_crt_cur_exception_ctx;
+    cc.saved_exc = g_crt_cur_exception;
+    cc.saved_ctx = g_crt_cur_exception_ctx;
     g_crt_cur_exception = RT_P2U(cc.rec);
     g_crt_cur_exception_ctx = RT_P2U(cc.ctx);
 #endif
@@ -318,17 +340,13 @@ static uint64_t rt_eh_native_consolidate(CpuState *c, RtExcRec *crec, RtCtx *tar
     k.on_unwind = rt_cxx_catch_left;
     k.arg = &cc;
     uint64_t cont = rt_eh_call(c, funclet, funclet, est, 0, 0, &k);
-#ifdef RT_CRT_GLUE
-    g_crt_cur_exception = saved_exc;
-    g_crt_cur_exception_ctx = saved_ctx;
-#endif
-    g_cxx_catches = cc.outer;
+    rt_cxx_catch_end(&cc);
     /* The parent frame continues after the try: its state comes from the IP map again. A try
        inside another catch block leaves the parent's state to that catch. */
     if (!crec->ExceptionInformation[7]) rt_cxx_set_state(est, cc.func_info, -2);
     _Alignas(16) RtCtx self;
     rt_eh_capture(c, 0, &self);
-    rt_cxx_destroy_object(c, cc.rec, &self);
+    if (!rt_cxx_object_held(cc.rec)) rt_cxx_destroy_object(c, cc.rec, &self);
     return cont;
 }
 

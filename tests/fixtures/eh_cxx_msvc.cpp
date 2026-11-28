@@ -10,6 +10,8 @@ __declspec(dllimport) HANDLE GetStdHandle(DWORD n);
 __declspec(dllimport) int WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov);
 __declspec(dllimport) void ExitProcess(unsigned code);
 __declspec(dllimport) char *GetCommandLineA(void);
+// vcruntime: the exception record of the catch block that is running (0 outside one).
+__declspec(dllimport) void **__current_exception(void);
 }
 
 // type_info's vtable, which every RTTI type descriptor points at. /MD links it statically from
@@ -184,6 +186,23 @@ extern "C" void entry() {
     check(throw_from_catch() == 77, "exception thrown inside a catch block");
     check(same(trail, "321c"), "catch block locals destroyed when it throws");
     if (!same(trail, "321c")) put(trail), put("\n");
+
+    check(*__current_exception() == nullptr, "no current exception once the catch blocks are left by a throw");
+
+    // `throw;` caught by a catch nested in the first one: both hold the same object, so it
+    // lives until the outer catch ends and is destroyed once.
+    try {
+        level1(0);
+    } catch (Derived &d) {
+        check(*__current_exception() != nullptr, "a running catch block has a current exception");
+        try {
+            throw;
+        } catch (Derived &inner) {
+            check(&d == &inner && live_objects == 2, "a nested catch of throw; gets the same live object");
+        }
+        check(live_objects == 2 && d.code == 7, "the object outlives the nested catch");
+    }
+    check(live_objects == 1, "the object is destroyed once, when the outer catch ends");
 
     int caught = 0;
     for (int i = 0; i < 500; i++) {

@@ -13,6 +13,9 @@ typedef struct RtEhFrame {
     uint64_t entry_rsp; /* guest rsp at entry: the address of the return address */
     uint64_t mod_base;
     uint64_t resume;    /* the guest address to continue at, set before the longjmp */
+    /* The lowest address of this function's frame records (it may hold a setjmp record too):
+       records below it belong to deeper calls. Null means the record itself. */
+    const void *low;
     jmp_buf jb;
 } RtEhFrame;
 extern _Thread_local RtEhFrame *rt_eh_top;
@@ -24,6 +27,7 @@ static inline void rt_eh_frame_push(RtEhFrame *f, CpuState *c, uint64_t mod_base
     f->entry_rsp = c->rsp;
     f->mod_base = mod_base;
     f->resume = 0;
+    f->low = 0;
     f->outer = rt_eh_top;
     rt_eh_top = f;
 }

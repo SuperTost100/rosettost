@@ -8,3 +8,5 @@ AddVectoredExceptionHandler
 RemoveVectoredExceptionHandler
 SetUnhandledExceptionFilter
 GetCommandLineA
+RtlLookupFunctionEntry
+RtlVirtualUnwind

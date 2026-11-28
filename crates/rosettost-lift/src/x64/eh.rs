@@ -518,30 +518,36 @@ pub(crate) fn resume_prologue(combined_fn_rva: u32, targets: &[u32]) -> Vec<Stri
     v
 }
 
+/// Gives the resume record and the setjmp record of one function the same frame identity.
+pub(crate) const PAIR_WITH_SETJMP: &str = "{ const void *_lo = (const void *)&_ehf < (const void *)&_sjf ? (const void *)&_ehf : (const void *)&_sjf; _ehf.low = _lo; _sjf.low = _lo; }";
+
 /// The declaration of the jump point record; it must come before any label.
 pub(crate) const RESUME_FRAME_DECL: &str =
     "RtEhFrame _ehf __attribute__((cleanup(rt_eh_frame_end)));";
 
 /// The C statement for an instruction that raises a guest exception (`code` is a C expression
-/// for the NTSTATUS). The dispatcher either resumes elsewhere or continues here: at the
-/// instruction itself (it runs again), at the next one, or at another address of a live frame.
+/// for the NTSTATUS) with the context's Rip at `rip`. The dispatcher either resumes elsewhere
+/// or continues here: at one of `labels` (decoded instructions of this function: the
+/// instruction itself, so it runs again, or the next one), or at another address of a live
+/// frame.
 pub(crate) fn fault_stmt(
-    rva: u32,
-    next_rva: u32,
-    has_next: bool,
+    rip: u32,
+    labels: &[u32],
     code: &str,
     nparams: u32,
     p0: &str,
     p1: &str,
 ) -> String {
-    let next = if has_next {
-        format!(" if (_ip == _mod_base + 0x{next_rva:x}ULL) goto L_{next_rva:x};")
-    } else {
-        String::new()
-    };
-    format!(
-        "{{ uint64_t _ip = rt_eh_raise_fault(c, {code}, _mod_base + 0x{rva:x}ULL, {nparams}u, {p0}, {p1}); if (_ip == _mod_base + 0x{rva:x}ULL) goto L_{rva:x};{next} rt_eh_continue_at(c, _ip); }}"
-    )
+    let mut s = format!(
+        "{{ uint64_t _ip = rt_eh_raise_fault(c, {code}, _mod_base + 0x{rip:x}ULL, {nparams}u, {p0}, {p1});"
+    );
+    for l in labels {
+        s.push_str(&format!(
+            " if (_ip == _mod_base + 0x{l:x}ULL) goto L_{l:x};"
+        ));
+    }
+    s.push_str(" rt_eh_continue_at(c, _ip); }");
+    s
 }
 
 #[cfg(test)]
@@ -603,6 +609,18 @@ mod tests {
         assert_eq!(c.fh4_unsigned(), Some(20_000_000));
         assert_eq!(c.fh4_unsigned(), Some(0xdead_beef));
         assert_eq!(c.rva, rva + enc.len() as u32);
+    }
+
+    #[test]
+    fn fault_continuations_only_jump_to_decoded_labels() {
+        // `int 0x2c` reports the next instruction as Rip; without it decoded there is no label.
+        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, "0", "0");
+        assert!(!s.contains("goto"), "{s}");
+        let s = fault_stmt(0x1000, &[0x1000, 0x1001], "0x80000003u", 1, "0", "0");
+        assert!(
+            s.contains("goto L_1000;") && s.contains("goto L_1001;"),
+            "{s}"
+        );
     }
 
     #[test]

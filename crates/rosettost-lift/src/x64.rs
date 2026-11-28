@@ -594,6 +594,18 @@ fn decode_function_pass(
                         }
                         break;
                     }
+                    // A handler can continue after int3 or `int n` (a debugger-style handler
+                    // advances Rip), so decode on, except after __fastfail (int 0x29) and
+                    // into int3 padding.
+                    FlowControl::Interrupt
+                        if !(instr.mnemonic() == Mnemonic::Int && instr.immediate8() == 0x29)
+                            && pe
+                                .rva_to_offset(next_rva)
+                                .and_then(|o| pe.raw.get(o))
+                                .is_some_and(|&b| b != 0xcc) =>
+                    {
+                        cur_rva = next_rva;
+                    }
                     FlowControl::Return | FlowControl::Exception | FlowControl::Interrupt => {
                         break;
                     }
@@ -1049,7 +1061,12 @@ fn lift_function(
             "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
         );
     }
-    if body.iter().any(|s| s.starts_with("rt_eh_frame_push(")) {
+    if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
+        if body.iter().any(|s| s.contains(SETJMP_PREPARE)) {
+            // Both records live in this function's frame: an exception resuming it must keep
+            // its setjmp registrations, and a longjmp into it its resume point.
+            body.insert(push + 1, eh::PAIR_WITH_SETJMP.to_string());
+        }
         body.insert(0, eh::RESUME_FRAME_DECL.to_string());
     }
 
@@ -1155,8 +1172,7 @@ fn lift_instruction(
         // Windows reports both with the context's Rip at the instruction itself.
         Mnemonic::Int3 => out.push(eh::fault_stmt(
             rva,
-            next_rva,
-            fn_insns.contains_key(&next_rva),
+            &local_continuations(rva, next_rva, fn_insns),
             "0x80000003u /* EXCEPTION_BREAKPOINT */",
             1,
             "0",
@@ -1164,8 +1180,7 @@ fn lift_instruction(
         )),
         Mnemonic::Ud2 => out.push(eh::fault_stmt(
             rva,
-            next_rva,
-            fn_insns.contains_key(&next_rva),
+            &local_continuations(rva, next_rva, fn_insns),
             "0xC000001Du /* EXCEPTION_ILLEGAL_INSTRUCTION */",
             0,
             "0",
@@ -1386,8 +1401,7 @@ fn lift_instruction(
             let signed = m == Mnemonic::Idiv;
             let fault = eh::fault_stmt(
                 rva,
-                next_rva,
-                fn_insns.contains_key(&next_rva),
+                &local_continuations(rva, next_rva, fn_insns),
                 "(_de == 1 ? 0xC0000094u : 0xC0000095u)",
                 0,
                 "0",
@@ -2394,15 +2408,14 @@ fn lift_instruction(
         }
 
         Mnemonic::Int => {
-            let has_next = fn_insns.contains_key(&next_rva);
+            let conts = local_continuations(rva, next_rva, fn_insns);
             match instr.immediate8() {
                 // __fastfail: Windows ends the process at once with STATUS_STACK_BUFFER_OVERRUN
                 // and calls no exception handler, so neither does this.
                 0x29 => out.push(format!("rt_eh_fast_fail(c, _mod_base + 0x{rva:x}ULL);")),
                 0x03 => out.push(eh::fault_stmt(
                     rva,
-                    next_rva,
-                    has_next,
+                    &conts,
                     "0x80000003u /* EXCEPTION_BREAKPOINT */",
                     1,
                     "0",
@@ -2411,8 +2424,7 @@ fn lift_instruction(
                 // __int2c: Rip already points past the instruction, as on Windows.
                 0x2c => out.push(eh::fault_stmt(
                     next_rva,
-                    next_rva,
-                    false,
+                    &conts[1..],
                     "0xC0000420u /* STATUS_ASSERTION_FAILURE */",
                     0,
                     "0",
@@ -2421,8 +2433,7 @@ fn lift_instruction(
                 // Any other vector is a general-protection fault in user mode.
                 _ => out.push(eh::fault_stmt(
                     rva,
-                    next_rva,
-                    has_next,
+                    &conts,
                     "0xC0000005u /* EXCEPTION_ACCESS_VIOLATION */",
                     2,
                     "0",
@@ -2856,6 +2867,16 @@ fn emit_mul(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
             "{{ uint16_t _p = (uint16_t)((uint8_t)c->rax * (uint8_t)({src})); c->rax = (c->rax & ~0xFFFFULL) | _p; c->cf = c->of = ((_p >> 8) != 0); }}"
         )),
     }
+}
+
+/// The labels a handler may continue a faulting instruction at without leaving this function:
+/// the instruction itself and, when it was decoded, the next one.
+fn local_continuations(rva: u32, next_rva: u32, fn_insns: &BTreeMap<u32, Instruction>) -> Vec<u32> {
+    let mut v = vec![rva];
+    if fn_insns.contains_key(&next_rva) {
+        v.push(next_rva);
+    }
+    v
 }
 
 /// div/idiv. The helper returns 1 for a zero divisor and 2 for a quotient that does not fit;
