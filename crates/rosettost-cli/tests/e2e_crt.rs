@@ -55,6 +55,11 @@ fn convert(exe: &Path, bin: &Path) {
 /// translates it to a host binary in `dir`. Returns `None` when MinGW is missing and
 /// ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_mingw(dir: &Path, fixture: &str) -> Option<PathBuf> {
+    build_mingw_with(dir, fixture, &[])
+}
+
+/// [`build_mingw`] with extra libraries (import libraries) on the link line.
+fn build_mingw_with(dir: &Path, fixture: &str, libs: &[PathBuf]) -> Option<PathBuf> {
     if !common::require_tool("x86_64-w64-mingw32-gcc") {
         return None;
     }
@@ -74,6 +79,7 @@ fn build_mingw(dir: &Path, fixture: &str) -> Option<PathBuf> {
         .arg(fixtures().join(format!("{fixture}.c")))
         .arg("-o")
         .arg(&exe)
+        .args(libs)
         .output()
         .unwrap();
     assert_ok("x86_64-w64-mingw32-gcc", &cc);
@@ -150,6 +156,43 @@ fn strings_numbers_locale_and_sorting() {
     let out = run(&bin, &tmp, &[], &[], "");
     assert_checks(&out, "crt_strings");
     assert_ok("crt_strings", &out);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn msvcp60_string_keeps_the_vc6_layout_and_semantics() {
+    if !common::require_tool("x86_64-w64-mingw32-dlltool") {
+        return;
+    }
+    let tmp = fresh_dir("msvcp60");
+    // MinGW can't emit MSVC-mangled names, so the .def maps C names to msvcp60's exports.
+    let implib = tmp.join("libmsvcp60_vc6.a");
+    let dlltool = Command::new("x86_64-w64-mingw32-dlltool")
+        .arg("-d")
+        .arg(fixtures().join("crt_msvcp60.def"))
+        .arg("-l")
+        .arg(&implib)
+        .output()
+        .unwrap();
+    assert_ok("dlltool", &dlltool);
+    let Some(bin) = build_mingw_with(&tmp, "crt_msvcp60_win64", &[implib]) else {
+        return;
+    };
+    let dump = Command::new("x86_64-w64-mingw32-objdump")
+        .arg("-p")
+        .arg(tmp.join("crt_msvcp60_win64.exe"))
+        .output()
+        .unwrap();
+    let dump = String::from_utf8_lossy(&dump.stdout);
+    assert!(
+        dump.contains(
+            "??4?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAAAEAV01@PEBD@Z"
+        ),
+        "the fixture must import msvcp60's mangled names:\n{dump}"
+    );
+    let out = run(&bin, &tmp, &[], &[], "");
+    assert_checks(&out, "crt_msvcp60");
+    assert_ok("crt_msvcp60", &out);
     let _ = fs::remove_dir_all(&tmp);
 }
 
