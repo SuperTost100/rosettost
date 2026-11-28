@@ -819,6 +819,156 @@ fn switch_tables_with_cases_outside_the_function_keep_every_case() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// Converts the assembly fixture `name`.s to a host binary; returns its path and the number of
+/// lifted functions `convert` reported.
+fn convert_asm_fixture(tmp: &Path, name: &str) -> Option<(PathBuf, u64)> {
+    let exe = tmp.join(format!("{name}.exe"));
+    let src = repo_root().join(format!("tests/fixtures/{name}.s"));
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return None;
+    }
+    let bin = tmp.join(format!("{name}_native"));
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&conv.stdout).into_owned();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let functions = stdout
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no function count in: {stdout}"));
+    Some((bin, functions))
+}
+
+#[test]
+fn switch_entries_decode_the_way_the_dispatch_adds_them() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_sw_enc_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let Some((bin, _)) = convert_asm_fixture(&tmp, "switch_encoding_win64") else {
+        return;
+    };
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "encoding=c1\n");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The switch-table readers must stop at the end of a table. Reading past one turns the data
+/// after it into new functions: on fd that gave 85,823 lifted functions instead of 7,358.
+#[test]
+fn switch_tables_are_read_only_to_their_end() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_sw_bnd_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let Some((bin, functions)) = convert_asm_fixture(&tmp, "switch_bounds_win64") else {
+        return;
+    };
+    // `entry` and `print`; the 200 functions the stray entries point at must not appear.
+    assert!(functions <= 4, "{functions} lifted functions");
+    let run = Command::new(&bin).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "bounds_gcc=ok\nbounds_msvc=ok\n"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Two --load-dll DLLs in different folders, the first importing the second: the order on the
+/// command line must not matter.
+#[test]
+fn load_dll_finds_named_dlls_imported_by_other_named_dlls() {
+    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_chain_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let (dir_a, dir_b) = (tmp.join("a"), tmp.join("b"));
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+    let fixtures = repo_root().join("tests/fixtures");
+    let gcc = |args: &[&std::ffi::OsStr]| {
+        let o = Command::new("x86_64-w64-mingw32-gcc")
+            .args(args)
+            .arg("-lkernel32")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    let (b_dll, b_lib) = (dir_b.join("plugin_b.dll"), dir_b.join("libplugin_b.a"));
+    let implib = format!("-Wl,--out-implib,{}", b_lib.display());
+    gcc(&[
+        "-O2".as_ref(),
+        "-shared".as_ref(),
+        "-nostdlib".as_ref(),
+        "-e".as_ref(),
+        "DllMain".as_ref(),
+        implib.as_ref(),
+        fixtures.join("plugin_b_win64.c").as_os_str(),
+        "-o".as_ref(),
+        b_dll.as_os_str(),
+    ]);
+    let a_dll = dir_a.join("plugin_a.dll");
+    gcc(&[
+        "-O2".as_ref(),
+        "-shared".as_ref(),
+        "-nostdlib".as_ref(),
+        "-e".as_ref(),
+        "DllMain".as_ref(),
+        fixtures.join("plugin_a_win64.c").as_os_str(),
+        b_lib.as_os_str(),
+        "-o".as_ref(),
+        a_dll.as_os_str(),
+    ]);
+    let host = tmp.join("chain_host.exe");
+    gcc(&[
+        "-O2".as_ref(),
+        "-nostdlib".as_ref(),
+        "-e".as_ref(),
+        "entry".as_ref(),
+        fixtures.join("plugin_chain_host_win64.c").as_os_str(),
+        "-o".as_ref(),
+        host.as_os_str(),
+    ]);
+    for (order, dlls) in [
+        ("a_then_b", [&a_dll, &b_dll]),
+        ("b_then_a", [&b_dll, &a_dll]),
+    ] {
+        let bin = tmp.join(format!("chain_{order}"));
+        let conv = Command::new(rosettost_bin())
+            .args(["convert", "--host-binary"])
+            .args(["--load-dll".as_ref(), dlls[0].as_os_str()])
+            .args(["--load-dll".as_ref(), dlls[1].as_os_str()])
+            .arg(&host)
+            .arg("-o")
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            conv.status.success(),
+            "{order}: convert failed: {}",
+            String::from_utf8_lossy(&conv.stderr)
+        );
+        let run = Command::new(&bin).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "chain=42\n",
+            "{order}"
+        );
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn load_dll_links_a_plugin_the_program_loads_by_name() {
     if !common::require_tool("x86_64-w64-mingw32-gcc") {

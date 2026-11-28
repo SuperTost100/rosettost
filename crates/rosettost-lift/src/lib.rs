@@ -184,6 +184,16 @@ pub fn add_runtime_dlls(
     if let Some(exe_name) = main_exe_name {
         visited.insert(exe_name.to_ascii_lowercase());
     }
+    // Every named DLL's folder is searched for the imports of each, so one that imports
+    // another named later is linked after it, whatever the order on the command line.
+    let mut dirs = search_dirs.to_vec();
+    for path in extra {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && !dirs.iter().any(|d| d == parent)
+        {
+            dirs.push(parent.to_path_buf());
+        }
+    }
     for path in extra {
         let name = path
             .file_name()
@@ -203,11 +213,6 @@ pub fn add_runtime_dlls(
                 found: dll_pe.architecture.display_name(),
                 expected: main_pe.architecture.display_name(),
             });
-        }
-        // Its imports may name DLLs next to it as well as next to the program.
-        let mut dirs = search_dirs.to_vec();
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            dirs.push(parent.to_path_buf());
         }
         collect_dll_deps(&dll_pe, main_pe.architecture, &dirs, &mut visited, dlls)?;
         dlls.push((name, dll_pe));
