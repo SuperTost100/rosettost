@@ -96,3 +96,14 @@ fn comctl32_bars_updown_and_drag_lists() {
     };
     assert_eq!(out.trim(), "gui_comctl_bars=ok", "{out}");
 }
+
+/// Tooltips (tools, callback text in the tool window's character set, showing after the
+/// delay through TTF_SUBCLASS and TTM_RELAYEVENT, tracking) and the tab control (order,
+/// selection notifications, hit testing, geometry and drawing).
+#[test]
+fn comctl32_tooltips_and_tabs() {
+    let Some(out) = convert_and_run("gui_comctl_tips_win64.c", "gui_comctl_tips") else {
+        return;
+    };
+    assert_eq!(out.trim(), "gui_comctl_tips=ok", "{out}");
+}
