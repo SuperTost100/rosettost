@@ -149,3 +149,22 @@ fn sockets_behave_like_winsock() {
     assert_all_checks_passed(&out, "glue_net=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn security_tokens_descriptors_and_hashes() {
+    let tmp = fresh_dir("security");
+    let libs = [
+        "-ladvapi32",
+        "-lbcrypt",
+        "-luserenv",
+        "-ldbghelp",
+        "-lsecur32",
+        "-lcrypt32",
+    ];
+    let Some(bin) = build_fixture(&tmp, "glue_security_win64", &libs) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_security=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
