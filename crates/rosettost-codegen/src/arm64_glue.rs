@@ -664,7 +664,7 @@ uint32_t rt_a64_crc32(uint32_t acc, uint64_t val, unsigned bytes, int castagnoli
  * 10.0.26100); anything not listed, including every SVE and SME flag, is reported absent. */
 uint64_t rt_a64_processor_feature(uint32_t pf) {
     switch (pf) {
-    case 17: /* PF_NX_ENABLED */
+    case 12: /* PF_NX_ENABLED */
     case 18: /* PF_ARM_VFP_32_REGISTERS_AVAILABLE */
     case 19: /* PF_ARM_NEON_INSTRUCTIONS_AVAILABLE */
     case 24: /* PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE */

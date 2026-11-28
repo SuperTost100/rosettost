@@ -6,3 +6,12 @@ ExitProcess
 CreateThread
 WaitForSingleObject
 IsProcessorFeaturePresent
+GetTickCount
+GetTickCount64
+Sleep
+GetSystemTimeAsFileTime
+GetVersionExW
+GetNativeSystemInfo
+GlobalMemoryStatusEx
+QueryPerformanceFrequency
+GetWindowsDirectoryW

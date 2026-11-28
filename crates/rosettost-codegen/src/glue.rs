@@ -15,10 +15,31 @@ typedef struct CpuState {
     uint8_t ymmh[16][16]; /* bits 255:128 of ymm0-ymm15 (x64 AVX) */
 } CpuState;
 
-static inline uint8_t rd8(uint64_t a) { uint8_t v; memcpy(&v, (const void*)(uintptr_t)a, 1); return v; }
-static inline uint16_t rd16(uint64_t a) { uint16_t v; memcpy(&v, (const void*)(uintptr_t)a, 2); return v; }
-static inline uint32_t rd32(uint64_t a) { uint32_t v; memcpy(&v, (const void*)(uintptr_t)a, 4); return v; }
-static inline uint64_t rd64(uint64_t a) { uint64_t v; memcpy(&v, (const void*)(uintptr_t)a, 8); return v; }
+/* KUSER_SHARED_DATA (kuser_glue.rs). Windows maps it at 0x7FFE0000, which on macOS is inside the
+   main binary's __PAGEZERO, so guest registers keep the Windows address and a load inside the
+   page reads the runtime's copy through rt_kuser_read instead. 32-bit guests have their own
+   address space and no page there.
+   shortcut: only these integer loads see the page; a vector, x87 or atomic load of it faults.
+   Route those through rt_kuser_read too if an app needs it. */
+#define RT_KUSER_VA 0x7FFE0000ULL
+__attribute__((cold)) uint64_t rt_kuser_read(uint64_t a, uint32_t size);
+#ifdef RT_ARCH_X86
+#define RT_KUSER_HIT(a) 0
+#else
+#define RT_KUSER_HIT(a) __builtin_expect((a) - RT_KUSER_VA < 0x1000ULL, 0)
+#endif
+uint64_t rt_processor_feature(uint32_t pf);
+uint64_t rt_tick_count_ms(void);
+
+/* rdN_raw: a load the lifter knows is outside the page (the stack, the module's own image). */
+static inline uint8_t rd8_raw(uint64_t a) { uint8_t v; memcpy(&v, (const void*)(uintptr_t)a, 1); return v; }
+static inline uint16_t rd16_raw(uint64_t a) { uint16_t v; memcpy(&v, (const void*)(uintptr_t)a, 2); return v; }
+static inline uint32_t rd32_raw(uint64_t a) { uint32_t v; memcpy(&v, (const void*)(uintptr_t)a, 4); return v; }
+static inline uint64_t rd64_raw(uint64_t a) { uint64_t v; memcpy(&v, (const void*)(uintptr_t)a, 8); return v; }
+static inline uint8_t rd8(uint64_t a) { return RT_KUSER_HIT(a) ? (uint8_t)rt_kuser_read(a, 1) : rd8_raw(a); }
+static inline uint16_t rd16(uint64_t a) { return RT_KUSER_HIT(a) ? (uint16_t)rt_kuser_read(a, 2) : rd16_raw(a); }
+static inline uint32_t rd32(uint64_t a) { return RT_KUSER_HIT(a) ? (uint32_t)rt_kuser_read(a, 4) : rd32_raw(a); }
+static inline uint64_t rd64(uint64_t a) { return RT_KUSER_HIT(a) ? rt_kuser_read(a, 8) : rd64_raw(a); }
 static inline void wr8(uint64_t a, uint8_t v) { memcpy((void*)(uintptr_t)a, &v, 1); }
 static inline void wr16(uint64_t a, uint16_t v) { memcpy((void*)(uintptr_t)a, &v, 2); }
 static inline void wr32(uint64_t a, uint32_t v) { memcpy((void*)(uintptr_t)a, &v, 4); }

@@ -2360,8 +2360,10 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         };
         out.push(format!("{{ uint64_t _ea = {addr};"));
         if is_ld {
+            // An SP-based pair is on the stack, never in KUSER_SHARED_DATA.
+            let r = if rn == 31 { "_raw" } else { "" };
             out.push(format!(
-                "uint64_t _v1 = rd{bits}(_ea); uint64_t _v2 = rd{bits}(_ea + {scale}ULL);"
+                "uint64_t _v1 = rd{bits}{r}(_ea); uint64_t _v2 = rd{bits}{r}(_ea + {scale}ULL);"
             ));
             if mode == 1 || mode == 3 {
                 wx_sp(
@@ -2406,12 +2408,12 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         if let Some(t) = add_signed_rva(rva, imm19) {
             let addr = format!("(_mod_base + 0x{t:x}ULL)");
             match opc {
-                0 => wx(rt, false, &format!("rd32({addr})"), out),
-                1 => wx(rt, true, &format!("rd64({addr})"), out),
+                0 => wx(rt, false, &format!("rd32_raw({addr})"), out),
+                1 => wx(rt, true, &format!("rd64_raw({addr})"), out),
                 2 => wx(
                     rt,
                     true,
-                    &format!("(uint64_t)(int64_t)(int32_t)rd32({addr})"),
+                    &format!("(uint64_t)(int64_t)(int32_t)rd32_raw({addr})"),
                     out,
                 ),
                 _ => {}
@@ -2429,7 +2431,7 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         let rn = (w >> 5) & 0x1F;
         let rt = w & 0x1F;
         let addr = format!("({} + 0x{imm12:x}ULL)", rx_sp(rn, true));
-        emit_arm64_ldst(size, opc, rt, &addr, out);
+        emit_arm64_ldst(size, opc, rt, &addr, rn == 31, out);
         return;
     }
     if (w & 0x3B20_0000) == 0x3800_0000 && (w & 0x0400_0000) == 0 {
@@ -2447,7 +2449,7 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
             format!("({base} + (uint64_t)({imm9}LL))")
         };
         out.push(format!("{{ uint64_t _ea = {ea};"));
-        emit_arm64_ldst(size, opc, rt, "_ea", out);
+        emit_arm64_ldst(size, opc, rt, "_ea", rn == 31, out);
         if idx_mode == 1 || idx_mode == 3 {
             wx_sp(rn, true, &format!("({base} + (uint64_t)({imm9}LL))"), out);
         }
@@ -2466,7 +2468,7 @@ fn lift_arm64_word(ctx: &LiftCtx, rva: u32, w: u32, out: &mut Vec<String>) {
         let shift = if s_bit != 0 { size } else { 0 };
         let off = extend_reg_expr(&rx(rm, true), opt, shift);
         let addr = format!("({} + {off})", rx_sp(rn, true));
-        emit_arm64_ldst(size, opc, rt, &addr, out);
+        emit_arm64_ldst(size, opc, rt, &addr, false, out);
         return;
     }
 
@@ -2743,12 +2745,15 @@ fn lift_lse_atomic(rva: u32, w: u32, out: &mut Vec<String>) {
     out.push("}".to_string());
 }
 
-fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<String>) {
+/// `raw` marks an address that cannot be inside KUSER_SHARED_DATA (SP-based), whose loads skip
+/// the check in `rd8`..`rd64`.
+fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, raw: bool, out: &mut Vec<String>) {
     // PRFM (prefetch memory): size == 3 && opc == 2 is a non-faulting hint, never writes a register.
     if size == 3 && opc == 2 {
         return;
     }
     let bits = 8u32 << size;
+    let r = if raw { "_raw" } else { "" };
     match opc {
         0 => {
             // STR
@@ -2759,14 +2764,14 @@ fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<Strin
         }
         1 => {
             // LDR unsigned
-            wx(rt, size == 3, &format!("rd{bits}({addr})"), out);
+            wx(rt, size == 3, &format!("rd{bits}{r}({addr})"), out);
         }
         2 => {
             // LDRS -> 64-bit sign-extended
             wx(
                 rt,
                 true,
-                &format!("(uint64_t)(int64_t)(int{bits}_t)rd{bits}({addr})"),
+                &format!("(uint64_t)(int64_t)(int{bits}_t)rd{bits}{r}({addr})"),
                 out,
             );
         }
@@ -2775,7 +2780,7 @@ fn emit_arm64_ldst(size: u32, opc: u32, rt: u32, addr: &str, out: &mut Vec<Strin
             wx(
                 rt,
                 false,
-                &format!("(uint32_t)(int32_t)(int{bits}_t)rd{bits}({addr})"),
+                &format!("(uint32_t)(int32_t)(int{bits}_t)rd{bits}{r}({addr})"),
                 out,
             );
         }
@@ -2849,6 +2854,35 @@ mod tests {
                 c.contains(load) && !c.contains("c->x[31]"),
                 "0x{word:08x} lifted to: {c}"
             );
+        }
+    }
+
+    /// The KUSER_SHARED_DATA address is a plain number in registers; only the load helpers
+    /// (`rd8`..`rd64` in the glue) send an access inside the page to the runtime's copy.
+    #[test]
+    fn the_kuser_shared_data_address_stays_a_number() {
+        for word in [
+            0xD2AF_FFD0u32, // mov x16, #0x7ffe0000
+            0x52AF_FFC3,    // mov w3, #0x7ffe0000
+            0xB26F_37E0,    // orr x0, xzr, #0x7ffe0000
+            0x320F_37E5,    // orr w5, wzr, #0x7ffe0000
+            0x72AF_FFC2,    // movk w2, #0x7ffe, lsl #16
+        ] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(
+                c.contains("0x7ffe0000ULL") && !c.contains("kuser"),
+                "0x{word:08x} lifted to: {c}"
+            );
+        }
+        // A load through a register is checked; one from the stack is not.
+        for (word, load) in [
+            (0xB940_0020u32, "rd32((c->x[1]"), // ldr w0, [x1]
+            (0xF940_07E0, "rd64_raw((c->sp"),  // ldr x0, [sp, #8]
+        ] {
+            let insns = BTreeMap::from([(0x1000, word)]);
+            let c = lift_one(&insns, &BTreeSet::new(), 0x1000);
+            assert!(c.contains(load), "0x{word:08x} lifted to: {c}");
         }
     }
 
