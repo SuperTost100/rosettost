@@ -401,8 +401,11 @@ fn lock_bit_ops_use_byte_atomics() {
 
 /// DPPS and DPPD add their products in an order Intel and AMD don't specify, so when two
 /// products are NaN, which payload comes out differs between CPU models (CI runners and
-/// Ryzen disagree). For those instructions a NaN result lane matches any NaN; every other bit,
-/// including the other registers and every non-NaN lane, must still be identical.
+/// Ryzen disagree). For those instructions a quiet-NaN result lane matches any quiet NaN;
+/// every other bit, including the other registers and every non-NaN lane, must still match.
+/// shortcut: a lane with a single NaN product has only one valid payload, but the printed line
+/// doesn't say how many products were NaN, so it gets the same tolerance; make the fixture
+/// print per-lane NaN counts if payload propagation through DPPS ever needs a tighter check.
 fn dot_product_nans_agree(expected: &str, actual: &str) -> bool {
     let mnemonic = expected.split_whitespace().next().unwrap_or("");
     let lane_hex = match mnemonic.trim_start_matches('v') {
@@ -428,17 +431,19 @@ fn dot_product_nans_agree(expected: &str, actual: &str) -> bool {
     if e.len() != a.len() || e.len() % lane_hex != 0 {
         return false;
     }
-    let is_nan = |lane: &str| {
+    // An arithmetic result is always a quiet NaN, whichever payload wins, so only quiet NaNs
+    // (exponent all ones, top mantissa bit set) count.
+    let is_quiet_nan = |lane: &str| {
         let bits = u64::from_str_radix(lane, 16).unwrap_or(0);
         if lane_hex == 8 {
-            (bits >> 23) & 0xff == 0xff && bits & 0x7f_ffff != 0
+            (bits >> 22) & 0x1ff == 0x1ff
         } else {
-            (bits >> 52) & 0x7ff == 0x7ff && bits & 0xf_ffff_ffff_ffff != 0
+            (bits >> 51) & 0xfff == 0xfff
         }
     };
     (0..e.len()).step_by(lane_hex).all(|i| {
         let (el, al) = (&e[i..i + lane_hex], &a[i..i + lane_hex]);
-        el == al || (is_nan(el) && is_nan(al))
+        el == al || (is_quiet_nan(el) && is_quiet_nan(al))
     })
 }
 
