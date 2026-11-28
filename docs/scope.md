@@ -123,6 +123,21 @@ app.exe is packed with UPX: its real code is unpacked into memory when it starts
 
 `convert` links the DLLs the `.exe` imports, found next to it or with `--dll-dir`, and the ones passed with `--load-dll`. A DLL the program only loads by name isn't linked even when it sits next to the `.exe`, and neither is one it finds later or extracts at run time: `LoadLibrary` fails with `ERROR_MOD_NOT_FOUND`, as on Windows when the file is missing, and the program reports that the way it would on Windows. Python's and Perl's extension modules are this case, so pass them with `--load-dll` (see [What Rosettost runs](compatibility.md#console-apps)). Another Windows `.exe` can't be started either, because it would need its own translation: `CreateProcess` fails with `ERROR_BAD_EXE_FORMAT`.
 
+### Executables without relocations
+
+An x64 executable linked without relocations (`/fixed`, or an old MinGW build such as the official Lua 5.4 and Perl 5.32 ones) holds its own addresses as constants, and Windows always loads it at its preferred base. Rosettost does the same when that range is free. On a Mac a base below 4 GB never is: macOS reserves the low 4 GB of every 64-bit process, and an Apple silicon Mac doesn't run a program that shrinks that reservation. Such an image loads elsewhere, and the translator patches the addresses it finds:
+
+- **In code:** memory operands with an absolute address, and immediates that `mov` or `push` puts somewhere (`mov r64, imm64`, `mov r32, imm32`, `push imm32`) whose value lies in the image. A `mov` into a 32-bit register keeps the whole 64-bit address, and so does a 32-bit `lea` with an absolute address, but only once the image has moved. Immediates in arithmetic, comparisons and masks (`imul`, `cmp`, `and`) stay numbers, and so does the base itself, since `0x400000` is also 4 MiB.
+- **In data:** every 8-byte-aligned word whose value lies between the base and the end of the image, end included, in data sections and in the data that code sections hold (MinGW keeps its constructor list in `.text`).
+
+`convert` says how many it patched, and `inspect` lists what it couldn't settle for sure: each 32-bit immediate it translated (code that keeps the address in 32 bits would cut it), each immediate in the image's range it left as a number, and each unaligned 8-byte value that looks like an image address (not patched). A number that only looks like an address gets patched too, and a pointer the scan misses keeps its old value. Reading through such a pointer stops the program with a message that names its RVA:
+
+```text
+[rosettost] 0x4030a0 is RVA 0x30a0 of the image at the base it was linked for (0x400000). The image has no relocations and loads at 0x... instead because that range wasn't free, and the translator didn't find this pointer to move it.
+```
+
+The image only moves when nothing can be read in its old range, so that such a pointer faults: on a Mac the range is in the reserved low 4 GB, and elsewhere it has to be free, and the loader reserves it without access. When other memory holds it, the program stops at start, as before. On Linux the preferred base is free, so nothing moves. `ROSETTOST_TEST_MOVE_IMAGE=1` moves the image anyway, which the tests use to cover both cases.
+
 ### Go programs
 
 Go programs are refused for now. `inspect` reports them as `BLOCKED` (`go_runtime`) when the executable or a companion DLL has Go's build information record, and `convert` says why and names the DLL. The Go scheduler switches goroutines, and moves a goroutine to a larger stack when it grows, by jumping to a saved address in the middle of a function on another stack (`runtime.gogo`). A translated function can only be entered at its start, and its C frame lives on the host stack of the call that entered it, so there is nowhere to jump to. Supporting Go needs the lifter to generate resumable continuation points at call sites and to switch host stacks with the guest stack. Translated without this check, a Go 1.27 hello world got through the runtime's start-up and stopped at its first stack growth.

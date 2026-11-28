@@ -149,6 +149,27 @@ fn try_main() -> Result<ExitCode> {
     }
 }
 
+/// On a Mac, says that an x64 image without relocations based below 4 GB will load elsewhere,
+/// and how many of its addresses the translation patches.
+fn note_moved_image(pe: &PeFile, module: &rosettost_ir::TranslatedModule, name: &str) {
+    if !cfg!(target_os = "macos") || pe.image_base >= 1 << 32 {
+        return;
+    }
+    // The lifter's plan covers the main image only, so its counts are the ones it acted on.
+    let Some(plan) = module
+        .report
+        .warnings
+        .iter()
+        .find(|w| w.kind == "moves_image")
+    else {
+        return;
+    };
+    eprintln!(
+        "[rosettost] {name} {} (`rosettost inspect` lists the sites to check).",
+        plan.detail
+    );
+}
+
 fn cmd_inspect(
     input: &Path,
     extra_dll_dirs: &[PathBuf],
@@ -163,10 +184,11 @@ fn cmd_inspect(
         .with_context(|| format!("discovering companion DLLs for {}", input.display()))?;
     add_runtime_dlls(&pe, main_exe_name, &search_dirs, &mut dlls, load_dlls)
         .context("adding the DLLs named by --load-dll")?;
-    let report = audit_pe_graph(main_exe_name, &pe, &dlls);
+    let mut report = audit_pe_graph(main_exe_name, &pe, &dlls);
 
     // Lift with stubs allowed so the instruction scan also runs for binaries that are
-    // blocked by their imports; the import verdict comes from `report` either way.
+    // blocked by their imports; the import verdict comes from `report` either way. Lifting
+    // also adds what moving an image without relocations involves (`moves_image` warnings).
     let sites = if report.architecture_supported {
         lift_pe_with_dlls(
             &pe,
@@ -175,7 +197,25 @@ fn cmd_inspect(
             &app_name_for(input),
             LiftOptions { allow_stubs: true },
         )
-        .map(|module| scan_unsupported_sites(&module))
+        .map(|module| {
+            if module
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.kind == "moves_image")
+            {
+                report.warnings.retain(|w| w.kind != "relocs_stripped");
+            }
+            report.warnings.extend(
+                module
+                    .report
+                    .warnings
+                    .iter()
+                    .filter(|w| w.kind.starts_with("move"))
+                    .cloned(),
+            );
+            scan_unsupported_sites(&module)
+        })
         .map_err(|e| e.to_string())
     } else {
         Err("architecture not supported".to_string())
@@ -358,6 +398,7 @@ fn cmd_convert(
         LiftOptions { allow_stubs },
     )
     .with_context(|| format!("lifting {}", input.display()))?;
+    note_moved_image(&pe, &module, main_exe_name.unwrap_or("the program"));
 
     let target = if emit_only {
         CompileTarget::EmitOnly
