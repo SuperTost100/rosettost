@@ -10,6 +10,9 @@
 
 pub const X64_SIMD_HELPERS_H: &str = r##"
 #pragma STDC FP_CONTRACT OFF
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+#include <arm_neon.h>
+#endif
 typedef union RtV {
     uint8_t b[32]; int8_t sb[32]; uint16_t w[16]; int16_t sw[16];
     uint32_t d[8]; int32_t sd[8]; uint64_t q[4]; int64_t sq[4];
@@ -57,8 +60,20 @@ static inline double rt_mind(double a, double b) { return a < b ? a : b; }
 static inline double rt_maxd(double a, double b) { return a > b ? a : b; }
 /* shortcut: rcp/rsqrt return the correctly rounded value; the hardware returns a 12-bit
    approximation whose exact bits differ between Intel and AMD. Upgrade if a guest compares them. */
-static inline float rt_rcpf(float a) { return a != a ? rt_qnanf(a) : 1.0f / a; }
-static inline float rt_rsqrtf(float a) { if (a != a) return rt_qnanf(a); if (a < 0) return RT_DNANF; return 1.0f / __builtin_sqrtf(a); }
+/* Like the hardware, both treat a subnormal input as a zero of the same sign, and rcp flushes
+   a subnormal result to zero. */
+static inline float rt_rcpf(float a) {
+    if (a != a) return rt_qnanf(a);
+    if (__builtin_fabsf(a) < 1.17549435e-38f) return __builtin_copysignf(__builtin_inff(), a);
+    float r = 1.0f / a;
+    return __builtin_fabsf(r) < 1.17549435e-38f ? __builtin_copysignf(0.0f, r) : r;
+}
+static inline float rt_rsqrtf(float a) {
+    if (a != a) return rt_qnanf(a);
+    if (__builtin_fabsf(a) < 1.17549435e-38f) return __builtin_copysignf(__builtin_inff(), a);
+    if (a < 0) return RT_DNANF;
+    return 1.0f / __builtin_sqrtf(a);
+}
 /* x86 compare predicates 0-31 (bit 4 only changes which NaNs signal). */
 static inline int rt_fcmp(double a, double b, int p) {
     int un = (a != a) || (b != b);
@@ -585,6 +600,29 @@ static inline void rt_aes_round(RtV *r, const RtV *a, const RtV *b, int vl, int 
         for (int i = 0; i < 16; i++) r->b[l + i] = s[i] ^ b->b[l + i];
     }
 }
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+/* ARMv8 AESE computes SubBytes(ShiftRows(x ^ k)) and AESD the inverse, so with a zero key they
+   give the x86 round without the key XOR. These are constant time, unlike the tables. */
+static inline uint8x16_t rt_aes_lane(const RtV *v, int l) { return vld1q_u8(v->b + l); }
+static inline void rt_aes_round_hw(RtV *r, const RtV *a, const RtV *b, int vl, int dec, int last) {
+    for (int l = 0; l < vl; l += 16) {
+        uint8x16_t s = rt_aes_lane(a, l), z = vdupq_n_u8(0);
+        s = dec ? vaesdq_u8(s, z) : vaeseq_u8(s, z);
+        if (!last) s = dec ? vaesimcq_u8(s) : vaesmcq_u8(s);
+        vst1q_u8(r->b + l, veorq_u8(s, rt_aes_lane(b, l)));
+    }
+}
+static inline void rt_v_aesenc(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round_hw(r, a, b, vl, 0, 0); }
+static inline void rt_v_aesenclast(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round_hw(r, a, b, vl, 0, 1); }
+static inline void rt_v_aesdec(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round_hw(r, a, b, vl, 1, 0); }
+static inline void rt_v_aesdeclast(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round_hw(r, a, b, vl, 1, 1); }
+static inline void rt_v_aesimc(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)b; (void)vl; (void)imm; memset(r, 0, 32); vst1q_u8(r->b, vaesimcq_u8(rt_aes_lane(a, 0))); }
+/* SubWord: with the word in all four columns ShiftRows changes nothing, so AESE is SubBytes. */
+static inline uint32_t rt_aes_subword(uint32_t w) { return vgetq_lane_u32(vreinterpretq_u32_u8(vaeseq_u8(vreinterpretq_u8_u32(vdupq_n_u32(w)), vdupq_n_u8(0))), 0); }
+#else
+/* shortcut: without host AES instructions (the x86-64 Linux test host) the rounds use S-box
+   tables, so their memory accesses depend on the data; fine for testing, not for secrets.
+   Apple Silicon always takes the ARMv8 path above. */
 static inline void rt_v_aesenc(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round(r, a, b, vl, 0, 0); }
 static inline void rt_v_aesenclast(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round(r, a, b, vl, 0, 1); }
 static inline void rt_v_aesdec(RtV *r, const RtV *a, const RtV *b, int vl, int imm) { (void)imm; rt_aes_round(r, a, b, vl, 1, 0); }
@@ -593,6 +631,7 @@ static inline void rt_v_aesimc(RtV *r, const RtV *a, const RtV *b, int vl, int i
 static inline uint32_t rt_aes_subword(uint32_t w) {
     return (uint32_t)rt_aes_sbox[w & 0xFF] | ((uint32_t)rt_aes_sbox[(w >> 8) & 0xFF] << 8) | ((uint32_t)rt_aes_sbox[(w >> 16) & 0xFF] << 16) | ((uint32_t)rt_aes_sbox[w >> 24] << 24);
 }
+#endif
 static inline uint32_t rt_rotr32(uint32_t x, int n) { n &= 31; return n ? (x >> n) | (x << (32 - n)) : x; }
 static inline uint32_t rt_rotl32(uint32_t x, int n) { n &= 31; return n ? (x << n) | (x >> (32 - n)) : x; }
 static inline void rt_v_aeskeygenassist(RtV *r, const RtV *a, const RtV *b, int vl, int imm) {
@@ -604,8 +643,15 @@ static inline void rt_v_aeskeygenassist(RtV *r, const RtV *a, const RtV *b, int 
 static inline void rt_v_pclmulqdq(RtV *r, const RtV *a, const RtV *b, int vl, int imm) {
     for (int l = 0; l < vl / 8; l += 2) {
         uint64_t x = a->q[l + (imm & 1)], y = b->q[l + ((imm >> 4) & 1)], lo = 0, hi = 0;
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+        poly128_t p = vmull_p64((poly64_t)x, (poly64_t)y);
+        memcpy(&r->q[l], &p, 16);
+        (void)lo; (void)hi;
+#else
+        /* shortcut: bit loop without host carry-less multiply; its timing depends on y. */
         for (int i = 0; i < 64; i++) if ((y >> i) & 1) { lo ^= x << i; if (i) hi ^= x >> (64 - i); }
         r->q[l] = lo; r->q[l + 1] = hi;
+#endif
     }
 }
 static inline void rt_v_sha1rnds4(RtV *r, const RtV *a, const RtV *b, int vl, int imm) {
@@ -864,10 +910,20 @@ static inline void rt_x87_fxam(double v) {
     else if (__builtin_fpclassify(0, 0, 0, 1, 0, v)) rt_x87_sw |= 0x4400u; /* denormal: C3 C2 */
     else rt_x87_sw |= 0x0400u;                                /* normal: C2 */
 }
+/* fprem1: the IEEE remainder, done in one step (C2 = 0), with the low three bits of the
+   quotient in C0, C3 and C1.
+   shortcut: when the exponents differ by 64 or more the CPU reduces in several steps of an
+   implementation-defined size, and its quotient bits are those of the last step; here they
+   are the bits of the whole quotient. Model the steps if a guest reads them after such a loop. */
 static inline void rt_x87_fprem1(void) {
     double a = RT_ST(0), b = RT_ST(1);
     rt_x87_sw &= (uint16_t)~0x4700u;
-    RT_ST(0) = (a != a || b != b) ? (a != a ? rt_qnand(a) : rt_qnand(b)) : (b == 0 || __builtin_isinf(a)) ? RT_DNAND : __builtin_remainder(a, b);
+    if (a != a || b != b) { RT_ST(0) = a != a ? rt_qnand(a) : rt_qnand(b); return; }
+    if (b == 0 || __builtin_isinf(a)) { RT_ST(0) = RT_DNAND; return; }
+    int q;
+    RT_ST(0) = __builtin_remquo(a, b, &q);
+    unsigned u = (unsigned)(q < 0 ? -q : q);
+    rt_x87_sw |= (uint16_t)(((u & 4u) ? 0x0100u : 0) | ((u & 2u) ? 0x4000u : 0) | ((u & 1u) ? 0x0200u : 0));
 }
 static inline double rt_x87_scale(double a, double b) {
     if (a != a || b != b) return a != a ? rt_qnand(a) : rt_qnand(b);
@@ -875,16 +931,26 @@ static inline double rt_x87_scale(double a, double b) {
     int n = t > 100000.0 ? 100000 : t < -100000.0 ? -100000 : (int)t;
     return __builtin_ldexp(a, n);
 }
-/* fnstenv/fldenv, 28-byte protected-mode layout: control, status and tag words. */
-static inline void rt_x87_fnstenv(uint64_t a) {
-    uint32_t env[7] = {rt_x87_fpcw, (uint32_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11)), 0xFFFFu, 0, 0, 0, 0};
-    memcpy((void *)(uintptr_t)a, env, 28);
+/* fnstenv/fldenv: control, status and tag words in the 28-byte layout (4 bytes each) or,
+   with an operand-size prefix, the 14-byte one (2 bytes each). The instruction and operand
+   pointers are stored as zero. */
+static inline void rt_x87_fnstenv(uint64_t a, int bytes) {
+    uint32_t words[3] = {rt_x87_fpcw, (uint32_t)((rt_x87_sw & ~0x3800u) | ((rt_x87_top & 7u) << 11)), 0xFFFFu};
+    if (bytes == 14) {
+        uint16_t env[7] = {(uint16_t)words[0], (uint16_t)words[1], (uint16_t)words[2], 0, 0, 0, 0};
+        memcpy((void *)(uintptr_t)a, env, 14);
+    } else {
+        /* The upper halves of the three words read back as ones, as the CPU stores them. */
+        uint32_t env[7] = {words[0] | 0xFFFF0000u, words[1] | 0xFFFF0000u, words[2] | 0xFFFF0000u, 0, 0, 0, 0};
+        memcpy((void *)(uintptr_t)a, env, 28);
+    }
     rt_x87_fpcw |= 0x3Fu; /* fnstenv masks all exceptions afterwards */
 }
-static inline void rt_x87_fldenv(uint64_t a) {
-    uint32_t env[3];
-    memcpy(env, (const void *)(uintptr_t)a, 12);
-    rt_x87_fpcw = (uint16_t)env[0]; rt_x87_sw = (uint16_t)(env[1] & ~0x3800u); rt_x87_top = (env[1] >> 11) & 7u;
+static inline void rt_x87_fldenv(uint64_t a, int bytes) {
+    uint16_t cw, sw;
+    int step = bytes == 14 ? 2 : 4;
+    memcpy(&cw, (const void *)(uintptr_t)a, 2); memcpy(&sw, (const void *)(uintptr_t)(a + (uint64_t)step), 2);
+    rt_x87_fpcw = cw; rt_x87_sw = (uint16_t)(sw & ~0x3800u); rt_x87_top = (sw >> 11) & 7u;
 }
 
 /* rcl/rcr: rotate the (bits + 1)-bit value CF:x. OF is defined for a count of 1. */
@@ -960,5 +1026,66 @@ static inline void rt_xrstor(CpuState *c, uint64_t a, uint64_t rfbm) {
         if (bv & 4) memcpy(c->ymmh, (const void *)(uintptr_t)(a + 576), 256);
         else memset(c->ymmh, 0, sizeof c->ymmh);
     }
+}
+
+/* div/idiv. What the CPU raises #DE for, a zero divisor or a quotient that does not fit,
+   stops the program with a trap; the checks run before any C division that could overflow. */
+void rt_trap(const char *msg);
+#define RT_DIV_ERROR() do { rt_trap("guest integer divide error"); return; } while (0)
+static inline void rt_div8u(CpuState *c, uint64_t s) {
+    uint32_t n = (uint16_t)c->rax, d = (uint8_t)s;
+    if (d == 0 || n / d > 0xFFu) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (n / d) | ((uint64_t)(n % d) << 8);
+}
+static inline void rt_div8s(CpuState *c, uint64_t s) {
+    int32_t n = (int16_t)c->rax, d = (int8_t)s;
+    if (d == 0) RT_DIV_ERROR();
+    int32_t q = n / d;
+    if (q > 127 || q < -128) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (uint8_t)q | ((uint64_t)(uint8_t)(n % d) << 8);
+}
+static inline void rt_div16u(CpuState *c, uint64_t s) {
+    uint32_t n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax, d = (uint16_t)s;
+    if (d == 0 || n / d > 0xFFFFu) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(n / d);
+    c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
+}
+static inline void rt_div16s(CpuState *c, uint64_t s) {
+    int64_t n = (int32_t)(((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax), d = (int16_t)s;
+    if (d == 0) RT_DIV_ERROR();
+    int64_t q = n / d;
+    if (q > 32767 || q < -32768) RT_DIV_ERROR();
+    c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)q;
+    c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(n % d);
+}
+static inline void rt_div32u(CpuState *c, uint64_t s) {
+    uint64_t n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax;
+    uint32_t d = (uint32_t)s;
+    if (d == 0 || (uint32_t)c->rdx >= d) RT_DIV_ERROR();
+    c->rax = (uint32_t)(n / d);
+    c->rdx = (uint32_t)(n % d);
+}
+static inline void rt_div32s(CpuState *c, uint64_t s) {
+    int64_t n = (int64_t)(((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax), d = (int32_t)(uint32_t)s;
+    if (d == 0 || (d == -1 && n == INT64_MIN)) RT_DIV_ERROR();
+    int64_t q = n / d;
+    if (q > 2147483647LL || q < -2147483648LL) RT_DIV_ERROR();
+    c->rax = (uint32_t)q;
+    c->rdx = (uint32_t)(n % d);
+}
+static inline void rt_div64u(CpuState *c, uint64_t d) {
+    if (d == 0 || c->rdx >= d) RT_DIV_ERROR();
+    unsigned __int128 n = ((unsigned __int128)c->rdx << 64) | c->rax;
+    c->rax = (uint64_t)(n / d);
+    c->rdx = (uint64_t)(n % d);
+}
+static inline void rt_div64s(CpuState *c, uint64_t s) {
+    int64_t d = (int64_t)s;
+    if (d == 0 || (d == -1 && c->rdx == 0x8000000000000000ULL && c->rax == 0)) RT_DIV_ERROR();
+    __int128 n = (__int128)(((unsigned __int128)c->rdx << 64) | c->rax);
+    __int128 q = n / d;
+    if (q > (__int128)INT64_MAX || q < (__int128)INT64_MIN) RT_DIV_ERROR();
+    c->rax = (uint64_t)(int64_t)q;
+    c->rdx = (uint64_t)(int64_t)(n % d);
 }
 "##;

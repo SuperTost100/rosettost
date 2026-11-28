@@ -188,10 +188,8 @@ pub(super) fn lift_x87(pe: &PeFile, rva: u32, instr: &Instruction, out: &mut Vec
             out.push("}".to_string());
         }
         M::Fxch => {
-            let other = (0..n)
-                .map(reg)
-                .find(|r| *r != Register::ST0)
-                .unwrap_or(Register::ST1);
+            // `fxch st(i)`: the last operand, which may be ST(0) itself.
+            let other = if n == 0 { Register::ST1 } else { reg(n - 1) };
             let o = st(other);
             out.push(format!(
                 "{{ double _t = RT_ST(0); RT_ST(0) = {o}; {o} = _t; }}"
@@ -286,7 +284,8 @@ pub(super) fn lift_x87(pe: &PeFile, rva: u32, instr: &Instruction, out: &mut Vec
                         return true;
                     }
                 }
-            } else if n >= 1 && reg(n - 1) != Register::ST0 {
+            } else if n >= 1 {
+                // The explicit register, even ST(0); ST(1) only when there is none.
                 st(reg(n - 1))
             } else {
                 "RT_ST(1)".to_string()
@@ -340,10 +339,19 @@ pub(super) fn lift_x87(pe: &PeFile, rva: u32, instr: &Instruction, out: &mut Vec
         M::Wait | M::Ffree => {}
         M::Fincstp => out.push("rt_x87_top = (rt_x87_top + 1) & 7;".to_string()),
         M::Fdecstp => out.push("rt_x87_top = (rt_x87_top - 1) & 7;".to_string()),
-        M::Fnstenv | M::Fstenv => {
-            out.push(format!("rt_x87_fnstenv({});", mem_addr_expr(pe, instr)))
+        M::Fnstenv | M::Fstenv | M::Fldenv => {
+            let bytes = if instr.memory_size() == MemorySize::FpuEnv14 {
+                14
+            } else {
+                28
+            };
+            let f = if m == M::Fldenv {
+                "rt_x87_fldenv"
+            } else {
+                "rt_x87_fnstenv"
+            };
+            out.push(format!("{f}({}, {bytes});", mem_addr_expr(pe, instr)))
         }
-        M::Fldenv => out.push(format!("rt_x87_fldenv({});", mem_addr_expr(pe, instr))),
         _ => return false,
     }
     true

@@ -465,6 +465,32 @@ c("vpxor %%xmm4, %%xmm4, %%xmm4\n vmovdqu %%ymm4, 512(%1)\n vmovdqu %%ymm4, 544(
 c("vpxor %%xmm4, %%xmm4, %%xmm4\n vmovdqu %%ymm4, 512(%1)\n vmovdqu %%ymm4, 544(%1)\n"
   " mov $2, %%eax\n xor %%edx, %%edx\n xsave (%1)\n vpxor %%ymm1, %%ymm1, %%ymm1\n"
   " mov $6, %%eax\n xrstor (%1)\n vmovdqu %%ymm4, (%1)\n vmovdqu %%ymm4, 32(%1)")
+
+# Review fixes. rcp/rsqrt are approximations, but subnormal inputs (treated as zero) and
+# subnormal rcp results (flushed to zero) are exact.
+for bits in ["0x007fffff", "0x807fffff", "0x00000001"]:
+    c(f"mov ${bits}, %%r11d\n movd %%r11d, %%xmm0\n rcpss %%xmm0, %%xmm1\n rsqrtss %%xmm0, %%xmm2\n vrcpps %%xmm0, %%xmm3")
+for bits in ["0x7f7fffff", "0xff7fffff"]:
+    c(f"mov ${bits}, %%r11d\n movd %%r11d, %%xmm0\n rcpss %%xmm0, %%xmm1\n vrcpps %%xmm0, %%xmm3")
+# fprem1 leaves the low quotient bits in C0, C3 and C1 (exponents close enough for one step).
+for a, b in [("5", "2"), ("7", "2"), ("-11", "4"), ("100", "3")]:
+    c(f"{W}pushq ${b}\n fildl (%%rsp)\n movq ${a}, (%%rsp)\n fildl (%%rsp)\n lea 8(%%rsp), %%rsp\n fprem1\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)\n fstpl 24(%1)", 0)
+# fnstenv/fldenv: the 14-byte form must not write past its 14 bytes. The instruction and
+# operand pointers (which the CPU fills in) and the status word are cleared before comparing.
+c(f"{W}data16 fnstenv 16(%1)\n movq $0, 22(%1)\n movw $0, 18(%1)")
+c(f"{W}fnstenv 16(%1)\n movq $0, 28(%1)\n movq $0, 36(%1)\n movl $0, 20(%1)")
+c(f"{W}fnstenv 16(%1)\n {cw("0xe7f")}fldenv 16(%1)\n fnstcw 8(%1)\n movq $0, 28(%1)\n movq $0, 36(%1)\n movl $0, 20(%1)")
+c(f"{W}data16 fnstenv 16(%1)\n {cw("0xe7f")}data16 fldenv 16(%1)\n fnstcw 8(%1)\n movq $0, 22(%1)\n movw $0, 18(%1)")
+# Explicit ST(0) operands.
+c(f"{W}fldl 8(%1)\n fldl (%1)\n fcom %%st(0)\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)\n fstpl 24(%1)")
+c(f"{W}fldl 8(%1)\n fldl (%1)\n fucomp %%st(0)\n fnstsw %%ax\n and $0x4700, %%eax\n fstpl 16(%1)")
+c(f"{W}fldl (%1)\n fldl 8(%1)\n fxch %%st(0)\n fstpl 16(%1)\n fstpl 24(%1)")
+# 32- and 64-bit division, kept away from #DE.
+c("xor %%edx, %%edx\n or $1, %%ecx\n div %%ecx", 0)
+c("cdq\n and $0x3fffffff, %%ecx\n or $2, %%ecx\n idiv %%ecx", 0)
+c("xor %%edx, %%edx\n or $1, %%rcx\n div %%rcx", 0)
+c("cqo\n shr $2, %%rcx\n or $2, %%rcx\n idiv %%rcx", 0)
+c("shr $1, %%rdx\n mov (%1), %%rcx\n bts $63, %%rcx\n div %%rcx", 0)
 # rdssp is a NOP without CET shadow stacks.
 c("rdsspq %%rax")
 
