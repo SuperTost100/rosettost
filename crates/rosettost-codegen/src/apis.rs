@@ -1,6 +1,9 @@
 use std::fmt::Write as _;
 
 pub fn emit_known_api_fn(out: &mut String, sym: &str) {
+    if crate::gui_glue::defines(sym) && !crate::gui_glue::GUI_OVERRIDES.contains(&sym) {
+        return; // the GUI glue defines it with RT_GUI_API
+    }
     if let Some(body) = crate::sys_glue::api_body(sym) {
         writeln!(
             out,
@@ -287,145 +290,7 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = (uint64_t)rt_win_message_box_w((const uint16_t*)(uintptr_t)c->rdx, (const uint16_t*)(uintptr_t)c->r8, (uint32_t)c->r9);"
         }
 
-        // --- Win32 GUI Windowing & Controls (AppKit / CoreGraphics) ---
-        "rt_api_register_class_ex_a" => {
-            "c->rax = rt_win_register_class_ex_a((const uint8_t*)(uintptr_t)c->rcx);"
-        }
-        "rt_api_register_class_ex_w" => {
-            "c->rax = rt_win_register_class_ex_w((const uint8_t*)(uintptr_t)c->rcx);"
-        }
-        "rt_api_register_class_a" => {
-            "c->rax = rt_win_register_class_a((const uint8_t*)(uintptr_t)c->rcx);"
-        }
-        "rt_api_register_class_w" => {
-            "c->rax = rt_win_register_class_w((const uint8_t*)(uintptr_t)c->rcx);"
-        }
-        "rt_api_create_window_ex_a" => {
-            "c->rax = rt_win_create_window_ex_a((uint32_t)c->rcx, c->rdx, (const char*)(uintptr_t)c->r8, (uint32_t)c->r9, (int32_t)rd64(c->rsp + 0x20), (int32_t)rd64(c->rsp + 0x28), (int32_t)rd64(c->rsp + 0x30), (int32_t)rd64(c->rsp + 0x38), rd64(c->rsp + 0x40), rd64(c->rsp + 0x48), rd64(c->rsp + 0x50), rd64(c->rsp + 0x58));"
-        }
-        "rt_api_create_window_ex_w" => {
-            "c->rax = rt_win_create_window_ex_w((uint32_t)c->rcx, c->rdx, (const uint16_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (int32_t)rd64(c->rsp + 0x20), (int32_t)rd64(c->rsp + 0x28), (int32_t)rd64(c->rsp + 0x30), (int32_t)rd64(c->rsp + 0x38), rd64(c->rsp + 0x40), rd64(c->rsp + 0x48), rd64(c->rsp + 0x50), rd64(c->rsp + 0x58));"
-        }
-        "rt_api_show_window" => "c->rax = rt_win_show_window(c->rcx, (int32_t)c->rdx);",
-        "rt_api_is_window_visible" => "c->rax = rt_win_is_window_visible(c->rcx);",
-        "rt_api_is_iconic" => "c->rax = rt_win_is_iconic(c->rcx);",
-        "rt_api_msg_wait_for_multiple_objects" => {
-            "c->rax = rt_win_msg_wait(c, (uint32_t)c->rcx, (const uint64_t*)(uintptr_t)c->rdx, (uint32_t)c->r8 != 0, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), 0);"
-        }
-        "rt_api_msg_wait_for_multiple_objects_ex" => {
-            "c->rax = rt_win_msg_wait(c, (uint32_t)c->rcx, (const uint64_t*)(uintptr_t)c->rdx, ((uint32_t)rd64(c->rsp + 0x20) & 1u) != 0, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_update_window" => "c->rax = rt_win_update_window(c->rcx);",
-        "rt_api_destroy_window" => "c->rax = rt_win_destroy_window(c->rcx);",
-        "rt_api_get_message" => {
-            "c->rax = rt_win_get_message((uint8_t*)(uintptr_t)c->rcx, c->rdx, (uint32_t)c->r8, (uint32_t)c->r9);"
-        }
-        "rt_api_peek_message" => {
-            "c->rax = rt_win_peek_message((uint8_t*)(uintptr_t)c->rcx, c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_translate_message" => "c->rax = 1;",
-        "rt_api_dispatch_message" => {
-            "c->rax = rt_win_dispatch_message((const uint8_t*)(uintptr_t)c->rcx);"
-        }
-        "rt_api_def_window_proc" => {
-            "c->rax = rt_win_def_window_proc(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);"
-        }
-        "rt_api_send_message_a" => {
-            "c->rax = rt_win_send_message_a(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);"
-        }
-        "rt_api_send_message_w" => {
-            "c->rax = rt_win_send_message_w(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);"
-        }
-        "rt_api_post_message" => {
-            "c->rax = rt_gui_enqueue(c->rcx, (uint32_t)c->rdx, c->r8, c->r9) ? 1ULL : 0ULL;"
-        }
-        "rt_api_post_quit_message" => {
-            "g_quit_posted = true; g_quit_code = (int)(int32_t)c->rcx; rt_gui_enqueue(0, RT_WM_QUIT, (uint64_t)(uint32_t)c->rcx, 0);"
-        }
-        "rt_api_set_window_text_a" => {
-            "c->rax = rt_win_set_window_text_a(c->rcx, (const char*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_set_window_text_w" => {
-            "c->rax = rt_win_set_window_text_w(c->rcx, (const uint16_t*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_get_window_text_a" => {
-            "c->rax = rt_win_get_window_text_a(c->rcx, (char*)(uintptr_t)c->rdx, (int32_t)c->r8);"
-        }
-        "rt_api_get_window_text_w" => {
-            "c->rax = rt_win_get_window_text_w(c->rcx, (uint16_t*)(uintptr_t)c->rdx, (int32_t)c->r8);"
-        }
-        "rt_api_get_window_text_len_a" => "c->rax = rt_win_get_window_text_len_a(c->rcx);",
-        "rt_api_get_window_text_len_w" => "c->rax = rt_win_get_window_text_len_w(c->rcx);",
-        "rt_api_get_client_rect" => {
-            "c->rax = rt_win_get_client_rect(c->rcx, (int32_t*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_get_window_rect" => {
-            "c->rax = rt_win_get_window_rect(c->rcx, (int32_t*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_move_window" => {
-            "c->rax = rt_win_move_window(c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (int32_t)c->r9, (int32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_invalidate_rect" => "c->rax = rt_win_invalidate_rect(c->rcx);",
-        "rt_api_get_dlg_item" => "c->rax = rt_win_get_dlg_item(c->rcx, (int32_t)c->rdx);",
-        "rt_api_enable_window" => "c->rax = rt_win_enable_window(c->rcx, (int32_t)c->rdx);",
-        "rt_api_set_focus" => "c->rax = rt_win_set_focus(c->rcx);",
-        "rt_api_begin_paint" => "c->rax = rt_win_begin_paint(c->rcx, (uint8_t*)(uintptr_t)c->rdx);",
-        "rt_api_end_paint" => "c->rax = rt_win_end_paint(c->rcx);",
-        "rt_api_fill_rect" => {
-            "c->rax = rt_win_fill_rect(c->rcx, (const int32_t*)(uintptr_t)c->rdx, c->r8);"
-        }
-        "rt_api_draw_text_a" => {
-            "c->rax = rt_win_draw_text_a(c->rcx, (const char*)(uintptr_t)c->rdx, (int32_t)c->r8, (int32_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_draw_text_w" => {
-            "c->rax = rt_win_draw_text_w(c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (int32_t)c->r8, (int32_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_create_menu" => "c->rax = rt_win_create_menu(false);",
-        "rt_api_create_popup_menu" => "c->rax = rt_win_create_menu(true);",
-        "rt_api_append_menu_a" => {
-            "c->rax = rt_win_append_menu_a(c->rcx, (uint32_t)c->rdx, c->r8, (const char*)(uintptr_t)c->r9);"
-        }
-        "rt_api_append_menu_w" => {
-            "c->rax = rt_win_append_menu_w(c->rcx, (uint32_t)c->rdx, c->r8, (const uint16_t*)(uintptr_t)c->r9);"
-        }
-        "rt_api_set_menu" => "c->rax = rt_win_set_menu(c->rcx, c->rdx);",
-        "rt_api_set_timer" => "c->rax = rt_win_set_timer(c->rcx, c->rdx, (uint32_t)c->r8, c->r9);",
-        "rt_api_kill_timer" => "c->rax = rt_win_kill_timer(c->rcx, c->rdx);",
-
-        // --- GDI Drawing (CoreGraphics) ---
-        "rt_api_get_stock_object" => "c->rax = rt_win_get_stock_object((int32_t)c->rcx);",
-        "rt_api_create_solid_brush" => "c->rax = rt_win_alloc_gdi(1, (uint32_t)c->rcx, 1);",
-        "rt_api_create_pen" => {
-            "c->rax = rt_win_alloc_gdi(2, (uint32_t)c->r8, (int)(int32_t)c->rdx);"
-        }
-        "rt_api_select_object" => {
-            "RtPaintDc *_dc = (RtPaintDc*)(uintptr_t)c->rcx; RtGdiObj *_o = rt_win_get_gdi(c->rdx); uint64_t _prev = 0; if (_dc && _o) { if (_o->kind == 1) { _prev = _dc->cur_brush; _dc->cur_brush = c->rdx; } else if (_o->kind == 2) { _prev = _dc->cur_pen; _dc->cur_pen = c->rdx; } } c->rax = _prev;"
-        }
-        "rt_api_delete_object" => "c->rax = rt_win_delete_gdi(c->rcx);",
-        "rt_api_set_text_color" => {
-            "RtPaintDc *_dc = (RtPaintDc*)(uintptr_t)c->rcx; uint32_t _old = _dc ? _dc->text_color : 0; if (_dc) _dc->text_color = (uint32_t)c->rdx; c->rax = _old;"
-        }
-        "rt_api_set_bk_color" => {
-            "RtPaintDc *_dc = (RtPaintDc*)(uintptr_t)c->rcx; uint32_t _old = _dc ? _dc->bk_color : 0; if (_dc) _dc->bk_color = (uint32_t)c->rdx; c->rax = _old;"
-        }
-        "rt_api_set_bk_mode" => {
-            "RtPaintDc *_dc = (RtPaintDc*)(uintptr_t)c->rcx; int _old = _dc ? _dc->bk_mode : 0; if (_dc) _dc->bk_mode = (int)(int32_t)c->rdx; c->rax = (uint64_t)(uint32_t)_old;"
-        }
-        "rt_api_text_out_a" => {
-            "c->rax = rt_win_text_out_a(c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (const char*)(uintptr_t)c->r9, (int32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_text_out_w" => {
-            "c->rax = rt_win_text_out_w(c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (const uint16_t*)(uintptr_t)c->r9, (int32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_rectangle" => {
-            "c->rax = rt_win_rectangle(c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (int32_t)c->r9, (int32_t)rd64(c->rsp + 0x20));"
-        }
-        "rt_api_move_to_ex" => {
-            "RtPaintDc *_dc = (RtPaintDc*)(uintptr_t)c->rcx; if (_dc) { if (c->r9) { int32_t _p[2] = { _dc->pen_x, _dc->pen_y }; memcpy((void*)(uintptr_t)c->r9, _p, 8); } _dc->pen_x = (int32_t)c->rdx; _dc->pen_y = (int32_t)c->r8; c->rax = 1; } else { c->rax = 0; }"
-        }
-        "rt_api_line_to" => "c->rax = rt_win_line_to(c->rcx, (int32_t)c->rdx, (int32_t)c->r8);",
-
-        // --- Windows Registry (CFPreferences plist) ---
+        // --- Registry ---
         "rt_api_reg_create_key_ex_a" => {
             "c->rax = rt_win_reg_create_key_a(c->rcx, (const char*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x28), (uint64_t*)(uintptr_t)rd64(c->rsp + 0x38), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x40));"
         }

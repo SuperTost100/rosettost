@@ -761,9 +761,16 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
         out.push_str("#endif\n");
     }
     if module.required_features.contains(&Feature::GuiWindowing) {
+        out.push_str("#include <math.h>\n");
+        out.push_str("#include <wctype.h>\n");
         out.push_str("#if defined(__APPLE__) && defined(__OBJC__)\n");
         out.push_str("#import <AppKit/AppKit.h>\n");
         out.push_str("#import <CoreGraphics/CoreGraphics.h>\n");
+        out.push_str("#import <CoreText/CoreText.h>\n");
+        out.push_str("#import <Carbon/Carbon.h>\n");
+        out.push_str("#import <objc/runtime.h>\n");
+        out.push_str("#elif !defined(__APPLE__)\n");
+        out.push_str("#include <sys/syscall.h>\n");
         out.push_str("#endif\n");
     }
     out.push('\n');
@@ -1139,10 +1146,6 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     if f.contains(&Feature::GuiAlerts) {
         out.push_str(glue::GLUE_GUI_ALERTS_C);
     }
-    if f.contains(&Feature::GuiWindowing) {
-        out.push_str(gui_glue::GUI_COORDS_C);
-        out.push_str(gui_glue::GLUE_GUI_WINDOWING_C);
-    }
     if f.contains(&Feature::Registry) {
         out.push_str(registry_glue::GLUE_REGISTRY_C);
     }
@@ -1150,9 +1153,6 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str(glue::GLUE_SYNC_C);
     }
     sys_glue::emit_before_threading(&mut out, f);
-    if f.contains(&Feature::GuiWindowing) {
-        out.push_str(gui_glue::GLUE_GUI_MSG_WAIT_C);
-    }
     if f.contains(&Feature::Threading) {
         out.push_str(glue::GLUE_THREADING_C);
     }
@@ -1173,6 +1173,9 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         }
     }
     sys_glue::emit_late(&mut out, f);
+    if f.contains(&Feature::GuiWindowing) {
+        gui_glue::emit_gui_runtime(&mut out);
+    }
     eh_glue::emit_eh_runtime(&mut out, module);
 
     if module.architecture == Architecture::X86 {
@@ -1198,6 +1201,10 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
                 escape_c_str(&imp.symbol)
             )
             .unwrap();
+        } else if gui_glue::GUI_OVERRIDES.contains(&imp.lowering_symbol.as_str())
+            && module.required_features.contains(&Feature::GuiWindowing)
+        {
+            // defined by the GUI glue in place of the standalone version
         } else {
             apis::emit_known_api_fn(&mut out, &imp.lowering_symbol);
         }
@@ -1434,6 +1441,16 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
     )
     .unwrap();
 
+    // Native entry points of the GUI glue (built-in window procedures handed to the guest).
+    if !x86 && module.required_features.contains(&Feature::GuiWindowing) {
+        out.push_str("    { RtGuiNativeFn nf = rt_gui_native_entry(target);\n      if (nf) {\n");
+        match (arch, tail) {
+            (Architecture::Arm64, _) => out.push_str("        rt_arm64_call_api(c, nf); return;\n"),
+            (_, true) => out.push_str("        c->rsp += 8; nf(c); return;\n"),
+            _ => out.push_str("        nf(c); return;\n"),
+        }
+        out.push_str("    } }\n");
+    }
     if x86 {
         out.push_str(
             "    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n",

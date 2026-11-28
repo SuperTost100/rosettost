@@ -74,9 +74,15 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
         features.insert(Feature::ProcessEnv);
         features.insert(Feature::SyncPrimitives);
     }
-    // MsgWaitForMultipleObjects waits on kernel objects as well as the message queue.
+    // The GUI glue waits on kernel objects (MsgWaitForMultipleObjects), reads resources
+    // (dialogs, menus, icons), allocates HGLOBALs (the clipboard) and maps paths (common
+    // dialogs, drag and drop).
     if has(features, Feature::GuiWindowing) {
         features.insert(Feature::SyncPrimitives);
+        features.insert(Feature::SystemInfo);
+        features.insert(Feature::Heap);
+        features.insert(Feature::FileIo);
+        features.insert(Feature::ProcessEnv);
     }
     if has(features, Feature::Sockets) || has(features, Feature::Security) {
         features.insert(Feature::SyncPrimitives);
@@ -674,7 +680,7 @@ sys_table! {
     "ws2_32": "WSASetEvent" => Sockets, "rt_api_ws_set_event", "SetEvent";
     "ws2_32": "WSAResetEvent" => Sockets, "rt_api_ws_reset_event", "ResetEvent";
     "ws2_32": "WSAWaitForMultipleEvents" => Sockets, "rt_api_ws_wait_for_multiple_events", "WaitForMultipleObjectsEx";
-    "ws2_32": "WSAAsyncSelect" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncSelect" => Sockets, "rt_api_ws_async_select", "watcher thread posting window messages";
     "ws2_32": "WSAAsyncGetHostByAddr" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
     "ws2_32": "WSAAsyncGetHostByName" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
     "ws2_32": "WSAAsyncGetProtoByNumber" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
@@ -1037,29 +1043,8 @@ sys_table! {
     "user32": "wvsprintfA" => SystemInfo, "rt_api_wvsprintf_a", "user32 format rules, 1024 characters";
     "user32": "wvsprintfW" => SystemInfo, "rt_api_wvsprintf_w", "user32 format rules, 1024 characters";
     "user32": "CharPrevExA" => Direct, "rt_api_char_prev_ex_a", "one byte back (UTF-8 has no lead bytes)";
-    "user32": "CharPrevA" => Direct, "rt_api_char_prev_a", "one byte back (UTF-8 has no lead bytes)";
-    "user32": "CharPrevW" => Direct, "rt_api_char_prev_w", "one UTF-16 unit back";
-    "user32": "CharNextA" => Direct, "rt_api_char_next_a", "one byte on, stopping at the NUL";
     "user32": "CharNextExA" => Direct, "rt_api_char_next_ex_a", "one byte on, stopping at the NUL";
-    "user32": "CharNextW" => Direct, "rt_api_char_next_w", "one UTF-16 unit on, stopping at the NUL";
-    "user32": "GetCapture" => Direct, "rt_api_get_capture", "NULL: no window has the mouse capture";
-    "user32": "GetClipboardOwner" => Direct, "rt_api_get_clipboard_owner", "NULL: the app owns no clipboard data";
-    "user32": "GetForegroundWindow" => GuiWindowing, "rt_api_get_foreground_window", "top-level window with the focus, or NULL";
-    "user32": "GetQueueStatus" => GuiWindowing, "rt_api_get_queue_status", "QS_* kinds in the message queue";
-    "user32": "GetCursorPos" => GuiWindowing, "rt_api_get_cursor_pos", "CGEventGetLocation; fails without a window server";
-    "user32": "FindWindowA" => GuiWindowing, "rt_api_find_window_a", "this app's top-level windows by class and title";
-    "user32": "FindWindowW" => GuiWindowing, "rt_api_find_window_w", "this app's top-level windows by class and title";
-    "user32": "GetWindowLongPtrA" | "GetWindowLongPtrW" => GuiWindowing, "rt_api_get_window_long_ptr", "window procedure, style, ID, user data";
-    "user32": "SetWindowLongPtrA" | "SetWindowLongPtrW" => GuiWindowing, "rt_api_set_window_long_ptr", "window procedure, style, ID, user data";
-    "user32": "GetWindowLongA" | "GetWindowLongW" => GuiWindowing, "rt_api_get_window_long", "32-bit window values";
-    "user32": "SetWindowLongA" | "SetWindowLongW" => GuiWindowing, "rt_api_set_window_long", "32-bit window values";
-    "user32": "UnregisterClassA" => GuiWindowing, "rt_api_unregister_class_a", "drop a window class without windows";
-    "user32": "UnregisterClassW" => GuiWindowing, "rt_api_unregister_class_w", "drop a window class without windows";
-    "user32": "MessageBeep" => GuiWindowing, "rt_api_message_beep", "NSBeep, or the terminal bell";
     "user32": "WaitForInputIdle" => Process, "rt_api_wait_for_input_idle", "0 at once: native children have no message queue";
-    "shell32": "SHGetKnownFolderPath" => SystemInfo, "rt_api_sh_get_known_folder_path", "home, Library and XDG folders as C:\\...";
-    "shell32": "SHGetFolderPathA" => SystemInfo, "rt_api_sh_get_folder_path_a", "home, Library and XDG folders as C:\\...";
-    "shell32": "SHGetFolderPathW" => SystemInfo, "rt_api_sh_get_folder_path_w", "home, Library and XDG folders as C:\\...";
     "kernel32": "AddDllDirectory" => FileIo, "rt_api_add_dll_directory", "checked and recorded; every DLL is linked in";
     "kernel32": "RemoveDllDirectory" => FileIo, "rt_api_remove_dll_directory", "drop a recorded directory";
     "kernel32": "SetDefaultDllDirectories" => FileIo, "rt_api_set_default_dll_directories", "checked and recorded";

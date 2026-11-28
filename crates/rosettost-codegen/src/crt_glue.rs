@@ -17,6 +17,7 @@ pub const CRT_GLUE_C: &[&str] = &[
     include_str!("crt/time.c"),
     include_str!("crt/format.c"),
     include_str!("crt/misc.c"),
+    include_str!("crt/msvcp60.c"),
 ];
 
 /// True when the module links the CRT glue.
@@ -115,6 +116,8 @@ fn data_address(name: &str) -> Option<&'static str> {
         "_dstbias" => "&g_crt_dstbias",
         "_tzname" => "g_crt_tzname",
         "_HUGE" => "&g_crt_huge",
+        "msvcp60_npos" => "&g_msvcp60_npos",
+        "msvcp60_nullstr" => "&g_msvcp60_nullstr",
         _ => return None,
     })
 }
@@ -228,6 +231,9 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
     }
     if let Some(mask) = name.strip_prefix("isw").and_then(ctype_mask_w) {
         return Some(format!("RT_RETI(rt_crt_iswctype((uint16_t)RT_A(0), {mask}));").into());
+    }
+    if let Some(body) = name.strip_prefix("msvcp60_").and_then(msvcp60_body) {
+        return Some(body.into());
     }
     let body: &'static str = match name {
         // ---------------- startup and exit ----------------
@@ -1618,6 +1624,57 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         _ => return printf_body(name).map(Cow::Owned),
     };
     Some(Cow::Borrowed(body))
+}
+
+/// Bodies of the msvcp60.dll `std::string` and `_Lockit` members (`crt/msvcp60.c`). Members get
+/// `this` in the first argument; constructors and the members that return `*this` return it in
+/// rax, as MSVC does.
+fn msvcp60_body(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "str_ctor" => "RtVc6Str *s = RT_P(0); rt_vc6_tidy(s, false); RT_RETP(s);",
+        "str_ctor_cstr" => {
+            "RtVc6Str *s = RT_P(0); rt_vc6_tidy(s, false); rt_vc6_assign_ptr(s, RT_S(1), strlen(RT_S(1))); RT_RETP(s);"
+        }
+        "str_ctor_cstr_n" => {
+            "RtVc6Str *s = RT_P(0); rt_vc6_tidy(s, false); rt_vc6_assign_ptr(s, RT_S(1), RT_A(2)); RT_RETP(s);"
+        }
+        "str_ctor_fill" => {
+            "RtVc6Str *s = RT_P(0); rt_vc6_tidy(s, false); rt_vc6_assign_fill(s, RT_A(1), (char)RT_A(2)); RT_RETP(s);"
+        }
+        "str_ctor_copy" => {
+            "RtVc6Str *s = RT_P(0); rt_vc6_tidy(s, false); rt_vc6_assign_sub(s, RT_P(1), 0, RT_VC6_NPOS); RT_RETP(s);"
+        }
+        "str_ctor_sub" => {
+            "RtVc6Str *s = RT_P(0); rt_vc6_tidy(s, false); rt_vc6_assign_sub(s, RT_P(1), RT_A(2), RT_A(3)); RT_RETP(s);"
+        }
+        "str_dtor" => "rt_vc6_tidy(RT_P(0), true);",
+        "str_assign" => "rt_vc6_assign_sub(RT_P(0), RT_P(1), 0, RT_VC6_NPOS); RT_RET(RT_A(0));",
+        "str_assign_cstr" => {
+            "rt_vc6_assign_ptr(RT_P(0), RT_S(1), strlen(RT_S(1))); RT_RET(RT_A(0));"
+        }
+        "str_append_cstr" => {
+            "rt_vc6_append_ptr(RT_P(0), RT_S(1), strlen(RT_S(1))); RT_RET(RT_A(0));"
+        }
+        "str_append_char" => "rt_vc6_append_fill(RT_P(0), 1, (char)RT_A(1)); RT_RET(RT_A(0));",
+        "str_at" => "RT_RETP(rt_vc6_at(RT_P(0), RT_A(1)));",
+        "str_erase" => "rt_vc6_erase(RT_P(0), RT_A(1), RT_A(2)); RT_RET(RT_A(0));",
+        "str_insert" => "rt_vc6_insert(RT_P(0), RT_A(1), RT_S(2), RT_A(3)); RT_RET(RT_A(0));",
+        "str_find" => "RT_RET(rt_vc6_find(RT_P(0), RT_S(1), RT_A(2)));",
+        "str_eq" => {
+            "const RtVc6Str *r = RT_P(1); RT_RET(rt_vc6_compare(RT_P(0), rt_vc6_cstr(r), r->len) == 0);"
+        }
+        "str_ne" => {
+            "const RtVc6Str *r = RT_P(1); RT_RET(rt_vc6_compare(RT_P(0), rt_vc6_cstr(r), r->len) != 0);"
+        }
+        "str_lt" => {
+            "const RtVc6Str *r = RT_P(1); RT_RET(rt_vc6_compare(RT_P(0), rt_vc6_cstr(r), r->len) < 0);"
+        }
+        "str_eq_cstr" => "RT_RET(rt_vc6_compare(RT_P(0), RT_S(1), strlen(RT_S(1))) == 0);",
+        "str_ne_cstr" => "RT_RET(rt_vc6_compare(RT_P(0), RT_S(1), strlen(RT_S(1))) != 0);",
+        "lockit_ctor" => "rt_msvcp60_lock(true); RT_RET(RT_A(0));",
+        "lockit_dtor" => "rt_msvcp60_lock(false);",
+        _ => return None,
+    })
 }
 
 fn ctype_mask(name: &str) -> Option<&'static str> {

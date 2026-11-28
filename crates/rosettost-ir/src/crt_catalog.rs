@@ -1264,6 +1264,106 @@ static GROUPS: &[Group] = &[
     ),
 ];
 
+/// The VC6 C++ runtime's `std::string` and `std::_Lockit`.
+macro_rules! bs {
+    ($pre:literal, $post:literal) => {
+        concat!(
+            $pre,
+            "?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@",
+            $post
+        )
+    };
+}
+
+/// msvcp60.dll, the Visual C++ 6 C++ runtime: `std::basic_string<char>` and the global
+/// `_Lockit`. Exports are MSVC-mangled x64 names (ARM64 mangles them the same way), so x86
+/// guests, whose names differ, never match. Data exports use the `rt_data_crt_` prefix.
+static MSVCP60: &[(&str, &str)] = &[
+    (
+        bs!("??0", "std@@QEAA@AEBV?$allocator@D@1@@Z"),
+        "rt_api_crt_msvcp60_str_ctor",
+    ),
+    (
+        bs!("??0", "std@@QEAA@PEBDAEBV?$allocator@D@1@@Z"),
+        "rt_api_crt_msvcp60_str_ctor_cstr",
+    ),
+    (
+        bs!("??0", "std@@QEAA@PEBD_KAEBV?$allocator@D@1@@Z"),
+        "rt_api_crt_msvcp60_str_ctor_cstr_n",
+    ),
+    (
+        bs!("??0", "std@@QEAA@_KDAEBV?$allocator@D@1@@Z"),
+        "rt_api_crt_msvcp60_str_ctor_fill",
+    ),
+    (
+        bs!("??0", "std@@QEAA@AEBV01@@Z"),
+        "rt_api_crt_msvcp60_str_ctor_copy",
+    ),
+    (
+        bs!("??0", "std@@QEAA@AEBV01@_K1AEBV?$allocator@D@1@@Z"),
+        "rt_api_crt_msvcp60_str_ctor_sub",
+    ),
+    (bs!("??1", "std@@QEAA@XZ"), "rt_api_crt_msvcp60_str_dtor"),
+    (
+        bs!("??4", "std@@QEAAAEAV01@AEBV01@@Z"),
+        "rt_api_crt_msvcp60_str_assign",
+    ),
+    (
+        bs!("??4", "std@@QEAAAEAV01@PEBD@Z"),
+        "rt_api_crt_msvcp60_str_assign_cstr",
+    ),
+    (
+        bs!("??Y", "std@@QEAAAEAV01@PEBD@Z"),
+        "rt_api_crt_msvcp60_str_append_cstr",
+    ),
+    (
+        bs!("??Y", "std@@QEAAAEAV01@D@Z"),
+        "rt_api_crt_msvcp60_str_append_char",
+    ),
+    (bs!("??A", "std@@QEAAAEAD_K@Z"), "rt_api_crt_msvcp60_str_at"),
+    (
+        bs!("?erase@", "std@@QEAAAEAV12@_K0@Z"),
+        "rt_api_crt_msvcp60_str_erase",
+    ),
+    (
+        bs!("?insert@", "std@@QEAAAEAV12@_KPEBD0@Z"),
+        "rt_api_crt_msvcp60_str_insert",
+    ),
+    (
+        bs!("?find@", "std@@QEBA_KPEBD_K@Z"),
+        "rt_api_crt_msvcp60_str_find",
+    ),
+    (
+        bs!("??8std@@YA_NAEBV", "0@0@Z"),
+        "rt_api_crt_msvcp60_str_eq",
+    ),
+    (
+        bs!("??9std@@YA_NAEBV", "0@0@Z"),
+        "rt_api_crt_msvcp60_str_ne",
+    ),
+    (
+        bs!("??Mstd@@YA_NAEBV", "0@0@Z"),
+        "rt_api_crt_msvcp60_str_lt",
+    ),
+    (
+        bs!("??8std@@YA_NAEBV", "0@PEBD@Z"),
+        "rt_api_crt_msvcp60_str_eq_cstr",
+    ),
+    (
+        bs!("??9std@@YA_NAEBV", "0@PEBD@Z"),
+        "rt_api_crt_msvcp60_str_ne_cstr",
+    ),
+    (bs!("?npos@", "std@@2_KB"), "rt_data_crt_msvcp60_npos"),
+    (
+        bs!("?_C@?1??_Nullstr@", "std@@CAPEBDXZ@4DB"),
+        "rt_data_crt_msvcp60_nullstr",
+    ),
+    ("??0_Lockit@std@@QEAA@XZ", "rt_api_crt_msvcp60_lockit_ctor"),
+    ("??1_Lockit@std@@QEAA@XZ", "rt_api_crt_msvcp60_lockit_dtor"),
+];
+
+const MSVCP60_DESC: &str = "VC6 std::string (msvcp60.dll) with its copy-on-write buffers";
+
 /// Exports whose meaning differs between msvcrt.dll and the UCRT:
 /// (name, msvcrt.dll symbol, UCRT symbol, description).
 static SPLIT: &[(&str, Option<&str>, &str, &str)] = &[
@@ -1318,6 +1418,19 @@ pub fn crt_entries() -> impl Iterator<Item = (&'static str, &'static str, &'stat
                 .map(move |s| (*n, *s, *desc))
                 .chain(std::iter::once((*n, *uc, *desc)))
         }))
+        .chain(MSVCP60.iter().map(|(n, s)| (*n, *s, MSVCP60_DESC)))
+}
+
+/// Looks up an msvcp60.dll export.
+pub(crate) fn lookup_msvcp60(name: &str) -> Option<ApiSpec> {
+    let (_, sym) = MSVCP60.iter().find(|(n, _)| *n == name)?;
+    Some(ApiSpec {
+        canonical_id: sym,
+        kind: LoweringKind::MinimalGlue,
+        feature: Some(Feature::Crt),
+        macos_equivalent: MSVCP60_DESC,
+        lowering_symbol: sym,
+    })
 }
 
 /// Looks up a CRT export (`dll_lower` is the importing DLL name, lowercase).
@@ -1365,6 +1478,19 @@ mod tests {
                 sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
                 "{sym} is not a C identifier"
             );
+        }
+    }
+
+    #[test]
+    fn msvcp60_exports_resolve_only_from_msvcp60() {
+        let dtor = "??1?$basic_string@DU?$char_traits@D@std@@V?$allocator@D@2@@std@@QEAA@XZ";
+        let spec = lookup_msvcp60(dtor).unwrap();
+        assert_eq!(spec.lowering_symbol, "rt_api_crt_msvcp60_str_dtor");
+        assert!(lookup_crt("msvcrt.dll", dtor).is_none());
+        assert!(lookup_msvcp60("strlen").is_none());
+        let mut seen = std::collections::BTreeSet::new();
+        for (n, _) in MSVCP60 {
+            assert!(seen.insert(*n), "{n} is listed twice");
         }
     }
 

@@ -85,10 +85,6 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         }
         out.push_str(registry_glue::GLUE_REGISTRY_NOTIFY_C);
     }
-    // The window questions read the GUI glue's window table.
-    if f.contains(&Feature::GuiWindowing) {
-        out.push_str(console_ui_glue::GLUE_CONSOLE_GUI_C);
-    }
 }
 
 /// The C body of a system API lowering, when one of the families implements it.

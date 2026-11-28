@@ -1,9 +1,13 @@
 //! Winsock 2 (ws2_32) on BSD sockets: Windows structure layouts and constants are converted both
 //! ways, SOCKET values are the runtime's descriptor handles (so CloseHandle, ReadFile and
 //! WriteFile also work on them), errors are WSAE* codes in the thread's last error, and
-//! WSAEventSelect is served by one watcher thread with the Windows re-enabling rules.
+//! WSAEventSelect and WSAAsyncSelect are served by one watcher thread with the Windows
+//! re-enabling rules.
 
 pub const GLUE_NET_C: &str = r#"
+#define RT_HAVE_NET_GLUE 1
+/* PostMessage for WSAAsyncSelect, set by the GUI glue when the app has windows. */
+static int (*g_net_post_msg)(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/uio.h>
@@ -223,6 +227,8 @@ typedef struct {
     bool used, listening, idle, connecting, data_seen, eof_seen;
     uint32_t gen;
     uint64_t event;
+    uint64_t hwnd, sock;    /* WSAAsyncSelect: the window and message, and the SOCKET for wParam */
+    uint32_t wmsg;
     uint32_t mask, armed, pending;
     int32_t err[10];
 } RtEsEntry;
@@ -233,12 +239,17 @@ static bool g_es_thread = false;
 
 static void rt_es_wake(void) { if (g_es_pipe[1] >= 0) { char b = 1; ssize_t n = write(g_es_pipe[1], &b, 1); (void)n; } }
 
-/* Record a network event, clear its arming and signal the event object. Holds g_es_mu. */
+/* Record a network event, clear its arming and signal the event object, or post the
+   WSAAsyncSelect message (lParam is WSAMAKESELECTREPLY(event, error)). Holds g_es_mu. */
 static void rt_es_post_locked(RtEsEntry *e, uint32_t bit, int32_t err) {
     if (!(e->mask & bit) || !(e->armed & bit)) return;
     int idx = 0; while (idx < 10 && !((1u << idx) & bit)) idx++;
-    e->pending |= bit;
     e->armed &= ~bit;
+    if (e->hwnd) {
+        if (g_net_post_msg) g_net_post_msg(e->hwnd, e->wmsg, e->sock, ((uint64_t)(uint16_t)err << 16) | bit);
+        return;
+    }
+    e->pending |= bit;
     if (idx < 10) e->err[idx] = err;
     rt_win_event_op(e->event, 0);
 }
@@ -342,7 +353,9 @@ static void *rt_es_watcher(void *arg) {
     return NULL;
 }
 
-static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
+/* WSAEventSelect (ev) and WSAAsyncSelect (hwnd, wmsg) share one registration per socket; a new
+   call of either replaces it, and a zero mask cancels it. */
+static uint32_t rt_wsa_select_register(uint64_t s, uint64_t ev, uint64_t hwnd, uint32_t wmsg, uint32_t mask) {
     int fd = rt_sock_fd(s);
     if (fd < 0) return RT_SOCKET_ERROR;
     if (fd >= RT_NET_MAX_FD) { g_last_error = 10055; return RT_SOCKET_ERROR; }
@@ -362,7 +375,7 @@ static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
     uint32_t gen = e->gen + 1;
     memset(e, 0, sizeof(*e));
     e->gen = gen;
-    if (ev && mask) {
+    if ((ev || hwnd) && mask) {
         int fl = fcntl(fd, F_GETFL);
         if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK); /* WSAEventSelect makes the socket non-blocking */
         int acc = 0, ty = 0; socklen_t l = sizeof(ty);
@@ -372,6 +385,7 @@ static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
         bool connected = getpeername(fd, (struct sockaddr*)&peer, &pl) == 0;
         e->used = true;
         e->event = ev;
+        e->hwnd = hwnd; e->wmsg = wmsg; e->sock = s;
         e->mask = mask & 0x3FFu;
         e->armed = e->mask;
         e->listening = acc != 0;
@@ -382,6 +396,15 @@ static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
     rt_es_wake();
     pthread_mutex_unlock(&g_es_mu);
     return 0;
+}
+
+static uint32_t rt_wsa_event_select(uint64_t s, uint64_t ev, uint32_t mask) {
+    return rt_wsa_select_register(s, ev, 0, 0, mask);
+}
+/* WSAAsyncSelect: network events arrive as `wmsg` posted to `hwnd`. */
+static uint32_t rt_wsa_async_select(uint64_t s, uint64_t hwnd, uint32_t wmsg, uint32_t mask) {
+    if (mask && (!hwnd || !g_net_post_msg)) { g_last_error = 10022; return RT_SOCKET_ERROR; } /* WSAEINVAL */
+    return rt_wsa_select_register(s, 0, hwnd, wmsg, mask);
 }
 
 static uint32_t rt_wsa_enum_events(uint64_t s, uint64_t ev, uint8_t *out) {
@@ -508,12 +531,13 @@ static uint64_t rt_wsa_accept(uint64_t s, uint8_t *addr, int32_t *addrlen) {
     if (nfd < RT_NET_MAX_FD) { g_net_connecting[nfd] = 0; g_net_saved_err[nfd] = 0; g_net_listening[nfd] = 0; }
     uint64_t ns = RT_HANDLE_FD_OFFSET + (uint64_t)nfd;
     if (addr && !rt_sa_to_win((struct sockaddr*)&hs, addr, addrlen)) { close(nfd); return RT_INVALID_SOCKET; }
-    /* The accepted socket keeps the listener's WSAEventSelect registration, as on Windows. */
-    uint64_t ev = 0; uint32_t mask = 0;
+    /* The accepted socket keeps the listener's WSAEventSelect or WSAAsyncSelect registration,
+       as on Windows. */
+    uint64_t ev = 0, hwnd = 0; uint32_t mask = 0, wmsg = 0;
     pthread_mutex_lock(&g_es_mu);
-    if (fd < RT_NET_MAX_FD && g_es[fd].used) { ev = g_es[fd].event; mask = g_es[fd].mask; }
+    if (fd < RT_NET_MAX_FD && g_es[fd].used) { ev = g_es[fd].event; hwnd = g_es[fd].hwnd; wmsg = g_es[fd].wmsg; mask = g_es[fd].mask; }
     pthread_mutex_unlock(&g_es_mu);
-    if (ev) rt_wsa_event_select(ns, ev, mask);
+    if (ev || hwnd) rt_wsa_select_register(ns, ev, hwnd, wmsg, mask);
     g_last_error = 0;
     return ns;
 }
@@ -1498,6 +1522,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_ws_string_to_address_w" => {
             "char _s[128]; if (c->r8 || !c->rcx || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _s, sizeof(_s))) { g_last_error = 10022; c->rax = 0xFFFFFFFFu; } else c->rax = rt_wsa_str_to_addr(_s, (int32_t)c->rdx, (uint8_t*)(uintptr_t)c->r9, (int32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_async_select" => {
+            "c->rax = rt_wsa_async_select(c->rcx, c->rdx, (uint32_t)c->r8, (uint32_t)c->r9);"
         }
         "rt_api_ws_event_select" => {
             "c->rax = rt_wsa_event_select(c->rcx, c->rdx, (uint32_t)c->r8);"

@@ -3244,15 +3244,19 @@ static bool rt_thread_priority(uint64_t h, bool set, int32_t *prio) {
 
 pub const GLUE_DYNAMIC_LOADER_C: &str = r#"
 static uint64_t rt_win_load_library_a(const char *name) {
-    if (!name) return 0;
-    return rt_find_loaded_module(name);
+    if (!name) { g_last_error = 87; return 0; }
+    uint64_t h = rt_find_loaded_module(name);
+    if (!h) g_last_error = 126; /* ERROR_MOD_NOT_FOUND */
+    return h;
 }
 
 static uint64_t rt_win_load_library_w(const uint16_t *wname) {
-    if (!wname) return 0;
+    if (!wname) { g_last_error = 87; return 0; }
     char utf8[512];
     if (!rt_utf16_to_utf8(wname, utf8, sizeof(utf8))) return 0;
-    return rt_find_loaded_module(utf8);
+    uint64_t h = rt_find_loaded_module(utf8);
+    if (!h) g_last_error = 126;
+    return h;
 }
 
 static uint64_t rt_win_get_proc_address(uint64_t hmod, const char *name) {
