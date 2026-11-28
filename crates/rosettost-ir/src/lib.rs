@@ -255,9 +255,9 @@ fn normalize_dll(dll_lower: &str) -> &str {
         || dll_lower.starts_with("api-ms-win-core-com-l")
         || dll_lower.starts_with("api-ms-win-core-winrt-")
     {
-        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase, which
-        // also implements the WinRT api sets (RoInitialize...).
-        "ole32.dll"
+        // combase implements the COM basics ole32 forwards to it (CoTaskMemFree,
+        // CoInitializeEx...) and the WinRT api sets (RoInitialize...).
+        "combase.dll"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
     } else {

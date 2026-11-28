@@ -60,7 +60,13 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
     } else {
         dll
     };
-    lookup_table(dll, name)
+    // shortcut: combase also finds the ole32 entries it doesn't export (CoInitialize), so a
+    // probe of combase for one succeeds; list combase's own entries if an app relies on that.
+    lookup_table(dll, name).or_else(|| {
+        (dll == "combase.dll")
+            .then(|| lookup_table("ole32.dll", name))
+            .flatten()
+    })
 }
 
 /// Features whose glue needs the glue of other features.
@@ -1015,10 +1021,10 @@ sys_table! {
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
-    "ole32": "RoInitialize" => SystemInfo, "rt_api_ro_initialize", "combase: the COM apartment count";
-    "ole32": "RoUninitialize" => SystemInfo, "rt_api_ro_uninitialize", "combase: the COM apartment count";
-    "ole32": "RoActivateInstance" => SystemInfo, "rt_api_ro_activate_instance", "combase: REGDB_E_CLASSNOTREG, no runtime classes";
-    "ole32": "RoGetActivationFactory" => SystemInfo, "rt_api_ro_get_activation_factory", "combase: REGDB_E_CLASSNOTREG, no runtime classes";
+    "combase": "RoInitialize" => SystemInfo, "rt_api_ro_initialize", "the COM apartment count";
+    "combase": "RoUninitialize" => SystemInfo, "rt_api_ro_uninitialize", "the COM apartment count";
+    "combase": "RoActivateInstance" => SystemInfo, "rt_api_ro_activate_instance", "REGDB_E_CLASSNOTREG, no runtime classes";
+    "combase": "RoGetActivationFactory" => SystemInfo, "rt_api_ro_get_activation_factory", "REGDB_E_CLASSNOTREG, no runtime classes";
     "ole32": "CoCreateInstance" => SystemInfo, "rt_api_co_create_instance", "REGDB_E_CLASSNOTREG: no COM servers";
     "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
@@ -1239,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn combase_and_the_com_api_set_fold_into_ole32() {
+    fn combase_and_the_com_api_set_find_the_ole32_com_basics() {
         for dll in ["combase.dll", "api-ms-win-core-com-l1-1-0.dll"] {
             let spec = lookup_api(dll, &ImportSymbol::ByName("CoTaskMemFree".into()))
                 .unwrap_or_else(|| panic!("{dll}"));

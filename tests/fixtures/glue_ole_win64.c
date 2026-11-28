@@ -158,6 +158,10 @@ static void com_checks(void) {
         check("ro_uninit_balanced", CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
         CoUninitialize();
     }
+    /* combase exports them, and ole32 does not. */
+    HMODULE combase = LoadLibraryA("combase.dll");
+    check("winrt_in_combase", combase && GetProcAddress(combase, "RoInitialize") && GetProcAddress(combase, "RoGetActivationFactory"));
+    check("winrt_not_in_ole32", GetProcAddress(GetModuleHandleA("ole32.dll"), "RoInitialize") == NULL);
 
     unsigned char *m = CoTaskMemAlloc(16);
     check("task_alloc", m != NULL);
