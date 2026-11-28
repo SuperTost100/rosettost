@@ -36,6 +36,22 @@ static size_t rt_sid_make(uint8_t *out, uint64_t auth, int n, const uint32_t *su
     return 8u + 4u * (size_t)n;
 }
 
+/* The SID of a WELL_KNOWN_SID_TYPE that needs no domain (World, Local, Interactive, Authenticated
+   Users, Local System, Administrators, Users), or 0 for the others. */
+static size_t rt_well_known_sid(uint32_t type, uint8_t out[68]) {
+    static const uint32_t z = 0, w4 = 4, e = 11, sy = 18, ba[2] = { 32, 544 }, bu[2] = { 32, 545 };
+    switch (type) {
+    case 1: return rt_sid_make(out, 1, 1, &z);
+    case 2: return rt_sid_make(out, 2, 1, &z);
+    case 11: return rt_sid_make(out, 5, 1, &w4); /* WinInteractiveSid, S-1-5-4 */
+    case 17: return rt_sid_make(out, 5, 1, &e);
+    case 22: return rt_sid_make(out, 5, 1, &sy);
+    case 26: return rt_sid_make(out, 5, 2, ba);
+    case 27: return rt_sid_make(out, 5, 2, bu);
+    default: return 0;
+    }
+}
+
 static size_t rt_user_sid(uint8_t *out) {
     char host[256] = "localhost";
     gethostname(host, sizeof(host));
@@ -117,6 +133,9 @@ static uint64_t rt_new_token(bool impersonation) {
     return h;
 }
 static int rt_token_type(uint64_t h) {
+    /* GetCurrentProcessToken() (-4) and GetCurrentThreadEffectiveToken() (-6) name the process
+       token; GetCurrentThreadToken() (-5) names an impersonation token no thread has here. */
+    if (h == (uint64_t)-4LL || h == (uint64_t)-6LL) return 1; /* TokenPrimary */
     pthread_mutex_lock(&g_ko_mu);
     RtKObj *o = rt_ko_get_locked(h);
     int t = (o && o->type == RT_KO_TOKEN) ? (int)o->exit_code : 0;
@@ -1453,6 +1472,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "const uint8_t *_auth = (const uint8_t*)(uintptr_t)c->rcx; uint32_t _n = (uint8_t)c->rdx; uint64_t _out = rd64(c->rsp + 0x50); if (!_auth || !_out || _n > 8) { g_last_error = 87; c->rax = 0; } else { uint32_t _sub[8] = { (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38), (uint32_t)rd64(c->rsp + 0x40), (uint32_t)rd64(c->rsp + 0x48) }; uint8_t *_sid = (uint8_t*)malloc(8 + 4 * _n); if (!_sid) { g_last_error = 8; c->rax = 0; } else { uint64_t _a = 0; for (int _i = 0; _i < 6; _i++) _a = (_a << 8) | _auth[_i]; rt_sid_make(_sid, _a, (int)_n, _sub); wr64(_out, (uint64_t)(uintptr_t)_sid); c->rax = 1; } }"
         }
         "rt_api_free_sid" => "free((void*)(uintptr_t)c->rcx); c->rax = 0;",
+        // IsWellKnownSid(sid, type): FALSE for a malformed SID or a type that needs a domain.
+        "rt_api_is_well_known_sid" => {
+            "const uint8_t *_s = (const uint8_t*)(uintptr_t)c->rcx; uint8_t _w[68]; size_t _l = rt_well_known_sid((uint32_t)c->rdx, _w); c->rax = (_l && rt_sid_valid(_s) && rt_sid_len(_s) == _l && memcmp(_s, _w, _l) == 0) ? 1 : 0;"
+        }
         "rt_api_equal_sid" => {
             "const uint8_t *_a = (const uint8_t*)(uintptr_t)c->rcx, *_b = (const uint8_t*)(uintptr_t)c->rdx; if (!rt_sid_valid(_a) || !rt_sid_valid(_b)) { g_last_error = 87; c->rax = 0; } else { c->rax = (rt_sid_len(_a) == rt_sid_len(_b) && memcmp(_a, _b, rt_sid_len(_a)) == 0) ? 1 : 0; g_last_error = 0; }"
         }
@@ -1487,7 +1510,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RT_W2U(_s, c->rcx, 0); uint8_t _sid[68]; size_t _l = (_s && c->rdx) ? rt_sid_from_string(_s, strlen(_s), _sid) : 0; if (!_l) { g_last_error = 1337; c->rax = 0; } else { void *_m = (void*)(uintptr_t)rt_win_heap_alloc(0, _l); if (_m) { memcpy(_m, _sid, _l); wr64(c->rdx, (uint64_t)(uintptr_t)_m); } c->rax = _m ? 1 : 0; }"
         }
         "rt_api_create_well_known_sid" => {
-            "uint32_t _t = (uint32_t)c->rcx; uint8_t _sid[68]; size_t _l = 0; static const uint32_t _z = 0, _w4 = 4, _e = 11, _sy = 18, _ba[2] = { 32, 544 }, _bu[2] = { 32, 545 }; switch (_t) { case 1: _l = rt_sid_make(_sid, 1, 1, &_z); break; case 2: _l = rt_sid_make(_sid, 2, 1, &_z); break; case 4: _l = rt_sid_make(_sid, 5, 1, &_w4); break; case 17: _l = rt_sid_make(_sid, 5, 1, &_e); break; case 22: _l = rt_sid_make(_sid, 5, 1, &_sy); break; case 26: _l = rt_sid_make(_sid, 5, 2, _ba); break; case 27: _l = rt_sid_make(_sid, 5, 2, _bu); break; default: break; } uint32_t *_sz = (uint32_t*)(uintptr_t)c->r9; if (!_l || !_sz) { g_last_error = 87; c->rax = 0; } else if (!c->r8 || *_sz < _l) { *_sz = (uint32_t)_l; g_last_error = 122; c->rax = 0; } else { memcpy((void*)(uintptr_t)c->r8, _sid, _l); *_sz = (uint32_t)_l; c->rax = 1; }"
+            "uint8_t _sid[68]; size_t _l = rt_well_known_sid((uint32_t)c->rcx, _sid); uint32_t *_sz = (uint32_t*)(uintptr_t)c->r9; if (!_l || !_sz) { g_last_error = 87; c->rax = 0; } else if (!c->r8 || *_sz < _l) { *_sz = (uint32_t)_l; g_last_error = 122; c->rax = 0; } else { memcpy((void*)(uintptr_t)c->r8, _sid, _l); *_sz = (uint32_t)_l; c->rax = 1; }"
         }
         // --- Security descriptors ---
         "rt_api_initialize_security_descriptor" => {

@@ -56,9 +56,24 @@ fn lift_fixture(src: &Path, dir: &Path) -> Option<PathBuf> {
 }
 
 fn lift_fixture_with(src: &Path, dir: &Path, flags: &[&str]) -> Option<PathBuf> {
+    lift_fixture_at(src, dir, flags, None)
+}
+
+/// Like `lift_fixture_with`, compiling the lifted code at `opt_level` (`ROSETTOST_OPT_LEVEL`)
+/// when it is set.
+fn lift_fixture_at(
+    src: &Path,
+    dir: &Path,
+    flags: &[&str],
+    opt_level: Option<&str>,
+) -> Option<PathBuf> {
     let exe = build_win64_with(src, dir, flags)?;
     let lifted = dir.join("fixture_lifted");
-    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+    let mut conv = Command::new(env!("CARGO_BIN_EXE_rosettost"));
+    if let Some(level) = opt_level {
+        conv.env("ROSETTOST_OPT_LEVEL", level);
+    }
+    let conv = conv
         .args(["convert", "--host-binary"])
         .arg(&exe)
         .arg("-o")
@@ -79,6 +94,17 @@ fn run(bin: &Path) -> Output {
 
 #[test]
 fn lifted_x64_semantics_match_the_real_cpu() {
+    check_x64_semantics(None);
+}
+
+/// Big apps compile their lifted code at -O1, where clang's optimizations differ (the setc
+/// carry chain case crashed clang 18 there and not at -O2).
+#[test]
+fn lifted_x64_semantics_match_the_real_cpu_at_o1() {
+    check_x64_semantics(Some("1"));
+}
+
+fn check_x64_semantics(opt_level: Option<&str>) {
     if !cfg!(target_arch = "x86_64") {
         eprintln!("skipping: the reference run needs an x86-64 host");
         return;
@@ -89,9 +115,9 @@ fn lifted_x64_semantics_match_the_real_cpu() {
         eprintln!("skipping: the native reference run needs SSE4.1, which this CPU lacks");
         return;
     }
-    let dir = scratch_dir("x64sem");
+    let dir = scratch_dir(&format!("x64sem_o{}", opt_level.unwrap_or("default")));
     let src = repo_root().join("tests/fixtures/x64sem_cases.c");
-    let Some(lifted) = lift_fixture(&src, &dir) else {
+    let Some(lifted) = lift_fixture_at(&src, &dir, &["-O2"], opt_level) else {
         eprintln!("skipping: x86_64-w64-mingw32-gcc not installed");
         return;
     };

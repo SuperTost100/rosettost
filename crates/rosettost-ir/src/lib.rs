@@ -103,9 +103,20 @@ pub struct CompatibilityReport {
     pub subsystem: Subsystem,
     pub is_dll: bool,
     pub is_dotnet: bool,
+    /// The packer or protector the main executable or a companion DLL is packed with.
+    pub packer: Option<String>,
+    /// The companion DLL that is packed, when it isn't the main executable.
+    pub packed_module: Option<String>,
+    /// Go code in the main executable or a companion DLL, whose runtime switches stacks in a
+    /// way translated code can't follow yet.
+    pub is_go: bool,
+    /// The companion DLL with Go code, when it isn't the main executable.
+    pub go_module: Option<String>,
     pub relocs_stripped: bool,
-    /// A module without relocations can't be placed at its preferred base: only an x86 main
-    /// executable whose whole combined image fits at its preferred base is supported.
+    /// A module without relocations can't be placed at its preferred base. A main executable
+    /// without relocations is supported: an x64 one is mapped at its preferred base when the
+    /// program starts, and an x86 one when its combined image fits there in the arena. Windows
+    /// doesn't load ARM64 images without relocations, so those are refused.
     pub relocs_stripped_unsupported: bool,
     pub has_tls: bool,
     pub has_delay_imports: bool,
@@ -124,6 +135,8 @@ impl CompatibilityReport {
     pub fn is_clean(&self) -> bool {
         self.architecture_supported
             && !self.is_dotnet
+            && self.packer.is_none()
+            && !self.is_go
             && !self.is_dll
             && self.entry_point_executable
             && !self.relocs_stripped_unsupported
@@ -238,6 +251,9 @@ pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
 fn normalize_dll(dll_lower: &str) -> &str {
     if is_crt_dll(dll_lower) {
         "crt"
+    } else if dll_lower == "combase.dll" || dll_lower.starts_with("api-ms-win-core-com-l") {
+        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase.
+        "ole32.dll"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
     } else {
@@ -1155,6 +1171,11 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("crt", "abort") => direct!("crt!abort", "abort()", "rt_api_crt_abort"),
         ("crt", other) => crt_catalog::lookup_crt(dll_lower, other),
         ("msvcp60.dll", other) => crt_catalog::lookup_msvcp60(other),
+        // ntdll exports the C language handler too, and kernel32 forwards to it; older MinGW
+        // import libraries bind it there instead of to the C runtime.
+        ("kernel32.dll" | "ntdll.dll", "__C_specific_handler") => {
+            crt_catalog::lookup_crt("vcruntime140.dll", name)
+        }
 
         _ => None,
     }
@@ -1189,6 +1210,22 @@ pub fn audit_pe_graph(
         dll_map.insert(lower, dll);
         warnings.extend(dll.warnings.iter().cloned());
     }
+    // Programs flush the instruction cache after writing machine code they then run, as JIT
+    // compilers do. That code doesn't exist at conversion time; running it stops the app.
+    let flushes_code = std::iter::once(pe)
+        .chain(companion_dlls.iter().map(|(_, d)| d))
+        .flat_map(|m| &m.imports)
+        .any(|imp| {
+            matches!(&imp.symbol, ImportSymbol::ByName(n)
+                if n == "FlushInstructionCache" || n == "NtFlushInstructionCache")
+        });
+    if flushes_code {
+        warnings.push(PackerWarning {
+            kind: "runtime_code".to_string(),
+            detail: "imports FlushInstructionCache, which programs call after writing machine code they run (a JIT compiler); code made at run time can't be translated, so the app stops if it calls into it"
+                .to_string(),
+        });
+    }
 
     let mut audit_module_imports = |module_pe: &PeFile| {
         for imp in &module_pe.imports {
@@ -1222,15 +1259,33 @@ pub fn audit_pe_graph(
             .is_some_and(|s| s.executable && pe.rva_to_offset(pe.entry_point_rva).is_some());
 
     let any_dotnet = pe.is_dotnet || companion_dlls.iter().any(|(_, d)| d.is_dotnet);
+    // The main executable is `None`, a companion DLL its file name.
+    let modules = || {
+        std::iter::once((None, pe)).chain(
+            companion_dlls
+                .iter()
+                .map(|(name, d)| (Some(name.as_str()), d)),
+        )
+    };
+    let (packer, packed_module) = modules()
+        .find_map(|(name, m)| {
+            m.packer
+                .map(|p| (Some(p.to_string()), name.map(str::to_string)))
+        })
+        .unwrap_or((None, None));
+    let (is_go, go_module) = modules()
+        .find(|(_, m)| m.is_go)
+        .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
+        || (pe.relocs_stripped && pe.architecture == Architecture::Arm64)
         || (pe.relocs_stripped
-            && (pe.architecture != Architecture::X86
-                || u64::from(x86_image_va(
-                    pe.image_base,
-                    combined_image_size(pe, companion_dlls),
-                )) != pe.image_base));
+            && pe.architecture == Architecture::X86
+            && u64::from(x86_image_va(
+                pe.image_base,
+                combined_image_size(pe, companion_dlls),
+            )) != pe.image_base);
     let any_tls = pe.has_tls || companion_dlls.iter().any(|(_, d)| d.has_tls);
     let any_delay = pe.has_delay_imports || companion_dlls.iter().any(|(_, d)| d.has_delay_imports);
     let total_imports = supported_details.len() + unsupported_imports.len();
@@ -1244,6 +1299,10 @@ pub fn audit_pe_graph(
         subsystem: pe.subsystem,
         is_dll: pe.is_dll,
         is_dotnet: any_dotnet,
+        packer,
+        packed_module,
+        is_go,
+        go_module,
         relocs_stripped: any_relocs_stripped,
         relocs_stripped_unsupported,
         has_tls: any_tls,

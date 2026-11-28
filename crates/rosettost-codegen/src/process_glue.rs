@@ -574,10 +574,10 @@ static uint64_t rt_win_get_exit_code_process(uint64_t h, uint32_t *code) {
 /* OpenProcess: the handle keeps the rights asked for (GENERIC_ALL and MAXIMUM_ALLOWED give all).
    IDs that are not positive host PIDs name no process: kill() would read them as groups. */
 static void rt_set_handle_access(uint64_t h, uint32_t access) {
-    if (!h || h < RT_HANDLE_KOBJ_OFFSET) return;
+    if (!RT_KH_IN_RANGE(h)) return;
     if (access & 0x12000000u) access = 0x1FFFFFu;
     pthread_mutex_lock(&g_ko_mu);
-    g_khandle_access[h - RT_HANDLE_KOBJ_OFFSET] = access;
+    g_khandle_access[RT_KH_SLOT(h)] = access;
     pthread_mutex_unlock(&g_ko_mu);
 }
 
@@ -815,6 +815,123 @@ static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const ui
     return 1;
 }
 
+static void rt_fd_set_async(int fd);
+static bool rt_pipe_cancel_io(int fd, const uint8_t *ov, uint64_t tid);
+static bool rt_async_read_closer(uint64_t h);
+
+/* --- Anonymous pipes through the NT calls, as Rust's std makes them: NtOpenFile opens the pipe
+   file system (\??\PIPE\), NtCreateNamedPipeFile under it with no name creates an unnamed pipe,
+   and NtOpenFile relative to that pipe with no name opens its other end. --- */
+static const char g_pipefs_tag = 0;
+static int g_anon_pipe_peer[4096]; /* the unopened other end of an unnamed pipe, plus 1 */
+static pthread_mutex_t g_anon_pipe_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* OBJECT_ATTRIBUTES: Length, RootDirectory at 8, ObjectName (UNICODE_STRING*) at 16, Attributes
+   at 24. The name is converted to UTF-8 in `name` (empty when there is none). */
+static bool rt_nt_object_attrs(const uint8_t *oa, uint64_t *root, char *name, size_t cap, uint32_t *attrs) {
+    if (!oa) return false;
+    uint64_t us = 0; uint32_t a = 0;
+    memcpy(root, oa + 8, 8); memcpy(&us, oa + 16, 8); memcpy(&a, oa + 24, 4);
+    *attrs = a;
+    name[0] = 0;
+    if (!us) return true;
+    uint16_t len = 0; uint64_t buf = 0;
+    memcpy(&len, (const void*)(uintptr_t)us, 2); memcpy(&buf, (const uint8_t*)(uintptr_t)us + 8, 8);
+    size_t n = len / 2u;
+    if (n == 0) return true;
+    if (!buf) return false;
+    uint16_t *w = (uint16_t*)malloc((n + 1) * 2);
+    if (!w) return false;
+    memcpy(w, (const void*)(uintptr_t)buf, n * 2); w[n] = 0;
+    bool ok = rt_utf16_to_utf8(w, name, cap);
+    free(w);
+    return ok;
+}
+
+/* Closing an unnamed pipe whose other end was never opened closes that end too. */
+static bool rt_anon_pipe_closer(uint64_t h) {
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0 || fd >= 4096) return false;
+    pthread_mutex_lock(&g_anon_pipe_mu);
+    int peer = g_anon_pipe_peer[fd] - 1;
+    g_anon_pipe_peer[fd] = 0;
+    pthread_mutex_unlock(&g_anon_pipe_mu);
+    if (peer >= 0) { rt_mark_win_pipe(peer, false); close(peer); }
+    return false;
+}
+
+static bool rt_is_pipefs_handle(uint64_t h) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_ko_get_locked(h);
+    bool yes = o && o->type == RT_KO_OTHER && o->ext == (void*)&g_pipefs_tag;
+    pthread_mutex_unlock(&g_ko_mu);
+    return yes;
+}
+
+static void rt_nt_iosb(uint8_t *iosb, uint32_t status, uint64_t info) {
+    if (!iosb) return;
+    uint64_t st = status;
+    memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8);
+}
+
+/* NtOpenFile. shortcut: only the pipe file system and the other end of an unnamed pipe open here;
+   other names fail with STATUS_NOT_SUPPORTED until an app needs NtOpenFile on files. */
+static uint32_t rt_nt_open_file(uint64_t *out, const uint8_t *oa, uint8_t *iosb) {
+    if (!out || !oa) return 0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    uint64_t root = 0; uint32_t attrs = 0; char name[1024];
+    if (!rt_nt_object_attrs(oa, &root, name, sizeof(name), &attrs)) return 0xC0000033u; /* OBJECT_NAME_INVALID */
+    bool inherit = (attrs & 0x2u) != 0; /* OBJ_INHERIT */
+    if (!root && (strcasecmp(name, "\\??\\PIPE\\") == 0 || strcasecmp(name, "\\Device\\NamedPipe\\") == 0)) {
+        RtKObj *o = NULL;
+        uint64_t h = rt_ko_create(RT_KO_OTHER, NULL, &o, NULL);
+        if (!h) return 0xC000009Au; /* STATUS_INSUFFICIENT_RESOURCES */
+        pthread_mutex_lock(&g_ko_mu);
+        o->ext = (void*)&g_pipefs_tag;
+        pthread_mutex_unlock(&g_ko_mu);
+        *out = h;
+        rt_nt_iosb(iosb, 0, 1); /* FILE_OPENED */
+        return 0;
+    }
+    int fd = root ? rt_handle_to_fd(root) : -1;
+    if (fd >= 0 && fd < 4096 && name[0] == 0) {
+        pthread_mutex_lock(&g_anon_pipe_mu);
+        int peer = g_anon_pipe_peer[fd] - 1;
+        g_anon_pipe_peer[fd] = 0;
+        pthread_mutex_unlock(&g_anon_pipe_mu);
+        if (peer < 0) return 0xC00000ACu; /* STATUS_PIPE_NOT_AVAILABLE */
+        rt_fd_set_inherit(peer, inherit);
+        *out = RT_HANDLE_FD_OFFSET + (uint64_t)peer;
+        rt_nt_iosb(iosb, 0, 1);
+        return 0;
+    }
+    return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+}
+
+/* NtCreateNamedPipeFile under the pipe file system with no name: an unnamed byte pipe, readable
+   or writable from this end as DesiredAccess asks. shortcut: named pipes are made with
+   CreateNamedPipe only; this call fails with STATUS_NOT_SUPPORTED for a name. */
+static uint32_t rt_nt_create_named_pipe_file(uint64_t *out, uint32_t access, const uint8_t *oa, uint8_t *iosb, uint32_t options) {
+    if (!out || !oa) return 0xC000000Du;
+    uint64_t root = 0; uint32_t attrs = 0; char name[1024];
+    if (!rt_nt_object_attrs(oa, &root, name, sizeof(name), &attrs)) return 0xC0000033u;
+    if (!root || name[0] != 0 || !rt_is_pipefs_handle(root)) return 0xC00000BBu;
+    bool readable = (access & (0x80000000u | 0x1u)) != 0; /* GENERIC_READ, FILE_READ_DATA */
+    uint64_t r = 0, w = 0;
+    if (!rt_win_create_pipe_ex(&r, &w, NULL)) return 0xC000009Au;
+    int ours = (int)((readable ? r : w) - RT_HANDLE_FD_OFFSET), theirs = (int)((readable ? w : r) - RT_HANDLE_FD_OFFSET);
+    if (ours >= 4096 || theirs >= 4096) { rt_win_close_handle(r); rt_win_close_handle(w); return 0xC000009Au; }
+    rt_fd_set_inherit(ours, (attrs & 0x2u) != 0);
+    rt_register_typed_closer(rt_anon_pipe_closer);
+    /* Without FILE_SYNCHRONOUS_IO_ALERT or _NONALERT the handle does overlapped I/O. */
+    if (!(options & 0x30u)) rt_fd_set_async(ours);
+    pthread_mutex_lock(&g_anon_pipe_mu);
+    g_anon_pipe_peer[ours] = theirs + 1;
+    pthread_mutex_unlock(&g_anon_pipe_mu);
+    *out = RT_HANDLE_FD_OFFSET + (uint64_t)ours;
+    rt_nt_iosb(iosb, 0, 2); /* FILE_CREATED */
+    return 0;
+}
+
 static uint64_t rt_win_peek_pipe(uint64_t h, void *buf, uint32_t size, uint32_t *read_out, uint32_t *avail_out, uint32_t *left_out) {
     int fd = rt_handle_to_fd(h);
     if (fd < 0) { g_last_error = 6; return 0; }
@@ -941,12 +1058,13 @@ static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, u
     if (fd < 0 || fd >= 4096) { if (fd >= 0) close(fd); pthread_mutex_unlock(&g_pipe_mu); g_last_error = 4; return RT_INVALID_HANDLE; }
     srv->instances++;
     srv->overlapped = (open_mode & 0x40000000u) != 0;
+    if (srv->overlapped) rt_fd_set_async(fd);
     g_pipe_inst[fd].srv = srv;
     g_pipe_inst[fd].connected = false;
     g_pipe_inst[fd].conn_pending = false;
     g_pipe_inst[fd].conn_cancel = false;
     rt_mark_win_pipe(fd, true);
-    g_rt_cancel_io_hook = rt_pipe_cancel_connect;
+    g_rt_cancel_io_hook = rt_pipe_cancel_io;
     pthread_mutex_unlock(&g_pipe_mu);
     g_last_error = 0;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
@@ -986,8 +1104,13 @@ static bool rt_close_pipe_instance(uint64_t h) {
     }
     srv = g_pipe_inst[fd].srv;
     if (!srv) { pthread_mutex_unlock(&g_pipe_mu); return false; }
+    pthread_mutex_unlock(&g_pipe_mu);
+    rt_async_read_closer(h); /* a pending read ends before the descriptor goes away */
+    pthread_mutex_lock(&g_pipe_mu);
+    if (g_pipe_inst[fd].srv != srv) { pthread_mutex_unlock(&g_pipe_mu); return false; }
     g_pipe_inst[fd].srv = NULL;
     rt_mark_win_pipe(fd, false);
+    rt_fd_iocp_forget(fd);
     close(fd);
     if (--srv->instances == 0) {
         close(srv->listen_fd);
@@ -1051,20 +1174,139 @@ static uint32_t rt_pipe_accept_into(int fd, bool async) {
 #define RT_OV_SET_INFO(ov, n) do { uint64_t _n = (uint64_t)(n); memcpy((ov) + 8, &_n, 8); } while (0)
 #define RT_OV_EVENT(ov) rd64((uint64_t)(uintptr_t)(ov) + 24)
 #endif
+
+/* --- Overlapped reads that can't complete yet on pipes opened for overlapped I/O ---
+   ReadFile returns ERROR_IO_PENDING and a worker thread finishes the read when data or the end
+   of the pipe arrives: it fills the OVERLAPPED, signals its event and queues the completion
+   packet. CancelIo(Ex) and closing the handle cancel it and wait for the worker, so it never
+   touches a descriptor number that was reused. 64-bit guests only: an x86 guest's OVERLAPPED
+   is converted for the call and doesn't outlive it.
+   shortcut: one pending read per descriptor; a second one on the same pipe reads synchronously.
+   Keep a queue per descriptor if an app issues several at once. */
+static uint8_t g_fd_async[4096];          /* the handle was opened for overlapped I/O */
+typedef struct { bool pending, cancel; pthread_t thread; int fd; uint8_t *buf; uint32_t len; uint8_t *ov; uint64_t tid; } RtAsyncRead;
+static RtAsyncRead g_async_reads[4096];
+static pthread_mutex_t g_async_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void *rt_async_read_thread(void *p) {
+    RtAsyncRead *r = (RtAsyncRead*)p;
+    uint64_t status = 0, bytes = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_async_mu);
+        bool cancel = r->cancel;
+        pthread_mutex_unlock(&g_async_mu);
+        if (cancel) { status = 0xC0000120ULL; break; } /* STATUS_CANCELLED */
+        struct pollfd pf = { r->fd, POLLIN, 0 };
+        int pr = poll(&pf, 1, 20);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) continue;
+        ssize_t n = read(r->fd, r->buf, r->len);
+        if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+        if (n > 0) bytes = (uint64_t)n;
+        else if (n == 0 || errno == ECONNRESET || errno == EPIPE) status = 0xC000014BULL; /* STATUS_PIPE_BROKEN */
+        else status = 0xC0000185ULL; /* STATUS_IO_DEVICE_ERROR */
+        break;
+    }
+    RT_OV_SET_INFO(r->ov, bytes);
+    RT_OV_SET_STATUS(r->ov, status);
+    uint64_t ev = RT_OV_EVENT(r->ov);
+    if (!(ev & 1ULL)) rt_iocp_post_for_fd(r->fd, r->ov, status, bytes);
+    ev &= ~1ULL;
+    if (ev) rt_win_event_op(ev, 0); else rt_ko_broadcast();
+    pthread_mutex_lock(&g_async_mu);
+    r->pending = false;
+    if (!r->cancel) pthread_detach(pthread_self()); /* else the canceller joins */
+    pthread_mutex_unlock(&g_async_mu);
+    return NULL;
+}
+
+/* Cancels the pending read on `fd` (only the one using `ov` when it is set, only one issued by
+   thread `tid` when that is nonzero) and waits for its worker. */
+static bool rt_async_read_cancel(int fd, const uint8_t *ov, uint64_t tid) {
+    if (fd < 0 || fd >= 4096) return false;
+    pthread_mutex_lock(&g_async_mu);
+    RtAsyncRead *r = &g_async_reads[fd];
+    if (!r->pending || r->cancel || (ov && r->ov != ov) || (tid && r->tid != tid)) { pthread_mutex_unlock(&g_async_mu); return false; }
+    r->cancel = true;
+    pthread_t t = r->thread;
+    pthread_mutex_unlock(&g_async_mu);
+    pthread_join(t, NULL);
+    pthread_mutex_lock(&g_async_mu);
+    r->cancel = false;
+    pthread_mutex_unlock(&g_async_mu);
+    return true;
+}
+
+static bool rt_async_read_start(int fd, void *buf, uint32_t len, void *ov) {
+    if (fd < 0 || fd >= 4096 || !__atomic_load_n(&g_fd_async[fd], __ATOMIC_ACQUIRE)) return false;
+    struct pollfd pf = { fd, POLLIN, 0 };
+    if (poll(&pf, 1, 0) != 0) return false; /* data, the end of the pipe or an error: completes now */
+    pthread_mutex_lock(&g_async_mu);
+    RtAsyncRead *r = &g_async_reads[fd];
+    if (r->pending) { pthread_mutex_unlock(&g_async_mu); return false; }
+    r->pending = true; r->cancel = false; r->fd = fd; r->buf = (uint8_t*)buf; r->len = len; r->ov = (uint8_t*)ov; r->tid = rt_thread_id();
+    RT_OV_SET_STATUS(r->ov, 0x103); /* STATUS_PENDING */
+    uint64_t ev = RT_OV_EVENT(r->ov) & ~1ULL;
+    if (ev) rt_win_event_op(ev, 1);
+    if (pthread_create(&r->thread, NULL, rt_async_read_thread, r) != 0) {
+        r->pending = false;
+        pthread_mutex_unlock(&g_async_mu);
+        return false;
+    }
+    pthread_mutex_unlock(&g_async_mu);
+    return true;
+}
+
+/* CancelIo(Ex): a pending connect or a pending read. */
+static bool rt_pipe_cancel_io(int fd, const uint8_t *ov, uint64_t tid) {
+    bool a = rt_pipe_cancel_connect(fd, ov, tid);
+    bool b = rt_async_read_cancel(fd, ov, tid);
+    return a || b;
+}
+
+/* Closing a handle cancels its pending read first (typed closers run before the close). */
+static bool rt_async_read_closer(uint64_t h) {
+    int fd = rt_handle_to_fd(h);
+    if (fd >= 0 && fd < 4096) {
+        rt_async_read_cancel(fd, NULL, 0);
+        __atomic_store_n(&g_fd_async[fd], 0, __ATOMIC_RELEASE);
+    }
+    return false;
+}
+
+/* Marks `fd` as opened for overlapped I/O and installs the hooks. */
+static void rt_fd_set_async(int fd) {
+#ifndef RT_ARCH_X86
+    if (fd < 0 || fd >= 4096) return;
+    rt_register_typed_closer(rt_async_read_closer);
+    g_rt_async_read_hook = rt_async_read_start;
+    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+    __atomic_store_n(&g_fd_async[fd], 1, __ATOMIC_RELEASE);
+#else
+    (void)fd;
+#endif
+}
+
 typedef struct { int fd; uint8_t *ov; } RtPipeConnectJob;
 static void *rt_pipe_connect_thread(void *p) {
     RtPipeConnectJob *j = (RtPipeConnectJob*)p;
     uint32_t err = rt_pipe_accept_into(j->fd, true);
     /* STATUS_CANCELLED, STATUS_PIPE_BROKEN */
     uint64_t status = err == 0 ? 0ULL : err == 995 ? 0xC0000120ULL : 0xC000014BULL, ev = 0;
+    /* Publish the completion while the connect still counts as pending, so closing the pipe
+       waits for it and can't drop the descriptor's port association first. */
+    RT_OV_SET_INFO(j->ov, 0);
+    RT_OV_SET_STATUS(j->ov, status);
+    ev = RT_OV_EVENT(j->ov);
+    /* An asynchronous completion queues a packet whatever its status, unless the event's low bit
+       asks for none. */
+    if (!(ev & 1ULL)) rt_iocp_post_for_fd(j->fd, j->ov, status, 0);
+    ev &= ~1ULL;
+    if (ev) rt_win_event_op(ev, 0); else rt_ko_broadcast();
     pthread_mutex_lock(&g_pipe_mu);
     g_pipe_inst[j->fd].conn_pending = false;
     if (!g_pipe_inst[j->fd].conn_cancel) pthread_detach(pthread_self()); /* else the canceller joins */
     pthread_mutex_unlock(&g_pipe_mu);
-    RT_OV_SET_INFO(j->ov, 0);
-    RT_OV_SET_STATUS(j->ov, status);
-    ev = RT_OV_EVENT(j->ov);
-    if (ev) rt_win_event_op(ev, 0); else rt_ko_broadcast();
     free(j);
     return NULL;
 }
@@ -1476,6 +1718,12 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_create_pipe" => {
             "c->rax = rt_win_create_pipe_ex((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_nt_open_file" => {
+            "c->rax = rt_nt_open_file((uint64_t*)(uintptr_t)c->rcx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9);"
+        }
+        "rt_api_nt_create_named_pipe_file" => {
+            "c->rax = rt_nt_create_named_pipe_file((uint64_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x30));"
         }
         "rt_api_peek_named_pipe" => {
             "c->rax = rt_win_peek_pipe(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28));"

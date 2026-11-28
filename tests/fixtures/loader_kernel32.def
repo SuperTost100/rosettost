@@ -12,3 +12,4 @@ SetLastError
 GetLastError
 Sleep
 DisableThreadLibraryCalls
+GetModuleHandleA

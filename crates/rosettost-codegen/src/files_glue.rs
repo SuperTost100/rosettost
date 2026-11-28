@@ -948,6 +948,59 @@ static uint64_t rt_win_overlapped_result(uint64_t h, uint8_t *ov, uint32_t *byte
         rt_win_sleep(1);
     }
 }
+
+/* QueryDosDevice: drive C: is the one device; its target names a volume device as on Windows.
+   The result is a list of strings ending with an extra NUL, and the count includes both NULs. */
+static uint64_t rt_win_query_dos_device(const char *name, void *buf, uint32_t cap, bool wide) {
+    const char *list;
+    size_t len; /* characters including both terminating NULs */
+    if (!name) { list = "C:\0"; len = 4; }
+    else if (strcasecmp(name, "C:") == 0) { list = "\\Device\\HarddiskVolume1\0"; len = 25; }
+    else { g_last_error = 2; return 0; }
+    if (!buf || cap < len) { g_last_error = 122; return 0; }
+    for (size_t i = 0; i < len; i++) {
+        if (wide) ((uint16_t*)buf)[i] = (uint8_t)list[i];
+        else ((char*)buf)[i] = list[i];
+    }
+    return len;
+}
+
+/* GetBinaryType: a PE file reports its machine (SCS_32BIT_BINARY 0, SCS_64BIT_BINARY 6). A native
+   Mac or Linux executable reports SCS_64BIT_BINARY, since CreateProcess runs those. Anything
+   else fails with ERROR_BAD_EXE_FORMAT. */
+static uint64_t rt_win_get_binary_type(const char *path, uint32_t *type) {
+    char host[2048]; struct stat lst;
+    if (!type) { g_last_error = 87; return 0; }
+    if (!rt_map_existing(path, host, sizeof(host), &lst)) return 0;
+    /* O_NONBLOCK: a FIFO must not wait for a writer; only regular files can be programs. */
+    int fd = open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); g_last_error = 193; return 0; } /* ERROR_BAD_EXE_FORMAT */
+    uint8_t h[512];
+    ssize_t n = pread(fd, h, sizeof(h), 0);
+    uint32_t pe_off = 0;
+    uint16_t machine = 0;
+    bool pe = false;
+    if (n >= 64 && h[0] == 'M' && h[1] == 'Z') {
+        memcpy(&pe_off, h + 60, 4);
+        uint8_t sig[6];
+        if (pread(fd, sig, 6, pe_off) == 6 && memcmp(sig, "PE\0\0", 4) == 0) { memcpy(&machine, sig + 4, 2); pe = true; }
+    }
+    bool native = !pe && n >= 4 && (lst.st_mode & 0111) &&
+        ((h[0] == 0x7F && h[1] == 'E' && h[2] == 'L' && h[3] == 'F') ||
+         (h[0] == 0xCF && h[1] == 0xFA && h[2] == 0xED && h[3] == 0xFE) || /* 64-bit Mach-O */
+         (h[0] == 0xCA && h[1] == 0xFE && h[2] == 0xBA && h[3] == 0xBE));   /* universal binary */
+    close(fd);
+    if (pe) {
+        if (machine == 0x8664 || machine == 0xAA64) { *type = 6; return 1; }
+        if (machine == 0x14C) { *type = 0; return 1; }
+    } else if (native) {
+        *type = 6; return 1;
+    }
+    g_last_error = 193; /* ERROR_BAD_EXE_FORMAT */
+    return 0;
+}
 "#;
 
 /// Lowering bodies for the file system family.
@@ -1125,6 +1178,18 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RT_W2U(_p, c->rcx, 0); c->rax = rt_win_volume_info(_p, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (void*)(uintptr_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38), true);"
         }
         "rt_api_get_logical_drives" => "c->rax = 0x4u; /* C: */",
+        "rt_api_query_dos_device_a" => {
+            "c->rax = rt_win_query_dos_device((const char*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, false);"
+        }
+        "rt_api_query_dos_device_w" => {
+            "RT_W2U(_n, c->rcx, 0); c->rax = rt_win_query_dos_device(_n, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, true);"
+        }
+        "rt_api_get_binary_type_a" => {
+            "c->rax = rt_win_get_binary_type((const char*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_get_binary_type_w" => {
+            "RT_W2U(_p, c->rcx, 0); c->rax = rt_win_get_binary_type(_p, (uint32_t*)(uintptr_t)c->rdx);"
+        }
         "rt_api_get_logical_drive_strings_a" => {
             "uint32_t _cap = (uint32_t)c->rcx; char *_b = (char*)(uintptr_t)c->rdx; if (!_b || _cap < 5) c->rax = 5; else { memcpy(_b, \"C:\\\\\\0\", 5); c->rax = 4; }"
         }
