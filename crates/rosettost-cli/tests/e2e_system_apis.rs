@@ -209,3 +209,16 @@ fn registry_enumeration_and_trees() {
     assert_all_checks_passed(&out, "glue_registry2=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn shlwapi_paths_and_strings() {
+    let tmp = fresh_dir("shlwapi");
+    let Some(bin) = build_fixture(&tmp, "glue_shlwapi_win64", &["-lshlwapi", "-lpathcch"]) else {
+        return;
+    };
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let out = Command::new(&bin).current_dir(&work).output().unwrap();
+    assert_all_checks_passed(&out, "glue_shlwapi=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

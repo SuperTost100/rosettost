@@ -8,6 +8,7 @@ mod net_glue;
 mod process_glue;
 mod registry_glue;
 mod security_glue;
+mod shlwapi_glue;
 mod sync_glue;
 mod sys_glue;
 mod sysinfo_glue;

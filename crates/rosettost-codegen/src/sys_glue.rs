@@ -1,10 +1,10 @@
-//! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`,
-//! `sysinfo_glue`, `net_glue`, `security_glue`, and the late registry pieces of `registry_glue`)
-//! and finds their lowering bodies.
+//! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`, `comm_glue`,
+//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, and the late registry pieces of
+//! `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, files_glue, net_glue, process_glue, registry_glue, security_glue, sync_glue,
-    sysinfo_glue,
+    comm_glue, files_glue, net_glue, process_glue, registry_glue, security_glue, shlwapi_glue,
+    sync_glue, sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -41,6 +41,11 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::FileIo) {
         out.push_str(files_glue::GLUE_FILES_C);
         out.push_str(comm_glue::GLUE_COMM_C);
+        // StrDup and PathAlloc* results come from the LocalAlloc heap when it is compiled in.
+        if f.contains(&Feature::Heap) {
+            out.push_str("#define RT_HAVE_HEAP 1\n");
+        }
+        out.push_str(shlwapi_glue::GLUE_SHLWAPI_C);
     }
     if f.contains(&Feature::SystemInfo) {
         out.push_str(sysinfo_glue::GLUE_SYSINFO_C);
@@ -79,6 +84,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| security_glue::api_body(sym))
         .or_else(|| comm_glue::api_body(sym))
         .or_else(|| registry_glue::api_body(sym))
+        .or_else(|| shlwapi_glue::api_body(sym))
 }
 
 #[cfg(test)]
