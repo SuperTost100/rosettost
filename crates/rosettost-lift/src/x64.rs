@@ -633,10 +633,31 @@ fn decode_function_pass(
             // The bounds check gives the entry count when it sits right before the jump. The
             // register feeding the jump gives the table. Without either, every table candidate
             // is tried, each read only up to the next candidate.
-            let count = jump_table_entry_count(&insns, jmp_rva);
+            let count = two_level_table_count(pe, &insns, jmp_rva).or_else(|| {
+                // The byte-register bound is only trusted for MSVC tables, which sit in
+                // the code section: elsewhere a too-large count reads past the table into
+                // unrelated data and invents cases.
+                let msvc_table =
+                    jump_table_base(pe, &insns, jmp_rva).is_some_and(|t| is_exec_rva(pe, t));
+                jump_table_entry_count(&insns, jmp_rva, msvc_table)
+            });
+            // Without unwind data the window also reaches past the jump: a function can run on
+            // into blocks far from its entry (code it jumps to that nothing calls, such as the
+            // second half of curl's setopt switch), and their switches dispatch near them.
+            let (jlo, jhi) = match region {
+                Some(r) if r.from_pdata => (table_lo, table_hi),
+                _ => {
+                    let hi = table_hi.max(jmp_rva.saturating_add(0x4000));
+                    (table_lo, region.map_or(hi, |r| hi.min(r.hi)))
+                }
+            };
             let read = |t: u32, known_base: bool| {
                 let stop_at = candidates.range(t.saturating_add(1)..).next().copied();
-                recover_jump_table(pe, t, table_lo, table_hi, count, stop_at, known_base)
+                // The code that turns an entry into the target names the encoding.
+                let encoding = known_base
+                    .then(|| jump_table_encoding(pe, &insns, jmp_rva, t))
+                    .flatten();
+                recover_jump_table(pe, t, jlo, jhi, count, stop_at, known_base, encoding)
             };
             let exact = jump_table_base(pe, &insns, jmp_rva)
                 .map(|t| (t, read(t, true)))
@@ -663,7 +684,7 @@ fn decode_function_pass(
             for t in tables.into_iter().flat_map(|(_, t)| t) {
                 // A case outside the function is code GCC moved to a `.cold` partition. The
                 // dispatch reaches it as a tail call, like a branch into that partition.
-                if t < table_lo || t >= table_hi || outside(t) {
+                if t < jlo || t >= jhi || outside(t) {
                     callees.push(t);
                     continue;
                 }
@@ -699,7 +720,33 @@ fn decode_function_pass(
 /// index (`and idx, 3`: 4 entries). The compare or mask must be on the register that indexes
 /// the table load (or one copied into it), so an unrelated check right before the dispatch is
 /// not taken as the bound.
-fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> Option<usize> {
+fn jump_table_entry_count(
+    insns: &BTreeMap<u32, Instruction>,
+    jmp_rva: u32,
+    byte_bound: bool,
+) -> Option<usize> {
+    entry_count_from(insns, jmp_rva, Vec::new(), byte_bound)
+}
+
+/// The entry count of the second table of an MSVC two-level switch: a byte table maps the
+/// bounded index to a case number, and the case number indexes the table of targets.
+///
+/// ```text
+/// cmp    eax, 0x72              ; the byte table has 0x73 entries
+/// ja     default
+/// movzx  eax, byte [r10 + rax + bytes]
+/// mov    ecx, [r10 + rax*4 + targets]
+/// add    rcx, r10
+/// jmp    rcx
+/// ```
+///
+/// The bounds check counts the byte table; the target table has one entry more than the
+/// largest byte in it.
+fn two_level_table_count(
+    pe: &PeFile,
+    insns: &BTreeMap<u32, Instruction>,
+    jmp_rva: u32,
+) -> Option<usize> {
     let prev_of = |rva: u32| {
         insns
             .range(..rva)
@@ -708,7 +755,62 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
             .map(|(r, i)| (*r, *i))
     };
     let mut cur = jmp_rva;
-    let mut index_regs: Vec<Register> = Vec::new();
+    let mut case_reg = None;
+    for _ in 0..8 {
+        let (rva, prev) = prev_of(cur)?;
+        if prev.flow_control() != FlowControl::Next {
+            return None;
+        }
+        match case_reg {
+            None if prev.memory_index_scale() == 4 && prev.memory_index() != Register::None => {
+                case_reg = Some(prev.memory_index().full_register());
+            }
+            Some(reg)
+                if prev.op_count() >= 1
+                    && prev.op0_kind() == OpKind::Register
+                    && prev.op0_register().full_register() == reg =>
+            {
+                // The case number must come straight from a byte table indexed by the bounded
+                // index; any other write means this is not a two-level dispatch.
+                if prev.mnemonic() != Mnemonic::Movzx
+                    || prev.op1_kind() != OpKind::Memory
+                    || prev.memory_size().size() != 1
+                    || prev.memory_index() == Register::None
+                    || prev.memory_index_scale() != 1
+                {
+                    return None;
+                }
+                let bytes_rva = u32::try_from(prev.memory_displacement64()).ok()?;
+                let n =
+                    entry_count_from(insns, rva, vec![prev.memory_index().full_register()], false)?;
+                let off = pe.rva_to_offset(bytes_rva)?;
+                let bytes = pe.raw.get(off..off.checked_add(n)?)?;
+                return bytes.iter().max().map(|&m| usize::from(m) + 1);
+            }
+            _ => {}
+        }
+        cur = rva;
+    }
+    None
+}
+
+/// The bounds check before `start` on the switch index: `index_regs` are the registers known to
+/// hold the index at `start` (more are found from the table loads walking back).
+/// `byte_bound` accepts an index zero-extended from a byte register as the bound (256).
+fn entry_count_from(
+    insns: &BTreeMap<u32, Instruction>,
+    start: u32,
+    mut index_regs: Vec<Register>,
+    byte_bound: bool,
+) -> Option<usize> {
+    let prev_of = |rva: u32| {
+        insns
+            .range(..rva)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == rva)
+            .map(|(r, i)| (*r, *i))
+    };
+    let mut cur = start;
     for _ in 0..16 {
         let (prev_rva, prev) = prev_of(cur)?;
         match prev.flow_control() {
@@ -724,6 +826,15 @@ fn jump_table_entry_count(insns: &BTreeMap<u32, Instruction>, jmp_rva: u32) -> O
                 if writes && prev.mnemonic() != Mnemonic::And {
                     let dst = prev.op0_register().full_register();
                     if let Some(pos) = index_regs.iter().position(|r| *r == dst) {
+                        // An index zero-extended from a byte register has 256 values: MSVC
+                        // dispatches Python's opcodes this way, with no compare.
+                        if byte_bound
+                            && prev.mnemonic() == Mnemonic::Movzx
+                            && prev.op1_kind() == OpKind::Register
+                            && prev.op1_register().size() == 1
+                        {
+                            return Some(256);
+                        }
                         index_regs.remove(pos);
                         let copy = matches!(
                             prev.mnemonic(),
@@ -918,6 +1029,68 @@ fn jump_table_base(pe: &PeFile, insns: &BTreeMap<u32, Instruction>, jmp_rva: u32
     None
 }
 
+/// The entry encoding the dispatch at `jmp_rva` uses for the table at `table_rva`, as an index
+/// into `recover_jump_table`'s decoders: 0 when it adds the image base (MSVC's RVA tables), 1
+/// when it adds the table's own address (GCC, Clang), 2 for `jmp [table + index*8]`. `None`
+/// when the code doesn't show it.
+fn jump_table_encoding(
+    pe: &PeFile,
+    insns: &BTreeMap<u32, Instruction>,
+    jmp_rva: u32,
+    table_rva: u32,
+) -> Option<usize> {
+    let jmp = insns.get(&jmp_rva)?;
+    if jmp.op0_kind() == OpKind::Memory {
+        return (jmp.memory_index_scale() == 8).then_some(2);
+    }
+    if jmp.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let target = jmp.op0_register().full_register();
+    let mut cur = jmp_rva;
+    let mut base = None;
+    for _ in 0..8 {
+        let (&prev_rva, prev) = insns
+            .range(..cur)
+            .next_back()
+            .filter(|(r, i)| **r + i.len() as u32 == cur)?;
+        if prev.flow_control() != FlowControl::Next {
+            return None;
+        }
+        if prev.op_count() >= 1
+            && prev.op0_kind() == OpKind::Register
+            && prev.op0_register().full_register() == target
+        {
+            match prev.mnemonic() {
+                Mnemonic::Add if prev.op1_kind() == OpKind::Register => {
+                    base = Some(prev.op1_register().full_register());
+                    break;
+                }
+                Mnemonic::Mov if prev.op1_kind() == OpKind::Memory => {
+                    return (prev.memory_index_scale() == 8).then_some(2);
+                }
+                _ => return None,
+            }
+        }
+        cur = prev_rva;
+    }
+    let base = base?;
+    let lea = insns.range(..jmp_rva).rev().find_map(|(_, i)| {
+        (i.mnemonic() == Mnemonic::Lea
+            && i.op0_kind() == OpKind::Register
+            && i.op0_register().full_register() == base)
+            .then(|| rip_relative_rva(pe, i))
+            .flatten()
+    })?;
+    if lea == table_rva {
+        Some(1)
+    } else if lea == 0 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 /// Turns the bytes of one switch table entry into the RVA it jumps to.
 type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
 
@@ -927,6 +1100,7 @@ type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
 /// indexes it) are known and no reading stays inside the function, a table whose entries all
 /// point at code, some inside the function, is taken too: GCC points cases, often the default,
 /// at the function's `.cold` partition.
+#[allow(clippy::too_many_arguments)]
 fn recover_jump_table(
     pe: &PeFile,
     table_rva: u32,
@@ -935,6 +1109,7 @@ fn recover_jump_table(
     count: Option<usize>,
     stop_at: Option<u32>,
     known_base: bool,
+    encoding: Option<usize>,
 ) -> Vec<u32> {
     let Some(off) = pe.rva_to_offset(table_rva) else {
         return Vec::new();
@@ -968,7 +1143,20 @@ fn recover_jump_table(
             va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap()))
         }),
     ];
-    let modes: Vec<Vec<u32>> = decoders.iter().map(|(w, d)| read(*w, *d, &in_fn)).collect();
+    // With the encoding known from the dispatch, only that reading counts: a table-relative
+    // offset can also look like an RVA of code.
+    let wanted = |i: usize| encoding.is_none_or(|e| e == i);
+    let modes: Vec<Vec<u32>> = decoders
+        .iter()
+        .enumerate()
+        .map(|(i, (w, d))| {
+            if wanted(i) {
+                read(*w, *d, &in_fn)
+            } else {
+                Vec::new()
+            }
+        })
+        .collect();
     if let Some(n) = count {
         if let Some(exact) = modes.iter().find(|m| m.len() == n) {
             return exact.clone();
@@ -977,9 +1165,25 @@ fn recover_jump_table(
         if known_base
             && let Some(split) = decoders
                 .iter()
-                .map(|(w, d)| read(*w, *d, &any_code))
+                .enumerate()
+                .filter(|(i, _)| wanted(*i))
+                .map(|(_, (w, d))| read(*w, *d, &any_code))
                 .find(|m| m.len() == n && m.iter().any(|&t| in_fn(t)))
         {
+            return split;
+        }
+    } else if let Some(e) = encoding.filter(|_| known_base && is_exec_rva(pe, table_rva)) {
+        // No bounds check next to the dispatch (MSVC can test the index in another fragment
+        // of the function), but the code that indexes the table names it, and the table sits
+        // in the code section as MSVC puts it. Its cases can sit in the function's other
+        // .pdata fragments and its cold section, so read entries while they point at code; the
+        // next table and the int3 padding after the table stop it.
+        // Only with the encoding the dispatch uses, so an ambiguous table keeps the strict
+        // reading.
+        let any_code = |rva: u32| is_exec_rva(pe, rva);
+        let (w, d) = decoders[e];
+        let split = read(w, d, &any_code);
+        if split.len() >= 2 && split.len() > modes[e].len() && split.iter().any(|&t| in_fn(t)) {
             return split;
         }
     }
@@ -1650,6 +1854,16 @@ fn lift_instruction(
             if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
                 emit_cond_branch(rva_offset, target_rva, cond, fn_insns, known_funcs, out);
             }
+        }
+        // A far call or jump loads a new code segment, which user-mode Windows code never
+        // does on purpose; the decoder reaches these when it runs into data.
+        Mnemonic::Call | Mnemonic::Jmp
+            if instr.is_call_far()
+                || instr.is_call_far_indirect()
+                || instr.is_jmp_far()
+                || instr.is_jmp_far_indirect() =>
+        {
+            out.push(unimplemented_trap(rva, instr));
         }
         Mnemonic::Jmp => {
             if instr.op0_kind() == OpKind::NearBranch64 {
@@ -2448,13 +2662,29 @@ fn lift_instruction(
             // Emit a runtime trap with the exact RVA and instruction text so any
             // unreachable exotic opcode in cold CRT startup code doesn't block lifting,
             // while executing it fails loudly with the exact instruction to implement next.
-            out.push(format!(
-                "rt_trap(\"unimplemented x64 instruction at RVA 0x{rva:x}: {instr}\");"
-            ));
+            out.push(unimplemented_trap(rva, instr));
         }
     }
 
     Ok(())
+}
+
+/// The runtime trap for an instruction the lifter does not translate. `inspect` counts these
+/// by the message prefix.
+fn unimplemented_trap(rva: u32, instr: &Instruction) -> String {
+    format!("rt_trap(\"unimplemented x64 instruction at RVA 0x{rva:x}: {instr}\");")
+}
+
+/// Memory operands the scalar paths can read and write: the glue has rd/wr helpers for 8, 16,
+/// 32 and 64 bits only. Wider operands (far pointers, tbytes, vectors) belong to the paths that
+/// know their layout.
+fn scalar_mem_bits(bits: u32) -> bool {
+    matches!(bits, 8 | 16 | 32 | 64)
+}
+
+fn mem_operand_trap(pe: &PeFile, instr: &Instruction) -> String {
+    let rva = va_to_rva(pe, instr.ip()).unwrap_or(0);
+    unimplemented_trap(rva, instr)
 }
 
 /// cvt(t)sd2si / cvt(t)ss2si. `src` is a double expression. Out-of-range and NaN inputs give
@@ -2967,6 +3197,10 @@ fn read_op(pe: &PeFile, instr: &Instruction, op: u32) -> String {
         OpKind::Memory => {
             let addr = mem_addr_expr(pe, instr);
             let bits = op_bit_width(instr, op);
+            if !scalar_mem_bits(bits) {
+                let trap = mem_operand_trap(pe, instr);
+                return format!("({}, 0ULL)", trap.trim_end_matches(';'));
+            }
             format!("rd{bits}({addr})")
         }
         OpKind::Immediate8 => format!("0x{:x}ULL", instr.immediate8()),
@@ -2988,6 +3222,10 @@ fn write_op(pe: &PeFile, instr: &Instruction, op: u32, val: &str, out: &mut Vec<
         OpKind::Memory => {
             let addr = mem_addr_expr(pe, instr);
             let bits = op_bit_width(instr, op);
+            if !scalar_mem_bits(bits) {
+                out.push(mem_operand_trap(pe, instr));
+                return;
+            }
             out.push(format!("wr{bits}({addr}, (uint{bits}_t)({val}));"));
         }
         kind => out.push(format!(

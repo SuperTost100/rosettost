@@ -34,7 +34,7 @@ Converted apps see the Mac's own file system, with no sandbox and no private dri
 | `GetUserProfileDirectory` | `$HOME`, as `C:\...` |
 | Named pipes `\\.\pipe\name` | Unix domain sockets in `/tmp/rosettost-pipes-<uid>/` |
 | Named pagefile-backed file mappings | POSIX shared memory objects (`shm_open`), shared with other converted apps |
-| `CreateProcess` | Native Mac programs found on `PATH` (a native `tool` also answers for `tool.exe`); Windows `.exe` files fail with `ERROR_BAD_EXE_FORMAT` |
+| `CreateProcess` | Native Mac programs found on `PATH` (a native `tool` also answers for `tool.exe`). The program's own `.exe` starts the converted program again, with its inheritable handles and file mappings; other Windows `.exe` files fail with `ERROR_BAD_EXE_FORMAT` |
 
 Mac paths such as `/Users/you/file.txt` work too, because `\` and `/` both separate and a path starting with one is relative to the root of `C:`. Other drive letters and network paths (`\\server\share`) fail with the usual Windows errors.
 
@@ -51,7 +51,7 @@ Imports from `msvcrt.dll` (and the older `msvcr*.dll`), the UCRT (`ucrtbase.dll`
 | Startup and exit | `argv[0]` is the Windows path of the program, the environment is the CRT's own copy with case-insensitive names, and `exit` runs `atexit`/`_onexit` handlers last registered first |
 | Locale | `"C"` and UTF-8 locales; in `"C"` a byte converts to the character of the same value, as on Windows, and `setlocale` refuses other locales |
 | `setjmp`/`longjmp` | The x64 lifter emits a native `setjmp` in the calling function; `longjmp` into a function that has returned stops the app with a message |
-| Processes | `system` and `_popen` use `/bin/sh -c`; `_spawn*` and `_exec*` run host programs, so a Windows `.exe` fails with `ENOEXEC` |
+| Processes | `system` and `_popen` use `/bin/sh -c`; `_spawn*` and `_exec*` run host programs or the program itself, so another Windows `.exe` fails with `ENOEXEC`. `_spawn*` returns a kernel32 process handle and joins its arguments into one command line, as msvcrt does |
 
 Text mode does not translate `"\n"` to `"\r\n"` when writing, nor back when reading. A converted app is a Mac app, so it writes Mac text files, and a Windows text file it reads keeps its `"\r"` characters. Wide output to a stream in `_O_U16TEXT` or `ccs=UTF-16LE` mode writes UTF-16LE to files and pipes and UTF-8 to a terminal.
 
@@ -59,7 +59,6 @@ These parts are not done yet:
 
 - `setjmp` in ARM64 guests and `setjmp` reached through a function pointer stop the app with a message.
 - x86 guests: positional `printf` arguments (`%1$d`, the `_p` functions) stop the app with a message, and so does a `setjmp` reached through a function pointer.
-- A program that starts itself (busybox's pipes and `$(...)`) fails, because it checks its own file for the `MZ` header and the converted program is a Mac binary.
 - Without an invalid-parameter handler, Windows ends the process on an invalid CRT argument. Here the call returns the documented error instead.
 
 ## Exceptions

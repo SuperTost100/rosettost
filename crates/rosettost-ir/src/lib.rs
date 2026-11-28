@@ -10,8 +10,8 @@ pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
 mod x86_abi;
 pub use x86_abi::{
     X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
-    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_signature,
-    x86_stdcall_arg_bytes,
+    is_x86_supported_lowering, parse_x86_sig, x86_adapter_is_cdecl, x86_adapter_pops,
+    x86_signature, x86_stdcall_arg_bytes,
 };
 mod seh_catalog;
 pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
@@ -175,8 +175,27 @@ pub struct TranslatedModule {
     pub iat_lowerings: BTreeMap<u32, ResolvedImport>,
     /// Maps each combined PE IAT slot RVA to a target combined RVA inside a statically linked companion DLL.
     pub iat_patches: BTreeMap<u32, u32>,
+    /// Lowered kernel32 APIs the program does not import but names in its image, so it can
+    /// reach them through `GetProcAddress` (Rust's std resolves `WaitOnAddress` that way).
+    /// Their call sentinels follow the IAT ones.
+    pub dynamic_lowerings: Vec<ResolvedImport>,
     pub required_features: BTreeSet<Feature>,
     pub report: CompatibilityReport,
+}
+
+impl TranslatedModule {
+    /// Every API lowering with a call sentinel, in sentinel order: the IAT slots, then the
+    /// lowerings only `GetProcAddress` reaches.
+    pub fn api_lowerings(&self) -> impl Iterator<Item = &ResolvedImport> {
+        self.iat_lowerings
+            .values()
+            .chain(self.dynamic_lowerings.iter())
+    }
+
+    /// Number of call sentinels.
+    pub fn api_lowering_count(&self) -> usize {
+        self.iat_lowerings.len() + self.dynamic_lowerings.len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +205,15 @@ pub struct ResolvedImport {
     pub lowering_symbol: String,
     pub is_stub: bool,
     pub macos_equivalent: String,
+}
+
+/// The C runtime functions that start a program: `_spawn*` and `_exec*`, narrow and wide.
+fn crt_starts_processes(name: &str) -> bool {
+    let n = name
+        .strip_prefix("_w")
+        .or_else(|| name.strip_prefix('_'))
+        .unwrap_or("");
+    n.starts_with("spawn") || n.starts_with("exec")
 }
 
 /// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime.
@@ -234,6 +262,31 @@ macro_rules! glue {
 
 mod sys_catalog;
 pub use sys_catalog::sys_lowering_symbols;
+
+/// Adds the glue features that the given ones build on.
+pub fn complete_features(required_features: &mut BTreeSet<Feature>) {
+    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
+    // starts _beginthread threads through the CreateThread glue.
+    if required_features.contains(&Feature::Crt) {
+        required_features.insert(Feature::FileIo);
+        required_features.insert(Feature::ProcessEnv);
+        required_features.insert(Feature::Threading);
+    }
+    sys_catalog::add_implied_features(required_features);
+    if required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileMapping)
+    {
+        required_features.insert(Feature::StdIoHandles);
+        required_features.insert(Feature::FileIo);
+    }
+    if required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::ProcessEnv)
+    {
+        required_features.insert(Feature::Locale);
+    }
+}
 
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
@@ -1495,6 +1548,11 @@ pub fn audit_pe_graph(
                 if let Some(feat) = audited.required_feature {
                     required_features.insert(feat);
                 }
+                // The C runtime starts children through the process glue, which also knows
+                // when the program starts itself.
+                if is_crt_dll(&imp.dll_lower) && crt_starts_processes(&audited.symbol) {
+                    required_features.insert(Feature::Process);
+                }
                 supported_details.push(audited);
             } else {
                 unsupported_imports.push(audited);
@@ -1507,27 +1565,7 @@ pub fn audit_pe_graph(
         audit_module_imports(dll);
     }
 
-    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
-    // starts _beginthread threads through the CreateThread glue.
-    if required_features.contains(&Feature::Crt) {
-        required_features.insert(Feature::FileIo);
-        required_features.insert(Feature::ProcessEnv);
-        required_features.insert(Feature::Threading);
-    }
-    sys_catalog::add_implied_features(&mut required_features);
-    if required_features.contains(&Feature::FileIo)
-        || required_features.contains(&Feature::Console)
-        || required_features.contains(&Feature::FileMapping)
-    {
-        required_features.insert(Feature::StdIoHandles);
-        required_features.insert(Feature::FileIo);
-    }
-    if required_features.contains(&Feature::Console)
-        || required_features.contains(&Feature::FileIo)
-        || required_features.contains(&Feature::ProcessEnv)
-    {
-        required_features.insert(Feature::Locale);
-    }
+    complete_features(&mut required_features);
 
     let entry_point_executable = pe.entry_point_rva != 0
         && pe

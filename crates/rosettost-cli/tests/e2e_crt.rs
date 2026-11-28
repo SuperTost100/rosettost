@@ -102,10 +102,15 @@ fn run(bin: &Path, cwd: &Path, args: &[&str], env: &[(&str, &str)], stdin: &str)
 }
 
 fn assert_checks(out: &Output, tag: &str) -> String {
+    assert_checks_min(out, tag, 11)
+}
+
+/// assert_checks for a fixture with at least `min` checks.
+fn assert_checks_min(out: &Output, tag: &str, min: usize) -> String {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let checks = stdout.lines().filter(|l| l.starts_with("ok ")).count();
     assert!(
-        !stdout.contains("FAIL") && stdout.contains(&format!("{tag}=ok")) && checks > 10,
+        !stdout.contains("FAIL") && stdout.contains(&format!("{tag}=ok")) && checks >= min,
         "{tag} reported failures (exit {:?}):\n{stdout}\nstderr: {}",
         out.status.code(),
         String::from_utf8_lossy(&out.stderr)
@@ -150,6 +155,47 @@ fn strings_numbers_locale_and_sorting() {
     let out = run(&bin, &tmp, &[], &[], "");
     assert_checks(&out, "crt_strings");
     assert_ok("crt_strings", &out);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn programs_that_start_themselves_run_the_translation() {
+    let tmp = fresh_dir("self_spawn");
+    let Some(bin) = build_mingw(&tmp, "crt_self_spawn") else {
+        return;
+    };
+    let out = run(&bin, &tmp, &[], &[], "");
+    let stdout = assert_checks(&out, "crt_self_spawn");
+    assert_ok("crt_self_spawn", &out);
+    // Both _spawnv children print their arguments to the inherited standard output.
+    assert_eq!(
+        stdout.matches("child argc=4 [a] [b] [c]\n").count(),
+        2,
+        "{stdout}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn c_runtime_spawn_and_exec_of_the_program_itself() {
+    let tmp = fresh_dir("spawn_only");
+    // build_mingw also converts; this test runs the .exe through `rosettost run` instead, so
+    // the program's path is the Windows .exe, as for a user.
+    let Some(_) = build_mingw(&tmp, "crt_spawn_only") else {
+        return;
+    };
+    let out = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .arg("run")
+        .arg(tmp.join("crt_spawn_only.exe"))
+        .env("ROSETTOST_CACHE_DIR", tmp.join("cache"))
+        .current_dir(&tmp)
+        .output()
+        .unwrap();
+    let stdout = assert_checks_min(&out, "crt_spawn_only", 2);
+    assert_ok("crt_spawn_only", &out);
+    // The children see the argv[0] their parent chose.
+    assert!(stdout.contains("child argv0=kid argc=2\n"), "{stdout}");
+    assert!(stdout.contains("child argv0=kid2 argc=3\n"), "{stdout}");
     let _ = fs::remove_dir_all(&tmp);
 }
 

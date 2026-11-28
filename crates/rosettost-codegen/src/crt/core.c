@@ -526,8 +526,9 @@ static void rt_crt_init(int argc, char **argv) {
     g_crt_argc = argc;
     g_crt_argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
     if (g_crt_argv) {
-        /* argv[0] is the Windows path of the program, as GetCommandLine and GetModuleFileName show it. */
-        g_crt_argv[0] = strdup(g_exe_path);
+        /* argv[0] is the one GetCommandLine shows: the Windows path of the program, or what the
+           parent passed when this program started itself. */
+        g_crt_argv[0] = strdup(rt_guest_argv0(argc, argv));
 #ifdef RT_ARCH_X86
         for (int i = 1; i < argc; i++) g_crt_argv[i] = strdup(argv[i]); /* in the arena */
 #else

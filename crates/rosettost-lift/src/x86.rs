@@ -1460,7 +1460,10 @@ fn import_extra_pop(imp: &ResolvedImport) -> Option<u32> {
         || dll.starts_with("msvcr")
         || dll.starts_with("ucrtbase")
         || dll.starts_with("vcruntime");
-    if !caller_pops_import(imp) || cdecl_dll {
+    if !caller_pops_import(imp)
+        || cdecl_dll
+        || rosettost_ir::x86_adapter_is_cdecl(&imp.lowering_symbol)
+    {
         return Some(0);
     }
     if rosettost_ir::is_cdecl_mangled_name(&imp.symbol) {
