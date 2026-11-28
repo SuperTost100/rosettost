@@ -881,11 +881,30 @@ static uint64_t rt_x86_call_hook(uint64_t proc, int type, int code, uint64_t wp,
     uint8_t *g = (uint8_t *)rt_x86_scr_alloc(L.gsize), *gorig = (uint8_t *)rt_x86_scr_alloc(L.gsize);
     rt_x86_cv_struct(d, RT_X86_N2G, g, (uint8_t *)(uintptr_t)lp, NULL, true, true);
     memcpy(gorig, g, L.gsize);
+    if (g_hook_ctx && g_hook_ctx->native_lp == lp) {
+        g_hook_ctx->desc = d; g_hook_ctx->guest = g; g_hook_ctx->guest_orig = gorig; g_hook_ctx->guest_va = rt_x86_va_of(g);
+    }
     uint32_t a[3] = { (uint32_t)code, (uint32_t)wp, rt_x86_va_of(g) };
     uint32_t r = rt_x86_guest_call((uint32_t)proc, 3, a);
     if (dir & RT_X86_OUT) rt_x86_cv_struct(d, RT_X86_G2N, g, (uint8_t *)(uintptr_t)lp, gorig, true, false);
     rt_x86_scr_release(mark);
     return (uint64_t)(int64_t)(int32_t)r;
+}
+
+/* CallNextHookEx from an x86 hook procedure that passes on the lParam it got: that is the guest
+   copy of the native structure, so the procedure's edits go into the native one, the next hook
+   runs on it, and its edits come back into the guest copy. False when lParam is something else,
+   which then passes through unchanged. */
+static bool rt_x86_call_next_hook(RtHook *cur, int code, uint64_t wp, uint64_t lp, uint64_t *res) {
+    RtHookCtx *ctx = g_hook_ctx;
+    if (!ctx || !ctx->desc || (uint32_t)lp != ctx->guest_va) return false;
+    RtX86Lay L = rt_x86_desc_layout(ctx->desc);
+    uint8_t *n = (uint8_t *)(uintptr_t)ctx->native_lp;
+    rt_x86_cv_struct(ctx->desc, RT_X86_G2N, ctx->guest, n, ctx->guest_orig, true, false);
+    *res = rt_hook_call(cur->type, code, wp, ctx->native_lp, cur, NULL);
+    rt_x86_cv_struct(ctx->desc, RT_X86_N2G, ctx->guest, n, NULL, true, true);
+    memcpy(ctx->guest_orig, ctx->guest, L.gsize);
+    return true;
 }
 
 /* ---- guest calls to built-in window procedures ----

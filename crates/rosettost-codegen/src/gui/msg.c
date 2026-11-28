@@ -582,15 +582,31 @@ static RtHook *rt_hook_next(int type, RtHook *after) {
     uint32_t tid = (uint32_t)rt_thread_id();
     pthread_mutex_lock(&g_q_mu);
     RtHook *h = after ? after->next : g_hooks;
-    while (h && (h->dead || h->type != type || (type != 13 && type != 14 && h->tid != tid))) h = h->next;
+    /* Low-level hooks (13, 14) and WH_SYSMSGFILTER (6) are global: every thread runs them. */
+    while (h && (h->dead || h->type != type || (type != 13 && type != 14 && type != 6 && h->tid != tid))) h = h->next;
     pthread_mutex_unlock(&g_q_mu);
     return h;
 }
 static _Thread_local int g_hook_depth = 0;
+/* The hook procedure running on this thread, for CallNextHookEx, which Win32 lets name the
+   hook with NULL. For an x86 procedure it also records the guest copy of lParam's structure
+   (gui/x86.c), so the next hook gets the procedure's edits and the procedure gets the next
+   hook's. */
+typedef struct RtHookCtx {
+    struct RtHookCtx *prev;
+    RtHook *hook;
+    uint64_t native_lp;
+    const char *desc; /* x86: the structure's layout, NULL when lParam isn't converted */
+    uint8_t *guest, *guest_orig;
+    uint32_t guest_va;
+} RtHookCtx;
+static _Thread_local RtHookCtx *g_hook_ctx = NULL;
 static uint64_t rt_hook_call(int type, int code, uint64_t wp, uint64_t lp, RtHook *after, bool *called) {
     RtHook *h = rt_hook_next(type, after);
     if (called) *called = h != NULL;
     if (!h || g_hook_depth > 8) return 0;
+    RtHookCtx ctx = { g_hook_ctx, h, lp, NULL, NULL, NULL, 0 };
+    g_hook_ctx = &ctx;
     g_hook_depth++;
 #ifdef RT_ARCH_X86
     uint64_t r = rt_x86_call_hook(h->proc, type, code, wp, lp);
@@ -598,6 +614,7 @@ static uint64_t rt_hook_call(int type, int code, uint64_t wp, uint64_t lp, RtHoo
     uint64_t r = rt_gui_call4(h->proc, (uint64_t)(int64_t)code, wp, lp, 0);
 #endif
     g_hook_depth--;
+    g_hook_ctx = ctx.prev;
     return r;
 }
 static bool rt_hook_any(int type) { return rt_hook_next(type, NULL) != NULL; }

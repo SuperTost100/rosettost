@@ -745,6 +745,22 @@ static LRESULT CALLBACK msg_filter(int code, WPARAM w, LPARAM l) {
     (void)w;
     return 1;
 }
+/* A filter that edits the message and leaves it to the caller. */
+static LRESULT CALLBACK edit_filter(int code, WPARAM w, LPARAM l) { (void)code; (void)w; ((MSG *)l)->wParam = 99; return 0; }
+/* Installed second, so it runs first: it edits the message and forwards it to inner_filter,
+   naming no hook, as Win32 allows. */
+static LRESULT CALLBACK forward_filter(int code, WPARAM w, LPARAM l) { ((MSG *)l)->wParam = 5; return CallNextHookEx(NULL, code, w, l); }
+static volatile LONG g_inner_saw;
+static LRESULT CALLBACK inner_filter(int code, WPARAM w, LPARAM l) { (void)code; (void)w; g_inner_saw = (LONG)((MSG *)l)->wParam; ((MSG *)l)->lParam = 6; return 1; }
+static LRESULT CALLBACK sys_filter(int code, WPARAM w, LPARAM l) { (void)code; (void)w; (void)l; return 1; }
+static DWORD WINAPI filter_on_other_thread(void *p) {
+    MSG m; zero(&m, sizeof m); m.message = WM_APP + 9;
+    *(volatile BOOL *)p = CallMsgFilterA(&m, 3);
+    return 0;
+}
+static int wprefix(const WCHAR *s, const WCHAR *pre) { while (*pre) if (*s++ != *pre++) return 0; return 1; }
+static int wcontains(const WCHAR *s, const WCHAR *sub) { for (; *s; s++) if (wprefix(s, sub)) return 1; return 0; }
+
 static void test_console_imports(void) {
     WNDCLASSW wc; zero(&wc, sizeof wc);
     wc.lpfnWndProc = plain_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtConsoleImports";
@@ -766,6 +782,27 @@ static void test_console_imports(void) {
     BOOL handled = CallMsgFilterA(&m, 7);
     check_num("call_msg_filter_hook", hk && handled && g_filter_code == 7 && g_filter_msg == WM_APP + 8, (unsigned long long)g_filter_code);
     if (hk) UnhookWindowsHookEx(hk);
+    /* the caller gets the filter's edits */
+    hk = SetWindowsHookExA(WH_MSGFILTER, edit_filter, NULL, GetCurrentThreadId());
+    m.wParam = 1;
+    handled = CallMsgFilterA(&m, 7);
+    check_num("call_msg_filter_edit_reaches_caller", hk && !handled && m.wParam == 99, (unsigned long long)m.wParam);
+    if (hk) UnhookWindowsHookEx(hk);
+    /* a filter forwards to the next one with CallNextHookEx(NULL, ...) */
+    HHOOK inner = SetWindowsHookExA(WH_MSGFILTER, inner_filter, NULL, GetCurrentThreadId());
+    HHOOK outer = SetWindowsHookExA(WH_MSGFILTER, forward_filter, NULL, GetCurrentThreadId());
+    m.wParam = 1; m.lParam = 0; g_inner_saw = 0;
+    handled = CallMsgFilterA(&m, 7);
+    check_num("call_next_hook_forwards_message", inner && outer && handled && g_inner_saw == 5 && m.wParam == 5 && m.lParam == 6, (unsigned long long)g_inner_saw);
+    if (outer) UnhookWindowsHookEx(outer);
+    if (inner) UnhookWindowsHookEx(inner);
+    /* WH_SYSMSGFILTER is global: another thread's CallMsgFilter runs it */
+    hk = SetWindowsHookExA(WH_SYSMSGFILTER, sys_filter, GetModuleHandleW(NULL), 0);
+    volatile BOOL other = FALSE;
+    HANDLE th = CreateThread(NULL, 0, filter_on_other_thread, (void *)&other, 0, NULL);
+    WaitForSingleObject(th, 5000);
+    check("sys_msg_filter_is_global", hk && other);
+    if (hk) UnhookWindowsHookEx(hk);
 
     CURSORINFO ci; zero(&ci, sizeof ci);
     SetLastError(0);
@@ -773,6 +810,15 @@ static void test_console_imports(void) {
     ci.cbSize = sizeof ci;
     POINT pt;
     check("cursor_info", GetCursorInfo(&ci) && GetCursorPos(&pt) && ci.ptScreenPos.x == pt.x && ci.ptScreenPos.y == pt.y);
+    /* SetCursor(NULL) hides the cursor; ShowCursor(FALSE) hides it but keeps the selected one */
+    HCURSOR arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW), before = SetCursor(NULL);
+    check_num("cursor_info_cleared", GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING) && ci.hCursor == NULL, ci.flags);
+    SetCursor(arrow);
+    ShowCursor(FALSE);
+    check_num("cursor_info_hidden_keeps_handle", GetCursorInfo(&ci) && !(ci.flags & CURSOR_SHOWING) && ci.hCursor == arrow, ci.flags);
+    ShowCursor(TRUE);
+    check_num("cursor_info_showing", GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor == arrow, ci.flags);
+    SetCursor(before);
 
     HWINSTA ws = GetProcessWindowStation();
     WCHAR name[32]; char type[32]; DWORD need = 0;
@@ -794,6 +840,9 @@ static void test_console_imports(void) {
     HMONITOR mon = MonitorFromPoint((POINT){0, 0}, MONITOR_DEFAULTTOPRIMARY);
     check("display_device_monitor", EnumDisplayDevicesW(L"\\\\.\\DISPLAY1", 0, &dw, 0) && wseq(dw.DeviceName, L"\\\\.\\DISPLAY1\\Monitor0")
           && GetMonitorInfoW(mon, (MONITORINFO *)&mi) && wseq(mi.szDevice, L"\\\\.\\DISPLAY1"));
+    zero(&dw, sizeof dw); dw.cb = sizeof dw;
+    check("display_device_interface_name", EnumDisplayDevicesW(L"\\\\.\\DISPLAY1", 0, &dw, EDD_GET_DEVICE_INTERFACE_NAME)
+          && wprefix(dw.DeviceID, L"\\\\?\\DISPLAY#") && wcontains(dw.DeviceID, L"{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"));
     check("display_device_unknown", !EnumDisplayDevicesW(L"\\\\.\\DISPLAY9", 0, &dw, 0));
 
     GLYPHMETRICS gm; MAT2 mat; zero(&mat, sizeof mat); mat.eM11.value = 1; mat.eM22.value = 1;

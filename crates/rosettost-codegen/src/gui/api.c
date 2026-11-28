@@ -567,8 +567,23 @@ RT_GUI_API(rt_api_call_msg_filter) {
 /* ---- window station ----
    The process runs in one window station, WinSta0, whose handle GetProcessWindowStation
    returns; GetUserObjectInformation describes it. It is visible (WSF_VISIBLE) when there is a
-   window server to show windows on, so a program that checks before showing a message box
-   (as the C runtime does) writes to the console in a headless run. */
+   window server to show windows on: not in a headless run, and not in a process outside the
+   logged-in user's graphical session (one started over SSH, say). A program that checks before
+   showing a message box (as the C runtime does) then writes to the console. */
+static bool rt_gui_window_server(void) {
+#ifdef __APPLE__
+    if (rt_gui_headless()) return false;
+    static int s = -1;
+    if (s < 0) {
+        CFDictionaryRef d = CGSessionCopyCurrentDictionary();
+        s = d != NULL;
+        if (d) CFRelease(d);
+    }
+    return s == 1;
+#else
+    return false;
+#endif
+}
 #define RT_HWINSTA 0x7F000C04u
 RT_GUI_API(rt_api_get_process_window_station) { GRET(RT_HWINSTA); }
 /* GetUserObjectInformation(hObj, nIndex, pvInfo, nLength, lpnLengthNeeded) */
@@ -579,7 +594,7 @@ static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_
     const char *text = NULL;
     switch (index) {
     case 1: { /* UOI_FLAGS: USEROBJECTFLAGS { fInherit, fReserved, dwFlags } */
-        uint32_t f[3] = { 0, 0, rt_gui_headless() ? 0u : 1u }; /* WSF_VISIBLE */
+        uint32_t f[3] = { 0, 0, rt_gui_window_server() ? 1u : 0u }; /* WSF_VISIBLE */
         memcpy(buf, f, 12); n = 12;
         break;
     }
@@ -604,8 +619,9 @@ RT_GUI_API(rt_api_get_user_object_information_w) { GRET(rt_user_object_info(GA(0
 /* EnumDisplayDevices(lpDevice, iDevNum, DISPLAY_DEVICE *, dwFlags): one adapter, \\.\DISPLAY1
    (the one monitor GetMonitorInfo reports), with one monitor on it. DISPLAY_DEVICE: cb,
    DeviceName[32], DeviceString[128], StateFlags, DeviceID[128], DeviceKey[128] in characters of
-   the A or W width; cb has to reach StateFlags, and the IDs are filled when it covers them. */
-static bool rt_enum_display_devices(uint64_t device, uint32_t index, uint8_t *dd, bool wide) {
+   the A or W width; cb has to reach StateFlags, and the IDs are filled when it covers them.
+   EDD_GET_DEVICE_INTERFACE_NAME (1) asks for the device interface path in DeviceID instead. */
+static bool rt_enum_display_devices(uint64_t device, uint32_t index, uint8_t *dd, uint32_t edd_flags, bool wide) {
     if (!dd) { g_last_error = 87; return false; }
     size_t u = wide ? 2 : 1;
     uint32_t cb; memcpy(&cb, dd, 4);
@@ -621,11 +637,11 @@ static bool rt_enum_display_devices(uint64_t device, uint32_t index, uint8_t *dd
     if (!adapter[0]) {
         if (index != 0) return false;
         name = "\\\\.\\DISPLAY1"; desc = "Rosettost Display Adapter"; flags = 0x1u | 0x4u; /* ATTACHED_TO_DESKTOP, PRIMARY_DEVICE */
-        id = "PCI\\VEN_0000&DEV_0000"; key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000000}\\0000";
+        id = (edd_flags & 1u) ? "\\\\?\\PCI#VEN_0000&DEV_0000#0&0#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}" : "PCI\\VEN_0000&DEV_0000"; key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000000}\\0000";
     } else if (strcasecmp(adapter, "\\\\.\\DISPLAY1") == 0) {
         if (index != 0) return false;
         name = "\\\\.\\DISPLAY1\\Monitor0"; desc = "Generic PnP Monitor"; flags = 0x1u | 0x2u; /* DISPLAY_DEVICE_ACTIVE, ATTACHED */
-        id = "MONITOR\\Default_Monitor"; key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
+        id = (edd_flags & 1u) ? "\\\\?\\DISPLAY#Default_Monitor#1&0&UID0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}" : "MONITOR\\Default_Monitor"; key = "\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{4d36e96e-e325-11ce-bfc1-08002be10318}\\0000";
     } else {
         return false;
     }
@@ -642,8 +658,8 @@ static bool rt_enum_display_devices(uint64_t device, uint32_t index, uint8_t *dd
     memcpy(dd + off_flags, &flags, 4);
     return true;
 }
-RT_GUI_API(rt_api_enum_display_devices_a) { GRET(rt_enum_display_devices(GA(0), GU(1), GP(2), false)); }
-RT_GUI_API(rt_api_enum_display_devices_w) { GRET(rt_enum_display_devices(GA(0), GU(1), GP(2), true)); }
+RT_GUI_API(rt_api_enum_display_devices_a) { GRET(rt_enum_display_devices(GA(0), GU(1), GP(2), GU(3), false)); }
+RT_GUI_API(rt_api_enum_display_devices_w) { GRET(rt_enum_display_devices(GA(0), GU(1), GP(2), GU(3), true)); }
 RT_GUI_API(rt_api_post_quit_message) {
     RtQueue *q = rt_myq();
     pthread_mutex_lock(&g_q_mu);
@@ -727,12 +743,21 @@ RT_GUI_API(rt_api_set_coalescable_timer) { GRET(rt_timer_set(GA(0), GA(1), GU(2)
 RT_GUI_API(rt_api_set_windows_hook_ex_a) { GRET(rt_hook_set(GI(0), GA(1), GA(2), GU(3), false)); }
 RT_GUI_API(rt_api_set_windows_hook_ex_w) { GRET(rt_hook_set(GI(0), GA(1), GA(2), GU(3), true)); }
 RT_GUI_API(rt_api_unhook_windows_hook_ex) { GRET(rt_hook_unset(GA(0))); }
+/* CallNextHookEx(hhk, nCode, wParam, lParam): Win32 ignores hhk, so inside a hook procedure
+   the next hook is the one after the procedure running on this thread; the handle only
+   matters outside one. */
 RT_GUI_API(rt_api_call_next_hook_ex) {
-    RtHook *cur = NULL;
-    pthread_mutex_lock(&g_q_mu);
-    for (RtHook *h = g_hooks; h; h = h->next) if (h->handle == GA(0)) cur = h;
-    pthread_mutex_unlock(&g_q_mu);
+    RtHook *cur = g_hook_ctx ? g_hook_ctx->hook : NULL;
+    if (!cur) {
+        pthread_mutex_lock(&g_q_mu);
+        for (RtHook *h = g_hooks; h; h = h->next) if (h->handle == GA(0)) cur = h;
+        pthread_mutex_unlock(&g_q_mu);
+    }
     if (!cur) { GRET(0); return; }
+#ifdef RT_ARCH_X86
+    uint64_t r;
+    if (rt_x86_call_next_hook(cur, GI(1), GA(2), GA(3), &r)) { GRET(r); return; }
+#endif
     GRET(rt_hook_call(cur->type, GI(1), GA(2), GA(3), cur, NULL));
 }
 
@@ -1273,8 +1298,10 @@ RT_GUI_API(rt_api_get_cursor_info) {
     uint32_t cb = 0;
     if (ci) memcpy(&cb, ci, 4);
     if (!ci || cb != size) { g_last_error = 87; GRET(0); return; }
-    uint32_t flags = g_cursor_show >= 0 ? 1u : 0u; /* CURSOR_SHOWING */
-    uint64_t hc = flags ? g_cursor_cur : 0;
+    /* CURSOR_SHOWING: the display count allows it and a cursor is set (SetCursor(NULL) hides
+       it). hCursor is the selected cursor either way. */
+    uint32_t flags = (g_cursor_show >= 0 && g_cursor_cur) ? 1u : 0u;
+    uint64_t hc = g_cursor_cur;
     int32_t pt[2];
     rt_cursor_pos(pt);
     memcpy(ci + 4, &flags, 4);
