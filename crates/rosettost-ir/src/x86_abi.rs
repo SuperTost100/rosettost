@@ -363,10 +363,12 @@ pub fn is_x86_supported_lowering(sym: &str) -> bool {
         || x86_sig_text(sym).is_some()
 }
 
-/// True when `sym` is a cdecl API (the C runtime, wsprintf): the guest's own call site pops
-/// its arguments, as it does on Windows.
+/// True when `sym` is a cdecl API outside the C runtime (wsprintf, wldap32), marked `c:` in its
+/// signature: the guest's own call site pops its arguments, as it does on Windows. C runtime
+/// lowerings are cdecl too, but kernel32 imports such as lstrlenA reuse them as stdcall
+/// functions, so their import decides.
 pub fn x86_adapter_is_cdecl(sym: &str) -> bool {
-    x86_signature(sym).is_some_and(|s| s.conv == X86Conv::Cdecl)
+    x86_sig_text(sym).is_some_and(|t| t.starts_with("c:"))
 }
 
 /// True when the adapter for `sym` pops its own stdcall arguments, so a call site that
