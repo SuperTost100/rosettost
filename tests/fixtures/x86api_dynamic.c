@@ -38,5 +38,15 @@ int main(void) {
     int d2 = esp_delta_set_error(sl);
     DWORD err = GetLastError();
     printf("lstrlenA=%d esp=%d set_error=%lu esp=%d\n", n, d1, err, d2);
-    return d1 == 0 && d2 == 0 && err == 1234 ? 0 : 1;
+    /* A system DLL other than kernel32 has a module handle of its own, which an x86 guest
+       must get as a 32-bit value it can pass back: msvcrt is imported, ws2_32 only named. */
+    HMODULE crt = GetModuleHandleA("msvcrt.dll");
+    HMODULE ws = LoadLibraryA("ws2_32.dll");
+    typedef int(WINAPI *StartupFn)(WORD, void *);
+    StartupFn startup = ws ? (StartupFn)GetProcAddress(ws, "WSAStartup") : NULL;
+    static char wsa[512];
+    int ws_ok = crt && ws && crt != ws && crt != k && startup && startup(0x0202, wsa) == 0
+                && GetModuleHandleA("ws2_32") == ws && GetProcAddress(ws, "lstrlenA") == NULL;
+    printf("system_dll_handles=%s\n", ws_ok ? "ok" : "fail");
+    return d1 == 0 && d2 == 0 && err == 1234 && ws_ok ? 0 : 1;
 }
