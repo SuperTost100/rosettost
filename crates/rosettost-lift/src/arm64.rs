@@ -36,6 +36,9 @@ impl Lifter for Arm64Lifter {
                 enqueue(exp.rva, &mut func_queue, &mut known_funcs);
             }
         }
+        for &cb in pe.tls_callback_rvas() {
+            enqueue(cb, &mut func_queue, &mut known_funcs);
+        }
         for rf in &pe.runtime_functions {
             enqueue(rf.begin_rva, &mut func_queue, &mut known_funcs);
         }
