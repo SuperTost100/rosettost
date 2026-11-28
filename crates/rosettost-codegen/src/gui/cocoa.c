@@ -62,6 +62,7 @@ static int rt_gui_caption_height(uint32_t style, uint32_t exstyle) {
 static void rt_platform_beep(void) {}
 static void rt_platform_popup_menu(uint64_t hmenu, uint64_t hwnd, int x, int y, uint32_t flags, uint64_t *chosen) { (void)hmenu; (void)hwnd; (void)x; (void)y; (void)flags; *chosen = 0; }
 static void rt_platform_menus_changed(uint64_t hwnd) { (void)hwnd; }
+static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { (void)hwnd; (void)msg; (void)wp; (void)lp; return false; }
 #else
 
 static bool g_ns_ready = false;
@@ -136,7 +137,8 @@ static void rt_script_start(void); /* script.c */
 @property (nonatomic, assign) uint64_t hwnd;
 @end
 
-static bool g_in_platform_sync = false;
+/* Set while a thread applies a frame AppKit already has, so the change isn't sent back. */
+static _Thread_local bool g_in_platform_sync = false;
 static void rt_gui_selftest_after_paint(RtWnd *w);
 
 static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind);
@@ -273,6 +275,35 @@ static _Thread_local int g_text_n = -1; /* >= 0 while a keyDown's interpretKeyEv
 
 static void rt_ns_sync_from_frame(RtWnd *w, bool resized);
 
+/* AppKit callbacks run on the main thread, but a window's state belongs to the thread that
+   owns it: that thread reads and writes it without a lock, as Windows code expects. So a
+   change AppKit reports for another thread's window goes to that thread as a private sent
+   message, which it applies the next time it reads its queue. SendNotifyMessage's path
+   keeps the main thread from waiting on a busy worker. */
+#define RT_WM_PLATFORM_MINIMIZED (RT_WM_PRIVATE_FIRST + 1) /* wp: 1 minimized, 0 restored */
+#define RT_WM_PLATFORM_FRAME (RT_WM_PRIVATE_FIRST + 2)     /* wp: left,top  lp: right,bottom  (32 bits each) */
+#define RT_WM_PLATFORM_FRAME_SIZED (RT_WM_PRIVATE_FIRST + 3)
+static void rt_wnd_apply_frame(RtWnd *w, const int32_t rc[4], bool resized, bool live);
+static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    RtWnd *w = rt_wnd(hwnd);
+    if (!w) return false;
+    switch (msg) {
+    case RT_WM_PLATFORM_MINIMIZED: return rt_wnd_set_minimized(w, wp != 0);
+    case RT_WM_PLATFORM_FRAME: case RT_WM_PLATFORM_FRAME_SIZED: {
+        int32_t rc[4] = { (int32_t)(uint32_t)wp, (int32_t)(uint32_t)(wp >> 32), (int32_t)(uint32_t)lp, (int32_t)(uint32_t)(lp >> 32) };
+        rt_wnd_apply_frame(w, rc, msg == RT_WM_PLATFORM_FRAME_SIZED, false);
+        return true;
+    }
+    default: return false;
+    }
+}
+static void rt_platform_to_owner(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+    RtWnd *w = rt_wnd(hwnd);
+    if (!w) return;
+    if (w->tid == (uint32_t)rt_thread_id()) rt_platform_private_msg(hwnd, msg, wp, lp);
+    else rt_msg_send_notify(hwnd, msg, wp, lp, true, 0, 0);
+}
+
 @implementation RtGuiDelegate
 - (BOOL)windowShouldClose:(NSWindow *)sender {
     (void)sender;
@@ -282,11 +313,8 @@ static void rt_ns_sync_from_frame(RtWnd *w, bool resized);
 }
 - (void)windowDidResize:(NSNotification *)n { (void)n; RtWnd *w = rt_wnd(self.hwnd); if (w) rt_ns_sync_from_frame(w, true); }
 - (void)windowDidMove:(NSNotification *)n { (void)n; RtWnd *w = rt_wnd(self.hwnd); if (w) rt_ns_sync_from_frame(w, false); }
-- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; RtWnd *w = rt_wnd(self.hwnd); if (w) { w->minimized = true; w->style |= WS_MINIMIZE; rt_msg_post(self.hwnd, WM_SIZE, 1, 0); } }
-- (void)windowDidDeminiaturize:(NSNotification *)n {
-    (void)n; RtWnd *w = rt_wnd(self.hwnd);
-    if (w) { w->minimized = false; w->style &= ~WS_MINIMIZE; rt_msg_post(self.hwnd, WM_SIZE, 0, RT_MAKELONG(w->cr.r - w->cr.l, w->cr.b - w->cr.t)); rt_wnd_invalidate(w, NULL, true, true); }
-}
+- (void)windowDidMiniaturize:(NSNotification *)n { (void)n; rt_platform_to_owner(self.hwnd, RT_WM_PLATFORM_MINIMIZED, 1, 0); }
+- (void)windowDidDeminiaturize:(NSNotification *)n { (void)n; rt_platform_to_owner(self.hwnd, RT_WM_PLATFORM_MINIMIZED, 0, 0); }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;
     RtWnd *w = rt_wnd(self.hwnd);
@@ -302,7 +330,8 @@ static void rt_ns_sync_from_frame(RtWnd *w, bool resized);
 @end
 
 /* AppKit changed the frame (the user moved or resized the window): update the Windows
-   rectangles, the surface, and tell the window procedure as Windows does. */
+   rectangles, the surface, and tell the window procedure as Windows does, on the thread that
+   owns the window. */
 static void rt_ns_sync_from_frame(RtWnd *w, bool resized) {
     if (g_in_platform_sync || !w->ns_window) return;
     NSWindow *nsw = (__bridge NSWindow *)w->ns_window;
@@ -311,21 +340,32 @@ static void rt_ns_sync_from_frame(RtWnd *w, bool resized) {
     int32_t rc[4];
     rt_gui_win_rect_from_frame((RtGuiRect){ a.origin.x, a.origin.y, a.size.width, a.size.height },
                                (RtGuiRect){ fr.origin.x, fr.origin.y, fr.size.width, fr.size.height }, rc);
-    int scale = (int)lround([nsw backingScaleFactor]);
-    if (scale < 1) scale = 1;
-    g_in_platform_sync = true;
+    if (w->tid == (uint32_t)rt_thread_id()) { rt_wnd_apply_frame(w, rc, resized, [nsw inLiveResize]); return; }
+    uint64_t wp = (uint64_t)(uint32_t)rc[0] | ((uint64_t)(uint32_t)rc[1] << 32);
+    uint64_t lp = (uint64_t)(uint32_t)rc[2] | ((uint64_t)(uint32_t)rc[3] << 32);
+    rt_msg_send_notify(w->hwnd, resized ? RT_WM_PLATFORM_FRAME_SIZED : RT_WM_PLATFORM_FRAME, wp, lp, true, 0, 0);
+}
+
+/* The owner's half of rt_ns_sync_from_frame. `live`: AppKit is in a live resize on this
+   (the main) thread, so repaint now, as Windows does inside its sizing loop. */
+static void rt_wnd_apply_frame(RtWnd *w, const int32_t rc[4], bool resized, bool live) {
+    uint64_t hwnd = w->hwnd;
     uint32_t flags = SWP_NOZORDER | SWP_NOACTIVATE;
     if (!resized) flags |= SWP_NOSIZE;
-    if (w->tid == (uint32_t)rt_thread_id()) {
-        rt_wnd_set_pos(w, 0, rc[0], rc[1], rc[2] - rc[0], rc[3] - rc[1], flags);
-    } else {
-        rt_wnd_lock();
-        w->cr = rt_rect_offset(w->cr, rc[0] - w->wr.l, rc[1] - w->wr.t);
-        w->wr = rt_rect(rc[0], rc[1], rc[2], rc[3]);
-        rt_wnd_unlock();
-    }
+    g_in_platform_sync = true;
+    rt_wnd_set_pos(w, 0, rc[0], rc[1], rc[2] - rc[0], rc[3] - rc[1], flags);
     g_in_platform_sync = false;
-    w = rt_wnd(w->hwnd);
+    w = rt_wnd(hwnd);
+    if (!w || !w->surf) return;
+    /* the backing scale is read on the main thread */
+    __block int scale = 1;
+    void (^get_scale)(void) = ^{
+        RtWnd *ww = rt_wnd(hwnd);
+        if (ww && ww->ns_window) scale = (int)lround([(__bridge NSWindow *)ww->ns_window backingScaleFactor]);
+    };
+    if ([NSThread isMainThread]) get_scale(); else dispatch_sync(dispatch_get_main_queue(), get_scale);
+    if (scale < 1) scale = 1;
+    w = rt_wnd(hwnd);
     if (!w || !w->surf) return;
     int sw = RT_MAX(1, (w->wr.r - w->wr.l)) * scale, sh = RT_MAX(1, (w->wr.b - w->wr.t - w->caption_h)) * scale;
     if (sw != w->surf->w || sh != w->surf->h || scale != w->surf->scale) {
@@ -334,10 +374,9 @@ static void rt_ns_sync_from_frame(RtWnd *w, bool resized) {
         pthread_mutex_unlock(&w->surf->mu);
         rt_wnd_invalidate(w, NULL, true, true);
     }
-    if (resized && w->tid == (uint32_t)rt_thread_id() && [nsw inLiveResize]) {
-        /* repaint during a live resize, as Windows does inside its sizing loop */
-        rt_wnd_update_now(w->hwnd, true);
-        [[nsw contentView] displayIfNeeded];
+    if (resized && live && w->ns_window) {
+        rt_wnd_update_now(hwnd, true);
+        [[(__bridge NSWindow *)w->ns_window contentView] displayIfNeeded];
     }
 }
 
@@ -552,7 +591,12 @@ static void rt_platform_show(RtWnd *w, bool show, bool activate) {
         NSWindow *nsw = (__bridge NSWindow *)ww->ns_window;
         g_in_platform_sync = true;
         RT_GUI_TRACE("platform_show hwnd=%llx show=%d activate=%d", (unsigned long long)hwnd, (int)show, (int)activate);
-        if (show) {
+        if (show && ww->minimized) {
+            /* ShowWindow with a minimize command; AppKit's windowDidMiniaturize then finds
+               the state already set */
+            if (![nsw isMiniaturized]) [nsw miniaturize:nil];
+        } else if (show) {
+            if ([nsw isMiniaturized]) [nsw deminiaturize:nil];
             [nsw setFrame:rt_ns_frame_for(ww) display:NO];
             if (activate) { [nsw makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES]; }
             else [nsw orderFront:nil];
@@ -823,74 +867,6 @@ static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind) {
     }
 }
 
-/* ---- keyboard layout ---- */
-static int rt_vk_to_unicode(uint32_t vk, uint32_t scan, const uint8_t *state, uint16_t *out, int cap, bool *dead) {
-    (void)scan;
-    *dead = false;
-    bool shift = (state[0x10] & 0x80) != 0, ctrl = (state[0x11] & 0x80) != 0, alt = (state[0x12] & 0x80) != 0;
-    bool caps = (state[0x14] & 1) != 0;
-    if (cap < 1) return 0;
-    /* Control characters, as TranslateMessage makes them */
-    if (ctrl && !alt) {
-        if (vk >= 'A' && vk <= 'Z') { out[0] = (uint16_t)(vk - 'A' + 1); return 1; }
-        switch (vk) {
-        case 0xDB: out[0] = 0x1B; return 1; case 0xDC: out[0] = 0x1C; return 1; case 0xDD: out[0] = 0x1D; return 1;
-        case 0x20: out[0] = ' '; return 1; case 0x0D: out[0] = 0x0A; return 1; case 0x08: out[0] = 0x7F; return 1;
-        case '2': if (shift) { out[0] = 0; return 1; } return 0;
-        case '6': if (shift) { out[0] = 0x1E; return 1; } return 0;
-        case 0xBD: if (shift) { out[0] = 0x1F; return 1; } return 0;
-        default: return 0;
-        }
-    }
-    switch (vk) {
-    case 0x08: out[0] = 0x08; return 1;
-    case 0x09: out[0] = 0x09; return 1;
-    case 0x0D: out[0] = 0x0D; return 1;
-    case 0x1B: out[0] = 0x1B; return 1;
-    case 0x20: out[0] = ' '; return 1;
-    default: break;
-    }
-    if (vk >= 0x60 && vk <= 0x69) { out[0] = (uint16_t)('0' + vk - 0x60); return 1; }
-    switch (vk) { case 0x6A: out[0] = '*'; return 1; case 0x6B: out[0] = '+'; return 1; case 0x6D: out[0] = '-'; return 1; case 0x6E: out[0] = '.'; return 1; case 0x6F: out[0] = '/'; return 1; default: break; }
-    /* The Mac's current keyboard layout. */
-    static const unsigned short vk2mac[256] = {
-        ['A'] = 0x00, ['S'] = 0x01, ['D'] = 0x02, ['F'] = 0x03, ['H'] = 0x04, ['G'] = 0x05, ['Z'] = 0x06, ['X'] = 0x07,
-        ['C'] = 0x08, ['V'] = 0x09, [0xE2] = 0x0A, ['B'] = 0x0B, ['Q'] = 0x0C, ['W'] = 0x0D, ['E'] = 0x0E, ['R'] = 0x0F,
-        ['Y'] = 0x10, ['T'] = 0x11, ['1'] = 0x12, ['2'] = 0x13, ['3'] = 0x14, ['4'] = 0x15, ['6'] = 0x16, ['5'] = 0x17,
-        [0xBB] = 0x18, ['9'] = 0x19, ['7'] = 0x1A, [0xBD] = 0x1B, ['8'] = 0x1C, ['0'] = 0x1D, [0xDD] = 0x1E, ['O'] = 0x1F,
-        ['U'] = 0x20, [0xDB] = 0x21, ['I'] = 0x22, ['P'] = 0x23, ['L'] = 0x25, ['J'] = 0x26, [0xDE] = 0x27, ['K'] = 0x28,
-        [0xBA] = 0x29, [0xDC] = 0x2A, [0xBC] = 0x2B, [0xBF] = 0x2C, ['N'] = 0x2D, ['M'] = 0x2E, [0xBE] = 0x2F, [0xC0] = 0x32,
-    };
-    unsigned short kc = vk2mac[vk & 0xFF];
-    if (!kc && vk != 'A') {
-        /* letters and digits fall back to US */
-        if (vk >= 'A' && vk <= 'Z') { out[0] = (uint16_t)((shift != caps) ? vk : vk + 32); return 1; }
-        if (vk >= '0' && vk <= '9' && !shift) { out[0] = (uint16_t)vk; return 1; }
-        return 0;
-    }
-    static _Thread_local UInt32 dead_state = 0;
-    TISInputSourceRef src = TISCopyCurrentKeyboardLayoutInputSource();
-    CFDataRef data = src ? (CFDataRef)TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) : NULL;
-    int n = 0;
-    if (data) {
-        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
-        UInt32 mods = 0;
-        if (shift) mods |= shiftKey >> 8;
-        if (caps) mods |= alphaLock >> 8;
-        if (alt) mods |= optionKey >> 8;
-        UniChar buf[8]; UniCharCount len = 0;
-        UInt32 st = dead_state;
-        OSStatus err = UCKeyTranslate(layout, kc, kUCKeyActionDown, mods, LMGetKbdType(), 0, &st, 8, &len, buf);
-        if (err == noErr) {
-            if (len == 0 && st != 0) { dead_state = st; *dead = true; out[0] = ' '; n = 1; }
-            else { dead_state = 0; for (UniCharCount i = 0; i < len && (int)i < cap; i++) out[n++] = buf[i]; }
-        }
-    }
-    if (src) CFRelease(src);
-    if (n == 0 && vk >= 'A' && vk <= 'Z') { out[0] = (uint16_t)((shift != caps) ? vk : vk + 32); n = 1; }
-    return n;
-}
-
 /* ---- the self test CI runs (ROSETTOST_GUI_SELFTEST=1) ----
    After the first real paint of a top-level window it prints where AppKit put it. After the
    first paint that follows an InvalidateRect from a worker thread it prints the window title
@@ -930,6 +906,89 @@ static void rt_gui_selftest_after_paint(RtWnd *w) {
 static void rt_platform_popup_menu(uint64_t hmenu, uint64_t hwnd, int x, int y, uint32_t flags, uint64_t *chosen);
 static void rt_platform_menus_changed(uint64_t hwnd);
 #endif
+
+/* ---- keyboard layout ---- */
+static int rt_vk_to_unicode(uint32_t vk, uint32_t scan, const uint8_t *state, uint16_t *out, int cap, bool *dead) {
+    (void)scan;
+    *dead = false;
+    bool shift = (state[0x10] & 0x80) != 0, ctrl = (state[0x11] & 0x80) != 0, alt = (state[0x12] & 0x80) != 0;
+    bool caps = (state[0x14] & 1) != 0;
+    if (cap < 1) return 0;
+    /* Control characters, as TranslateMessage makes them */
+    if (ctrl && !alt) {
+        if (vk >= 'A' && vk <= 'Z') { out[0] = (uint16_t)(vk - 'A' + 1); return 1; }
+        switch (vk) {
+        case 0xDB: out[0] = 0x1B; return 1; case 0xDC: out[0] = 0x1C; return 1; case 0xDD: out[0] = 0x1D; return 1;
+        case 0x20: out[0] = ' '; return 1; case 0x0D: out[0] = 0x0A; return 1; case 0x08: out[0] = 0x7F; return 1;
+        case '2': if (shift) { out[0] = 0; return 1; } return 0;
+        case '6': if (shift) { out[0] = 0x1E; return 1; } return 0;
+        case 0xBD: if (shift) { out[0] = 0x1F; return 1; } return 0;
+        default: return 0;
+        }
+    }
+    switch (vk) {
+    case 0x08: out[0] = 0x08; return 1;
+    case 0x09: out[0] = 0x09; return 1;
+    case 0x0D: out[0] = 0x0D; return 1;
+    case 0x1B: out[0] = 0x1B; return 1;
+    case 0x20: out[0] = ' '; return 1;
+    default: break;
+    }
+    if (vk >= 0x60 && vk <= 0x69) { out[0] = (uint16_t)('0' + vk - 0x60); return 1; }
+    switch (vk) { case 0x6A: out[0] = '*'; return 1; case 0x6B: out[0] = '+'; return 1; case 0x6D: out[0] = '-'; return 1; case 0x6E: out[0] = '.'; return 1; case 0x6F: out[0] = '/'; return 1; default: break; }
+#ifdef __APPLE__
+    /* The Mac's current keyboard layout. */
+    static const unsigned short vk2mac[256] = {
+        ['A'] = 0x00, ['S'] = 0x01, ['D'] = 0x02, ['F'] = 0x03, ['H'] = 0x04, ['G'] = 0x05, ['Z'] = 0x06, ['X'] = 0x07,
+        ['C'] = 0x08, ['V'] = 0x09, [0xE2] = 0x0A, ['B'] = 0x0B, ['Q'] = 0x0C, ['W'] = 0x0D, ['E'] = 0x0E, ['R'] = 0x0F,
+        ['Y'] = 0x10, ['T'] = 0x11, ['1'] = 0x12, ['2'] = 0x13, ['3'] = 0x14, ['4'] = 0x15, ['6'] = 0x16, ['5'] = 0x17,
+        [0xBB] = 0x18, ['9'] = 0x19, ['7'] = 0x1A, [0xBD] = 0x1B, ['8'] = 0x1C, ['0'] = 0x1D, [0xDD] = 0x1E, ['O'] = 0x1F,
+        ['U'] = 0x20, [0xDB] = 0x21, ['I'] = 0x22, ['P'] = 0x23, ['L'] = 0x25, ['J'] = 0x26, [0xDE] = 0x27, ['K'] = 0x28,
+        [0xBA] = 0x29, [0xDC] = 0x2A, [0xBC] = 0x2B, [0xBF] = 0x2C, ['N'] = 0x2D, ['M'] = 0x2E, [0xBE] = 0x2F, [0xC0] = 0x32,
+    };
+    unsigned short kc = vk2mac[vk & 0xFF];
+    if (!kc && vk != 'A') {
+        /* letters and digits fall back to US */
+        if (vk >= 'A' && vk <= 'Z') { out[0] = (uint16_t)((shift != caps) ? vk : vk + 32); return 1; }
+        if (vk >= '0' && vk <= '9' && !shift) { out[0] = (uint16_t)vk; return 1; }
+        return 0;
+    }
+    static _Thread_local UInt32 dead_state = 0;
+    TISInputSourceRef src = TISCopyCurrentKeyboardLayoutInputSource();
+    CFDataRef data = src ? (CFDataRef)TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) : NULL;
+    int n = 0;
+    if (data) {
+        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
+        UInt32 mods = 0;
+        if (shift) mods |= shiftKey >> 8;
+        if (caps) mods |= alphaLock >> 8;
+        if (alt) mods |= optionKey >> 8;
+        UniChar buf[8]; UniCharCount len = 0;
+        UInt32 st = dead_state;
+        OSStatus err = UCKeyTranslate(layout, kc, kUCKeyActionDown, mods, LMGetKbdType(), 0, &st, 8, &len, buf);
+        if (err == noErr) {
+            if (len == 0 && st != 0) { dead_state = st; *dead = true; out[0] = ' '; n = 1; }
+            else { dead_state = 0; for (UniCharCount i = 0; i < len && (int)i < cap; i++) out[n++] = buf[i]; }
+        }
+    }
+    if (src) CFRelease(src);
+#else
+    /* Without a Mac keyboard layout (headless Linux builds) the keys follow the US layout. */
+    int n = 0;
+    if (vk >= '0' && vk <= '9') { out[0] = (uint16_t)(shift ? ")!@#$%^&*("[vk - '0'] : vk); n = 1; }
+    else {
+        static const struct { uint8_t vk; char plain, shifted; } us[] = {
+            {0xBA, ';', ':'}, {0xBB, '=', '+'}, {0xBC, ',', '<'}, {0xBD, '-', '_'}, {0xBE, '.', '>'}, {0xBF, '/', '?'},
+            {0xC0, '`', '~'}, {0xDB, '[', '{'}, {0xDC, '\\', '|'}, {0xDD, ']', '}'}, {0xDE, '\'', '"'},
+        };
+        for (size_t i = 0; i < sizeof us / sizeof us[0]; i++)
+            if (us[i].vk == vk) { out[0] = (uint16_t)(shift ? us[i].shifted : us[i].plain); n = 1; }
+    }
+#endif
+    if (n == 0 && vk >= 'A' && vk <= 'Z') { out[0] = (uint16_t)((shift != caps) ? vk : vk + 32); n = 1; }
+    return n;
+}
+
 
 /* Quit request from macOS (Cmd-Q, the Dock, logout): WM_CLOSE to every top-level window, as
    Windows does at shutdown, so the guest runs its own exit path. */

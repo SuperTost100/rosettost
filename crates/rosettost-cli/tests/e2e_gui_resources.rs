@@ -277,6 +277,17 @@ fn resources_dialogs_and_shell_folders() {
     write_images(&dir);
     let docs = dir.join("docs");
     fs::create_dir_all(&docs).unwrap();
+    // A home folder of the test's own, so the special folders don't depend on the machine.
+    // Music and Movies are left out to check that missing folders are reported.
+    let home = dir.join("home");
+    for sub in [
+        "Documents",
+        "Desktop",
+        "Pictures",
+        "Library/Application Support",
+    ] {
+        fs::create_dir_all(home.join(sub)).unwrap();
+    }
     fs::write(docs.join("report.txt"), "report").unwrap();
     fs::write(docs.join("notes.md"), "notes").unwrap();
 
@@ -327,8 +338,13 @@ fn resources_dialogs_and_shell_folders() {
 
     let report = docs.join("report.txt");
     let notes = docs.join("notes.md");
-    let out = Command::new(&bin)
+    let mut run = Command::new(&bin);
+    if !cfg!(target_os = "macos") {
+        run.env("ROSETTOST_TEST_NO_PNG", "1");
+    }
+    let out = run
         .current_dir(&dir)
+        .env("HOME", &home)
         .env("ROSETTOST_HEADLESS_GUI", "1")
         .env(
             "ROSETTOST_TEST_OPEN_FILE",
@@ -355,8 +371,7 @@ fn resources_dialogs_and_shell_folders() {
     assert_eq!(kv["browse"], win_path(&docs));
     assert_eq!(kv["dropped"], win_path(&report));
 
-    // The special folders are the Mac's own.
-    let home = PathBuf::from(std::env::var("HOME").unwrap());
+    // The special folders are the Mac's own, under the home folder.
     for (csidl, sub) in [
         (0x05, "Documents"),
         (0x1a, "Library/Application Support"),
