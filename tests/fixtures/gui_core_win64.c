@@ -1,6 +1,7 @@
 /* Win32 GUI semantics that apps rely on: the order of creation and destruction messages,
    message queue priorities, a dialog built from a resource template, text metrics and pixels
    read back from DIBs. Runs headless (ROSETTOST_HEADLESS_GUI=1). */
+#include <winsock2.h>
 #include "glue_common.h"
 
 #define IDD_FORM 100
@@ -471,11 +472,84 @@ static void test_default_paint(void) {
     DestroyWindow(h);
 }
 
+/* WSAAsyncSelect: socket events as window messages, with the re-enabling rules */
+#define WM_SOCK (WM_APP + 20)
+static int g_sock_n;
+static SOCKET g_sock_s[64];
+static LPARAM g_sock_l[64];
+static int g_sock_used[64];
+static LRESULT CALLBACK sock_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SOCK) {
+        if (g_sock_n < 64) { g_sock_s[g_sock_n] = (SOCKET)w; g_sock_l[g_sock_n] = l; g_sock_n++; }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+/* Pump until a WM_SOCK for `s` with `event` arrives; returns its error, or -1 on timeout. */
+static int wait_sock(SOCKET s, int event) {
+    DWORD start = GetTickCount();
+    while (GetTickCount() - start < 3000) {
+        MSG m;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        for (int i = 0; i < g_sock_n; i++) {
+            if (!g_sock_used[i] && g_sock_s[i] == s && WSAGETSELECTEVENT(g_sock_l[i]) == event) {
+                g_sock_used[i] = 1;
+                return WSAGETSELECTERROR(g_sock_l[i]);
+            }
+        }
+        Sleep(5);
+    }
+    return -1;
+}
+static void test_async_select(void) {
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    register_class(L"RtSock", sock_proc);
+    HWND h = CreateWindowExW(0, L"RtSock", L"sock", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a;
+    zero(&a, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int al = sizeof a;
+    bind(ls, (struct sockaddr *)&a, sizeof a);
+    listen(ls, 4);
+    getsockname(ls, (struct sockaddr *)&a, &al);
+    check("async_select_listener", WSAAsyncSelect(ls, h, WM_SOCK, FD_ACCEPT) == 0);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, 0);
+    check("async_select_client", WSAAsyncSelect(c, h, WM_SOCK, FD_CONNECT | FD_READ | FD_CLOSE) == 0);
+    int r = connect(c, (struct sockaddr *)&a, sizeof a);
+    check_num("async_connect_would_block", r == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK, WSAGetLastError());
+    check("fd_accept", wait_sock(ls, FD_ACCEPT) == 0);
+    check("fd_connect", wait_sock(c, FD_CONNECT) == 0);
+    SOCKET as = accept(ls, NULL, NULL);
+    check("accepted", as != INVALID_SOCKET);
+    /* the accepted socket inherits FD_ACCEPT only; ask for reads and closes */
+    check("async_select_accepted", WSAAsyncSelect(as, h, WM_SOCK, FD_READ | FD_CLOSE) == 0);
+    send(c, "hi", 2, 0);
+    check("fd_read", wait_sock(as, FD_READ) == 0);
+    send(c, "!", 1, 0);
+    Sleep(50);
+    check("no_second_fd_read_before_recv", wait_sock(as, FD_READ) == -1);
+    char buf[8];
+    check("recv_after_fd_read", recv(as, buf, 1, 0) == 1 && buf[0] == 'h');
+    check("fd_read_again_after_recv", wait_sock(as, FD_READ) == 0);
+    recv(as, buf, sizeof buf, 0);
+    closesocket(c);
+    check("fd_close", wait_sock(as, FD_CLOSE) == 0);
+    check("cancel", WSAAsyncSelect(as, h, 0, 0) == 0);
+    closesocket(as);
+    closesocket(ls);
+    DestroyWindow(h);
+    WSACleanup();
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
     test_queue();
     test_default_paint();
+    test_async_select();
     test_dialog();
     test_text();
     test_pixels();

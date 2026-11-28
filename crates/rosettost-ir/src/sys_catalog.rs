@@ -680,7 +680,7 @@ sys_table! {
     "ws2_32": "WSASetEvent" => Sockets, "rt_api_ws_set_event", "SetEvent";
     "ws2_32": "WSAResetEvent" => Sockets, "rt_api_ws_reset_event", "ResetEvent";
     "ws2_32": "WSAWaitForMultipleEvents" => Sockets, "rt_api_ws_wait_for_multiple_events", "WaitForMultipleObjectsEx";
-    "ws2_32": "WSAAsyncSelect" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncSelect" => Sockets, "rt_api_ws_async_select", "watcher thread posting window messages";
     "ws2_32": "WSAAsyncGetHostByAddr" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
     "ws2_32": "WSAAsyncGetHostByName" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
     "ws2_32": "WSAAsyncGetProtoByNumber" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";

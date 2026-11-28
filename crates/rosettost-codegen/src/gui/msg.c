@@ -126,6 +126,12 @@ static bool rt_msg_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     return rt_msg_post_to(q, hwnd, msg, wp, lp, false);
 }
 
+#ifdef RT_HAVE_NET_GLUE
+/* WSAAsyncSelect's messages come from the Winsock watcher thread. */
+static int rt_gui_net_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) { return rt_msg_post(hwnd, msg, wp, lp); }
+__attribute__((constructor)) static void rt_gui_net_hook(void) { g_net_post_msg = rt_gui_net_post; }
+#endif
+
 /* Input messages generated from AppKit events go to the thread that owns the window. */
 static void rt_msg_post_input(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
     RtWnd *w = rt_wnd(hwnd);
