@@ -621,7 +621,76 @@ static uint32_t rt_sh_open_folder(const uint8_t *pidl, uint32_t n, const uint64_
 #endif
 }
 
+/* ---- icons in files ----
+   ExtractIconEx(file, index, large[], small[], n): the file's icon groups (RT_GROUP_ICON) in
+   resource order, from a module the program loaded or from a PE file on disk mapped for its
+   resources (rt_data_image_load). A negative index other than -1 is a resource ID. Windows'
+   own DLLs (shell32.dll and so on) aren't on a Mac, so they have no icons here. */
+static uint64_t rt_icon_file_module(const char *win) {
+    uint64_t base;
+    /* the path GetModuleFileName gave the program for itself */
+    uint16_t self16[1024];
+    uint32_t n = rt_win_get_module_file_name_w(self16, 1024);
+    char *self = n ? rt_gui_w2a(self16, (int)n) : NULL;
+    bool is_self = self && strcasecmp(self, win) == 0;
+    free(self);
+    if (is_self) return g_image_base;
+    uint64_t h = rt_find_loaded_module(win);
+    if (h && rt_module_base(h, &base)) return base;
+    char host[2048];
+    if (!rt_map_win_path(win, host, sizeof(host))) return 0;
+    return rt_data_image_load(host);
+}
+/* One icon of group `index` (or resource ID -index) at the large or small size, or 0. */
+static uint64_t rt_icon_extract_one(uint64_t mod, int index, bool small) {
+    uint16_t id = 0, name[256];
+    if (index < 0) id = (uint16_t)(-index);
+    else if (!rt_resource_nth(mod, 14, index, &id, name, 256)) return 0;
+    int cx = small ? rt_sys_metric(49) : rt_icon_metric(false, false); /* SM_CXSMICON, SM_CXICON */
+    int cy = small ? rt_sys_metric(50) : rt_icon_metric(false, true);
+    RtIcon *ic = rt_icon_load_group(mod, id ? NULL : name, id, false, cx, cy, true);
+    return ic ? rt_icon_register(ic) : 0;
+}
+static uint32_t rt_extract_icon_ex(const char *win, int index, uint64_t *large, uint64_t *small, uint32_t n) {
+    uint64_t mod = rt_icon_file_module(win);
+    if (index == -1 && !large && !small) return mod ? (uint32_t)rt_resource_nth(mod, 14, -1, NULL, NULL, 0) : 0;
+    uint32_t got = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int k = index < 0 ? index : index + (int)i;
+        uint64_t l = (mod && large) ? rt_icon_extract_one(mod, k, false) : 0;
+        uint64_t s = (mod && small) ? rt_icon_extract_one(mod, k, true) : 0;
+        if (large) large[i] = l;
+        if (small) small[i] = s;
+        if (l || s) got++;
+        if (index < 0) break;
+    }
+    return got;
+}
+
 /* ---- the lowerings ---- */
+/* ExtractIconEx(lpszFile, nIconIndex, phiconLarge, phiconSmall, nIcons) */
+RT_GUI_API(rt_api_extract_icon_ex_w) {
+    char *f = GP(0) ? rt_gui_w2a((const uint16_t *)GP(0), -1) : NULL;
+    GRET(f ? rt_extract_icon_ex(f, GI(1), (uint64_t *)GP(2), (uint64_t *)GP(3), GU(4)) : 0);
+    free(f);
+}
+RT_GUI_API(rt_api_extract_icon_ex_a) {
+    GRET(GP(0) ? rt_extract_icon_ex((const char *)GP(0), GI(1), (uint64_t *)GP(2), (uint64_t *)GP(3), GU(4)) : 0);
+}
+/* ExtractIcon(hInst, lpszExeFileName, nIconIndex): the large icon, the count for -1, and NULL
+   when the file has no such icon (or isn't a module or PE file). */
+static uint64_t rt_extract_icon(const char *f, int index) {
+    if (index == -1) return rt_extract_icon_ex(f, -1, NULL, NULL, 0);
+    uint64_t h = 0;
+    rt_extract_icon_ex(f, index, &h, NULL, 1);
+    return h;
+}
+RT_GUI_API(rt_api_extract_icon_w) {
+    char *f = GP(1) ? rt_gui_w2a((const uint16_t *)GP(1), -1) : NULL;
+    GRET(f ? rt_extract_icon(f, GI(2)) : 0);
+    free(f);
+}
+RT_GUI_API(rt_api_extract_icon_a) { GRET(GP(1) ? rt_extract_icon((const char *)GP(1), GI(2)) : 0); }
 RT_GUI_API(rt_api_sh_get_folder_path_a) { GRET(rt_sh_get_folder_path(GI(1), GP(4), false)); }
 RT_GUI_API(rt_api_sh_get_folder_path_w) { GRET(rt_sh_get_folder_path(GI(1), GP(4), true)); }
 /* SHGetSpecialFolderPath(hwnd, path, csidl, fCreate) */

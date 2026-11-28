@@ -514,10 +514,111 @@ static uint64_t rt_win_format_message(uint32_t flags, uint64_t source, uint32_t 
 }
 
 /* --- Resources --- */
+/* PE files on disk mapped for their resources only (the icons ExtractIconEx takes from a file
+   the program didn't load): the headers and sections laid out at their RVAs, so the resource code
+   reads them like a loaded module. They stay mapped for the rest of the run.
+   shortcut: at most 16 such files, each up to 256 MB; recycle entries if a program reads icons
+   from more files than that. */
+#define RT_MAX_DATA_IMAGES 16
+static struct { uint64_t base; size_t size; char path[1024]; } g_data_images[RT_MAX_DATA_IMAGES];
+static pthread_mutex_t g_data_images_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t rt_data_image_map(const uint8_t *f, size_t n) {
+    if (n < 0x40 || f[0] != 'M' || f[1] != 'Z') return 0;
+    uint32_t pe; memcpy(&pe, f + 0x3C, 4);
+    if ((uint64_t)pe + 24 > n || memcmp(f + pe, "PE\0\0", 4) != 0) return 0;
+    uint16_t nsec, optsz; memcpy(&nsec, f + pe + 6, 2); memcpy(&optsz, f + pe + 20, 2);
+    size_t opt = (size_t)pe + 24, sect = opt + optsz;
+    if (opt + 64 > n || sect + (size_t)nsec * 40 > n) return 0;
+    uint32_t image_size, headers; memcpy(&image_size, f + opt + 56, 4); memcpy(&headers, f + opt + 60, 4);
+    if (!image_size || image_size > (256u << 20) || headers > n || headers > image_size) return 0;
+    uint8_t *img = (uint8_t*)calloc(1, image_size);
+    if (!img) return 0;
+    memcpy(img, f, headers);
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = f + sect + (size_t)i * 40;
+        uint32_t va, raw_size, raw_off; memcpy(&va, s + 12, 4); memcpy(&raw_size, s + 16, 4); memcpy(&raw_off, s + 20, 4);
+        if (va >= image_size || raw_off >= n) continue;
+        size_t len = raw_size;
+        if (len > n - raw_off) len = n - raw_off;
+        if (len > image_size - va) len = image_size - va;
+        memcpy(img + va, f + raw_off, len);
+    }
+    return (uint64_t)(uintptr_t)img;
+}
+/* The data image for the file at host path `host`, mapping it on first use; 0 when it isn't a
+   PE file or can't be read. */
+static uint64_t rt_data_image_load(const char *host) {
+    pthread_mutex_lock(&g_data_images_mu);
+    for (int i = 0; i < RT_MAX_DATA_IMAGES; i++)
+        if (g_data_images[i].base && strcmp(g_data_images[i].path, host) == 0) { uint64_t b = g_data_images[i].base; pthread_mutex_unlock(&g_data_images_mu); return b; }
+    int slot = -1;
+    for (int i = 0; i < RT_MAX_DATA_IMAGES && slot < 0; i++) if (!g_data_images[i].base) slot = i;
+    uint64_t base = 0;
+    FILE *fp = slot >= 0 ? fopen(host, "rb") : NULL;
+    if (fp) {
+        uint8_t *buf = NULL; size_t n = 0;
+        if (fseek(fp, 0, SEEK_END) == 0) {
+            long len = ftell(fp);
+            if (len > 0 && len <= (256L << 20) && fseek(fp, 0, SEEK_SET) == 0 && (buf = (uint8_t*)malloc((size_t)len)) != NULL)
+                n = fread(buf, 1, (size_t)len, fp);
+        }
+        fclose(fp);
+        if (buf && n) base = rt_data_image_map(buf, n);
+        free(buf);
+    }
+    if (base) {
+        uint32_t pe = rd32(base + 0x3C), image_size = rd32(base + pe + 24 + 56);
+        g_data_images[slot].base = base; g_data_images[slot].size = image_size;
+        snprintf(g_data_images[slot].path, sizeof(g_data_images[slot].path), "%s", host);
+    }
+    pthread_mutex_unlock(&g_data_images_mu);
+    return base;
+}
+
 static bool rt_module_base(uint64_t hmod, uint64_t *base) {
     if (hmod == 0) { *base = g_image_base; return true; }
     if (hmod >= g_image_base && hmod < g_image_base + g_pe_image_size) { *base = hmod; return true; }
-    return false;
+    pthread_mutex_lock(&g_data_images_mu);
+    bool found = false;
+    for (int i = 0; i < RT_MAX_DATA_IMAGES && !found; i++)
+        if (g_data_images[i].base && hmod == g_data_images[i].base) found = true;
+    pthread_mutex_unlock(&g_data_images_mu);
+    if (found) *base = hmod;
+    return found;
+}
+
+static const uint8_t *rt_resource_root(uint64_t base, uint32_t *rsrc_rva);
+/* The `index`-th entry of resource type `type` in the module at `base`, in directory order
+   (named entries first, then IDs, as Windows stores them): its ID, or its name copied into
+   `name` (UTF-16, NUL-terminated) with *id set to 0. The number of entries when index < 0. */
+static int rt_resource_nth(uint64_t base, uint16_t type, int index, uint16_t *id, uint16_t *name, size_t name_cap) {
+    uint32_t rva = 0;
+    const uint8_t *root = rt_resource_root(base, &rva);
+    if (!root) return 0;
+    const uint8_t *tdir = NULL;
+    uint16_t nn, ni;
+    memcpy(&nn, root + 12, 2); memcpy(&ni, root + 14, 2);
+    for (int i = 0; i < nn + ni && !tdir; i++) {
+        uint32_t nm, off; memcpy(&nm, root + 16 + 8 * i, 4); memcpy(&off, root + 20 + 8 * i, 4);
+        if (!(nm & 0x80000000u) && nm == type && (off & 0x80000000u)) tdir = root + (off & 0x7FFFFFFFu);
+    }
+    if (!tdir) return 0;
+    memcpy(&nn, tdir + 12, 2); memcpy(&ni, tdir + 14, 2);
+    int count = nn + ni;
+    if (index < 0) return count;
+    if (index >= count) return 0;
+    uint32_t nm; memcpy(&nm, tdir + 16 + 8 * index, 4);
+    if (nm & 0x80000000u) {
+        const uint8_t *s = root + (nm & 0x7FFFFFFFu);
+        uint16_t len; memcpy(&len, s, 2);
+        size_t k = len < name_cap ? len : name_cap - 1;
+        memcpy(name, s + 2, k * 2);
+        name[k] = 0;
+        *id = 0;
+    } else {
+        *id = (uint16_t)nm;
+    }
+    return 1;
 }
 
 static const uint8_t *rt_resource_root(uint64_t base, uint32_t *rsrc_rva) {

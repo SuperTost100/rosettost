@@ -463,6 +463,40 @@ static void windowed(void) {
     DestroyWindow(hwnd);
 }
 
+/* ExtractIconEx: the program's own icon groups, and a copy of the program on disk
+   (icons_copy.exe, which the test puts next to it) read without loading it. */
+static int icon_width(HICON h) {
+    ICONINFO ii; BITMAP bm;
+    if (!h || !GetIconInfo(h, &ii)) return -1;
+    HBITMAP b = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    int w = GetObjectW(b, sizeof bm, &bm) ? bm.bmWidth : -1;
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+    return w;
+}
+static void icon_files(void) {
+    WCHAR self[MAX_PATH], copy[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    check_num("extract_icon_count", ExtractIconExW(self, -1, NULL, NULL, 0) == 3, ExtractIconExW(self, -1, NULL, NULL, 0));
+    HICON big = NULL, small = NULL;
+    check("extract_icon_pair", ExtractIconExW(self, 0, &big, &small, 1) == 1
+          && icon_width(big) == GetSystemMetrics(SM_CXICON) && icon_width(small) == GetSystemMetrics(SM_CXSMICON));
+    DestroyIcon(big); DestroyIcon(small);
+    big = NULL;
+    check("extract_icon_by_id", ExtractIconExW(self, -102, &big, NULL, 1) == 1 && big);
+    DestroyIcon(big);
+    int k = 0; while (g_dir[k]) { copy[k] = g_dir[k]; k++; }
+    const WCHAR *name = L"icons_copy.exe";
+    for (int j = 0; name[j]; j++) copy[k++] = name[j];
+    copy[k] = 0;
+    check("extract_icon_from_file_count", ExtractIconExW(copy, -1, NULL, NULL, 0) == 3);
+    HICON h = ExtractIconW(g_inst, copy, 1); /* not the PNG icon, which Linux builds can't decode */
+    check("extract_icon_from_file", h && icon_width(h) == GetSystemMetrics(SM_CXICON) && (UINT_PTR)ExtractIconW(g_inst, copy, (UINT)-1) == 3);
+    DestroyIcon(h);
+    check("extract_icon_missing_file", ExtractIconExW(L"C:\\no\\such\\file.exe", -1, NULL, NULL, 0) == 0
+          && ExtractIconW(g_inst, L"C:\\no\\such\\file.exe", 0) == NULL);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_inst = GetModuleHandleW(NULL);
@@ -470,6 +504,7 @@ void entry(void) {
     while (n && g_dir[n - 1] != '\\') n--;
     g_dir[n] = 0;
     icons();
+    icon_files();
     bitmaps();
     strings();
     dialogs();

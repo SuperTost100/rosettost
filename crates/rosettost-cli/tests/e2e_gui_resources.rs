@@ -336,6 +336,8 @@ fn resources_dialogs_and_shell_folders() {
         String::from_utf8_lossy(&conv.stderr)
     );
 
+    // ExtractIconEx reads this copy from disk without loading it.
+    fs::copy(&exe, bin.with_file_name("icons_copy.exe")).unwrap();
     let report = docs.join("report.txt");
     let notes = docs.join("notes.md");
     let mut run = Command::new(&bin);

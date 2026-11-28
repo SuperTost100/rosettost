@@ -798,6 +798,57 @@ static uint64_t rt_win_lookup_account_sid(const uint8_t *sid, void *name, uint32
     return 1;
 }
 
+/* LookupAccountName(system, name, Sid, cbSid, domain, cchDomain, peUse): the accounts
+   LookupAccountSid names, by "name" or "DOMAIN\\name", ignoring case. */
+static uint64_t rt_win_lookup_account_name(const char *account, uint8_t *sid_out, uint32_t *sid_len, void *dom, uint32_t *dom_len, uint32_t *use, bool wide) {
+    if (!account || !sid_len || !dom_len) { g_last_error = 87; return 0; }
+    static const uint32_t zero = 0, eleven = 11, eighteen = 18, four = 4, users[2] = { 32, 545 }, admins[2] = { 32, 544 };
+    uint8_t cand[7][68]; size_t clen[7];
+    clen[0] = rt_user_sid(cand[0]);
+    clen[1] = rt_sid_make(cand[1], 1, 1, &zero);
+    clen[2] = rt_sid_make(cand[2], 5, 1, &eleven);
+    clen[3] = rt_sid_make(cand[3], 5, 1, &eighteen);
+    clen[4] = rt_sid_make(cand[4], 5, 1, &four);
+    clen[5] = rt_sid_make(cand[5], 5, 2, users);
+    clen[6] = rt_sid_make(cand[6], 5, 2, admins);
+    const char *bs = strrchr(account, '\\');
+    const char *want = bs ? bs + 1 : account;
+    size_t plen = bs ? (size_t)(bs - account) : 0;
+    for (int i = 0; i < 7; i++) {
+        char nm[256], dm[256];
+        uint32_t nl = sizeof(nm), dl = sizeof(dm), u = 0;
+        if (!rt_win_lookup_account_sid(cand[i], nm, &nl, dm, &dl, &u, false)) continue;
+        if (strcasecmp(nm, want) != 0 || (bs && (strlen(dm) != plen || strncasecmp(dm, account, plen) != 0))) continue;
+        size_t dn = wide ? rt_utf8_to_utf16_n(dm, -1, NULL, 0) : strlen(dm) + 1;
+        if (!sid_out || !dom || *sid_len < clen[i] || *dom_len < dn) {
+            *sid_len = (uint32_t)clen[i]; *dom_len = (uint32_t)dn;
+            g_last_error = 122; return 0; /* ERROR_INSUFFICIENT_BUFFER */
+        }
+        memcpy(sid_out, cand[i], clen[i]);
+        *sid_len = (uint32_t)clen[i];
+        if (wide) rt_utf8_to_utf16_n(dm, -1, (uint16_t*)dom, *dom_len); else memcpy(dom, dm, dn);
+        *dom_len = (uint32_t)(dn - 1);
+        if (use) *use = u;
+        return 1;
+    }
+    g_last_error = 1332; /* ERROR_NONE_MAPPED */
+    return 0;
+}
+
+/* --- LSA policy ---
+   A converted app runs without administrator rights, so the policy object opens only for what a
+   standard user gets (viewing local information and looking up names), and changing account
+   rights is refused, as it is for such a user on Windows. */
+#define RT_LSA_POLICY_HANDLE 0x4C534150ULL
+static uint32_t rt_lsa_open_policy(uint32_t access, uint64_t *out) {
+    if (!out) return 0xC000000Du; /* STATUS_INVALID_PARAMETER */
+    *out = 0;
+    const uint32_t allowed = 0x00000001u | 0x00000800u | 0x00020000u; /* VIEW_LOCAL_INFORMATION, LOOKUP_NAMES, READ_CONTROL */
+    if ((access & ~(allowed | 0x02000000u)) != 0) return 0xC0000022u; /* STATUS_ACCESS_DENIED; MAXIMUM_ALLOWED takes what is allowed */
+    *out = RT_LSA_POLICY_HANDLE;
+    return 0;
+}
+
 /* --- wintrust WinVerifyTrust ---
    Authenticode needs Windows' certificate stores and trust providers, which a Mac does not have.
    WINTRUST_ACTION_GENERIC_VERIFY_V2 on a file still gets a true answer where one is possible: a
@@ -1467,6 +1518,24 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_lookup_account_sid_w" => {
             "c->rax = rt_win_lookup_account_sid((const uint8_t*)(uintptr_t)c->rdx, (void*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30), true);"
         }
+        // LookupAccountNameA/W(lpSystemName, lpAccountName, Sid, cbSid, ReferencedDomainName,
+        // cchReferencedDomainName, peUse).
+        "rt_api_lookup_account_name_a" => {
+            "c->rax = rt_win_lookup_account_name((const char*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30), false);"
+        }
+        "rt_api_lookup_account_name_w" => {
+            "char _n[512]; if (!c->rdx || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rdx, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; return; } c->rax = rt_win_lookup_account_name(_n, (uint8_t*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30), true);"
+        }
+        // LsaOpenPolicy(SystemName, ObjectAttributes, DesiredAccess, PolicyHandle),
+        // LsaAddAccountRights(PolicyHandle, AccountSid, UserRights, CountOfRights) and
+        // LsaClose(ObjectHandle) return NTSTATUS.
+        "rt_api_lsa_open_policy" => {
+            "c->rax = rt_lsa_open_policy((uint32_t)c->r8, (uint64_t*)(uintptr_t)c->r9);"
+        }
+        "rt_api_lsa_add_account_rights" => {
+            "c->rax = c->rcx == RT_LSA_POLICY_HANDLE ? 0xC0000022u : 0xC0000008u;"
+        }
+        "rt_api_lsa_close" => "c->rax = c->rcx == RT_LSA_POLICY_HANDLE ? 0u : 0xC0000008u;",
         // --- SIDs ---
         "rt_api_allocate_and_initialize_sid" => {
             "const uint8_t *_auth = (const uint8_t*)(uintptr_t)c->rcx; uint32_t _n = (uint8_t)c->rdx; uint64_t _out = rd64(c->rsp + 0x50); if (!_auth || !_out || _n > 8) { g_last_error = 87; c->rax = 0; } else { uint32_t _sub[8] = { (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38), (uint32_t)rd64(c->rsp + 0x40), (uint32_t)rd64(c->rsp + 0x48) }; uint8_t *_sid = (uint8_t*)malloc(8 + 4 * _n); if (!_sid) { g_last_error = 8; c->rax = 0; } else { uint64_t _a = 0; for (int _i = 0; _i < 6; _i++) _a = (_a << 8) | _auth[_i]; rt_sid_make(_sid, _a, (int)_n, _sub); wr64(_out, (uint64_t)(uintptr_t)_sid); c->rax = 1; } }"

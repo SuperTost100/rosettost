@@ -511,6 +511,7 @@ fn security_tokens_descriptors_and_hashes() {
         "-ldbghelp",
         "-lsecur32",
         "-lcrypt32",
+        "-lmpr",
     ];
     let Some(bin) = build_fixture(&tmp, "glue_security_win64", &libs) else {
         return;

@@ -10,6 +10,8 @@
 #include <userenv.h>
 #define SECURITY_WIN32
 #include <sspi.h>
+#include <ntsecapi.h>
+#include <winnetwk.h>
 
 BOOLEAN WINAPI SystemFunction036(PVOID buf, ULONG len);
 PIMAGE_NT_HEADERS WINAPI ImageNtHeader(PVOID base);
@@ -223,6 +225,40 @@ void entry(void) {
     check("lookup_account_sid", LookupAccountSidA(NULL, admins, name, &nlen, dom, &dlen, &use) && seq(name, "Administrators") && seq(dom, "BUILTIN"));
     nlen = 64; dlen = 64;
     check("lookup_user_sid", LookupAccountSidA(NULL, user, name, &nlen, dom, &dlen, &use) && use == SidTypeUser && nlen > 0);
+    /* LookupAccountName is LookupAccountSid backwards: "name" or "DOMAIN\name" */
+    static BYTE named[68]; static WCHAR wdom[64]; static char user_name[64];
+    DWORD sl = sizeof(named), wdl = 64;
+    check("lookup_account_name", LookupAccountNameW(NULL, L"BUILTIN\\Administrators", named, &sl, wdom, &wdl, &use)
+          && EqualSid(named, admins) && use == SidTypeAlias && wdl == 7);
+    memcpy(user_name, name, sizeof(user_name));
+    sl = sizeof(named); dlen = 64;
+    check("lookup_user_name", LookupAccountNameA(NULL, user_name, named, &sl, dom, &dlen, &use) && EqualSid(named, user) && use == SidTypeUser);
+    sl = 4; wdl = 64;
+    SetLastError(0);
+    check_num("lookup_account_name_small", !LookupAccountNameW(NULL, L"Everyone", named, &sl, wdom, &wdl, &use) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && sl == 12, sl);
+    sl = sizeof(named); wdl = 64;
+    SetLastError(0);
+    check_num("lookup_account_name_unknown", !LookupAccountNameW(NULL, L"no_such_account_rosettost", named, &sl, wdom, &wdl, &use) && GetLastError() == ERROR_NONE_MAPPED, GetLastError());
+
+    /* LSA: a standard user opens the policy for lookups, and can't change account rights */
+    LSA_OBJECT_ATTRIBUTES oa; zero(&oa, sizeof oa);
+    LSA_HANDLE pol = NULL, pol2 = NULL;
+    check("lsa_open_lookup", LsaOpenPolicy(NULL, &oa, POLICY_LOOKUP_NAMES, &pol) == 0 && pol);
+    static WCHAR right_name[] = L"SeLockMemoryPrivilege";
+    LSA_UNICODE_STRING right = { sizeof(right_name) - 2, sizeof(right_name), right_name };
+    check("lsa_add_rights_denied", LsaAddAccountRights(pol, user, &right, 1) == (NTSTATUS)0xC0000022);
+    check("lsa_close", LsaClose(pol) == 0 && LsaClose((LSA_HANDLE)(ULONG_PTR)0x1234) == (NTSTATUS)0xC0000008);
+    check("lsa_open_create_denied", LsaOpenPolicy(NULL, &oa, POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES, &pol2) == (NTSTATUS)0xC0000022 && !pol2);
+
+    /* mpr: no Windows network provider */
+    HANDLE en = NULL;
+    check("wnet_open_enum_no_network", WNetOpenEnumW(RESOURCE_GLOBALNET, RESOURCETYPE_ANY, 0, NULL, &en) == ERROR_NO_NETWORK);
+    static WCHAR remote[260]; DWORD rl = 260;
+    check("wnet_get_connection", WNetGetConnectionW(L"Z:", remote, &rl) == ERROR_NO_NETWORK);
+    DWORD wec = 7; static WCHAR web[16], wnb[16];
+    web[0] = 'x'; wnb[0] = 'x';
+    check("wnet_last_error", WNetGetLastErrorW(&wec, web, 16, wnb, 16) == NO_ERROR && wec == 0 && web[0] == 0 && wnb[0] == 0);
+    check("wnet_close_enum_bad_handle", WNetCloseEnum(NULL) == ERROR_INVALID_HANDLE);
     LocalFree(parsed);
     FreeSid(admins);
 

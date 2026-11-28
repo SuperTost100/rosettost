@@ -747,6 +747,11 @@ sys_table! {
     "advapi32": "GetUserNameW" => Security, "rt_api_get_user_name_w", "getpwuid login name";
     "advapi32": "LookupAccountSidA" => Security, "rt_api_lookup_account_sid_a", "user and well-known names";
     "advapi32": "LookupAccountSidW" => Security, "rt_api_lookup_account_sid_w", "user and well-known names";
+    "advapi32": "LookupAccountNameA" => Security, "rt_api_lookup_account_name_a", "user and well-known names";
+    "advapi32": "LookupAccountNameW" => Security, "rt_api_lookup_account_name_w", "user and well-known names";
+    "advapi32": "LsaOpenPolicy" => Security, "rt_api_lsa_open_policy", "standard-user access: view and lookups";
+    "advapi32": "LsaAddAccountRights" => Security, "rt_api_lsa_add_account_rights", "STATUS_ACCESS_DENIED: no administrator rights";
+    "advapi32": "LsaClose" => Security, "rt_api_lsa_close", "close the policy handle";
     "advapi32": "AllocateAndInitializeSid" => Security, "rt_api_allocate_and_initialize_sid", "SID layout";
     "advapi32": "FreeSid" => Security, "rt_api_free_sid", "free";
     "advapi32": "EqualSid" => Security, "rt_api_equal_sid", "SID compare";
@@ -1098,6 +1103,9 @@ sys_table! {
     "netapi32": "NetGetDCName" => Security, "rt_api_net_get_dc_name", "NERR_DCNotFound: no domain";
     "netapi32": "NetUserGetInfo" => Security, "rt_api_net_user_get_info", "the current user from getpwuid";
     "netapi32": "NetApiBufferFree" => Security, "rt_api_net_api_buffer_free", "free the result block";
+    "mpr": "WNetOpenEnumA" | "WNetOpenEnumW" | "WNetAddConnection2A" | "WNetAddConnection2W" | "WNetAddConnection3W" | "WNetCancelConnection2W" | "WNetGetConnectionA" | "WNetGetConnectionW" | "WNetGetUniversalNameW" | "WNetGetResourceParentW" | "WNetGetResourceInformationW" | "WNetGetProviderNameW" | "WNetConnectionDialog1A" | "WNetConnectionDialog1W" | "WNetDisconnectDialog" | "WNetGetUserW" => Security, "rt_api_wnet_no_network", "ERROR_NO_NETWORK: no Windows network provider";
+    "mpr": "WNetEnumResourceA" | "WNetEnumResourceW" | "WNetCloseEnum" => Security, "rt_api_wnet_bad_handle", "ERROR_INVALID_HANDLE: no enumeration opens";
+    "mpr": "WNetGetLastErrorW" => Security, "rt_api_wnet_get_last_error_w", "no extended error";
     "kernel32": "DisableThreadLibraryCalls" => Direct, "rt_api_disable_thread_library_calls", "no DLL_THREAD_* for that DllMain";
     "iphlpapi": "GetIfTable2" => Sockets, "rt_api_get_if_table2", "if_nameindex + getifaddrs as MIB_IF_ROW2";
     "iphlpapi": "GetIfTable2Ex" => Sockets, "rt_api_get_if_table2_ex", "if_nameindex + getifaddrs as MIB_IF_ROW2";
