@@ -74,6 +74,10 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
         features.insert(Feature::ProcessEnv);
         features.insert(Feature::SyncPrimitives);
     }
+    // MsgWaitForMultipleObjects waits on kernel objects as well as the message queue.
+    if has(features, Feature::GuiWindowing) {
+        features.insert(Feature::SyncPrimitives);
+    }
     if has(features, Feature::Sockets) || has(features, Feature::Security) {
         features.insert(Feature::SyncPrimitives);
     }

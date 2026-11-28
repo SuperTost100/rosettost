@@ -303,6 +303,14 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_create_window_ex_w((uint32_t)c->rcx, c->rdx, (const uint16_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (int32_t)rd64(c->rsp + 0x20), (int32_t)rd64(c->rsp + 0x28), (int32_t)rd64(c->rsp + 0x30), (int32_t)rd64(c->rsp + 0x38), rd64(c->rsp + 0x40), rd64(c->rsp + 0x48), rd64(c->rsp + 0x50), rd64(c->rsp + 0x58));"
         }
         "rt_api_show_window" => "c->rax = rt_win_show_window(c->rcx, (int32_t)c->rdx);",
+        "rt_api_is_window_visible" => "c->rax = rt_win_is_window_visible(c->rcx);",
+        "rt_api_is_iconic" => "c->rax = rt_win_is_iconic(c->rcx);",
+        "rt_api_msg_wait_for_multiple_objects" => {
+            "c->rax = rt_win_msg_wait(c, (uint32_t)c->rcx, (const uint64_t*)(uintptr_t)c->rdx, (uint32_t)c->r8 != 0, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), 0);"
+        }
+        "rt_api_msg_wait_for_multiple_objects_ex" => {
+            "c->rax = rt_win_msg_wait(c, (uint32_t)c->rcx, (const uint64_t*)(uintptr_t)c->rdx, ((uint32_t)rd64(c->rsp + 0x20) & 1u) != 0, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         "rt_api_update_window" => "c->rax = rt_win_update_window(c->rcx);",
         "rt_api_destroy_window" => "c->rax = rt_win_destroy_window(c->rcx);",
         "rt_api_get_message" => {

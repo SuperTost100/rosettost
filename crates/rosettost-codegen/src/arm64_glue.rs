@@ -45,10 +45,19 @@ static inline uint64_t rt_a64_get_fpsr(void) {
 }
 static inline void rt_a64_set_fpsr(uint64_t v) {
     rt_a64_fpsr = v & 0xFFFFFFFFULL;
+#if defined(__aarch64__)
+    /* The host FPSR has the guest's flag layout. Write it directly: on Apple Silicon,
+       feraiseexcept(FE_UNDERFLOW) also sets the inexact flag. */
+    uint64_t h;
+    __asm__ volatile("mrs %0, fpsr" : "=r"(h));
+    h = (h & ~0x1FULL) | (v & 0x1FULL);
+    __asm__ volatile("msr fpsr, %0" : : "r"(h));
+#else
     feclearexcept(FE_ALL_EXCEPT);
     int f = ((v & 0x01) ? FE_INVALID : 0) | ((v & 0x02) ? FE_DIVBYZERO : 0) | ((v & 0x04) ? FE_OVERFLOW : 0) |
             ((v & 0x08) ? FE_UNDERFLOW : 0) | ((v & 0x10) ? FE_INEXACT : 0);
     if (f) feraiseexcept(f); /* exceptions are masked, so this only sets the flags */
+#endif
 }
 /* A new guest thread starts with FPCR = FPSR = 0 (the thread-locals above start at zero), but its
  * host thread inherits the creator's rounding mode and flags. Called at guest thread entry. */

@@ -21,8 +21,8 @@ pub(crate) trait Guest {
     fn legacy_elsewhere(&self, name: &str) -> bool;
     /// Whether VEX encodings (AVX, AVX2, FMA, F16C, BMI) are lifted.
     fn lifts_vex(&self) -> bool;
-    /// True when the x87 stack holds `long double` (x86 guests, `rt_x87l_*` helpers) instead
-    /// of `double` (x64 guests, `rt_x87_*` helpers).
+    /// True when the x87 stack holds `RtF80`, the 80-bit format in software (x86 guests,
+    /// `rt_x87l_*` helpers), instead of `double` (x64 guests, `rt_x87_*` helpers).
     fn x87_wide(&self) -> bool;
     /// Start of the trap message for an x87 operand the shared code cannot lift.
     fn x87_trap(&self) -> &'static str;
