@@ -369,6 +369,22 @@ fn lift_instr_x86(
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
 
+    // Only general-purpose, XMM and (for the x87 instructions) ST(i) registers have state in
+    // CpuState. Anything else (MMX, segment, control and debug registers) must not silently
+    // alias eax, as in the x64 lifter.
+    let has_unmodelled_reg = (0..instr.op_count()).any(|op| {
+        instr.op_kind(op) == OpKind::Register && {
+            let reg = instr.op_register(op);
+            !((reg.is_gpr32() || reg.is_gpr16() || reg.is_gpr8()) || reg.is_xmm() || reg.is_st())
+        }
+    });
+    if has_unmodelled_reg {
+        out.push(format!(
+            "rt_trap(\"unsupported register at RVA 0x{rva:x}: {instr}\");"
+        ));
+        return Ok(());
+    }
+
     match m {
         Mnemonic::Nop | Mnemonic::Endbr32 | Mnemonic::Fnop => {}
         Mnemonic::Int3 | Mnemonic::Ud2 => {
@@ -671,29 +687,16 @@ fn lift_instr_x86(
                 )),
             }
         }
+        // The checks are the x64 lifter's (rt_div* in the SIMD helpers): a zero divisor or a
+        // quotient that does not fit is #DE. x86 guests can't dispatch exceptions yet, so the
+        // app stops with the exception it would have raised.
         Mnemonic::Idiv | Mnemonic::Div => {
             let bits = op_bit_width(instr, 0);
             let s = read_op_x86(pe, highlow_relocs, rva, instr, 0);
-            match (m, bits) {
-                (Mnemonic::Idiv, 8) => out.push(format!(
-                    "{{ int16_t _n = (int16_t)(uint16_t)c->rax; int8_t _d = (int8_t)(uint8_t)({s}); uint8_t _q = (uint8_t)(int8_t)(_n / _d); uint8_t _r = (uint8_t)(int8_t)(_n % _d); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q | ((uint16_t)_r << 8); }}"
-                )),
-                (Mnemonic::Div, 8) => out.push(format!(
-                    "{{ uint16_t _n = (uint16_t)c->rax; uint8_t _d = (uint8_t)({s}); uint8_t _q = (uint8_t)(_n / _d); uint8_t _r = (uint8_t)(_n % _d); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)_q | ((uint16_t)_r << 8); }}"
-                )),
-                (Mnemonic::Idiv, 16) => out.push(format!(
-                    "{{ int32_t _n = ((int32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax; int16_t _d = (int16_t)(uint16_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(int16_t)(_n / _d); c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(int16_t)(_n % _d); }}"
-                )),
-                (Mnemonic::Div, 16) => out.push(format!(
-                    "{{ uint32_t _n = ((uint32_t)(uint16_t)c->rdx << 16) | (uint16_t)c->rax; uint16_t _d = (uint16_t)({s}); c->rax = (c->rax & ~0xFFFFULL) | (uint16_t)(_n / _d); c->rdx = (c->rdx & ~0xFFFFULL) | (uint16_t)(_n % _d); }}"
-                )),
-                (Mnemonic::Idiv, _) => out.push(format!(
-                    "{{ int64_t _n = ((int64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; int32_t _d = (int32_t)(uint32_t)({s}); c->rax = (uint32_t)(int32_t)(_n / _d); c->rdx = (uint32_t)(int32_t)(_n % _d); }}"
-                )),
-                _ => out.push(format!(
-                    "{{ uint64_t _n = ((uint64_t)(uint32_t)c->rdx << 32) | (uint32_t)c->rax; uint32_t _d = (uint32_t)({s}); c->rax = (uint32_t)(_n / _d); c->rdx = (uint32_t)(_n % _d); }}"
-                )),
-            }
+            let kind = if m == Mnemonic::Idiv { "s" } else { "u" };
+            out.push(format!(
+                "{{ unsigned _de = rt_div{bits}{kind}(c, (uint64_t)({s})); if (__builtin_expect(_de != 0, 0)) rt_x86_divide_fault(_de, 0x{rva:x}u); }}"
+            ));
         }
 
         // --- Bit operations ---
@@ -788,12 +791,12 @@ fn lift_instr_x86(
         // --- Odds and ends that CPUID or compilers make reachable ---
         Mnemonic::Cmc => out.push("c->cf ^= 1;".to_string()),
         Mnemonic::Xgetbv => out.push("rt_x86_xgetbv(c);".to_string()),
-        // Without SMP effects to model, fences, prefetches and the spin-wait hint are NOPs,
-        // as in the x64 lifter.
+        // Guest threads run on host threads, so a fence must order the host's memory accesses
+        // too. Prefetches and the spin-wait hint have no effect to model.
+        Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence => {
+            out.push("__atomic_thread_fence(__ATOMIC_SEQ_CST);".to_string())
+        }
         Mnemonic::Pause
-        | Mnemonic::Mfence
-        | Mnemonic::Sfence
-        | Mnemonic::Lfence
         | Mnemonic::Prefetcht0
         | Mnemonic::Prefetcht1
         | Mnemonic::Prefetcht2
@@ -1318,85 +1321,10 @@ fn import_extra_pop(imp: &ResolvedImport) -> Option<u32> {
     if !caller_pops_import(imp) || cdecl_dll {
         return Some(0);
     }
-    if msvc_mangled_is_cdecl(&imp.symbol) {
+    if rosettost_ir::is_cdecl_mangled_name(&imp.symbol) {
         return Some(0);
     }
-    stdcall_decoration_bytes(&imp.symbol).or_else(|| known_stdcall_arg_bytes(&imp.symbol))
-}
-
-/// True for an MSVC C++ name whose calling-convention code is `A` (__cdecl), such as
-/// `?_Xlength_error@std@@YAXPBD@Z`. The caller pops cdecl arguments, so the stub needs no pop.
-/// Globals and static members (`Y`, `Z`, `C`, `D`, `K`, `L`, `S`, `T`) put the convention
-/// right after the access code; other members put a `this` qualifier in between.
-fn msvc_mangled_is_cdecl(symbol: &str) -> bool {
-    let Some(rest) = symbol
-        .strip_prefix('?')
-        .and_then(|s| s.split_once("@@").map(|(_, r)| r))
-    else {
-        return false;
-    };
-    let mut codes = rest.chars();
-    let cc = match codes.next() {
-        Some('Y' | 'Z' | 'C' | 'D' | 'K' | 'L' | 'S' | 'T') => codes.next(),
-        Some(_) => codes.nth(1),
-        None => None,
-    };
-    cc == Some('A')
-}
-
-/// Argument bytes from a stdcall decoration such as `_Sleep@4` or `Sleep@4`.
-fn stdcall_decoration_bytes(symbol: &str) -> Option<u32> {
-    let (_, n) = symbol.rsplit_once('@')?;
-    n.parse().ok()
-}
-
-/// Argument bytes of the undecorated stdcall APIs that reach a caller-popped adapter.
-fn known_stdcall_arg_bytes(symbol: &str) -> Option<u32> {
-    Some(match symbol {
-        "GetProcessHeap"
-        | "TlsAlloc"
-        | "IsDebuggerPresent"
-        | "IsThreadAFiber"
-        | "AreFileApisANSI"
-        | "DebugBreak"
-        | "GetCurrentProcessorNumber" => 0,
-        "SetUnhandledExceptionFilter"
-        | "UnhandledExceptionFilter"
-        | "RtlCaptureContext"
-        | "HeapDestroy"
-        | "ResumeThread"
-        | "IsValidCodePage"
-        | "FreeLibrary"
-        | "lstrlenA"
-        | "lstrlenW"
-        | "SetErrorMode"
-        | "FlsAlloc" => 4,
-        "RtlPcToFileHeader"
-        | "SetConsoleCtrlHandler"
-        | "SetFileAttributesA"
-        | "SetFileAttributesW"
-        | "HeapCompact"
-        | "IsDBCSLeadByteEx"
-        | "IsValidLocale"
-        | "EnumSystemLocalesA"
-        | "EnumSystemLocalesW"
-        | "lstrcmpA"
-        | "lstrcmpW"
-        | "lstrcmpiA"
-        | "lstrcmpiW"
-        | "lstrcpyA"
-        | "lstrcpyW"
-        | "LoadCursorA"
-        | "LoadCursorW"
-        | "LoadIconA"
-        | "LoadIconW" => 8,
-        "HeapValidate" | "HeapCreate" | "InitializeCriticalSectionEx" => 12,
-        "InitializeCriticalSection" => 4,
-        "InitializeCriticalSectionAndSpinCount" => 8,
-        "SaferCreateLevel" | "SaferComputeTokenFromLevel" => 20,
-        "RtlUnwind" | "GetOverlappedResult" | "VirtualProtect" => 16,
-        _ => return None,
-    })
+    rosettost_ir::x86_stdcall_arg_bytes(&imp.symbol)
 }
 
 /// C statement for a direct call to an import's x86 adapter, popping stdcall arguments the
@@ -1785,19 +1713,20 @@ fn is_setcc(m: Mnemonic) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::msvc_mangled_is_cdecl;
 
     #[test]
     fn msvc_mangled_calling_convention() {
         // Global __cdecl, global __stdcall, static member __cdecl.
-        assert!(msvc_mangled_is_cdecl("?_Xlength_error@std@@YAXPBD@Z"));
-        assert!(!msvc_mangled_is_cdecl("?f@@YGXH@Z"));
-        assert!(msvc_mangled_is_cdecl("?get@Cls@@SAHXZ"));
+        assert!(rosettost_ir::is_cdecl_mangled_name(
+            "?_Xlength_error@std@@YAXPBD@Z"
+        ));
+        assert!(!rosettost_ir::is_cdecl_mangled_name("?f@@YGXH@Z"));
+        assert!(rosettost_ir::is_cdecl_mangled_name("?get@Cls@@SAHXZ"));
         // Member functions: `this` qualifier, then __thiscall (E) or __cdecl (A).
-        assert!(!msvc_mangled_is_cdecl("?size@Vec@@QBEIXZ"));
-        assert!(msvc_mangled_is_cdecl("?vararg@Cls@@QAAXHZZ"));
+        assert!(!rosettost_ir::is_cdecl_mangled_name("?size@Vec@@QBEIXZ"));
+        assert!(rosettost_ir::is_cdecl_mangled_name("?vararg@Cls@@QAAXHZZ"));
         // Not MSVC C++ names.
-        assert!(!msvc_mangled_is_cdecl("HeapCreate"));
-        assert!(!msvc_mangled_is_cdecl("_Sleep@4"));
+        assert!(!rosettost_ir::is_cdecl_mangled_name("HeapCreate"));
+        assert!(!rosettost_ir::is_cdecl_mangled_name("_Sleep@4"));
     }
 }

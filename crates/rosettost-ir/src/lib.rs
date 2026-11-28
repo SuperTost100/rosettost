@@ -9,8 +9,9 @@ mod crt_catalog;
 pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
 mod x86_abi;
 pub use x86_abi::{
-    X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_x86_supported_lowering, parse_x86_sig,
-    x86_adapter_pops, x86_signature,
+    X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
+    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_signature,
+    x86_stdcall_arg_bytes,
 };
 mod seh_catalog;
 pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
@@ -880,8 +881,8 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ("kernel32.dll", "FreeLibraryAndExitThread") => glue!(
             "kernel32!FreeLibraryAndExitThread",
             Feature::Threading,
-            "pthread_exit",
-            "rt_api_exit_thread"
+            "pthread_exit with the second argument as the exit code",
+            "rt_api_free_library_and_exit_thread"
         ),
 
         // --- Locale & Codepages ---

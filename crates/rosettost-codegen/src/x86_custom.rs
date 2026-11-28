@@ -53,6 +53,9 @@ pub fn custom_adapter(sym: &str) -> Option<String> {
         "rt_api_crt___p__wcmdln" => ret_va("&g_x86_crt->wcmdln"),
         "rt_api_crt___p__pgmptr" => ret_va("&g_x86_crt->pgmptr"),
         "rt_api_crt___p__wpgmptr" => ret_va("&g_x86_crt->wpgmptr"),
+        // The x86 slots hold guest pointers to the tables (the native globals are host pointers).
+        "rt_api_crt___p__pctype" => ret_va("&g_x86_crt->pctype"),
+        "rt_api_crt___p__pwctype" => ret_va("&g_x86_crt->pwctype"),
         "rt_api_crt___p__tzname" | "rt_api_crt___tzname" => ret_va("g_x86_crt->tzname"),
         "rt_api_crt___sys_errlist" => "    c->rax = g_x86_crt->errlist;\n".into(),
         "rt_api_crt__get_initial_narrow_environment" => {

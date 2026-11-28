@@ -856,19 +856,31 @@ static uint32_t rt_pipe_accept_into(int fd, bool async) {
     return still ? 0u : 6u;
 }
 
+/* The OVERLAPPED an overlapped connect completes. x86 guests pass their own 20-byte one
+   (Internal at +0, InternalHigh at +4, hEvent at +16), which outlives the call, unlike a
+   converted copy would. */
+#ifdef RT_ARCH_X86
+#define RT_OV_SET_STATUS(ov, st) __atomic_store_n((uint32_t*)(void*)(ov), (uint32_t)(st), __ATOMIC_RELEASE)
+#define RT_OV_SET_INFO(ov, n) do { uint32_t _n = (uint32_t)(n); memcpy((ov) + 4, &_n, 4); } while (0)
+#define RT_OV_EVENT(ov) ((uint64_t)(int64_t)(int32_t)rd32((uint64_t)(uintptr_t)(ov) + 16))
+#else
+#define RT_OV_SET_STATUS(ov, st) __atomic_store_n((uint64_t*)(void*)(ov), (uint64_t)(st), __ATOMIC_RELEASE)
+#define RT_OV_SET_INFO(ov, n) do { uint64_t _n = (uint64_t)(n); memcpy((ov) + 8, &_n, 8); } while (0)
+#define RT_OV_EVENT(ov) rd64((uint64_t)(uintptr_t)(ov) + 24)
+#endif
 typedef struct { int fd; uint8_t *ov; } RtPipeConnectJob;
 static void *rt_pipe_connect_thread(void *p) {
     RtPipeConnectJob *j = (RtPipeConnectJob*)p;
     uint32_t err = rt_pipe_accept_into(j->fd, true);
     /* STATUS_CANCELLED, STATUS_PIPE_BROKEN */
-    uint64_t status = err == 0 ? 0ULL : err == 995 ? 0xC0000120ULL : 0xC000014BULL, zero = 0, ev = 0;
+    uint64_t status = err == 0 ? 0ULL : err == 995 ? 0xC0000120ULL : 0xC000014BULL, ev = 0;
     pthread_mutex_lock(&g_pipe_mu);
     g_pipe_inst[j->fd].conn_pending = false;
     if (!g_pipe_inst[j->fd].conn_cancel) pthread_detach(pthread_self()); /* else the canceller joins */
     pthread_mutex_unlock(&g_pipe_mu);
-    memcpy(j->ov + 8, &zero, 8);
-    __atomic_store_n((uint64_t*)(void*)j->ov, status, __ATOMIC_RELEASE);
-    memcpy(&ev, j->ov + 24, 8);
+    RT_OV_SET_INFO(j->ov, 0);
+    RT_OV_SET_STATUS(j->ov, status);
+    ev = RT_OV_EVENT(j->ov);
     if (ev) rt_win_event_op(ev, 0); else rt_ko_broadcast();
     free(j);
     return NULL;
@@ -889,9 +901,8 @@ static uint64_t rt_win_connect_named_pipe(uint64_t h, uint8_t *ov) {
         RtPipeConnectJob *j = (RtPipeConnectJob*)malloc(sizeof(RtPipeConnectJob));
         if (!j) { g_last_error = 8; return 0; }
         j->fd = fd; j->ov = ov;
-        uint64_t st_pending = 0x103; /* STATUS_PENDING */
-        memcpy(ov, &st_pending, 8);
-        uint64_t ev = 0; memcpy(&ev, ov + 24, 8);
+        RT_OV_SET_STATUS(ov, 0x103); /* STATUS_PENDING */
+        uint64_t ev = RT_OV_EVENT(ov);
         if (ev) rt_win_event_op(ev, 1);
         /* The worker is created under the lock, so it cannot finish before it is recorded. */
         pthread_mutex_lock(&g_pipe_mu);

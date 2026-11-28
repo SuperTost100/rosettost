@@ -1730,10 +1730,15 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     int prot = PROT_READ | ((is_write || is_copy) ? PROT_WRITE : 0);
     int flags = (fd < 0) ? (MAP_PRIVATE | MAP_ANON) : (is_copy ? MAP_PRIVATE : MAP_SHARED);
 #ifdef RT_ARCH_X86
-    uint32_t view_va = rt_x86_pages_alloc(len, 0x10000u, 0x40000u);
+    /* The host maps whole host pages (16 KiB on Apple Silicon), so the view reserves all of them
+       and no other allocation can share one. */
+    size_t hp = (size_t)sysconf(_SC_PAGESIZE);
+    size_t span = (len + hp - 1u) & ~(hp - 1u);
+    uint32_t view_va = rt_x86_pages_alloc(span, hp > 0x10000u ? (uint32_t)hp : 0x10000u, 0x40000u);
     if (!view_va) { g_last_error = 8; return 0; }
     void *p = mmap(g_x86_mem + view_va, len, prot, flags | MAP_FIXED, fd, (off_t)off);
-    if (p == MAP_FAILED) { int e = errno; rt_x86_pages_free(view_va, len); g_last_error = rt_errno_to_win32(e); return 0; }
+    if (p == MAP_FAILED) { int e = errno; rt_x86_pages_free(view_va, span); g_last_error = rt_errno_to_win32(e); return 0; }
+    len = span;
 #else
     void *p = mmap(NULL, len, prot, flags, fd, (off_t)off);
     if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
@@ -2693,13 +2698,15 @@ static void rt_win_delete_cs(void *slot) {
 }
 
 /* A pointer-sized guest slot holding a native object the glue created: 8 bytes on 64-bit guests,
-   a 4-byte guest address on x86 (the object comes from the arena). */
+   a 4-byte guest address on x86 (the object comes from the arena).
+   The object is published with a release store and read with an acquire load, so a thread that
+   sees it also sees it initialized. */
 #ifdef RT_ARCH_X86
-static inline void *rt_slot_get(const void *slot) { uint32_t g; memcpy(&g, slot, 4); return rt_x86_host(g); }
-static inline void rt_slot_set(void *slot, const void *p) { uint32_t g = rt_x86_va_of(p); memcpy(slot, &g, 4); }
+static inline void *rt_slot_get(void *slot) { return rt_x86_host(__atomic_load_n((uint32_t*)slot, __ATOMIC_ACQUIRE)); }
+static inline void rt_slot_set(void *slot, const void *p) { __atomic_store_n((uint32_t*)slot, rt_x86_va_of(p), __ATOMIC_RELEASE); }
 #else
-static inline void *rt_slot_get(const void *slot) { void *p; memcpy(&p, slot, sizeof(p)); return p; }
-static inline void rt_slot_set(void *slot, const void *p) { memcpy(slot, &p, sizeof(p)); }
+static inline void *rt_slot_get(void *slot) { return __atomic_load_n((void**)slot, __ATOMIC_ACQUIRE); }
+static inline void rt_slot_set(void *slot, const void *p) { __atomic_store_n((void**)slot, (void*)p, __ATOMIC_RELEASE); }
 #endif
 
 /* An SRWLOCK (pointer-sized, SRWLOCK_INIT is 0) holds a lazily created reader/writer lock. */

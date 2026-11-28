@@ -30,6 +30,13 @@ static inline __attribute__((noreturn)) void rt_x86_oob(uint32_t va, uint64_t sz
     fprintf(stderr, "[rosettost trap] x86 out-of-bounds memory access at 0x%08x (size %llu)\n", va, (unsigned long long)sz);
     _exit(125);
 }
+/* div/idiv raised #DE (1: zero divisor, 2: quotient too large). x86 guests can't dispatch
+   exceptions yet, so the app stops with the exception Windows would raise. */
+static inline __attribute__((noreturn)) void rt_x86_divide_fault(unsigned kind, uint32_t rva) {
+    fprintf(stderr, "[rosettost trap] x86 guest raised %s at RVA 0x%x; x86 exception handling is not supported yet\n",
+            kind == 1 ? "EXCEPTION_INT_DIVIDE_BY_ZERO (0xC0000094)" : "EXCEPTION_INT_OVERFLOW (0xC0000095)", rva);
+    _exit(125);
+}
 /* Every guest access goes through here: the whole range must lie inside the arena and above the NULL guard. */
 static inline void *rt_x86_ptr(uint32_t va, size_t sz) {
     if (va < RT_X86_NULL_GUARD || (uint64_t)va + (uint64_t)sz > RT_X86_ARENA_SIZE) rt_x86_oob(va, sz);
@@ -638,13 +645,23 @@ static void rt_x86_region_set_state(uint32_t va, uint32_t len, uint32_t state) {
 }
 
 /* Puts fresh zero pages under [va, va+len), so freed memory gives its RAM back. */
+static uint32_t g_x86_host_page = 4096u;
+/* Fresh mmap pages replace the whole host pages inside [va, va+len), which gives their RAM back;
+   the partial host pages at either end (4 KiB guest pages on a 16 KiB-page host) are cleared in
+   place, because remapping them would also erase their neighbours. */
 static void rt_x86_zero_pages(uint32_t va, uint32_t len) {
-    if (len >= 0x10000u) {
+    uint32_t hp = g_x86_host_page;
+    uint32_t lo = (va + hp - 1u) & ~(hp - 1u), hi = (va + len) & ~(hp - 1u);
+    if (len >= 0x10000u && hi > lo) {
         int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
 #ifdef MAP_NORESERVE
         flags |= MAP_NORESERVE;
 #endif
-        if (mmap(g_x86_mem + va, len, PROT_READ | PROT_WRITE, flags, -1, 0) != MAP_FAILED) return;
+        if (mmap(g_x86_mem + lo, hi - lo, PROT_READ | PROT_WRITE, flags, -1, 0) != MAP_FAILED) {
+            memset(g_x86_mem + va, 0, lo - va);
+            memset(g_x86_mem + hi, 0, va + len - hi);
+            return;
+        }
     }
     memset(g_x86_mem + va, 0, len);
 }
@@ -695,6 +712,7 @@ void rt_x86_pages_free(uint32_t va, size_t len) {
     pthread_mutex_unlock(&g_x86_pages_mu);
     /* A file view is replaced by fresh pages; zeroing it in place would write to the file. */
     if (mapped) {
+        n = (n + g_x86_host_page - 1u) & ~(g_x86_host_page - 1u);
         int flags = MAP_PRIVATE | MAP_ANON | MAP_FIXED;
 #ifdef MAP_NORESERVE
         flags |= MAP_NORESERVE;
@@ -736,7 +754,7 @@ static uint32_t rt_x86_virtual_alloc(uint32_t addr, uint32_t size, uint32_t type
             rt_x86_region_set_state(va, addr ? (uint32_t)(end - va) : (size + 0xFFFu) & ~0xFFFu, 0x2000u);
             pthread_mutex_unlock(&g_x86_pages_mu);
         }
-        return addr ? addr & ~0xFFFu : va;
+        return va; /* a reservation starts at the 64 KiB boundary at or below addr */
     }
     /* MEM_COMMIT inside an existing reservation: the pages are already there, and zero. */
     uint32_t lo = addr & ~0xFFFu;
@@ -1013,9 +1031,17 @@ static bool rt_x86_arena_init(void) {
 #ifdef MAP_NORESERVE
     flags |= MAP_NORESERVE;
 #endif
+    /* The base is aligned to the arena size, so a host pointer aligned to any power of two up
+       to 2 GiB is a guest address with the same alignment (_aligned_malloc, posix_memalign). */
     size_t total = (size_t)RT_X86_ARENA_SIZE + RT_X86_GUARD_SIZE;
-    void *mem = mmap(NULL, total, PROT_NONE, flags, -1, 0);
-    if (mem == MAP_FAILED) { perror("mmap x86 arena"); return false; }
+    size_t span = total + (size_t)RT_X86_ARENA_SIZE;
+    uint8_t *raw = (uint8_t *)mmap(NULL, span, PROT_NONE, flags, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap x86 arena"); return false; }
+    uint8_t *mem = (uint8_t *)(((uintptr_t)raw + RT_X86_ARENA_SIZE - 1u) & ~(uintptr_t)(RT_X86_ARENA_SIZE - 1u));
+    if (mem > raw) munmap(raw, (size_t)(mem - raw));
+    if (raw + span > mem + total) munmap(mem + total, (size_t)(raw + span - (mem + total)));
+    long hp = sysconf(_SC_PAGESIZE);
+    if (hp > 4096 && hp <= 0x10000 && (hp & (hp - 1)) == 0) g_x86_host_page = (uint32_t)hp;
     if (mprotect((uint8_t *)mem + RT_X86_NULL_GUARD, (size_t)RT_X86_ARENA_SIZE - RT_X86_NULL_GUARD, PROT_READ | PROT_WRITE) != 0) {
         perror("mprotect x86 arena");
         return false;
@@ -1108,6 +1134,10 @@ static inline uint64_t rt_x86_addr(uint32_t va) {
     if (va == 0) return 0;
     if (va < RT_X86_NULL_GUARD || va >= RT_X86_ARENA_SIZE) rt_x86_oob(va, 1);
     return (uint64_t)(uintptr_t)(g_x86_mem + va);
+}
+/* A guest address read from guest memory as a host pointer, or NULL when it isn't one. */
+static inline uint64_t rt_x86_host_or_null(uint32_t va) {
+    return (va >= RT_X86_NULL_GUARD && va < RT_X86_ARENA_SIZE) ? (uint64_t)(uintptr_t)(g_x86_mem + va) : 0;
 }
 /* A handle that is a pointer to a native object (find handles): translated like a pointer,
    while INVALID_HANDLE_VALUE and small values keep their meaning. */
@@ -1533,14 +1563,17 @@ fn emit_from_signature(out: &mut String, sym: &str, sig: &X86Sig) {
             X86Arg::StrLen(u, i) => format!("rt_x86_strn(a[{k}], {u}u, (int32_t)a[{i}])"),
             X86Arg::StrOrAtom(u) => format!("rt_x86_str_or_atom(a[{k}], {u}u)"),
             X86Arg::Module => format!("rt_x86_hmod_in(a[{k}])"),
-            X86Arg::OutHandle | X86Arg::OutSize | X86Arg::OutPtr => {
+            X86Arg::OutHandle | X86Arg::OutSize | X86Arg::OutPtr | X86Arg::OutOnlyPtr => {
                 let init = match arg {
                     X86Arg::OutHandle => format!("(uint64_t)(int64_t)(int32_t)rd32_x86(a[{k}])"),
                     X86Arg::OutSize => format!("(uint64_t)rd32_x86(a[{k}])"),
-                    _ => format!("rt_x86_addr(rd32_x86(a[{k}]))"),
+                    // An in-out slot may hold garbage the lowering never reads (strtok_s's context
+                    // on the first call): anything that isn't a guest address passes as NULL.
+                    X86Arg::OutPtr => format!("rt_x86_host_or_null(rd32_x86(a[{k}]))"),
+                    _ => format!("((void)rt_x86_ptr(a[{k}], 4), 0)"),
                 };
                 writeln!(out, "    uint64_t t{k} = a[{k}] ? {init} : 0;").unwrap();
-                let back = if *arg == X86Arg::OutPtr {
+                let back = if matches!(arg, X86Arg::OutPtr | X86Arg::OutOnlyPtr) {
                     format!("rt_x86_ptr_out(t{k})")
                 } else {
                     format!("rt_x86_to_guest(t{k})")
@@ -1661,8 +1694,9 @@ fn custom_adapter(sym: &str) -> Option<String> {
         // if a 32-bit app depends on a read-only page faulting.
         "rt_api_virtual_protect" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t va = rd32_x86(esp), sz = rd32_x86(esp + 4u), old_va = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    if (va < RT_X86_NULL_GUARD || va >= RT_X86_ARENA_SIZE || sz > RT_X86_ARENA_SIZE - va) { g_last_error = 487; c->rax = 0; return; }\n    if (!old_va) { g_last_error = 998; c->rax = 0; return; }\n    wr32_x86(old_va, 0x04u); c->rax = 1;\n".into(),
         "rt_api_virtual_query" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t va = rd32_x86(esp), out_va = rd32_x86(esp + 4u), len = rd32_x86(esp + 8u);\n    c->rsp = (uint32_t)(esp + 12u);\n    c->rax = rt_x86_virtual_query(va, out_va, len);\n".into(),
-        // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4.
-        "rt_api_get_overlapped_result" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    uint8_t ov[32]; memset(ov, 0, sizeof(ov));\n    if (ov_va) { uint64_t st = rd32_x86(ov_va), n = rd32_x86(ov_va + 4u); memcpy(ov, &st, 8); memcpy(ov + 8, &n, 8); }\n    c->rax = (uint32_t)rt_win_overlapped_result((uint64_t)(int64_t)(int32_t)h, ov_va ? ov : NULL, (uint32_t*)(uintptr_t)rt_x86_buf(n_va, 4), wait != 0);\n".into(),
+        // The guest's 20-byte OVERLAPPED holds Internal at +0 and InternalHigh at +4. A pending
+        // operation (an overlapped ConnectNamedPipe) completes into it, so a wait polls it.
+        "rt_api_get_overlapped_result" => "    uint32_t esp = (uint32_t)c->rsp;\n    uint32_t h = rd32_x86(esp), ov_va = rd32_x86(esp + 4u), n_va = rd32_x86(esp + 8u), wait = rd32_x86(esp + 12u);\n    c->rsp = (uint32_t)(esp + 16u);\n    (void)h;\n    if (!ov_va) { g_last_error = 87; c->rax = 0; return; }\n    uint32_t *st_p = (uint32_t *)rt_x86_ptr(ov_va, 8);\n    for (;;) {\n        uint32_t st = __atomic_load_n(st_p, __ATOMIC_ACQUIRE);\n        if (st != 0x103u) {\n            if (n_va) wr32_x86(n_va, rd32_x86(ov_va + 4u));\n            if (st == 0) { c->rax = 1; return; }\n            g_last_error = rt_ntstatus_to_win32(st); c->rax = 0; return;\n        }\n        if (!wait) { g_last_error = 996; c->rax = 0; return; }\n        rt_win_sleep(1);\n    }\n".into(),
         "rt_api_get_command_line_a" => "    c->rax = g_x86_cmdline_a_va;\n".into(),
         "rt_api_get_command_line_w" => "    c->rax = g_x86_cmdline_w_va;\n".into(),
         // Win32 x86 SYSTEM_INFO is 36 bytes (not 48 bytes as on Win64).

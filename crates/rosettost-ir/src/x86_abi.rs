@@ -32,6 +32,7 @@
 //! | `sl<k>` / `wl<k>` | string of `arg k` units, or NUL-terminated when `arg k` is negative |
 //! | `so` / `wo` | string or integer atom (below 0x10000), as resource and procedure names |
 //! | `ph` / `pz` / `pp` | in-out `HANDLE*` / `SIZE_T*` / `void*` slot: 4 bytes in the guest, 8 natively |
+//! | `po` | output-only `void*` slot: its old contents are not read |
 //! | `ha<k>` | array of `arg k` handles |
 //! | `av` / `awv` | NULL-terminated array of narrow / wide string pointers (argv, envp) |
 //! | `sa` | `SECURITY_ATTRIBUTES*` |
@@ -70,6 +71,7 @@ pub enum X86Arg {
     OutHandle,
     OutSize,
     OutPtr,
+    OutOnlyPtr,
     HandleArray(usize),
     Argv(u32),
     SecAttrs,
@@ -174,6 +176,7 @@ fn parse_arg(tok: &str) -> Result<X86Arg, String> {
         "ph" => X86Arg::OutHandle,
         "pz" => X86Arg::OutSize,
         "pp" => X86Arg::OutPtr,
+        "po" => X86Arg::OutOnlyPtr,
         "av" => X86Arg::Argv(1),
         "awv" => X86Arg::Argv(2),
         "sa" => X86Arg::SecAttrs,
@@ -333,6 +336,8 @@ pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
     "rt_api_crt__initialize_onexit_table",
     "rt_api_crt__register_onexit_function",
     "rt_api_crt__execute_onexit_table",
+    "rt_api_crt___p__pctype",
+    "rt_api_crt___p__pwctype",
     "rt_api_crt___p__tzname",
     "rt_api_crt___tzname",
     "rt_api_crt___sys_errlist",
@@ -465,7 +470,7 @@ pub fn lookup_x86_api(
     if crt_dll && let Some(n) = name {
         let sym = x86_crt_override(dll_lower, n).or_else(|| x86_only_crt(n));
         if let Some(sym) = sym {
-            return Some(ApiSpec {
+            return is_x86_supported_lowering(sym).then_some(ApiSpec {
                 canonical_id: sym,
                 kind: crate::LoweringKind::MinimalGlue,
                 feature: Some(crate::Feature::Crt),
@@ -474,7 +479,115 @@ pub fn lookup_x86_api(
             });
         }
     }
-    spec.filter(|s| is_x86_supported_lowering(s.lowering_symbol))
+    let spec = spec.filter(|s| is_x86_supported_lowering(s.lowering_symbol))?;
+    // A stdcall import whose adapter leaves the arguments needs its argument size at the call
+    // site; without one it would trap when called, so it counts as unsupported.
+    if !crt_dll && !x86_adapter_pops(spec.lowering_symbol) {
+        let n = name?;
+        if !crate::is_cdecl_mangled_name(n) && x86_stdcall_arg_bytes(n).is_none() {
+            return None;
+        }
+    }
+    Some(spec)
+}
+
+/// True for an MSVC C++ name whose calling-convention code is `A` (__cdecl), such as
+/// `?_Xlength_error@std@@YAXPBD@Z`. The caller pops cdecl arguments, so the stub needs no pop.
+/// Globals and static members (`Y`, `Z`, `C`, `D`, `K`, `L`, `S`, `T`) put the convention
+/// right after the access code; other members put a `this` qualifier in between.
+pub fn is_cdecl_mangled_name(symbol: &str) -> bool {
+    let Some(rest) = symbol
+        .strip_prefix('?')
+        .and_then(|s| s.split_once("@@").map(|(_, r)| r))
+    else {
+        return false;
+    };
+    let mut codes = rest.chars();
+    let cc = match codes.next() {
+        Some('Y' | 'Z' | 'C' | 'D' | 'K' | 'L' | 'S' | 'T') => codes.next(),
+        Some(_) => codes.nth(1),
+        None => None,
+    };
+    cc == Some('A')
+}
+
+/// Argument bytes the call site pops for a stdcall import whose adapter is shared by imports
+/// with different argument counts: from the decoration (`_Sleep@4`), or from this table.
+pub fn x86_stdcall_arg_bytes(name: &str) -> Option<u32> {
+    if let Some((_, n)) = name.rsplit_once('@')
+        && let Ok(n) = n.parse()
+    {
+        return Some(n);
+    }
+    Some(match name {
+        "GetProcessHeap"
+        | "TlsAlloc"
+        | "IsDebuggerPresent"
+        | "IsThreadAFiber"
+        | "AreFileApisANSI"
+        | "DebugBreak"
+        | "DbgBreakPoint"
+        | "GetCurrentProcessorNumber"
+        | "UnregisterApplicationRestart" => 0,
+        "SetUnhandledExceptionFilter"
+        | "UnhandledExceptionFilter"
+        | "RtlCaptureContext"
+        | "HeapDestroy"
+        | "ResumeThread"
+        | "IsValidCodePage"
+        | "FreeLibrary"
+        | "lstrlenA"
+        | "lstrlenW"
+        | "SetErrorMode"
+        | "FlsAlloc"
+        | "InitializeCriticalSection"
+        | "DeleteProcThreadAttributeList" => 4,
+        "RtlPcToFileHeader"
+        | "SetConsoleCtrlHandler"
+        | "SetFileAttributesA"
+        | "SetFileAttributesW"
+        | "HeapCompact"
+        | "IsDBCSLeadByteEx"
+        | "IsValidLocale"
+        | "EnumSystemLocalesA"
+        | "EnumSystemLocalesW"
+        | "lstrcmpA"
+        | "lstrcmpW"
+        | "lstrcmpiA"
+        | "lstrcmpiW"
+        | "lstrcpyA"
+        | "lstrcpyW"
+        | "LoadCursorA"
+        | "LoadCursorW"
+        | "LoadIconA"
+        | "LoadIconW"
+        | "InitializeCriticalSectionAndSpinCount"
+        | "FreeLibraryWhenCallbackReturns"
+        | "RegisterApplicationRestart"
+        | "RegUnLoadKeyA"
+        | "RegUnLoadKeyW" => 8,
+        "HeapValidate"
+        | "HeapCreate"
+        | "InitializeCriticalSectionEx"
+        | "RtlLookupFunctionEntry"
+        | "RegLoadKeyA"
+        | "RegLoadKeyW"
+        | "RegRestoreKeyA"
+        | "RegRestoreKeyW"
+        | "RegSaveKeyA"
+        | "RegSaveKeyW" => 12,
+        "RtlUnwind"
+        | "GetOverlappedResult"
+        | "VirtualProtect"
+        | "RegReplaceKeyA"
+        | "RegReplaceKeyW"
+        | "RegSaveKeyExA"
+        | "RegSaveKeyExW" => 16,
+        "SaferCreateLevel" | "SaferComputeTokenFromLevel" => 20,
+        "RtlUnwindEx" => 24,
+        "RtlVirtualUnwind" => 32,
+        _ => return None,
+    })
 }
 
 fn x86_sig_text(sym: &str) -> Option<&'static str> {
@@ -545,6 +658,105 @@ mod tests {
         assert_eq!(c.pop_bytes(), 0);
         assert!(parse_x86_sig("rt_api_x", "...,u>i").is_err());
         assert!(parse_x86_sig("rt_api_x", "b5>i").is_err());
+    }
+
+    #[test]
+    fn every_crt_override_has_an_adapter() {
+        let names = [
+            "time",
+            "localtime",
+            "gmtime",
+            "mktime",
+            "_mkgmtime",
+            "ctime",
+            "difftime",
+            "_ftime",
+            "_utime",
+            "_stat",
+            "_stati64",
+            "_wstat",
+            "_wstati64",
+            "_fstat",
+            "_fstati64",
+            "_findfirst",
+            "_findfirsti64",
+            "_findnext",
+            "_findnexti64",
+            "_wfindfirst",
+            "_wfindfirsti64",
+            "_wfindnext",
+            "_wfindnexti64",
+        ];
+        for n in names {
+            let sym = x86_crt_override("msvcrt.dll", n).unwrap();
+            assert!(
+                is_x86_supported_lowering(sym),
+                "{n} -> {sym} has no x86 adapter"
+            );
+        }
+        for n in [
+            "_ftol",
+            "_ftol2",
+            "_ftol2_sse",
+            "_except_handler3",
+            "_setjmp3",
+            "_adjust_fdiv",
+        ] {
+            assert!(is_x86_supported_lowering(x86_only_crt(n).unwrap()), "{n}");
+        }
+    }
+
+    #[test]
+    fn caller_popped_stdcall_imports_have_an_argument_size() {
+        use rosettost_pe::ImportSymbol;
+        // Every name that resolves to a lowering whose adapter leaves its arguments must be
+        // admitted only with a known size, and the shared ones in the catalog all have one.
+        let src = [
+            include_str!("lib.rs"),
+            include_str!("sys_catalog.rs"),
+            include_str!("seh_catalog.rs"),
+        ]
+        .concat();
+        let mut checked = 0;
+        for name in src
+            .split('"')
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            for dll in ["kernel32.dll", "advapi32.dll", "ntdll.dll", "user32.dll"] {
+                let Some(spec) = crate::lookup_api(dll, &ImportSymbol::ByName(name.to_string()))
+                else {
+                    continue;
+                };
+                if !is_x86_supported_lowering(spec.lowering_symbol)
+                    || x86_adapter_pops(spec.lowering_symbol)
+                {
+                    continue;
+                }
+                checked += 1;
+                assert!(
+                    x86_stdcall_arg_bytes(name).is_some(),
+                    "{dll}!{name} ({}) has no argument size",
+                    spec.lowering_symbol
+                );
+                assert!(
+                    crate::lookup_api_for_arch(
+                        rosettost_pe::Architecture::X86,
+                        dll,
+                        &ImportSymbol::ByName(name.to_string())
+                    )
+                    .is_some()
+                );
+            }
+        }
+        assert!(checked > 40, "only {checked} caller-popped imports found");
+        assert!(
+            crate::lookup_api_for_arch(
+                rosettost_pe::Architecture::X86,
+                "kernel32.dll",
+                &ImportSymbol::ByName("RegisterApplicationRestart".into())
+            )
+            .is_some()
+        );
     }
 
     #[test]

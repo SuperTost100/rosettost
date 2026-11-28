@@ -241,3 +241,89 @@ fn x86_sockets_over_loopback() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+const REVIEW_EXPECTED: &str = "strtol=42 rest=x strtok_s=a
+connect pending=1 signaled=1 result=1 internal=0
+aligned 64k=1 256m=1
+variant copy=0 val=-1 clear=0
+bstr realloc=1 len=5 same=1
+pctype upper=1
+virtualalloc base=1 release=1
+freelibrary_exit=42
+restart=0
+wfindfirsti64=1 name=x86api_review.tmp next=-1
+srw=80000
+review=ok
+";
+
+/// Findings from the review of the x86 bridge, each of which trapped, hung or returned the
+/// wrong value before its fix.
+#[test]
+fn x86_bridge_review_regressions() {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
+        return;
+    }
+    let dir = scratch("review");
+    let bin = build(
+        "i686-w64-mingw32-gcc",
+        "x86api_review.c",
+        &dir,
+        "review",
+        &["-loleaut32"],
+    );
+    assert_output(
+        &run(&bin, &dir, &[]),
+        0,
+        REVIEW_EXPECTED,
+        "x86 review fixture",
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// div/idiv raise #DE like the x64 lifter (here a trap naming the exception), fences order host
+/// memory, and a segment register operand traps instead of reading EAX.
+#[test]
+fn x86_divide_errors_fences_and_unmodelled_registers() {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
+        return;
+    }
+    let dir = scratch("divide");
+    let bin = build(
+        "i686-w64-mingw32-gcc",
+        "x86api_divide.c",
+        &dir,
+        "divide",
+        &["-msse2"],
+    );
+    assert_output(
+        &run(&bin, &dir, &[]),
+        0,
+        "div=-3 udiv=1333333333 flag=2\n",
+        "x86 divide",
+    );
+    for (arg, exception) in [
+        ("zero", "EXCEPTION_INT_DIVIDE_BY_ZERO (0xC0000094)"),
+        ("overflow", "EXCEPTION_INT_OVERFLOW (0xC0000095)"),
+        ("segment", "unsupported register at RVA"),
+    ] {
+        let out = run(&bin, &dir, &[arg]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(125), "{arg}: {stderr}");
+        assert!(stderr.contains(exception), "{arg}: {stderr}");
+    }
+    let app = dir.join("divide.app");
+    let emit = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--emit-only"])
+        .arg(dir.join("divide.exe"))
+        .arg("-o")
+        .arg(&app)
+        .output()
+        .unwrap();
+    check(&emit, "rosettost convert --emit-only");
+    let src = fs::read_to_string(app.join("Contents/RosettostSource/translated.c")).unwrap();
+    assert!(
+        src.contains("__atomic_thread_fence(__ATOMIC_SEQ_CST)"),
+        "mfence was lifted without a host fence"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

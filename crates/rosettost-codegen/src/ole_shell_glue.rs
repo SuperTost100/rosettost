@@ -133,10 +133,11 @@ static uint32_t rt_variant_clear(CpuState *c, uint64_t v) {
     if (hr) return hr;
     if (rt_variant_unsupported(v, vt)) return RT_DISP_E_BADVARTYPE;
     /* A VT_BYREF value belongs to someone else: only the type is reset. */
-    if (!(vt & RT_VT_BYREF)) {
+    /* Only BSTR and object payloads are pointers; reading a scalar as one would trap on x86. */
+    if (vt == RT_VT_BSTR) rt_bstr_free(RT_OLE_RDP(v + 8u));
+    else if (vt == RT_VT_DISPATCH || vt == RT_VT_UNKNOWN) {
         uint64_t val = RT_OLE_RDP(v + 8u);
-        if (vt == RT_VT_BSTR) rt_bstr_free(val);
-        else if ((vt == RT_VT_DISPATCH || vt == RT_VT_UNKNOWN) && val) rt_com_call(c, val, 2);
+        if (val) rt_com_call(c, val, 2);
     }
     RT_OLE_WR16(v, RT_VT_EMPTY);
     return RT_S_OK;
@@ -153,7 +154,7 @@ static uint32_t rt_variant_copy(CpuState *c, uint64_t dst, uint64_t src) {
     hr = rt_variant_clear(c, dst);
     if (hr) return hr;
     memmove(RT_OLE_HOST(dst, RT_VARIANT_SIZE), RT_OLE_HOST(src, RT_VARIANT_SIZE), RT_VARIANT_SIZE);
-    if (vt & RT_VT_BYREF) return RT_S_OK;
+    if (vt != RT_VT_BSTR && vt != RT_VT_DISPATCH && vt != RT_VT_UNKNOWN) return RT_S_OK;
     uint64_t val = RT_OLE_RDP(src + 8u);
     if (vt == RT_VT_BSTR && val) {
         uint64_t b = rt_bstr_alloc(val, rt_bstr_byte_len(val));

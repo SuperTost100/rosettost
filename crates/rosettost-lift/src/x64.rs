@@ -1851,10 +1851,11 @@ fn lift_instruction(
             .push("{ uint64_t _f = rd64(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string()),
         Mnemonic::Cpuid => out.push("rt_cpuid(c);".to_string()),
         Mnemonic::Xgetbv => out.push("rt_xgetbv(c);".to_string()),
+        // Guest threads run on host threads, so a fence orders the host's memory accesses too.
+        Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence => {
+            out.push("__atomic_thread_fence(__ATOMIC_SEQ_CST);".to_string())
+        }
         Mnemonic::Pause
-        | Mnemonic::Mfence
-        | Mnemonic::Sfence
-        | Mnemonic::Lfence
         | Mnemonic::Prefetcht0
         | Mnemonic::Prefetcht1
         | Mnemonic::Prefetcht2

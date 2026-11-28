@@ -249,6 +249,8 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_tls_get_value" => "c->rax = rt_win_tls_get((uint32_t)c->rcx);",
         "rt_api_tls_set_value" => "c->rax = rt_win_tls_set((uint32_t)c->rcx, c->rdx);",
         "rt_api_exit_thread" => "rt_win_exit_thread((uint32_t)c->rcx);",
+        // FreeLibraryAndExitThread(module, code): the statically linked module stays loaded.
+        "rt_api_free_library_and_exit_thread" => "rt_win_exit_thread((uint32_t)c->rdx);",
 
         // --- Locale & Strings ---
         "rt_api_get_cp_info" => {
