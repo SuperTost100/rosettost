@@ -45,12 +45,33 @@ static __declspec(noinline) int twice(int v) { return 2 * v; }
 static int g_value = 1234;
 static int *volatile g_value_ptr = &g_value;
 
+/* Function pointers at odd offsets in a packed table. */
+static __declspec(noinline) int op_div(int a, int b) { return a / b; }
+static __declspec(noinline) int op_mod(int a, int b) { return a % b; }
+#pragma pack(push, 1)
+struct packed_op {
+    char tag;
+    int (*fn)(int, int);
+};
+#pragma pack(pop)
+static const struct packed_op g_packed_ops[] = {{'d', op_div}, {'m', op_mod}};
+
+/* Only reached through `lea eax, [lea_target]`, which holds the address in a displacement. */
+__attribute__((used, noinline)) int lea_target(int v) { return v + 100; }
+static __declspec(noinline) int call_through_lea(int v) {
+    int (*fn)(int);
+    __asm__ volatile("leal _lea_target, %0" : "=r"(fn));
+    return fn(v);
+}
+
 void entry(void) {
     check("loaded_at_preferred_base", (uintptr_t)GetModuleHandleA(0) == 0x01000000u);
     volatile int i = 1;
     check("data_function_table", g_ops[0](6, 7) == 13 && g_ops[i](6, 7) == 42 && g_ops[2](6, 7) == -1);
     int (*volatile code_ptr)(int) = twice;
     check("code_function_pointer", code_ptr(21) == 42 && apply(op_mul, 3, 5) == 15);
+    check("packed_function_table", g_packed_ops[i - 1].fn(17, 5) == 3 && g_packed_ops[i].fn(17, 5) == 2);
+    check("lea_function_address", call_through_lea(5) == 105);
     check("absolute_data_pointer", *g_value_ptr == 1234);
 
     /* 384 MiB from the heap: more than the old 64 MiB arena held. */

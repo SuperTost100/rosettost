@@ -54,14 +54,15 @@ impl Lifter for X86Lifter {
             }
         }
         // An image linked without relocations has no list of its pointers, so look for them in
-        // its data instead: every aligned word that holds an address in an executable section.
-        // This can also pick up a jump table entry or a constant, which only adds an extra
-        // function that nothing calls.
+        // its data instead: every 4-byte window, at any offset because packed structs hold
+        // unaligned pointers, that holds an address in an executable section. This can also
+        // pick up a jump table entry or a constant, which only adds an extra function that
+        // nothing calls.
         if pe.relocs_stripped {
             for s in pe.sections.iter().filter(|s| !s.executable) {
                 let start = s.raw_offset as usize;
                 let end = start.saturating_add(s.raw_size as usize).min(pe.raw.len());
-                let mut pos = start.next_multiple_of(4);
+                let mut pos = start;
                 while pos + 4 <= end {
                     let va = u32::from_le_bytes(pe.raw[pos..pos + 4].try_into().unwrap());
                     if let Some(target_rva) = va_to_rva(pe, va)
@@ -69,7 +70,7 @@ impl Lifter for X86Lifter {
                     {
                         enqueue(target_rva, &mut func_queue, &mut known_funcs);
                     }
-                    pos += 4;
+                    pos += 1;
                 }
             }
         }
@@ -198,10 +199,15 @@ fn decode_function_x86(
             {
                 table_candidates.push(disp_rva);
             }
-            for op in 0..instr.op_count() {
-                if instr.op_kind(op) == OpKind::Immediate32
-                    && let Some(target_rva) = va_to_rva(pe, instr.immediate32())
-                    && is_exec_rva(pe, target_rva)
+            // A code address in an immediate, or in `lea reg, [absolute]`.
+            let lea_target = (instr.mnemonic() == Mnemonic::Lea)
+                .then(|| abs_mem_rva(pe, &instr))
+                .flatten();
+            let imm_targets = (0..instr.op_count())
+                .filter(|&op| instr.op_kind(op) == OpKind::Immediate32)
+                .filter_map(|_| va_to_rva(pe, instr.immediate32()));
+            for target_rva in imm_targets.chain(lea_target) {
+                if is_exec_rva(pe, target_rva)
                     // Without relocations the scan of relocated words never sees code
                     // addresses in code, so take nearby ones too.
                     && (target_rva < fn_rva || target_rva >= bound_end || pe.relocs_stripped)
