@@ -306,12 +306,8 @@ typedef struct { uint32_t teb, stack; } RtX86Thread;
 bool rt_x86_thread_enter(RtX86Thread *t, uint32_t tid, uint32_t *esp_out);
 void rt_x86_thread_leave(RtX86Thread *t);
 
-/* The kernel32 pseudo-module handle (RT_KERNEL32_MOD_HANDLE natively) as an x86 guest sees it,
-   and the handles of other system DLLs (RT_SYSMOD_HANDLE_BASE + i natively): 16 apart from
-   RT_X86_SYSMOD_HMOD, in the unused space above the API sentinels. */
+/* The kernel32 pseudo-module handle (RT_KERNEL32_MOD_HANDLE natively) as an x86 guest sees it. */
 #define RT_X86_K32_HMOD 0x7FFF0000u
-#define RT_X86_SYSMOD_HMOD 0x7FFF1000u
-#define RT_X86_SYSMOD_MAX 256u
 "#;
 
 pub const X86_RUNTIME_C: &str = r#"
@@ -1455,8 +1451,9 @@ static inline uint64_t rt_x86_hp_in(uint32_t v) {
 }
 uint64_t rt_x86_hmod_in(uint32_t va) {
     if (va == RT_X86_K32_HMOD) return 0x4B45524E454C3332ULL; /* RT_KERNEL32_MOD_HANDLE */
-    if (va >= RT_X86_SYSMOD_HMOD && va < RT_X86_SYSMOD_HMOD + 16u * RT_X86_SYSMOD_MAX && !(va & 15u))
-        return 0x5359534D00000000ULL + ((va - RT_X86_SYSMOD_HMOD) >> 4); /* RT_SYSMOD_HANDLE_BASE + i */
+    /* The other system DLLs' handles (RT_SYSDLL_HANDLE): K32 + 0x100 * (index + 1). */
+    if (va > RT_X86_K32_HMOD && va < RT_X86_K32_HMOD + 0x10000u && (va - RT_X86_K32_HMOD) % 0x100u == 0)
+        return 0x5359534400000000ULL + ((uint64_t)(va - RT_X86_K32_HMOD) << 8);
     return va ? rt_x86_addr(va) : 0;
 }
 uint32_t rt_x86_ptr_out(uint64_t v) {
@@ -1464,7 +1461,7 @@ uint32_t rt_x86_ptr_out(uint64_t v) {
     uint64_t sent = (uint64_t)(uintptr_t)g_api_sentinels;
     if (g_api_sentinel_count && v >= sent && v < sent + g_api_sentinel_count) return RT_X86_SENTINEL_VA + (uint32_t)(v - sent);
     if (v == 0x4B45524E454C3332ULL) return RT_X86_K32_HMOD;
-    if ((v & ~0xFFFFULL) == 0x5359534D00000000ULL && (v & 0xFFFFu) < RT_X86_SYSMOD_MAX) return RT_X86_SYSMOD_HMOD + 16u * (uint32_t)(v & 0xFFFFu);
+    if ((v >> 32) == 0x53595344u && (v & 0xFFFFu) == 0 && (uint32_t)v < 0x01000000u) return RT_X86_K32_HMOD + ((uint32_t)v >> 8);
     if ((v >> 32) == 0 || (v >> 32) == 0xFFFFFFFFu) return (uint32_t)v;
     fprintf(stderr, "[rosettost trap] a lowering returned host pointer 0x%llx to an x86 guest\n", (unsigned long long)v);
     _exit(125);

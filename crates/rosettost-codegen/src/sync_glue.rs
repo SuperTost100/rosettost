@@ -761,8 +761,9 @@ static uint64_t rt_win_duplicate_handle_any(uint64_t src_proc, uint64_t src, uin
     return 1;
 }
 
-/* HANDLE_FLAG_INHERIT (1) and HANDLE_FLAG_PROTECT_FROM_CLOSE (2). Children are native programs
-   that only receive the standard handles, so the flags are recorded, not acted on. */
+/* HANDLE_FLAG_INHERIT (1) and HANDLE_FLAG_PROTECT_FROM_CLOSE (2). For a descriptor handle the
+   inherit flag is the descriptor's close-on-exec flag, which decides what a child started with
+   bInheritHandles gets; the other handles record it. */
 static uint8_t g_fd_handle_flags[4096];
 static uint64_t rt_win_handle_info(uint64_t h, bool set, uint32_t mask, uint32_t flags, uint32_t *out) {
     uint8_t *slot = NULL;
@@ -770,6 +771,10 @@ static uint64_t rt_win_handle_info(uint64_t h, bool set, uint32_t mask, uint32_t
     if (rt_ko_get_locked(h)) slot = &g_khandle_flags[h - RT_HANDLE_KOBJ_OFFSET];
 #if defined(RT_HANDLE_FD_OFFSET)
     if (!slot) { int fd = rt_handle_to_fd(h); if (fd >= 0 && fd < 4096) slot = &g_fd_handle_flags[fd]; }
+#endif
+#if defined(RT_HANDLE_MAP_OFFSET)
+    if (!slot && h >= RT_HANDLE_MAP_OFFSET && h < RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS && g_file_maps[h - RT_HANDLE_MAP_OFFSET].in_use)
+        slot = &g_map_handle_flags[h - RT_HANDLE_MAP_OFFSET];
 #endif
 #ifdef RT_HAVE_THREADS
     static uint8_t thread_flags[1024];
@@ -779,6 +784,13 @@ static uint64_t rt_win_handle_info(uint64_t h, bool set, uint32_t mask, uint32_t
     if (!slot) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
     if (set) *slot = (uint8_t)((*slot & ~mask) | (flags & mask & 3u));
     else if (out) *out = *slot;
+#if defined(RT_HANDLE_FD_OFFSET)
+    int hfd = rt_handle_to_fd(h);
+    if (hfd >= 0 && slot == &g_fd_handle_flags[hfd]) {
+        if (set && (mask & 1u)) rt_fd_set_inherit(hfd, (flags & 1u) != 0);
+        if (!set && out) *out = (*out & ~1u) | (rt_fd_inheritable(hfd) ? 1u : 0u);
+    }
+#endif
     pthread_mutex_unlock(&g_ko_mu);
     return 1;
 }
@@ -1123,8 +1135,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_sleep_ex(c, (uint32_t)c->rcx, (uint32_t)c->rdx != 0);"
         }
         "rt_api_queue_user_apc" => "c->rax = rt_win_queue_user_apc(c->rcx, c->rdx, c->r8);",
+        // DuplicateHandle(hSourceProcess, hSource, hTargetProcess, lpTarget, dwDesiredAccess,
+        // bInheritHandle at [rsp+0x28], dwOptions at [rsp+0x30]).
         "rt_api_duplicate_handle" => {
-            "c->rax = rt_win_duplicate_handle_any(c->rcx, c->rdx, c->r8, (uint64_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x30));"
+            "c->rax = rt_win_duplicate_handle_any(c->rcx, c->rdx, c->r8, (uint64_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x30)); if (c->rax && c->r9) rt_win_handle_info(rd64(c->r9), true, 1u, (uint32_t)rd64(c->rsp + 0x28) ? 1u : 0u, NULL);"
         }
         "rt_api_set_handle_information" => {
             "c->rax = rt_win_handle_info(c->rcx, true, (uint32_t)c->rdx, (uint32_t)c->r8, NULL);"

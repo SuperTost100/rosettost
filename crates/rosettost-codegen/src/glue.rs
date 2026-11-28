@@ -691,6 +691,40 @@ static void rt_win_exe_path(char *out, size_t cap) {
     if (!rt_host_to_win_path(g_host_exe, out, cap)) snprintf(out, cap, "C:\\%s.exe", g_app_name);
 }
 
+/* The native executable this process runs, even under `rosettost run`, where
+   GetModuleFileName names the .exe it was translated from. */
+static bool rt_native_self_exe(char *out, size_t cap) {
+    char raw[2048] = "";
+#ifdef __APPLE__
+    uint32_t sz = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) return false;
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+    if (n <= 0) return false;
+    raw[n] = '\0';
+#endif
+    char *resolved = realpath(raw, NULL);
+    snprintf(out, cap, "%s", resolved ? resolved : raw);
+    free(resolved);
+    return true;
+}
+
+/* A program to start that is this program (the .exe it was translated from, or its native
+   executable) starts the native executable: busybox and other programs run themselves for
+   pipelines and subshells, and their .exe is a Windows binary the host can't run. Writes the
+   native path to `out`. */
+static bool rt_self_program(const char *host_path, char *out, size_t cap) {
+    pthread_once(&g_host_exe_once, rt_find_host_exe);
+    char native[2048];
+    if (!host_path || !rt_native_self_exe(native, sizeof(native))) return false;
+    char *real = realpath(host_path, NULL);
+    if (!real) return false;
+    bool self = strcmp(real, g_host_exe) == 0 || strcmp(real, native) == 0;
+    free(real);
+    if (self) snprintf(out, cap, "%s", native);
+    return self;
+}
+
 /* Map a Win32 path to the host path it names: C:\ is "/", so only the separators change. */
 static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
     if (!win_path || out_cap == 0) { g_last_error = 87; return false; }
@@ -968,6 +1002,19 @@ static bool rt_try_close_typed_handle(uint64_t h) {
     return false;
 }
 
+/* HANDLE_FLAG_INHERIT of a descriptor handle is its close-on-exec flag: a child started with
+   bInheritHandles gets the descriptors that don't have it. kernel32 handles start
+   non-inheritable, as on Windows; C runtime descriptors start inheritable unless opened with
+   _O_NOINHERIT, as msvcrt's do. */
+static void rt_fd_set_inherit(int fd, bool inherit) {
+    int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) fcntl(fd, F_SETFD, inherit ? (fl & ~FD_CLOEXEC) : (fl | FD_CLOEXEC));
+}
+static bool rt_fd_inheritable(int fd) {
+    int fl = fcntl(fd, F_GETFD);
+    return fl >= 0 && !(fl & FD_CLOEXEC);
+}
+
 static int rt_handle_to_fd(uint64_t h) {
     if (h == RT_INVALID_HANDLE || h < RT_HANDLE_FD_OFFSET || h >= RT_HANDLE_FD_OFFSET + RT_MAX_HANDLE_FD) return -1;
     int fd = (int)(h - RT_HANDLE_FD_OFFSET);
@@ -1078,7 +1125,7 @@ static uint64_t rt_win_create_file_ex(const char *path, uint32_t access, uint32_
 
     const char *device = rt_device_path(path);
     if (device) {
-        int dfd = open(device, (flags & O_ACCMODE) | O_NOCTTY);
+        int dfd = open(device, (flags & O_ACCMODE) | O_NOCTTY | O_CLOEXEC);
         if (dfd < 0) { g_last_error = (errno == ENXIO) ? 6u : rt_errno_to_win32(errno); return RT_INVALID_HANDLE; }
         g_last_error = 0;
         return RT_HANDLE_FD_OFFSET + (uint64_t)dfd;
@@ -1136,6 +1183,7 @@ static uint64_t rt_win_create_file_ex(const char *path, uint32_t access, uint32_
         return RT_INVALID_HANDLE;
     }
 
+    rt_fd_set_inherit(fd, false);
     struct stat post_st;
     bool have_st = fstat(fd, &post_st) == 0;
     if (have_st && !open_link && S_ISDIR(post_st.st_mode) && !(fattr & 0x02000000u)) {
@@ -1260,7 +1308,7 @@ static uint64_t rt_win_close_handle(uint64_t h) {
 static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
     int fd = rt_handle_to_fd(src);
     if (fd < 0 || !dst_out) { g_last_error = 6; return 0; }
-    int nfd = dup(fd);
+    int nfd = fcntl(fd, F_DUPFD_CLOEXEC, 0); /* bInheritHandle decides, after the call */
     if (nfd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     pthread_mutex_lock(&g_open_files_mu);
     for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
@@ -1515,6 +1563,82 @@ typedef struct { void *addr; size_t len; } RtMapView;
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
 static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
+/* HANDLE_FLAG_INHERIT (1) and HANDLE_FLAG_PROTECT_FROM_CLOSE (2) of each mapping handle, set
+   from SECURITY_ATTRIBUTES.bInheritHandle and SetHandleInformation. */
+static uint8_t g_map_handle_flags[RT_MAX_FILE_MAPS];
+
+/* The inheritable mappings for a child: "ROSETTOST_INHERITED_MAPS=idx:fd:size:prot:access;..."
+   in env (empty when there are none) and their descriptors in fds. With `only`, just the
+   mappings among its `nonly` handles. Returns the count. */
+static int rt_map_inherit_list(char *env, size_t cap, int *fds, int max, const uint64_t *only, int nonly) {
+    int n = 0;
+    size_t len = 0;
+    env[0] = '\0';
+    pthread_mutex_lock(&g_maps_mu);
+    for (size_t i = 0; i < RT_MAX_FILE_MAPS && n < max; i++) {
+        if (!g_file_maps[i].in_use || g_file_maps[i].fd < 0 || !(g_map_handle_flags[i] & 1u)) continue;
+        if (only) {
+            bool listed = false;
+            for (int k = 0; k < nonly && !listed; k++) listed = only[k] == RT_HANDLE_MAP_OFFSET + i;
+            if (!listed) continue;
+        }
+        int w = snprintf(env + len, cap - len, "%s%zu:%d:%llu:%u:%u", n ? ";" : "ROSETTOST_INHERITED_MAPS=", i,
+                         g_file_maps[i].fd, (unsigned long long)g_file_maps[i].size, g_file_maps[i].prot, g_file_maps[i].access);
+        if (w < 0 || (size_t)w >= cap - len) break;
+        len += (size_t)w;
+        fds[n++] = g_file_maps[i].fd;
+    }
+    pthread_mutex_unlock(&g_maps_mu);
+    if (n == 0) env[0] = '\0';
+    return n;
+}
+
+/* The inherit flag of a mapping handle CreateFileMapping or OpenFileMapping returned. */
+static void rt_map_set_inherit(uint64_t h, bool inherit) {
+    if (h < RT_HANDLE_MAP_OFFSET || h >= RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS) return;
+    pthread_mutex_lock(&g_maps_mu);
+    g_map_handle_flags[h - RT_HANDLE_MAP_OFFSET] = inherit ? 1u : 0u;
+    pthread_mutex_unlock(&g_maps_mu);
+}
+
+/* bInheritHandle of the SECURITY_ATTRIBUTES (x64 layout) a mapping was created with. */
+static void rt_map_inherit_from_sa(uint64_t h, uint64_t sa) {
+    uint32_t inherit = 0;
+    if (sa) memcpy(&inherit, (const void *)(uintptr_t)(sa + 16u), 4);
+    rt_map_set_inherit(h, inherit != 0);
+}
+
+static bool rt_close_file_map_handle(uint64_t h);
+/* A child started with inheritable mappings finds them at the same handle values. */
+__attribute__((constructor)) static void rt_map_inherit_init(void) {
+    const char *v = getenv("ROSETTOST_INHERITED_MAPS");
+    if (!v || !*v) return;
+    while (*v) {
+        unsigned long idx, size, prot, access;
+        long fd;
+        char *end;
+        idx = strtoul(v, &end, 10); if (*end != ':') break;
+        fd = strtol(end + 1, &end, 10); if (*end != ':') break;
+        size = strtoul(end + 1, &end, 10); if (*end != ':') break;
+        prot = strtoul(end + 1, &end, 10); if (*end != ':') break;
+        access = strtoul(end + 1, &end, 10);
+        if (idx < RT_MAX_FILE_MAPS && fd >= 0 && fcntl((int)fd, F_GETFD) != -1 && !g_file_maps[idx].in_use) {
+            fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+            g_file_maps[idx].in_use = true;
+            g_file_maps[idx].fd = (int)fd;
+            g_file_maps[idx].size = (size_t)size;
+            g_file_maps[idx].prot = (uint32_t)prot;
+            g_file_maps[idx].access = (uint32_t)access;
+            g_file_maps[idx].name[0] = '\0';
+            g_file_maps[idx].shm[0] = '\0';
+            g_map_handle_flags[idx] = 1u;
+        }
+        if (*end != ';') break;
+        v = end + 1;
+    }
+    unsetenv("ROSETTOST_INHERITED_MAPS");
+    rt_register_typed_closer(rt_close_file_map_handle);
+}
 
 static bool rt_close_file_map_handle(uint64_t h) {
     if (h < RT_HANDLE_MAP_OFFSET || h >= RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS) return false;
@@ -1523,6 +1647,7 @@ static bool rt_close_file_map_handle(uint64_t h) {
     bool ok = g_file_maps[idx].in_use;
     if (ok) {
         if (g_file_maps[idx].fd >= 0) rt_close_fd(g_file_maps[idx].fd);
+        g_map_handle_flags[idx] = 0;
         g_file_maps[idx].in_use = false;
         g_file_maps[idx].fd = -1;
         if (g_file_maps[idx].shm[0]) {
@@ -2360,10 +2485,23 @@ static size_t rt_quote_win_arg(const char *arg, char *dst) {
     return n;
 }
 
+/* argv[0] of the guest: its Windows install path, the same path GetModuleFileName returns,
+   since the host's argv[0] is the native executable. A child this program started as itself
+   (rt_self_program) has the argv[0] its parent chose instead, as on Windows (busybox starts
+   itself as "sh"); ROSETTOST_KEEP_ARGV0 marks such a child. */
+static const char *rt_guest_argv0(int argc, char **argv) {
+    static int keep = -1;
+    if (keep < 0) {
+        const char *v = getenv("ROSETTOST_KEEP_ARGV0");
+        keep = v && strcmp(v, "1") == 0;
+        unsetenv("ROSETTOST_KEEP_ARGV0");
+    }
+    return (keep && argc >= 1 && argv && argv[0]) ? argv[0] : g_exe_path;
+}
+
 static void rt_init_cmdline(int argc, char **argv) {
-    /* The guest sees its Windows install path as argv[0], the same path GetModuleFileName returns. */
     rt_win_exe_path(g_exe_path, sizeof(g_exe_path));
-    const char *arg0 = g_exe_path;
+    const char *arg0 = rt_guest_argv0(argc, argv);
     if (argc < 1) argc = 1;
     size_t total = 1;
     for (int i = 0; i < argc; i++) {
@@ -3102,31 +3240,14 @@ static uint64_t rt_win_load_library_w(const uint16_t *wname) {
 
 static uint64_t rt_win_get_proc_address(uint64_t hmod, const char *name) {
     if (!name) return 0;
-    /* a system DLL: the lowered functions the app imports or names (see SYSTEM_DLLS) */
-    if ((hmod & ~0xFFFFULL) == RT_SYSMOD_HANDLE_BASE) {
-        size_t n = 0;
-        while (g_sys_dlls[n]) n++;
-        size_t mi = (size_t)(hmod & 0xFFFFu);
-        if (mi >= n) { g_last_error = 6; return 0; }
-        if ((uintptr_t)name < 0x10000) { g_last_error = 127; return 0; } /* ordinals: shortcut, only names are resolved; add an ordinal table when an app looks one up */
-        const char *dll = g_sys_dlls[mi];
-        bool ws = strcasecmp(dll, "wsock32.dll") == 0 || strcasecmp(dll, "ws2_32.dll") == 0;
+    /* kernel32 (dll -1) or another system DLL: only that DLL's lowered APIs. */
+    int dll = -2;
+    if (hmod == RT_KERNEL32_MOD_HANDLE) dll = -1;
+    for (size_t i = 0; dll == -2 && g_system_dlls[i] != NULL; i++) if (hmod == RT_SYSDLL_HANDLE(i)) dll = (int)i;
+    if (dll != -2) {
+        if ((uintptr_t)name < 0x10000) { g_last_error = 127; return 0; }
         for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
-            const char *edll = g_api_name_table[i].dll;
-            bool same = strcasecmp(edll, dll) == 0 || (ws && (strcasecmp(edll, "wsock32.dll") == 0 || strcasecmp(edll, "ws2_32.dll") == 0));
-            if (same && strcmp(g_api_name_table[i].name, name) == 0) return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
-        }
-        g_last_error = 127; /* ERROR_PROC_NOT_FOUND */
-        return 0;
-    }
-    if (hmod == RT_KERNEL32_MOD_HANDLE) {
-        if ((uintptr_t)name < 0x10000) return 0;
-        /* kernel32's own functions, under the names rt_find_loaded_module treats as kernel32 */
-        for (size_t i = 0; g_api_name_table[i].name != NULL; i++) {
-            const char *edll = g_api_name_table[i].dll;
-            bool k32 = !edll || strcasecmp(edll, "kernel32.dll") == 0 || strcasecmp(edll, "kernelbase.dll") == 0 ||
-                       strncasecmp(edll, "api-ms-win-core-", 16) == 0;
-            if (k32 && strcmp(g_api_name_table[i].name, name) == 0) {
+            if (g_api_name_table[i].dll == dll && strcmp(g_api_name_table[i].name, name) == 0) {
                 return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
             }
         }

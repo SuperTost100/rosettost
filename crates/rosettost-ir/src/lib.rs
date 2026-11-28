@@ -10,8 +10,8 @@ pub use crt_catalog::{CRT_DATA_PREFIX, CRT_SETJMP_SYMBOL, crt_entries};
 mod x86_abi;
 pub use x86_abi::{
     X86_CUSTOM_ADAPTERS, X86Arg, X86Conv, X86Ret, X86Sig, is_cdecl_mangled_name,
-    is_x86_supported_lowering, parse_x86_sig, x86_adapter_pops, x86_signature,
-    x86_stdcall_arg_bytes,
+    is_x86_supported_lowering, parse_x86_sig, x86_adapter_is_cdecl, x86_adapter_pops,
+    x86_signature, x86_stdcall_arg_bytes,
 };
 mod seh_catalog;
 pub use seh_catalog::{eh_lowering_symbols, eh_needs_return_address, eh_x86_noop};
@@ -182,8 +182,27 @@ pub struct TranslatedModule {
     pub iat_lowerings: BTreeMap<u32, ResolvedImport>,
     /// Maps each combined PE IAT slot RVA to a target combined RVA inside a statically linked companion DLL.
     pub iat_patches: BTreeMap<u32, u32>,
+    /// Lowered kernel32 APIs the program does not import but names in its image, so it can
+    /// reach them through `GetProcAddress` (Rust's std resolves `WaitOnAddress` that way).
+    /// Their call sentinels follow the IAT ones.
+    pub dynamic_lowerings: Vec<ResolvedImport>,
     pub required_features: BTreeSet<Feature>,
     pub report: CompatibilityReport,
+}
+
+impl TranslatedModule {
+    /// Every API lowering with a call sentinel, in sentinel order: the IAT slots, then the
+    /// lowerings only `GetProcAddress` reaches.
+    pub fn api_lowerings(&self) -> impl Iterator<Item = &ResolvedImport> {
+        self.iat_lowerings
+            .values()
+            .chain(self.dynamic_lowerings.iter())
+    }
+
+    /// Number of call sentinels.
+    pub fn api_lowering_count(&self) -> usize {
+        self.iat_lowerings.len() + self.dynamic_lowerings.len()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +212,15 @@ pub struct ResolvedImport {
     pub lowering_symbol: String,
     pub is_stub: bool,
     pub macos_equivalent: String,
+}
+
+/// The C runtime functions that start a program: `_spawn*` and `_exec*`, narrow and wide.
+fn crt_starts_processes(name: &str) -> bool {
+    let n = name
+        .strip_prefix("_w")
+        .or_else(|| name.strip_prefix('_'))
+        .unwrap_or("");
+    n.starts_with("spawn") || n.starts_with("exec")
 }
 
 /// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime.
@@ -243,6 +271,31 @@ mod gui_catalog;
 mod sys_catalog;
 pub use gui_catalog::gui_lowering_symbols;
 pub use sys_catalog::sys_lowering_symbols;
+
+/// Adds the glue features that the given ones build on.
+pub fn complete_features(required_features: &mut BTreeSet<Feature>) {
+    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
+    // starts _beginthread threads through the CreateThread glue.
+    if required_features.contains(&Feature::Crt) {
+        required_features.insert(Feature::FileIo);
+        required_features.insert(Feature::ProcessEnv);
+        required_features.insert(Feature::Threading);
+    }
+    sys_catalog::add_implied_features(required_features);
+    if required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileMapping)
+    {
+        required_features.insert(Feature::StdIoHandles);
+        required_features.insert(Feature::FileIo);
+    }
+    if required_features.contains(&Feature::Console)
+        || required_features.contains(&Feature::FileIo)
+        || required_features.contains(&Feature::ProcessEnv)
+    {
+        required_features.insert(Feature::Locale);
+    }
+}
 
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
@@ -1142,6 +1195,11 @@ pub fn audit_pe_graph(
                 if let Some(feat) = audited.required_feature {
                     required_features.insert(feat);
                 }
+                // The C runtime starts children through the process glue, which also knows
+                // when the program starts itself.
+                if is_crt_dll(&imp.dll_lower) && crt_starts_processes(&audited.symbol) {
+                    required_features.insert(Feature::Process);
+                }
                 supported_details.push(audited);
             } else {
                 unsupported_imports.push(audited);
@@ -1154,27 +1212,7 @@ pub fn audit_pe_graph(
         audit_module_imports(dll);
     }
 
-    // The CRT keeps its streams on host fds, maps paths and the command line like kernel32 and
-    // starts _beginthread threads through the CreateThread glue.
-    if required_features.contains(&Feature::Crt) {
-        required_features.insert(Feature::FileIo);
-        required_features.insert(Feature::ProcessEnv);
-        required_features.insert(Feature::Threading);
-    }
-    sys_catalog::add_implied_features(&mut required_features);
-    if required_features.contains(&Feature::FileIo)
-        || required_features.contains(&Feature::Console)
-        || required_features.contains(&Feature::FileMapping)
-    {
-        required_features.insert(Feature::StdIoHandles);
-        required_features.insert(Feature::FileIo);
-    }
-    if required_features.contains(&Feature::Console)
-        || required_features.contains(&Feature::FileIo)
-        || required_features.contains(&Feature::ProcessEnv)
-    {
-        required_features.insert(Feature::Locale);
-    }
+    complete_features(&mut required_features);
 
     let entry_point_executable = pe.entry_point_rva != 0
         && pe
@@ -1302,92 +1340,6 @@ pub fn lookup_api_for_arch(
         ImportSymbol::ByOrdinal(_) => None,
     };
     x86_abi::lookup_x86_api(spec, dll_lower, name)
-}
-
-/// The system DLLs whose APIs Rosettost lowers. `LoadLibrary` of one of them succeeds, and
-/// `GetProcAddress` on its handle finds the lowered functions the app was built with: its
-/// imports and the ones it names in strings (see [`runtime_imports`]). Others fail with
-/// ERROR_MOD_NOT_FOUND, so apps take their fallback paths.
-pub const SYSTEM_DLLS: &[&str] = &[
-    "kernel32.dll",
-    "user32.dll",
-    "gdi32.dll",
-    "advapi32.dll",
-    "shell32.dll",
-    "shlwapi.dll",
-    "ole32.dll",
-    "oleaut32.dll",
-    "comctl32.dll",
-    "comdlg32.dll",
-    "ws2_32.dll",
-    "wsock32.dll",
-    "imm32.dll",
-    "uxtheme.dll",
-    "dwmapi.dll",
-    "msimg32.dll",
-    "version.dll",
-    "bcrypt.dll",
-    "crypt32.dll",
-    "secur32.dll",
-    "iphlpapi.dll",
-    "userenv.dll",
-    "psapi.dll",
-    "ntdll.dll",
-];
-
-/// IAT keys from this value up hold [`runtime_imports`], which have no IAT slot.
-pub const RUNTIME_IMPORT_BASE: u32 = 0xFF00_0000;
-
-/// APIs an image may load at run time with `GetProcAddress`: NUL-terminated identifiers in
-/// its bytes that name a function a [`SYSTEM_DLLS`] entry exports and Rosettost lowers, minus
-/// `skip` (lowercase DLL and name pairs it has already). A name several DLLs export (such as
-/// `VerSetConditionMask` in kernel32 and ntdll) gets one entry per DLL, so `GetProcAddress`
-/// finds it through each. The C runtime DLLs are left out: their lowerings bring in the whole
-/// CRT. Returns (dll, name, spec).
-pub fn runtime_imports(
-    arch: Architecture,
-    raw: &[u8],
-    skip: &BTreeSet<(String, String)>,
-) -> Vec<(&'static str, String, ApiSpec)> {
-    let mut names = BTreeSet::new();
-    let mut start = None;
-    for (i, &b) in raw.iter().enumerate() {
-        let ident = b.is_ascii_alphanumeric() || b == b'_';
-        match (ident, start) {
-            (true, None) => start = Some(i),
-            (true, Some(_)) => {}
-            (false, Some(s)) => {
-                let len = i - s;
-                if b == 0
-                    && (3..=64).contains(&len)
-                    && raw[s].is_ascii_alphabetic()
-                    && let Ok(name) = std::str::from_utf8(&raw[s..i])
-                {
-                    names.insert(name);
-                }
-                start = None;
-            }
-            (false, None) => {}
-        }
-    }
-    let mut out = Vec::new();
-    for name in names {
-        let sym = ImportSymbol::ByName(name.to_string());
-        for &dll in SYSTEM_DLLS {
-            if skip.contains(&(dll.to_string(), name.to_string())) {
-                continue;
-            }
-            if let Some(spec) = lookup_api_for_arch(arch, dll, &sym) {
-                out.push((dll, name.to_string(), spec));
-            }
-        }
-    }
-    out
-}
-
-/// Adds the features that the given ones depend on (the glue of one needs another's).
-pub fn complete_features(features: &mut BTreeSet<Feature>) {
-    sys_catalog::add_implied_features(features);
 }
 
 fn audit_import_with_dlls(

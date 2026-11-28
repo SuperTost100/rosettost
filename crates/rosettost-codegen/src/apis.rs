@@ -96,11 +96,13 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_read_file" => {
             "c->rax = rt_win_read_file(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
+        // CreateFile(name, access, share, lpSecurityAttributes, disposition, flags, template):
+        // SECURITY_ATTRIBUTES.bInheritHandle (offset 16) makes the handle inheritable.
         "rt_api_create_file_a" => {
-            "c->rax = rt_win_create_file_ex((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
+            "c->rax = rt_win_create_file_ex((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28)); if (c->r9 && rd32(c->r9 + 16) && rt_handle_to_fd(c->rax) >= 0) rt_fd_set_inherit(rt_handle_to_fd(c->rax), true);"
         }
         "rt_api_create_file_w" => {
-            "c->rax = rt_win_create_file_ex_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
+            "c->rax = rt_win_create_file_ex_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28)); if (c->r9 && rd32(c->r9 + 16) && rt_handle_to_fd(c->rax) >= 0) rt_fd_set_inherit(rt_handle_to_fd(c->rax), true);"
         }
         "rt_api_close_handle" => "c->rax = rt_win_close_handle(c->rcx);",
         "rt_api_get_file_size" => {
@@ -145,17 +147,19 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
 
         // --- File Mapping ---
+        // CreateFileMapping(hFile, lpAttributes, flProtect, dwMaximumSizeHigh, dwMaximumSizeLow,
+        // lpName): SECURITY_ATTRIBUTES.bInheritHandle (offset 16) makes the handle inheritable.
         "rt_api_create_file_mapping_w" => {
-            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x28); if (_wn && !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 206; c->rax = 0; } else c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), _wn ? _n : NULL);"
+            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x28); if (_wn && !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 206; c->rax = 0; } else c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), _wn ? _n : NULL); rt_map_inherit_from_sa(c->rax, c->rdx);"
         }
         "rt_api_create_file_mapping_a" => {
-            "c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (const char*)(uintptr_t)rd64(c->rsp + 0x28));"
+            "c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (const char*)(uintptr_t)rd64(c->rsp + 0x28)); rt_map_inherit_from_sa(c->rax, c->rdx);"
         }
         "rt_api_open_file_mapping_a" => {
-            "c->rax = rt_win_open_file_mapping((uint32_t)c->rcx, (const char*)(uintptr_t)c->r8);"
+            "c->rax = rt_win_open_file_mapping((uint32_t)c->rcx, (const char*)(uintptr_t)c->r8); if (c->rax) rt_map_set_inherit(c->rax, (uint32_t)c->rdx != 0);"
         }
         "rt_api_open_file_mapping_w" => {
-            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)c->r8; if (!_wn || !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else c->rax = rt_win_open_file_mapping((uint32_t)c->rcx, _n);"
+            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)c->r8; if (!_wn || !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else { c->rax = rt_win_open_file_mapping((uint32_t)c->rcx, _n); if (c->rax) rt_map_set_inherit(c->rax, (uint32_t)c->rdx != 0); }"
         }
         "rt_api_map_view_of_file" => {
             "c->rax = rt_win_map_view_of_file(c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, (size_t)rd64(c->rsp + 0x20));"

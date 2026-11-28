@@ -1,10 +1,12 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`, `comm_glue`,
-//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `security_glue`, `ole_shell_glue`, and the late
-//! registry pieces of `registry_glue`) and finds their lowering bodies.
+//! `shlwapi_glue`, `sysinfo_glue`, `net_glue`, `ldap_glue`, `security_glue`, `netapi_glue`,
+//! `ole_shell_glue`, `idn_glue`, `console_ui_glue`, and the late registry pieces of
+//! `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, files_glue, net_glue, ole_shell_glue, process_glue, registry_glue, security_glue,
-    shlwapi_glue, sync_glue, sysinfo_glue,
+    comm_glue, console_ui_glue, files_glue, idn_glue, iphlp_rpc_glue, ldap_glue, net_glue,
+    netapi_glue, ole_shell_glue, process_glue, registry_glue, security_glue, shlwapi_glue,
+    sync_glue, sysinfo_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -46,6 +48,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str("#define RT_HAVE_HEAP 1\n");
         }
         out.push_str(shlwapi_glue::GLUE_SHLWAPI_C);
+        out.push_str(ole_shell_glue::GLUE_DLL_DIRS_C);
     }
     if f.contains(&Feature::SystemInfo) {
         out.push_str(sysinfo_glue::GLUE_SYSINFO_C);
@@ -54,6 +57,10 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str(sysinfo_glue::GLUE_CONSOLE_EXT_C);
         }
         out.push_str(ole_shell_glue::GLUE_OLE_C);
+        out.push_str(console_ui_glue::GLUE_CONSOLE_SYS_C);
+    }
+    if f.contains(&Feature::Locale) {
+        out.push_str(idn_glue::GLUE_IDN_C);
     }
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
@@ -62,12 +69,16 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     }
     if f.contains(&Feature::Sockets) {
         out.push_str(net_glue::GLUE_NET_C);
+        out.push_str(ldap_glue::GLUE_LDAP_C);
+        out.push_str(iphlp_rpc_glue::GLUE_IPHLP_C);
     }
     if f.contains(&Feature::Security) {
         if f.contains(&Feature::DynamicLoader) {
             out.push_str("#define RT_HAVE_API_NAMES 1\n");
         }
         out.push_str(security_glue::GLUE_SECURITY_C);
+        out.push_str(netapi_glue::GLUE_NETAPI_C);
+        out.push_str(iphlp_rpc_glue::GLUE_RPC_UUID_C);
     }
     if f.contains(&Feature::Registry) {
         if needs_kobj(f) {
@@ -84,11 +95,16 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| files_glue::api_body(sym))
         .or_else(|| sysinfo_glue::api_body(sym))
         .or_else(|| net_glue::api_body(sym))
+        .or_else(|| ldap_glue::api_body(sym))
         .or_else(|| security_glue::api_body(sym))
         .or_else(|| comm_glue::api_body(sym))
         .or_else(|| registry_glue::api_body(sym))
         .or_else(|| shlwapi_glue::api_body(sym))
         .or_else(|| ole_shell_glue::api_body(sym))
+        .or_else(|| console_ui_glue::api_body(sym))
+        .or_else(|| netapi_glue::api_body(sym))
+        .or_else(|| iphlp_rpc_glue::api_body(sym))
+        .or_else(|| idn_glue::api_body(sym))
 }
 
 #[cfg(test)]
@@ -171,6 +187,7 @@ mod tests {
             }],
             iat_lowerings,
             iat_patches: Default::default(),
+            dynamic_lowerings: Vec::new(),
             required_features: features.clone(),
             report: CompatibilityReport {
                 architecture: arch,

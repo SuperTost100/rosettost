@@ -250,6 +250,7 @@ int main(void) {{
                     label_rvas: Vec::new(),
                 }],
                 iat_lowerings,
+                dynamic_lowerings: Vec::new(),
                 iat_patches: Default::default(),
                 required_features: features.clone(),
                 report: CompatibilityReport {
