@@ -45,11 +45,15 @@ fn find_lld_link() -> Option<PathBuf> {
 }
 
 /// The i686 kernel32 import library from MinGW (lld-link reads it like an MSVC one).
+/// Asks the cross compiler where it is, so Linux and Homebrew layouts both work.
 fn mingw_kernel32_x86() -> Option<PathBuf> {
-    ["/usr/i686-w64-mingw32/lib/libkernel32.a"]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
+    let out = Command::new("i686-w64-mingw32-gcc")
+        .arg("-print-file-name=libkernel32.a")
+        .output()
+        .ok()?;
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    // gcc prints the bare name back when it can't find the file.
+    (out.status.success() && path.is_absolute() && path.is_file()).then_some(path)
 }
 
 struct Toolchain {
@@ -224,6 +228,29 @@ fn run_tls_fixture(tc: &Toolchain, target: &str, machine: &str, with_dll: bool) 
         assert_tls_fixture_passed(
             &translate_and_run(&exe),
             &format!("{machine} TLS exe with a TLS DLL"),
+        );
+
+        // The main thread calls ExitThread while a worker runs on.
+        let obj = tc.compile(
+            target,
+            "tls_main_exit.c",
+            &format!("tls_main_exit_{machine}.obj"),
+            &[],
+        );
+        let exe = tc.link(
+            &entry,
+            &[&obj, &k32, &implib],
+            &format!("tls_main_exit_{machine}.exe"),
+        );
+        let out = translate_and_run(&exe);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success()
+                && !stdout.contains("FAIL")
+                && stdout.ends_with("tls_main_exit=ok\n"),
+            "{machine} main-thread ExitThread exited {:?}:\n{stdout}\nstderr: {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
