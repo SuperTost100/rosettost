@@ -1,7 +1,7 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`,
 //! `sysinfo_glue`, `net_glue`, `security_glue`) and finds their lowering bodies.
 
-use crate::{files_glue, process_glue, sync_glue};
+use crate::{files_glue, process_glue, sync_glue, sysinfo_glue};
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
 
@@ -37,6 +37,13 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::FileIo) {
         out.push_str(files_glue::GLUE_FILES_C);
     }
+    if f.contains(&Feature::SystemInfo) {
+        out.push_str(sysinfo_glue::GLUE_SYSINFO_C);
+        out.push_str(sysinfo_glue::GLUE_LOCALE_EXT_C);
+        if f.contains(&Feature::Console) {
+            out.push_str(sysinfo_glue::GLUE_CONSOLE_EXT_C);
+        }
+    }
     if f.contains(&Feature::Process) {
         out.push_str(process_glue::GLUE_PROCESS_C);
     }
@@ -47,6 +54,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
     sync_glue::api_body(sym)
         .or_else(|| process_glue::api_body(sym))
         .or_else(|| files_glue::api_body(sym))
+        .or_else(|| sysinfo_glue::api_body(sym))
 }
 
 #[cfg(test)]

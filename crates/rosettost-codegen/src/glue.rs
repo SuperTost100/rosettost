@@ -465,13 +465,25 @@ static uint64_t rt_win_get_tz_info(void *buf) {
 static void rt_win_get_system_info(void *buf) {
     if (!buf) return;
     memset(buf, 0, 48);
+#ifdef RT_ARCH_ARM64
+    uint16_t arch = 12; /* PROCESSOR_ARCHITECTURE_ARM64 */
+    uint32_t ptype = 0;
+#else
     uint16_t arch = 9; /* PROCESSOR_ARCHITECTURE_AMD64 */
+    uint32_t ptype = 8664; /* PROCESSOR_AMD_X8664 */
+#endif
     uint32_t page = (uint32_t)sysconf(_SC_PAGESIZE);
     uint32_t ncpu = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t gran = 65536;
+    uint64_t min_addr = 0x10000ULL, max_addr = 0x7FFFFFFEFFFFULL;
+    uint64_t mask = ncpu >= 64 ? ~0ULL : ((1ULL << ncpu) - 1ULL);
     memcpy((uint8_t*)buf + 0, &arch, 2);
     memcpy((uint8_t*)buf + 4, &page, 4);
+    memcpy((uint8_t*)buf + 8, &min_addr, 8);
+    memcpy((uint8_t*)buf + 16, &max_addr, 8);
+    memcpy((uint8_t*)buf + 24, &mask, 8);
     memcpy((uint8_t*)buf + 32, &ncpu, 4);
+    memcpy((uint8_t*)buf + 36, &ptype, 4);
     memcpy((uint8_t*)buf + 40, &gran, 4);
 }
 "#;
@@ -1951,19 +1963,16 @@ static void rt_win_get_startup_info_w(void *buf) {
 
 static uint64_t rt_win_get_env_a(const char *name, char *buf, uint32_t size) {
     if (!name) return 0;
+    /* Windows variable names are case-insensitive. */
     const char *v = getenv(name);
+    if (!v && environ) {
+        size_t n = strlen(name);
+        for (char **e = environ; *e && !v; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') v = *e + n + 1;
+    }
     if (!v) { g_last_error = 203; return 0; }
     size_t len = strlen(v);
     if (buf && size > len) { memcpy(buf, v, len + 1); return (uint64_t)len; }
     return (uint64_t)(len + 1);
-}
-
-static uint64_t rt_win_set_env_w(const uint16_t *wname, const uint16_t *wval) {
-    char name[512], val[4096];
-    if (!rt_utf16_to_utf8(wname, name, sizeof(name))) return 0;
-    if (!wval) { unsetenv(name); return 1; }
-    if (!rt_utf16_to_utf8(wval, val, sizeof(val))) return 0;
-    return setenv(name, val, 1) == 0 ? 1ULL : 0ULL;
 }
 
 static uint64_t rt_win_get_env_strings_w(void) {
@@ -2170,39 +2179,6 @@ static uint64_t rt_win_lc_map_string_w(uint32_t flags, const uint16_t *src, int3
     return (uint64_t)n;
 }
 
-static uint64_t rt_win_get_locale_info_w(uint32_t lctype, uint16_t *dst, int32_t dlen) {
-    const char *val = "";
-    switch (lctype & 0xFFFFu) {
-    case 0x000Eu: val = "."; break; /* LOCALE_SDECIMAL */
-    case 0x000Fu: val = ","; break; /* LOCALE_STHOUSAND */
-    case 0x0014u: val = "$"; break;
-    case 0x1004u: val = "65001"; break;
-    default: val = "en-US"; break;
-    }
-    size_t need = rt_utf8_to_utf16_n(val, -1, NULL, 0);
-    if (!dst || dlen == 0) return (uint64_t)need;
-    if ((size_t)dlen < need) return 0;
-    rt_utf8_to_utf16_n(val, -1, dst, (size_t)dlen);
-    return (uint64_t)need;
-}
-
-static uint64_t rt_win_format_message_w(uint32_t flags, uint32_t msg_id, uint16_t *buf, uint32_t cap) {
-    char msg[128]; snprintf(msg, sizeof(msg), "Win32 error %u", msg_id);
-    size_t need = rt_utf8_to_utf16_n(msg, -1, NULL, 0);
-    if (!buf) { g_last_error = 87; return 0; }
-    if (flags & 0x0100u) { /* FORMAT_MESSAGE_ALLOCATE_BUFFER */
-        size_t alloc_chars = need > cap ? need : (size_t)cap;
-        uint16_t *out = (uint16_t*)calloc(alloc_chars + 1, sizeof(uint16_t));
-        if (!out) { g_last_error = 8; return 0; }
-        rt_utf8_to_utf16_n(msg, -1, out, alloc_chars + 1);
-        uint64_t ptr_val = (uint64_t)(uintptr_t)out;
-        memcpy(buf, &ptr_val, 8);
-        return (uint64_t)(need > 0 ? need - 1 : 0);
-    }
-    if (cap < need) { g_last_error = 122; return 0; }
-    rt_utf8_to_utf16_n(msg, -1, buf, cap);
-    return (uint64_t)(need > 0 ? need - 1 : 0);
-}
 "#;
 
 pub const GLUE_GUI_ALERTS_C: &str = r#"

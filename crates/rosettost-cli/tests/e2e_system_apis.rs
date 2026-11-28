@@ -25,17 +25,35 @@ fn fresh_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Compiles `tests/fixtures/<fixture>.c` and translates it to a host binary in `dir`.
-/// Returns `None` when MinGW is missing and ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
+/// Compiles `tests/fixtures/<fixture>.c` (with `<fixture>.rc` when there is one) and translates
+/// it to a host binary in `dir`. Returns `None` when MinGW is missing and
+/// ROSETTOST_ALLOW_MISSING_TOOLCHAIN=1 allows skipping.
 fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
     if !common::require_tool("x86_64-w64-mingw32-gcc") {
         return None;
     }
     let exe = dir.join(format!("{fixture}.exe"));
     let src = repo_root().join(format!("tests/fixtures/{fixture}.c"));
+    let rc = repo_root().join(format!("tests/fixtures/{fixture}.rc"));
+    let mut objects = Vec::new();
+    if rc.exists() {
+        if !common::require_tool("x86_64-w64-mingw32-windres") {
+            return None;
+        }
+        let res = dir.join(format!("{fixture}_res.o"));
+        let status = Command::new("x86_64-w64-mingw32-windres")
+            .arg(&rc)
+            .args(["-O", "coff", "-o"])
+            .arg(&res)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to compile {}", rc.display());
+        objects.push(res);
+    }
     let status = Command::new("x86_64-w64-mingw32-gcc")
         .args(["-O2", "-nostdlib", "-e", "entry"])
         .arg(&src)
+        .args(&objects)
         .arg("-o")
         .arg(&exe)
         .args(libs)
@@ -107,5 +125,16 @@ fn file_system_calls_follow_windows_rules() {
     fs::create_dir_all(&work).unwrap();
     let out = Command::new(&bin).current_dir(&work).output().unwrap();
     assert_all_checks_passed(&out, "glue_files=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn system_information_messages_locale_and_resources() {
+    let tmp = fresh_dir("sysinfo");
+    let Some(bin) = build_fixture(&tmp, "glue_sysinfo_win64", &["-lntdll", "-lversion"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_sysinfo=ok");
     let _ = fs::remove_dir_all(&tmp);
 }

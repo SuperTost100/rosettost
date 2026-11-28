@@ -420,11 +420,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "ioctl TIOCGWINSZ",
             "rt_api_get_console_sbi"
         ),
-        ("kernel32.dll", "GetConsoleOutputCP") => direct!(
-            "kernel32!GetConsoleOutputCP",
-            "CP_UTF8 (65001)",
-            "rt_api_get_utf8_cp"
-        ),
         ("kernel32.dll", "WriteConsoleA") => glue!(
             "kernel32!WriteConsoleA",
             Feature::FileIo,
@@ -653,12 +648,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "tracked allocation size",
             "rt_api_heap_size"
         ),
-        ("kernel32.dll", "LocalFree") => glue!(
-            "kernel32!LocalFree",
-            Feature::Heap,
-            "free(ptr); return NULL",
-            "rt_api_local_free"
-        ),
         ("kernel32.dll", "VirtualAlloc") => glue!(
             "kernel32!VirtualAlloc",
             Feature::Heap,
@@ -707,12 +696,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::ProcessEnv,
             "getenv(name)",
             "rt_api_get_environment_variable_a"
-        ),
-        ("kernel32.dll", "SetEnvironmentVariableW") => glue!(
-            "kernel32!SetEnvironmentVariableW",
-            Feature::ProcessEnv,
-            "setenv/unsetenv",
-            "rt_api_set_environment_variable_w"
         ),
         ("kernel32.dll", "GetEnvironmentStringsW") => glue!(
             "kernel32!GetEnvironmentStringsW",
@@ -773,12 +756,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::ProcessEnv,
             "real executable path as C:\\..., UTF-16",
             "rt_api_get_module_file_name_w"
-        ),
-        ("kernel32.dll", "FormatMessageW") => glue!(
-            "kernel32!FormatMessageW",
-            Feature::Locale,
-            "strerror -> UTF-16",
-            "rt_api_format_message_w"
         ),
 
         // --- Sync, TLS/FLS & Threading ---
@@ -905,23 +882,8 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
         ),
 
         // --- Locale & Codepages ---
-        ("kernel32.dll", "MultiByteToWideChar") => glue!(
-            "kernel32!MultiByteToWideChar",
-            Feature::Locale,
-            "UTF-8/Latin1 -> UTF-16LE",
-            "rt_api_mb_to_wc"
-        ),
-        ("kernel32.dll", "WideCharToMultiByte") => glue!(
-            "kernel32!WideCharToMultiByte",
-            Feature::Locale,
-            "UTF-16LE -> UTF-8",
-            "rt_api_wc_to_mb"
-        ),
         ("kernel32.dll", "GetACP" | "GetOEMCP") => {
             direct!("kernel32!GetACP", "CP_UTF8 (65001)", "rt_api_get_utf8_cp")
-        }
-        ("kernel32.dll", "IsValidCodePage") => {
-            direct!("kernel32!IsValidCodePage", "return 1", "rt_api_return_one")
         }
         ("kernel32.dll", "GetCPInfo") => glue!(
             "kernel32!GetCPInfo",
@@ -952,12 +914,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "case/sort map UTF-16",
             "rt_api_lc_map_string_w"
         ),
-        ("kernel32.dll", "GetLocaleInfoW") => glue!(
-            "kernel32!GetLocaleInfoW",
-            Feature::Locale,
-            "POSIX C/en-US locale info",
-            "rt_api_get_locale_info_w"
-        ),
         ("kernel32.dll", "IsValidLocale") => {
             direct!("kernel32!IsValidLocale", "return 1", "rt_api_return_one")
         }
@@ -970,18 +926,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "kernel32!EnumSystemLocalesW",
             "return 1",
             "rt_api_return_one"
-        ),
-        ("kernel32.dll", "GetDateFormatW") => glue!(
-            "kernel32!GetDateFormatW",
-            Feature::Locale,
-            "strftime date UTF-16",
-            "rt_api_get_date_format_w"
-        ),
-        ("kernel32.dll", "GetTimeFormatW") => glue!(
-            "kernel32!GetTimeFormatW",
-            Feature::Locale,
-            "strftime time UTF-16",
-            "rt_api_get_time_format_w"
         ),
 
         // --- Dynamic loader (`LoadLibrary` / `GetProcAddress`) ---
@@ -1630,6 +1574,20 @@ pub fn is_x86_supported_lowering(sym: &str) -> bool {
             | "rt_api_return_zero"
             | "rt_api_return_one"
             | "rt_api_get_utf8_cp"
+            | "rt_api_is_valid_code_page"
+            | "rt_api_get_file_attributes_a"
+            | "rt_api_set_file_attributes_a"
+            | "rt_api_set_file_attributes_w"
+            | "rt_api_remove_directory_a"
+            | "rt_api_remove_directory_w"
+            | "rt_api_get_drive_type_a"
+            | "rt_api_get_drive_type_w"
+            | "rt_api_get_console_cp"
+            | "rt_api_get_console_output_cp"
+            | "rt_api_set_console_cp"
+            | "rt_api_set_console_output_cp"
+            | "rt_api_get_version"
+            | "rt_api_mul_div"
             | "rt_api_get_default_lcid"
             | "rt_api_get_std_handle"
             | "rt_api_set_std_handle"

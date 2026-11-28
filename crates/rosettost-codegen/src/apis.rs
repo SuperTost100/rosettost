@@ -154,7 +154,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
         "rt_api_heap_free" => "c->rax = rt_win_heap_free((void*)(uintptr_t)c->r8);",
         "rt_api_heap_size" => "c->rax = rt_win_heap_size((void*)(uintptr_t)c->r8);",
-        "rt_api_local_free" => "free((void*)(uintptr_t)c->rcx); c->rax = 0;",
         "rt_api_virtual_alloc" => {
             "c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8);"
         }
@@ -175,9 +174,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_get_startup_info_w" => "rt_win_get_startup_info_w((void*)(uintptr_t)c->rcx);",
         "rt_api_get_environment_variable_a" => {
             "c->rax = rt_win_get_env_a((const char*)(uintptr_t)c->rcx, (char*)(uintptr_t)c->rdx, (uint32_t)c->r8);"
-        }
-        "rt_api_set_environment_variable_w" => {
-            "c->rax = rt_win_set_env_w((const uint16_t*)(uintptr_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx);"
         }
         "rt_api_get_env_strings_w" => "c->rax = rt_win_get_env_strings_w();",
         "rt_api_free_env_strings_w" => "free((void*)(uintptr_t)c->rcx); c->rax = 1;",
@@ -232,12 +228,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_exit_thread" => "rt_win_exit_thread((uint32_t)c->rcx);",
 
         // --- Locale & Strings ---
-        "rt_api_mb_to_wc" => {
-            "c->rax = rt_win_mb_to_wc((uint32_t)c->rcx, (const char*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"
-        }
-        "rt_api_wc_to_mb" => {
-            "c->rax = rt_win_wc_to_mb((uint32_t)c->rcx, (const uint16_t*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (char*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"
-        }
         "rt_api_get_cp_info" => {
             "c->rax = rt_win_get_cp_info((uint32_t)c->rcx, (void*)(uintptr_t)c->rdx);"
         }
@@ -249,14 +239,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
         "rt_api_lc_map_string_w" => {
             "c->rax = rt_win_lc_map_string_w((uint32_t)c->rdx, (const uint16_t*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"
-        }
-        "rt_api_get_locale_info_w" => {
-            "c->rax = rt_win_get_locale_info_w((uint32_t)c->rdx, (uint16_t*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9);"
-        }
-        "rt_api_get_date_format_w" => "c->rax = 0;",
-        "rt_api_get_time_format_w" => "c->rax = 0;",
-        "rt_api_format_message_w" => {
-            "c->rax = rt_win_format_message_w((uint32_t)c->rcx, (uint32_t)c->r8, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
         }
 
         // --- Dynamic loader ---

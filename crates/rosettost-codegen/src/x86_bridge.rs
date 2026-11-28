@@ -349,7 +349,8 @@ fn bridge_spec(sym: &str) -> Option<(&'static [Arg], u32, u32)> {
         | "rt_api_flush_file_buffers"
         | "rt_api_set_end_of_file"
         | "rt_api_reg_close_key"
-        | "rt_api_tls_free" => (&[Val], 4, 0),
+        | "rt_api_tls_free"
+        | "rt_api_is_valid_code_page" => (&[Val], 4, 0),
         "rt_api_get_std_handle" => (&[SVal], 4, 0),
         "rt_api_get_tick_count64" => (&[], 0, 1),
         // rt_api_return_* stand in for stdcall APIs with different argument counts, so they pop
@@ -374,13 +375,25 @@ fn bridge_spec(sym: &str) -> Option<(&'static [Arg], u32, u32)> {
         }
         "rt_api_create_file_a" => (&[Str(1), Val, Val, Val, Val, Val, Val], 28, 0),
         "rt_api_create_file_w" => (&[Str(2), Val, Val, Val, Val, Val, Val], 28, 0),
-        "rt_api_delete_file_a" | "rt_api_output_debug_a" | "rt_api_set_current_directory_a" => {
-            (&[Str(1)], 4, 0)
-        }
+        "rt_api_delete_file_a"
+        | "rt_api_output_debug_a"
+        | "rt_api_set_current_directory_a"
+        | "rt_api_get_file_attributes_a"
+        | "rt_api_remove_directory_a"
+        | "rt_api_get_drive_type_a" => (&[Str(1)], 4, 0),
         "rt_api_delete_file_w"
         | "rt_api_get_file_attributes_w"
         | "rt_api_output_debug_w"
-        | "rt_api_set_current_directory_w" => (&[Str(2)], 4, 0),
+        | "rt_api_set_current_directory_w"
+        | "rt_api_remove_directory_w"
+        | "rt_api_get_drive_type_w" => (&[Str(2)], 4, 0),
+        "rt_api_set_file_attributes_a" => (&[Str(1), Val], 8, 0),
+        "rt_api_set_file_attributes_w" => (&[Str(2), Val], 8, 0),
+        "rt_api_get_console_cp" | "rt_api_get_console_output_cp" | "rt_api_get_version" => {
+            (&[], 0, 0)
+        }
+        "rt_api_set_console_cp" | "rt_api_set_console_output_cp" => (&[Val], 4, 0),
+        "rt_api_mul_div" => (&[SVal, SVal, SVal], 12, 0),
         "rt_api_create_directory_a" => (&[Str(1), Val], 8, 0),
         "rt_api_create_directory_w" => (&[Str(2), Val], 8, 0),
         "rt_api_get_file_size" => (&[Val, Fixed(4)], 8, 0),
