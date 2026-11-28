@@ -89,7 +89,13 @@ typedef struct {
     int n, pos;
 } RtShEnum;
 
-static uint64_t g_shfolder_vtbl[13], g_shenum_vtbl[7];
+static uint64_t g_shfolder_vtbl[20], g_shenum_vtbl[7];
+/* IShellFolder2 {93F2F68C-1D1B-11D3-A30E-00C04F79ABD1}: the same object, with the column and
+   search methods after IShellFolder's. */
+static const uint8_t k_iid_shfolder2_d4[8] = { 0xA3, 0x0E, 0x00, 0xC0, 0x4F, 0x79, 0xAB, 0xD1 };
+static bool rt_iid_shell_folder(const uint8_t *iid) {
+    return rt_iid_ole(iid, 0) || rt_iid_ole(iid, 0x000214E6u) || rt_guid_is(iid, 0x93F2F68Cu, 0x1D1B, 0x11D3, k_iid_shfolder2_d4);
+}
 static uint64_t rt_shfolder_new(const uint16_t *path);
 
 /* The Windows path an item ID names relative to folder `f`: PIDLs hold full paths, and the empty
@@ -101,7 +107,7 @@ static uint16_t *rt_shfolder_item_path(RtShFolder *f, const uint8_t *pidl) {
 
 RT_GUI_API(rt_shfolder_query_interface) {
     const uint8_t *iid = GP(1);
-    bool ok = rt_iid_ole(iid, 0) || rt_iid_ole(iid, 0x000214E6u); /* IUnknown, IShellFolder */
+    bool ok = rt_iid_shell_folder(iid);
     if (ok) __atomic_add_fetch(&((RtShFolder *)GP(0))->refs, 1, __ATOMIC_SEQ_CST);
     rt_com_out(GP(2), ok ? GA(0) : 0);
     GRET(ok ? RT_S_OK_HR : RT_E_NOINTERFACE_HR);
@@ -220,7 +226,7 @@ RT_GUI_API(rt_shfolder_bind_to_object) {
     if (!out) { GRET(RT_E_INVALIDARG_HR); return; }
     *out = 0;
     const uint8_t *iid = GP(3);
-    if (!rt_iid_ole(iid, 0x000214E6u) && !rt_iid_ole(iid, 0)) { GRET(RT_E_NOINTERFACE_HR); return; }
+    if (!rt_iid_shell_folder(iid)) { GRET(RT_E_NOINTERFACE_HR); return; }
     uint16_t *w = rt_shfolder_item_path(f, GP(1));
     if (!w) { GRET(RT_E_INVALIDARG_HR); return; }
     if (rt_w_is_this_pc(w)) { *out = rt_shfolder_new(w); free(w); GRET(RT_S_OK_HR); return; }
@@ -366,14 +372,20 @@ RT_GUI_API(rt_shenum_clone) {
 
 static pthread_once_t g_shfolder_once = PTHREAD_ONCE_INIT;
 static void rt_shfolder_init(void) {
-    RtGuiNativeFn f[13] = {
+    /* shortcut: IShellFolder2's column and search methods report E_NOTIMPL, which the interface
+       allows; give GetDetailsEx real values when an app shows shell columns. */
+    RtGuiNativeFn f[20] = {
         rt_shfolder_query_interface, rt_shfolder_add_ref, rt_shfolder_release, rt_shfolder_parse_display_name,
         rt_shfolder_enum_objects, rt_shfolder_bind_to_object, rt_shfolder_not_impl /* BindToStorage */, rt_shfolder_compare_ids,
         rt_shfolder_not_impl /* CreateViewObject: no shell views */, rt_shfolder_get_attributes_of,
         rt_shfolder_not_impl /* GetUIObjectOf: no context menus or icon extractors */, rt_shfolder_get_display_name_of,
         rt_shfolder_not_impl /* SetNameOf: apps rename through SHFileOperation or MoveFile */,
+        rt_shfolder_not_impl /* GetDefaultSearchGUID */, rt_shfolder_not_impl /* EnumSearches */,
+        rt_shfolder_not_impl /* GetDefaultColumn */, rt_shfolder_not_impl /* GetDefaultColumnState */,
+        rt_shfolder_not_impl /* GetDetailsEx */, rt_shfolder_not_impl /* GetDetailsOf */,
+        rt_shfolder_not_impl /* MapColumnToSCID */,
     };
-    rt_com_vtbl(g_shfolder_vtbl, f, 13);
+    rt_com_vtbl(g_shfolder_vtbl, f, 20);
     RtGuiNativeFn e[7] = { rt_shenum_query_interface, rt_shenum_add_ref, rt_shenum_release, rt_shenum_next, rt_shenum_skip, rt_shenum_reset, rt_shenum_clone };
     rt_com_vtbl(g_shenum_vtbl, e, 7);
 }
@@ -1082,7 +1094,7 @@ RT_GUI_API(rt_api_sh_bind_to_parent) {
     if (!GP(2)) { GRET(RT_E_POINTER_HR); return; }
     rt_com_out(GP(2), 0);
     if (!pidl) { GRET(RT_E_INVALIDARG_HR); return; }
-    if (!rt_iid_ole(iid, 0x000214E6u) && !rt_iid_ole(iid, 0)) { GRET(RT_E_NOINTERFACE_HR); return; }
+    if (!rt_iid_shell_folder(iid)) { GRET(RT_E_NOINTERFACE_HR); return; }
     const uint8_t *last = pidl;
     for (const uint8_t *q = pidl; rd16((uint64_t)(uintptr_t)q) != 0; q += rd16((uint64_t)(uintptr_t)q)) last = q;
     uint16_t *path = rt_pidl_dup_path(pidl);

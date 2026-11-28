@@ -331,6 +331,20 @@ static void test_this_pc(void) {
         if (e) IEnumIDList_Release(e);
         IShellFolder_Release(pc);
     }
+    /* Double Commander lists the drives through IShellFolder2. */
+    static const GUID iid_shell_folder2 = { 0x93F2F68C, 0x1D1B, 0x11D3, { 0xA3, 0x0E, 0x00, 0xC0, 0x4F, 0x79, 0xAB, 0xD1 } };
+    IShellFolder2 *pc2 = NULL, *desk2 = NULL;
+    check_hr("drives_bind_folder2", IShellFolder_BindToObject(desk, drives, NULL, &iid_shell_folder2, (void **)&pc2), S_OK);
+    if (pc2) {
+        IEnumIDList *e = NULL;
+        LPITEMIDLIST child = NULL;
+        check("folder2_enum", IShellFolder2_EnumObjects(pc2, NULL, SHCONTF_FOLDERS | SHCONTF_STORAGE, &e) == S_OK && e && IEnumIDList_Next(e, 1, &child, NULL) == S_OK);
+        CoTaskMemFree(child);
+        if (e) IEnumIDList_Release(e);
+        IShellFolder2_Release(pc2);
+    }
+    check_hr("desktop_qi_folder2", IShellFolder_QueryInterface(desk, &iid_shell_folder2, (void **)&desk2), S_OK);
+    if (desk2) IShellFolder2_Release(desk2);
     CoTaskMemFree(drives);
     IShellFolder_Release(desk);
 }
