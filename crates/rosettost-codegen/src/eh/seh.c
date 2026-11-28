@@ -1,4 +1,4 @@
-/* ===================== Windows structured exceptions (x64 guests) =====================
+/* ============ Windows structured exceptions (x64 and ARM64 guests) ============
    The ntdll primitives on guest state. Guest frames live on the guest stack exactly as on
    Windows (lifted code keeps the real return addresses and saved registers there), so the
    modules' .pdata unwinds them with the Windows algorithm. Dispatch and unwinding follow
@@ -11,63 +11,6 @@
    native code was called from, with the nested and collided-unwind rules the corresponding
    ntdll frames have on Windows. */
 
-#define RT_EH_NONCONTINUABLE 0x01u
-#define RT_EH_UNWINDING 0x02u
-#define RT_EH_EXIT_UNWIND 0x04u
-#define RT_EH_STACK_INVALID 0x08u
-#define RT_EH_NESTED_CALL 0x10u
-#define RT_EH_TARGET_UNWIND 0x20u
-#define RT_EH_COLLIDED_UNWIND 0x40u
-
-#define RT_EXC_CONTINUE_EXECUTION 0
-#define RT_EXC_CONTINUE_SEARCH 1
-#define RT_EXC_NESTED 2
-#define RT_EXC_COLLIDED 3
-
-#define RT_STATUS_LONGJUMP 0x80000026u
-#define RT_STATUS_UNWIND_CONSOLIDATE 0x80000029u
-#define RT_STATUS_BREAKPOINT 0x80000003u
-#define RT_STATUS_ACCESS_VIOLATION 0xC0000005u
-#define RT_STATUS_NONCONTINUABLE 0xC0000025u
-#define RT_STATUS_INVALID_DISPOSITION 0xC0000026u
-#define RT_STATUS_UNWIND 0xC0000027u
-#define RT_STATUS_INVALID_UNWIND_TARGET 0xC0000029u
-#define RT_STATUS_STACK_BUFFER_OVERRUN 0xC0000409u
-#define RT_CXX_EXCEPTION 0xE06D7363u
-
-#define RT_UNW_FLAG_EHANDLER 1u
-#define RT_UNW_FLAG_UHANDLER 2u
-#define RT_UNW_FLAG_CHAININFO 4u
-
-/* Windows x64 CONTEXT (0x4d0 bytes). Gpr[] is in the unwind-code register order. */
-typedef struct { uint64_t lo, hi; } RtM128;
-typedef struct RtCtx {
-    uint64_t PHome[6];
-    uint32_t ContextFlags, MxCsr;
-    uint16_t SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
-    uint32_t EFlags;
-    uint64_t Dr[6];
-    uint64_t Gpr[16]; /* rax rcx rdx rbx rsp rbp rsi rdi r8-r15 */
-    uint64_t Rip;
-    uint16_t ControlWord, StatusWord;
-    uint8_t TagWord, Reserved1;
-    uint16_t ErrorOpcode;
-    uint32_t ErrorOffset;
-    uint16_t ErrorSelector, Reserved2;
-    uint32_t DataOffset;
-    uint16_t DataSelector, Reserved3;
-    uint32_t FltMxCsr, FltMxCsrMask;
-    RtM128 FloatRegisters[8];
-    RtM128 Xmm[16];
-    uint8_t Reserved4[96];
-    RtM128 VectorRegister[26];
-    uint64_t VectorControl, DebugControl, LastBranchToRip, LastBranchFromRip, LastExceptionToRip, LastExceptionFromRip;
-} RtCtx;
-_Static_assert(sizeof(RtCtx) == 0x4d0, "CONTEXT size");
-_Static_assert(__builtin_offsetof(RtCtx, Gpr) == 0x78, "CONTEXT.Rax");
-_Static_assert(__builtin_offsetof(RtCtx, Rip) == 0xf8, "CONTEXT.Rip");
-_Static_assert(__builtin_offsetof(RtCtx, Xmm) == 0x1a0, "CONTEXT.Xmm0");
-#define RT_RSP(x) ((x)->Gpr[4])
 
 typedef struct RtExcRec {
     uint32_t ExceptionCode, ExceptionFlags;
@@ -78,18 +21,10 @@ typedef struct RtExcRec {
 } RtExcRec;
 _Static_assert(sizeof(RtExcRec) == 0x98, "EXCEPTION_RECORD size");
 
-typedef struct RtDispCtx {
-    uint64_t ControlPc, ImageBase, FunctionEntry, EstablisherFrame, TargetIp;
-    uint64_t ContextRecord, LanguageHandler, HandlerData, HistoryTable;
-    uint32_t ScopeIndex, Fill0;
-} RtDispCtx;
-_Static_assert(sizeof(RtDispCtx) == 0x50, "DISPATCHER_CONTEXT size");
 
-#define RT_P2U(p) ((uint64_t)(uintptr_t)(p))
-#define RT_U2P(T, v) ((T *)(uintptr_t)(v))
 
-_Thread_local RtEhFrame *rt_eh_top = NULL;
-_Thread_local uint64_t rt_eh_ret = 0;
+/* @ARCH@ (eh_glue.rs puts arch_x64.c or arch_arm64.c here: CONTEXT, .pdata, unwinder) */
+
 
 /* The return address the dispatcher pushes when it calls guest code. It is never executed:
    lifted code returns to its C caller. */
@@ -99,7 +34,8 @@ static const uint8_t g_eh_sentinel_byte = 0xcc;
 enum { RT_EH_CALL_PLAIN, RT_EH_CALL_EXCEPTION, RT_EH_CALL_UNWIND, RT_EH_CALL_CONSOLIDATE };
 typedef struct RtEhCall {
     struct RtEhCall *outer;
-    uint64_t slot;            /* guest address of the pushed sentinel */
+    uint64_t ret_sp;          /* the guest stack pointer when the call returns to the sentinel */
+    const uint64_t *nonvol;   /* ARM64: x19-x28 and fp to call with (the frame's own), or null */
     int kind;
     const RtCtx *ctx;         /* where unwinding past this call continues */
     RtDispCtx *disp;          /* exception: the dispatch; unwind: the unwind (collided unwinds copy it) */
@@ -113,12 +49,6 @@ typedef struct RtEhCall {
 } RtEhCall;
 static _Thread_local RtEhCall *g_eh_calls = NULL;
 
-/* ROSETTOST_TRACE_EH=1 prints every frame the dispatcher and the unwinder walk, and every resume. */
-static int g_eh_trace = -1;
-static int rt_eh_tracing(void) {
-    if (g_eh_trace < 0) g_eh_trace = getenv("ROSETTOST_TRACE_EH") != NULL;
-    return g_eh_trace;
-}
 
 /* ---- modules and .pdata ---- */
 typedef struct { uint64_t base; uint32_t size; uint32_t pdata_rva, pdata_size; int index; } RtEhMod;
@@ -148,23 +78,6 @@ static int rt_eh_module_at(uint64_t pc, RtEhMod *m) {
     return 0;
 }
 
-static uint64_t rt_eh_search_table(uint64_t table, uint32_t n, uint64_t base, uint64_t pc) {
-    if (pc < base) return 0;
-    uint64_t rva = pc - base;
-    uint32_t lo = 0, hi = n;
-    while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        uint64_t e = table + 12u * (uint64_t)mid;
-        if (rva < rd32(e)) hi = mid;
-        else if (rva >= rd32(e + 4)) lo = mid + 1;
-        else {
-            uint32_t unwind = rd32(e + 8);
-            /* An odd UnwindData points at the primary RUNTIME_FUNCTION of a shared range. */
-            return (unwind & 1u) ? base + (unwind & ~1u) : e;
-        }
-    }
-    return 0;
-}
 
 /* RtlLookupFunctionEntry over the loaded guest modules and RtlAddFunctionTable tables. */
 static uint64_t rt_eh_lookup(uint64_t pc, uint64_t *image_base) {
@@ -173,15 +86,15 @@ static uint64_t rt_eh_lookup(uint64_t pc, uint64_t *image_base) {
     if (pc == RT_EH_SENTINEL) return RT_P2U(g_eh_fake_entry);
     if (rt_eh_module_at(pc, &m)) {
         *image_base = m.base;
-        if (!m.pdata_rva || m.pdata_size < 12) return 0;
-        return rt_eh_search_table(m.base + m.pdata_rva, m.pdata_size / 12u, m.base, pc);
+        if (!m.pdata_rva || m.pdata_size < RT_EH_PDATA_ENTRY) return 0;
+        return rt_eh_search_table(m.base + m.pdata_rva, m.pdata_size / RT_EH_PDATA_ENTRY, m.base, pc);
     }
     uint64_t hit = 0;
     pthread_mutex_lock(&g_eh_dyn_mu);
     for (RtEhDynTable *t = g_eh_dyn_tables; t && !hit; t = t->next) {
         for (uint32_t i = 0; i < t->count; i++) {
-            uint64_t e = t->table + 12u * (uint64_t)i;
-            if (pc >= t->base + rd32(e) && pc < t->base + rd32(e + 4)) { hit = e; *image_base = t->base; break; }
+            uint64_t e = t->table + RT_EH_PDATA_ENTRY * (uint64_t)i;
+            if (rt_eh_entry_holds(e, t->base, pc)) { hit = e; *image_base = t->base; break; }
         }
     }
     pthread_mutex_unlock(&g_eh_dyn_mu);
@@ -193,223 +106,11 @@ static int rt_eh_in_guest(uint64_t pc) {
     return rt_eh_module_at(pc, &m);
 }
 
-/* ---- RtlVirtualUnwind: the x64 UNWIND_INFO interpreter (Windows algorithm) ---- */
-enum { UWOP_PUSH_NONVOL, UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL, UWOP_SET_FPREG, UWOP_SAVE_NONVOL,
-       UWOP_SAVE_NONVOL_FAR, UWOP_EPILOG, UWOP_SPARE, UWOP_SAVE_XMM128, UWOP_SAVE_XMM128_FAR,
-       UWOP_PUSH_MACHFRAME };
-
-static void rt_eh_set_gpr(RtCtx *x, uint64_t ptrs, unsigned reg, uint64_t addr) {
-    x->Gpr[reg & 15] = rd64(addr);
-    if (ptrs) wr64(ptrs + 0x80 + 8u * (reg & 15), addr); /* KNONVOLATILE_CONTEXT_POINTERS.IntegerContext */
-}
-static void rt_eh_set_xmm(RtCtx *x, uint64_t ptrs, unsigned reg, uint64_t addr) {
-    memcpy(&x->Xmm[reg & 15], (const void *)(uintptr_t)addr, 16);
-    if (ptrs) wr64(ptrs + 8u * (reg & 15), addr); /* FloatingContext */
-}
-
-static unsigned rt_eh_opcode_slots(uint16_t code) {
-    switch ((code >> 8) & 0xf) {
-    case UWOP_ALLOC_LARGE: return ((code >> 12) & 0xf) ? 3 : 2;
-    case UWOP_SAVE_NONVOL: case UWOP_SAVE_XMM128: case UWOP_EPILOG: return 2;
-    case UWOP_SAVE_NONVOL_FAR: case UWOP_SAVE_XMM128_FAR: return 3;
-    default: return 1;
-    }
-}
-
-/* Whether a jmp at pc ends an epilog: an indirect jump (FF /4, a tail call through the IAT or
-   a pointer) or a direct one leaving the function. *inside gets a direct jump's target when
-   it stays in the function (a jump to shared epilog code). */
-static int rt_eh_epilog_jump(uint64_t pc, uint64_t base, uint64_t fe, uint64_t *inside) {
-    uint8_t op = rd8(pc);
-    uint64_t target;
-    *inside = 0;
-    if (op == 0xff) return ((rd8(pc + 1) >> 3) & 7) == 4;
-    if (op == 0xe9) target = pc + 5 + (uint64_t)(int64_t)(int32_t)rd32(pc + 1);
-    else if (op == 0xeb) target = pc + 2 + (uint64_t)(int64_t)(int8_t)rd8(pc + 1);
-    else return 0;
-    if (target - base >= rd32(fe) && target - base < rd32(fe + 4)) {
-        *inside = target;
-        return 0;
-    }
-    return 1;
-}
-
-/* Whether pc is in an epilog: an optional `add rsp, n` or `lea rsp, [reg+n]`, pops of 8-byte
-   registers, then ret or a tail jump (a jmp within the function continues to more of the
-   same). The x64 ABI allows a jump out of a function only at the end of an epilog. */
-static int rt_eh_in_epilog(uint64_t pc, uint64_t base, uint64_t fe) {
-    uint8_t b0 = rd8(pc);
-    if ((b0 & 0xf8) == 0x48) {
-        uint8_t b1 = rd8(pc + 1), b2 = rd8(pc + 2);
-        switch (b1) {
-        case 0x81: if (b0 == 0x48 && b2 == 0xc4) { pc += 7; break; } return 0;
-        case 0x83: if (b0 == 0x48 && b2 == 0xc4) { pc += 4; break; } return 0;
-        case 0x8d:
-            if (b0 & 0x06) return 0;
-            if (((b2 >> 3) & 7) != 4) return 0;
-            if ((b2 & 7) == 4) return 0;
-            if ((b2 >> 6) == 1) { pc += 4; break; }
-            if ((b2 >> 6) == 2) { pc += 7; break; }
-            return 0;
-        default: break;
-        }
-    }
-    for (int n = 0; n < 64; n++) {
-        uint8_t op = rd8(pc);
-        uint64_t inside;
-        if ((op & 0xf0) == 0x40) { pc++; op = rd8(pc); }
-        switch (op) {
-        case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
-            pc++;
-            continue;
-        case 0xc2: case 0xc3: return 1;
-        case 0xf3: return rd8(pc + 1) == 0xc3;
-        case 0xe9: case 0xeb: case 0xff:
-            if (rt_eh_epilog_jump(pc, base, fe, &inside)) return 1;
-            if (!inside) return 0;
-            pc = inside;
-            continue;
-        default: return 0;
-        }
-    }
-    return 0;
-}
-
-static void rt_eh_run_epilog(uint64_t pc, uint64_t base, uint64_t fe, RtCtx *x, uint64_t ptrs) {
-    for (int n = 0; n < 64; n++) {
-        uint8_t rex = 0, op = rd8(pc);
-        uint64_t inside;
-        if ((op & 0xf0) == 0x40) { rex = op & 0x0f; pc++; op = rd8(pc); }
-        switch (op) {
-        case 0x58: case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f:
-            rt_eh_set_gpr(x, ptrs, (unsigned)(op - 0x58) + (rex & 1u) * 8u, RT_RSP(x));
-            RT_RSP(x) += 8;
-            pc++;
-            continue;
-        case 0x81:
-            RT_RSP(x) += (uint64_t)(int64_t)(int32_t)rd32(pc + 2);
-            pc += 6;
-            continue;
-        case 0x83:
-            RT_RSP(x) += (uint64_t)(int64_t)(int8_t)rd8(pc + 2);
-            pc += 3;
-            continue;
-        case 0x8d: {
-            uint8_t modrm = rd8(pc + 1);
-            uint64_t r = x->Gpr[(modrm & 7u) + (rex & 1u) * 8u];
-            if ((modrm >> 6) == 1) { RT_RSP(x) = r + (uint64_t)(int64_t)(int8_t)rd8(pc + 2); pc += 3; }
-            else { RT_RSP(x) = r + (uint64_t)(int64_t)(int32_t)rd32(pc + 2); pc += 6; }
-            continue;
-        }
-        case 0xc2:
-            x->Rip = rd64(RT_RSP(x));
-            RT_RSP(x) += 8 + rd16(pc + 1);
-            return;
-        case 0xc3: case 0xf3:
-            x->Rip = rd64(RT_RSP(x));
-            RT_RSP(x) += 8;
-            return;
-        case 0xe9: case 0xeb: case 0xff:
-            if (!rt_eh_epilog_jump(pc, base, fe, &inside) && inside) {
-                pc = inside;
-                continue;
-            }
-            /* A tail call: the frame is gone and the return address is on top. */
-            x->Rip = rd64(RT_RSP(x));
-            RT_RSP(x) += 8;
-            return;
-        default: return;
-        }
-    }
-}
-
-/* Unwinds one frame of the function `fe` (a RUNTIME_FUNCTION at a guest address) at `pc` in
-   module `base`: `x` becomes the caller's context. Returns the language handler of type `type`
-   (UNW_FLAG_EHANDLER or UHANDLER) and its data, or 0. */
-static uint64_t rt_eh_virtual_unwind_fn(uint32_t type, uint64_t base, uint64_t pc, uint64_t fe, RtCtx *x,
-                                        uint64_t *handler_data, uint64_t *frame_out, uint64_t ptrs) {
-    uint64_t frame = RT_RSP(x);
-    uint32_t prolog_off = 0xffffffffu;
-    int mach_frame = 0;
-    uint8_t flags = 0;
-    uint64_t info = 0, hdata = 0;
-    *frame_out = frame;
-    for (int depth = 0; depth < 32; depth++) {
-        info = base + rd32(fe + 8);
-        uint8_t vf = rd8(info), prolog = rd8(info + 1), count = rd8(info + 2), fr = rd8(info + 3);
-        flags = vf >> 3;
-        hdata = info + 4 + 2u * (uint64_t)((count + 1u) & ~1u);
-        if ((vf & 7) != 1 && (vf & 7) != 2) return 0;
-        if (fr & 0xf) frame = x->Gpr[fr & 0xf] - (uint64_t)(fr >> 4) * 16u;
-        uint64_t begin = base + rd32(fe);
-        if (pc >= begin && pc < begin + prolog) {
-            prolog_off = (uint32_t)(pc - begin);
-        } else {
-            prolog_off = 0xffffffffu;
-            if (count && rt_eh_in_epilog(pc, base, fe)) {
-                rt_eh_run_epilog(pc, base, fe, x, ptrs);
-                *frame_out = frame;
-                return 0;
-            }
-        }
-        for (unsigned i = 0; i < count; i += rt_eh_opcode_slots(rd16(info + 4 + 2u * i))) {
-            uint16_t code = rd16(info + 4 + 2u * i);
-            unsigned off = code & 0xff, op = (code >> 8) & 0xf, opinfo = (code >> 12) & 0xf;
-            uint64_t arg = info + 4 + 2u * (i + 1);
-            if (prolog_off < off) continue;
-            switch (op) {
-            case UWOP_PUSH_NONVOL:
-                rt_eh_set_gpr(x, ptrs, opinfo, RT_RSP(x));
-                RT_RSP(x) += 8;
-                break;
-            case UWOP_ALLOC_LARGE:
-                RT_RSP(x) += opinfo ? (uint64_t)rd32(arg) : (uint64_t)rd16(arg) * 8u;
-                break;
-            case UWOP_ALLOC_SMALL:
-                RT_RSP(x) += (uint64_t)(opinfo + 1) * 8u;
-                break;
-            case UWOP_SET_FPREG:
-                RT_RSP(x) = *frame_out = frame;
-                break;
-            case UWOP_SAVE_NONVOL:
-                rt_eh_set_gpr(x, ptrs, opinfo, frame + (uint64_t)rd16(arg) * 8u);
-                break;
-            case UWOP_SAVE_NONVOL_FAR:
-                rt_eh_set_gpr(x, ptrs, opinfo, frame + rd32(arg));
-                break;
-            case UWOP_SAVE_XMM128:
-                rt_eh_set_xmm(x, ptrs, opinfo, frame + (uint64_t)rd16(arg) * 16u);
-                break;
-            case UWOP_SAVE_XMM128_FAR:
-                rt_eh_set_xmm(x, ptrs, opinfo, frame + rd32(arg));
-                break;
-            case UWOP_PUSH_MACHFRAME:
-                if (opinfo) RT_RSP(x) += 8;
-                x->Rip = rd64(RT_RSP(x));
-                RT_RSP(x) = rd64(RT_RSP(x) + 24);
-                mach_frame = 1;
-                break;
-            default: /* UWOP_EPILOG (version 2) carries no unwind effect here */
-                break;
-            }
-        }
-        if (!(flags & RT_UNW_FLAG_CHAININFO)) break;
-        fe = hdata; /* the chained RUNTIME_FUNCTION */
-    }
-    if (!mach_frame) {
-        x->Rip = rd64(RT_RSP(x));
-        RT_RSP(x) += 8;
-    }
-    if (!(flags & type)) return 0;
-    if (prolog_off != 0xffffffffu) return 0;
-    if (handler_data) *handler_data = hdata + 4;
-    return base + rd32(hdata);
-}
 
 /* ---- calls into guest code from native code ---- */
 static RtEhCall *rt_eh_find_call(uint64_t rsp_after_return) {
     for (RtEhCall *k = g_eh_calls; k; k = k->outer)
-        if (k->slot + 8 == rsp_after_return) return k;
+        if (k->ret_sp == rsp_after_return) return k;
     return NULL;
 }
 
@@ -417,47 +118,13 @@ static RtEhCall *rt_eh_find_call(uint64_t rsp_after_return) {
    the call for unwinding (its kind and ctx are set by the caller). */
 static uint64_t rt_eh_call(CpuState *c, uint64_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, RtEhCall *k) {
     CpuState cb = *c;
-    cb.rsp = ((c->rsp - 0x80u) & ~0xFULL) - 0x20u;
-    cb.rcx = a0; cb.rdx = a1; cb.r8 = a2; cb.r9 = a3;
-    cb.df = 0;
-    k->slot = cb.rsp - 8;
+    k->ret_sp = rt_eh_arch_prepare_call(&cb, a0, a1, a2, a3, k->nonvol);
     if (k->ctx) { k->saved = *k->ctx; k->ctx = &k->saved; }
     k->outer = g_eh_calls;
     g_eh_calls = k;
     rt_call_indirect(&cb, fn, RT_EH_SENTINEL);
     g_eh_calls = k->outer;
-    return cb.rax;
-}
-
-/* ---- contexts ---- */
-static void rt_eh_capture(const CpuState *c, uint64_t rip, RtCtx *x) {
-    memset(x, 0, sizeof(*x));
-    x->ContextFlags = 0x10000Fu; /* CONTEXT_FULL | CONTEXT_SEGMENTS */
-    x->MxCsr = x->FltMxCsr = rt_mxcsr;
-    x->FltMxCsrMask = 0xFFFFu;
-    x->ControlWord = rt_x87_fpcw;
-    x->SegCs = 0x33; x->SegDs = x->SegEs = x->SegSs = x->SegGs = 0x2b; x->SegFs = 0x53;
-    x->EFlags = (uint32_t)rt_rflags(c);
-    x->Gpr[0] = c->rax; x->Gpr[1] = c->rcx; x->Gpr[2] = c->rdx; x->Gpr[3] = c->rbx;
-    x->Gpr[4] = c->rsp; x->Gpr[5] = c->rbp; x->Gpr[6] = c->rsi; x->Gpr[7] = c->rdi;
-    x->Gpr[8] = c->r8; x->Gpr[9] = c->r9; x->Gpr[10] = c->r10; x->Gpr[11] = c->r11;
-    x->Gpr[12] = c->r12; x->Gpr[13] = c->r13; x->Gpr[14] = c->r14; x->Gpr[15] = c->r15;
-    x->Rip = rip;
-    memcpy(x->Xmm, c->xmm, sizeof(x->Xmm));
-}
-
-static void rt_eh_load(CpuState *c, const RtCtx *x) {
-    c->rax = x->Gpr[0]; c->rcx = x->Gpr[1]; c->rdx = x->Gpr[2]; c->rbx = x->Gpr[3];
-    c->rsp = x->Gpr[4]; c->rbp = x->Gpr[5]; c->rsi = x->Gpr[6]; c->rdi = x->Gpr[7];
-    c->r8 = x->Gpr[8]; c->r9 = x->Gpr[9]; c->r10 = x->Gpr[10]; c->r11 = x->Gpr[11];
-    c->r12 = x->Gpr[12]; c->r13 = x->Gpr[13]; c->r14 = x->Gpr[14]; c->r15 = x->Gpr[15];
-    rt_set_rflags(c, x->EFlags);
-    memcpy(c->xmm, x->Xmm, sizeof(x->Xmm));
-    if (rt_mxcsr != x->MxCsr) {
-        unsigned rc = (x->MxCsr >> 13) & 3u;
-        rt_mxcsr = x->MxCsr;
-        fesetround(rc == 0 ? FE_TONEAREST : rc == 1 ? FE_DOWNWARD : rc == 2 ? FE_UPWARD : FE_TOWARDZERO);
-    }
+    return RT_EH_CRET(&cb);
 }
 
 /* ---- resuming guest code ---- */
@@ -484,13 +151,13 @@ static void rt_eh_describe(uint64_t va, char *buf, size_t n) {
     else snprintf(buf, n, "0x%llx", (unsigned long long)va);
 }
 
-/* Continue at ctx in the live lifted frame whose guest frame holds ctx->Rsp. */
+/* Continue at ctx in the live lifted frame whose guest frame holds ctx's stack pointer. */
 __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
     RtEhFrame *f = rt_eh_top;
-    while (f && f->entry_rsp <= RT_RSP(ctx)) f = f->outer;
+    while (f && f->entry_rsp <= RT_EH_SP(ctx)) f = f->outer;
     if (!f) {
         char at[160];
-        rt_eh_describe(ctx->Rip, at, sizeof(at));
+        rt_eh_describe(RT_EH_PC(ctx), at, sizeof(at));
         fflush(stdout);
         fprintf(stderr, "[rosettost trap] an exception handler continues at %s, but no live function can resume there\n", at);
         rt_run_exit_hook();
@@ -498,8 +165,8 @@ __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
     }
     if (rt_eh_tracing()) {
         char at[160];
-        rt_eh_describe(ctx->Rip, at, sizeof(at));
-        fprintf(stderr, "[eh] resume at %s rsp=0x%llx\n", at, (unsigned long long)RT_RSP(ctx));
+        rt_eh_describe(RT_EH_PC(ctx), at, sizeof(at));
+        fprintf(stderr, "[eh] resume at %s rsp=0x%llx\n", at, (unsigned long long)RT_EH_SP(ctx));
     }
     rt_eh_load(f->cpu, ctx);
     const void *limit = f->low ? f->low : (const void *)f;
@@ -507,7 +174,10 @@ __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
 #ifdef RT_CRT_GLUE
     rt_sj_drop_below(limit);
 #endif
-    f->resume = ctx->Rip;
+#ifdef RT_ARCH_ARM64
+    rt_a64_sj_drop_below(limit);
+#endif
+    f->resume = RT_EH_PC(ctx);
     _longjmp(f->jb, 1); /* pairs with the _setjmp in the lifted function */
 }
 
@@ -523,7 +193,7 @@ void rt_eh_no_resume_label(RtEhFrame *f, uint32_t fn_rva) {
 /* Continue at ctx. `here` is the guest return address of the call into the runtime: when ctx is
    that call's own context, the lowering just returns with the registers loaded. */
 static void rt_eh_resume(CpuState *c, uint64_t here, const RtCtx *ctx) {
-    if (here && ctx->Rip == here && RT_RSP(ctx) == c->rsp) {
+    if (here && RT_EH_PC(ctx) == here && RT_EH_SP(ctx) == RT_EH_CSP(c)) {
         rt_eh_load(c, ctx);
         return;
     }
@@ -541,7 +211,7 @@ void rt_eh_continue_at(CpuState *c, uint64_t rip) {
    0 at the bottom of the guest stack. *call is set when the frame is a native call record. */
 static int rt_eh_unwind_frame_inner(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtEhCall **call);
 static int rt_eh_unwind_frame(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtEhCall **call) {
-    uint64_t pc = ctx->Rip, sp = RT_RSP(ctx);
+    uint64_t pc = RT_EH_PC(ctx), sp = RT_EH_SP(ctx);
     int r = rt_eh_unwind_frame_inner(type, d, ctx, call);
     if (rt_eh_tracing()) {
         char at[160];
@@ -549,7 +219,7 @@ static int rt_eh_unwind_frame(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtEhCall 
         fprintf(stderr, "[eh] %s frame pc=%s rsp=0x%llx -> est=0x%llx handler=0x%llx call=%d next pc=0x%llx rsp=0x%llx\n",
                 type == RT_UNW_FLAG_UHANDLER ? "unwind" : type == RT_UNW_FLAG_EHANDLER ? "search" : "walk", at,
                 (unsigned long long)sp, (unsigned long long)d->EstablisherFrame, (unsigned long long)d->LanguageHandler,
-                *call ? (*call)->kind : -1, (unsigned long long)ctx->Rip, (unsigned long long)RT_RSP(ctx));
+                *call ? (*call)->kind : -1, (unsigned long long)RT_EH_PC(ctx), (unsigned long long)RT_EH_SP(ctx));
     }
     return r;
 }
@@ -557,7 +227,7 @@ static int rt_eh_unwind_frame_inner(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtE
     *call = NULL;
     d->ImageBase = 0;
     d->ScopeIndex = 0;
-    d->ControlPc = ctx->Rip;
+    d->ControlPc = RT_EH_PC(ctx);
     d->FunctionEntry = 0;
     d->LanguageHandler = 0;
     d->HandlerData = 0;
@@ -566,28 +236,29 @@ static int rt_eh_unwind_frame_inner(uint32_t type, RtDispCtx *d, RtCtx *ctx, RtE
        procedures, atexit handlers): an exception thrown in one counts as unhandled there instead
        of unwinding into the guest code that called the API. Give rt_crt_call_guest and the GUI
        glue a sentinel frame like rt_eh_call's once an app needs exceptions to cross them. */
-    if (ctx->Rip == 0) return 0;
-    if (ctx->Rip == RT_EH_SENTINEL) {
-        RtEhCall *k = rt_eh_find_call(RT_RSP(ctx));
+    if (RT_EH_PC(ctx) == 0) return 0;
+    if (RT_EH_PC(ctx) == RT_EH_SENTINEL) {
+        RtEhCall *k = rt_eh_find_call(RT_EH_SP(ctx));
         if (!k) return 0;
         *call = k;
-        d->EstablisherFrame = RT_RSP(ctx);
+        d->EstablisherFrame = RT_EH_SP(ctx);
         *ctx = *k->ctx;
         return 1;
     }
-    uint64_t base = 0, fe = rt_eh_lookup(ctx->Rip, &base);
+    uint64_t pc = rt_eh_lookup_pc(d, ctx);
+    uint64_t base = 0, fe = rt_eh_lookup(pc, &base);
     if (fe) {
         d->FunctionEntry = fe;
         d->ImageBase = base;
-        d->LanguageHandler = rt_eh_virtual_unwind_fn(type, base, ctx->Rip, fe, ctx, &d->HandlerData, &d->EstablisherFrame, 0);
+        d->LanguageHandler = rt_eh_virtual_unwind_fn(type, base, pc, fe, ctx, &d->HandlerData, &d->EstablisherFrame, 0);
         return 1;
     }
-    if (!rt_eh_in_guest(ctx->Rip)) return 0;
-    /* A leaf function: only the return address is on the stack. */
-    d->EstablisherFrame = RT_RSP(ctx);
-    ctx->Rip = rd64(RT_RSP(ctx));
-    RT_RSP(ctx) += 8;
-    return 1;
+    if (!rt_eh_in_guest(pc)) return 0;
+    /* A leaf function: its caller's context is one return away. */
+    uint64_t sp = RT_EH_SP(ctx), old_pc = RT_EH_PC(ctx);
+    d->EstablisherFrame = sp;
+    rt_eh_unwind_leaf(ctx);
+    return !(RT_EH_PC(ctx) == old_pc && RT_EH_SP(ctx) == sp);
 }
 
 /* Copies a dispatcher context for a collided unwind: everything but TargetIp. */
@@ -622,16 +293,17 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
     RtEhCall *k;
     if (!context) context = &local_ctx;
     rt_eh_capture(c, here, context);
+    RT_EH_CTX_MARK_CALL(context);
     new_ctx = *context;
     if (!rec) {
         memset(&local_rec, 0, sizeof(local_rec));
         local_rec.ExceptionCode = RT_STATUS_UNWIND;
-        local_rec.ExceptionAddress = context->Rip;
+        local_rec.ExceptionAddress = RT_EH_PC(context);
         rec = &local_rec;
     }
     rec->ExceptionFlags |= RT_EH_UNWINDING | (end_frame ? 0u : RT_EH_EXIT_UNWIND);
     memset(&d, 0, sizeof(d));
-    d.EstablisherFrame = RT_RSP(context);
+    d.EstablisherFrame = RT_EH_SP(context);
     d.TargetIp = target_ip;
     d.ContextRecord = RT_P2U(context);
     d.HistoryTable = history;
@@ -641,11 +313,10 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
             if (k->kind == RT_EH_CALL_UNWIND) {
                 /* An unwind started inside a termination handler: carry on from the frame whose
                    handler is running, as ntdll's collided-unwind handler does. */
-                uint64_t frame;
                 rt_eh_copy_dispatch(&d, k->disp);
                 *context = new_ctx = *RT_U2P(RtCtx, d.ContextRecord);
                 d.ContextRecord = RT_P2U(context);
-                if (d.FunctionEntry) rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &new_ctx, NULL, &frame, 0);
+                rt_eh_reunwind(&d, &new_ctx);
                 rec->ExceptionFlags |= RT_EH_COLLIDED_UNWIND;
                 goto unwind_done;
             }
@@ -662,12 +333,12 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
         if (d.LanguageHandler) {
             if (end_frame && d.EstablisherFrame > end_frame) rt_eh_raise_status(c, here, RT_STATUS_INVALID_UNWIND_TARGET, rec);
             if (d.EstablisherFrame == end_frame) rec->ExceptionFlags |= RT_EH_TARGET_UNWIND;
+            RT_EH_SET_NONVOL(&d, context);
             uint32_t disp = rt_eh_call_handler(c, RT_EH_CALL_UNWIND, rec, RT_U2P(RtCtx, d.ContextRecord), &d, context);
             if (disp == RT_EXC_COLLIDED) {
-                uint64_t frame;
                 *context = new_ctx = *RT_U2P(RtCtx, d.ContextRecord);
                 d.ContextRecord = RT_P2U(context);
-                if (d.FunctionEntry) rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &new_ctx, NULL, &frame, 0);
+                rt_eh_reunwind(&d, &new_ctx);
                 rec->ExceptionFlags |= RT_EH_COLLIDED_UNWIND;
                 goto unwind_done;
             }
@@ -675,8 +346,15 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
             rec->ExceptionFlags &= ~RT_EH_COLLIDED_UNWIND;
         }
         if (end_frame && d.EstablisherFrame == end_frame) {
-            context->Gpr[0] = retval;
-            context->Rip = target_ip;
+            RT_EH_RETV(context) = retval;
+            RT_EH_PC(context) = target_ip;
+#ifdef RT_ARCH_ARM64
+            /* vcruntime's ARM64 consolidation records ask for the target frame's nonvolatile
+               registers (the catch funclet runs with them) by leaving -1 in slot 10. */
+            if (rec->ExceptionCode == RT_STATUS_UNWIND_CONSOLIDATE && rec->NumberParameters > 10
+                && rec->ExceptionInformation[10] == UINT64_MAX)
+                rec->ExceptionInformation[10] = RT_P2U(&context->X[19]);
+#endif
             rt_eh_restore(c, here, context, rec);
             return;
         }
@@ -688,47 +366,6 @@ static void rt_eh_unwind_ex(CpuState *c, uint64_t here, uint64_t end_frame, uint
     }
 }
 
-/* ---- vectored handlers and the top-level filter ---- */
-/* A registration stays in its list while a dispatch is calling it (refs counts the list's
-   own reference plus the calls in progress), so removing a handler from inside another one is
-   safe, and a removed handler is not called afterwards. */
-typedef struct RtEhVeh { struct RtEhVeh *next; uint64_t fn; uint32_t refs; uint32_t removed; } RtEhVeh;
-static RtEhVeh *g_eh_veh = NULL, *g_eh_vch = NULL;
-static pthread_mutex_t g_eh_veh_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_eh_top_filter = 0;
-
-static uint64_t rt_eh_add_vectored(RtEhVeh **list, uint32_t first, uint64_t fn) {
-    RtEhVeh *v = (RtEhVeh *)calloc(1, sizeof(RtEhVeh));
-    if (!v) return 0;
-    v->fn = fn;
-    v->refs = 1;
-    pthread_mutex_lock(&g_eh_veh_mu);
-    if (first || !*list) { v->next = *list; *list = v; }
-    else { RtEhVeh *t = *list; while (t->next) t = t->next; t->next = v; }
-    pthread_mutex_unlock(&g_eh_veh_mu);
-    return RT_P2U(v);
-}
-/* Drops one reference (with the mutex held); the last one unlinks and frees the entry. */
-static void rt_eh_veh_unref(RtEhVeh **list, RtEhVeh *v) {
-    if (--v->refs) return;
-    for (RtEhVeh **pp = list; *pp; pp = &(*pp)->next)
-        if (*pp == v) { *pp = v->next; break; }
-    free(v);
-}
-static uint32_t rt_eh_remove_vectored(RtEhVeh **list, uint64_t h) {
-    uint32_t found = 0;
-    pthread_mutex_lock(&g_eh_veh_mu);
-    for (RtEhVeh *v = *list; v; v = v->next) {
-        if (RT_P2U(v) == h && !v->removed) {
-            v->removed = 1;
-            rt_eh_veh_unref(list, v);
-            found = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_eh_veh_mu);
-    return found;
-}
 /* Calls the handlers of a list until one returns EXCEPTION_CONTINUE_EXECUTION (-1).
    shortcut: a handler that leaves by unwinding (it throws and an outer frame catches) keeps
    its reference, so a later removal of it never frees the entry; count calls per thread if
@@ -762,6 +399,10 @@ static int rt_eh_call_vectored(CpuState *c, RtEhVeh **list, RtExcRec *rec, RtCtx
    the exception. Handlers that handle it unwind and never return here. */
 static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *orig) {
     _Alignas(16) RtCtx context = *orig;
+#ifdef RT_ARCH_ARM64
+    /* The frame's own registers, before unwinding it: what its funclets run with. */
+    _Alignas(16) RtCtx prev;
+#endif
     RtDispCtx d;
     RtEhCall *k;
     uint64_t nested_frame = 0;
@@ -771,6 +412,9 @@ static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCt
     d.ContextRecord = RT_P2U(&context);
     d.HistoryTable = RT_P2U(history);
     for (int n = 0; n < 1000000; n++) {
+#ifdef RT_ARCH_ARM64
+        prev = context;
+#endif
         if (!rt_eh_unwind_frame(RT_UNW_FLAG_EHANDLER, &d, &context, &k)) return 0;
         if (k) {
             if (k->kind == RT_EH_CALL_EXCEPTION) {
@@ -780,11 +424,13 @@ static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCt
                 continue;
             }
             if (k->kind == RT_EH_CALL_UNWIND) {
-                uint64_t frame;
                 rt_eh_copy_dispatch(&d, k->disp);
                 context = *RT_U2P(RtCtx, d.ContextRecord);
                 d.ContextRecord = RT_P2U(&context);
-                if (d.FunctionEntry) rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &context, NULL, &frame, 0);
+#ifdef RT_ARCH_ARM64
+                prev = context;
+#endif
+                rt_eh_reunwind(&d, &context);
                 goto unwind_done;
             }
             if (k->cxx_terminates && rec->ExceptionCode == RT_CXX_EXCEPTION) rt_eh_cxx_terminate(c);
@@ -797,6 +443,9 @@ static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCt
             return 0;
         }
         if (d.LanguageHandler) {
+#ifdef RT_ARCH_ARM64
+            d.NonVolatileRegisters = RT_P2U(&prev.X[19]);
+#endif
             uint32_t disp = rt_eh_call_handler(c, RT_EH_CALL_EXCEPTION, rec, orig, &d, orig);
             if (nested_frame == d.EstablisherFrame) {
                 rec->ExceptionFlags &= ~RT_EH_NESTED_CALL;
@@ -813,10 +462,12 @@ static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCt
                 if (d.EstablisherFrame > nested_frame) nested_frame = d.EstablisherFrame;
                 break;
             case RT_EXC_COLLIDED: {
-                uint64_t frame;
                 context = *RT_U2P(RtCtx, d.ContextRecord);
                 d.ContextRecord = RT_P2U(&context);
-                if (d.FunctionEntry) rt_eh_virtual_unwind_fn(0, d.ImageBase, d.ControlPc, d.FunctionEntry, &context, NULL, &frame, 0);
+#ifdef RT_ARCH_ARM64
+                prev = context;
+#endif
+                rt_eh_reunwind(&d, &context);
                 goto unwind_done;
             }
             default:
@@ -827,25 +478,6 @@ static int rt_eh_dispatch_frames(CpuState *c, uint64_t here, RtExcRec *rec, RtCt
     return 0;
 }
 
-static const char *rt_eh_code_text(uint32_t code) {
-    switch (code) {
-    case RT_STATUS_ACCESS_VIOLATION: return "access violation";
-    case 0xC0000094u: return "guest integer divide error: division by zero";
-    case 0xC0000095u: return "guest integer divide error: integer overflow";
-    case RT_STATUS_BREAKPOINT: return "breakpoint";
-    case 0xC000001Du: return "illegal instruction";
-    case 0xC0000096u: return "privileged instruction";
-    case 0xC00000FDu: return "stack overflow";
-    case RT_STATUS_NONCONTINUABLE: return "a handler continued a noncontinuable exception";
-    case RT_STATUS_INVALID_DISPOSITION: return "a handler returned an invalid disposition";
-    case RT_STATUS_INVALID_UNWIND_TARGET: return "unwind to a frame that is not on the stack";
-    case RT_STATUS_STACK_BUFFER_OVERRUN: return "fast fail";
-    case 0xC0000420u: return "assertion failure";
-    case RT_CXX_EXCEPTION: return "C++ exception";
-    case 0x20474343u: return "GCC C++ exception";
-    default: return "exception";
-    }
-}
 
 static void rt_eh_cxx_type_name(const RtExcRec *rec, char *out, size_t n);
 
@@ -912,6 +544,7 @@ static void rt_eh_dispatch(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ctx
 static void rt_eh_raise(CpuState *c, uint64_t here, RtExcRec *rec) {
     _Alignas(16) RtCtx ctx;
     rt_eh_capture(c, here, &ctx);
+    RT_EH_CTX_MARK_CALL(&ctx);
     rt_eh_dispatch(c, here, rec, &ctx);
     rt_eh_resume(c, here, &ctx);
 }
@@ -939,14 +572,14 @@ uint64_t rt_eh_raise_fault(CpuState *c, uint32_t code, uint64_t rip, uint32_t np
     rt_eh_capture(c, rip, &ctx);
     rt_eh_dispatch(c, 0, &r, &ctx);
     rt_eh_load(c, &ctx);
-    return ctx.Rip;
+    return RT_EH_PC(&ctx);
 }
 
 void rt_eh_fast_fail(CpuState *c, uint64_t rip) {
     char at[160];
     rt_eh_describe(rip, at, sizeof(at));
     fflush(stdout);
-    fprintf(stderr, "[rosettost] fast fail (code %llu) at %s\n", (unsigned long long)(uint32_t)c->rcx, at);
+    fprintf(stderr, "[rosettost] fast fail (code %llu) at %s\n", (unsigned long long)(uint32_t)RT_EH_FASTFAIL_CODE(c), at);
     if (rt_eh_tracing()) {
         _Alignas(16) RtCtx x;
         RtDispCtx d;
@@ -968,65 +601,26 @@ static void rt_eh_restore(CpuState *c, uint64_t here, RtCtx *ctx, RtExcRec *rec)
            shortcut: continuing at the setjmp call's return address needs a resume point there,
            and the lifter does not recognise statically linked setjmp code yet, so this stops
            with a message. Teach the lifter MSVC's setjmp when an app needs it. */
-        uint64_t jb = rec->ExceptionInformation[0];
-        ctx->Gpr[3] = rd64(jb + 0x08); ctx->Gpr[4] = rd64(jb + 0x10); ctx->Gpr[5] = rd64(jb + 0x18);
-        ctx->Gpr[6] = rd64(jb + 0x20); ctx->Gpr[7] = rd64(jb + 0x28); ctx->Gpr[12] = rd64(jb + 0x30);
-        ctx->Gpr[13] = rd64(jb + 0x38); ctx->Gpr[14] = rd64(jb + 0x40); ctx->Gpr[15] = rd64(jb + 0x48);
-        ctx->Rip = rd64(jb + 0x50);
-        ctx->MxCsr = rd32(jb + 0x58);
-        memcpy(&ctx->Xmm[6], (const void *)(uintptr_t)(jb + 0x60), 10 * 16);
+        rt_eh_load_jmp_buf(ctx, rec->ExceptionInformation[0]);
     } else if (rec && rec->ExceptionCode == RT_STATUS_UNWIND_CONSOLIDATE && rec->NumberParameters >= 1) {
         uint64_t cb = rec->ExceptionInformation[0];
         if (rt_eh_tracing()) fprintf(stderr, "[eh] consolidate callback 0x%llx\n", (unsigned long long)cb);
         if (cb == RT_P2U(&g_eh_native_consolidate_tag)) {
-            ctx->Rip = rt_eh_native_consolidate(c, rec, ctx);
+            RT_EH_PC(ctx) = rt_eh_native_consolidate(c, rec, ctx);
         } else {
             RtEhCall k;
             memset(&k, 0, sizeof(k));
             k.kind = RT_EH_CALL_CONSOLIDATE;
             k.ctx = ctx;
-            ctx->Rip = rt_eh_call(c, cb, RT_P2U(rec), 0, 0, 0, &k);
+            RT_EH_PC(ctx) = rt_eh_call(c, cb, RT_P2U(rec), 0, 0, 0, &k);
         }
     }
     rt_eh_resume(c, here, ctx);
 }
 
-/* ---- host faults ----
-   shortcut: a SIGSEGV or SIGBUS inside lifted code has no precise guest instruction (the C
-   compiler may keep guest registers in host registers), so it is reported as an unhandled
-   EXCEPTION_ACCESS_VIOLATION instead of being dispatched to guest handlers. Dispatch it once the
-   lifter can map host fault addresses back to guest instructions. */
-static void rt_eh_fault_signal(int sig, siginfo_t *info, void *uap) {
-    (void)uap;
-    char buf[256];
-    int n = snprintf(buf, sizeof(buf), "[rosettost] unhandled exception 0x%08X (access violation: %s at host address %p, signal %d)\n",
-                     RT_STATUS_ACCESS_VIOLATION, sig == SIGBUS ? "bus error" : "invalid memory access",
-                     info ? info->si_addr : NULL, sig);
-    if (n > 0) { ssize_t w = write(2, buf, (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1); (void)w; }
-    rt_run_exit_hook();
-    _exit((int)RT_STATUS_ACCESS_VIOLATION);
-}
-static void rt_eh_install_fault_handler(void) {
-    if (getenv("ROSETTOST_TRACE_CRASH")) return; /* rt_install_crash_handler prints a backtrace instead */
-    static uint8_t alt[64 * 1024];
-    stack_t ss;
-    memset(&ss, 0, sizeof(ss));
-    ss.ss_sp = alt;
-    ss.ss_size = sizeof(alt);
-    sigaltstack(&ss, NULL);
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_sigaction = rt_eh_fault_signal;
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-    sigaction(SIGSEGV, &sa, NULL);
-    sigaction(SIGBUS, &sa, NULL);
-}
-
 /* ---- the API lowerings ---- */
-#define RT_EH_ARG(i) ((i) < 4 ? ((i) == 0 ? c->rcx : (i) == 1 ? c->rdx : (i) == 2 ? c->r8 : c->r9) : rd64(c->rsp + 8u * (uint64_t)(i)))
-
 static void rt_eh_api_capture_context(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     if (c->rcx) rt_eh_capture(c, here, RT_U2P(RtCtx, c->rcx));
 }
 static void rt_eh_api_lookup_function_entry(CpuState *c) {
@@ -1048,10 +642,10 @@ static void rt_eh_api_virtual_unwind(CpuState *c) {
     uint64_t hdata = 0, frame = 0, handler = 0;
     if (pc == RT_EH_SENTINEL || fe == RT_P2U(g_eh_fake_entry)) {
         /* The frame of a native call: continue in the context it was made from. */
-        RtEhCall *k = rt_eh_find_call(RT_RSP(ctx));
-        frame = RT_RSP(ctx);
+        RtEhCall *k = rt_eh_find_call(RT_EH_SP(ctx));
+        frame = RT_EH_SP(ctx);
         if (k) *ctx = *k->ctx;
-        else { ctx->Rip = 0; }
+        else { RT_EH_PC(ctx) = 0; }
     } else {
         handler = rt_eh_virtual_unwind_fn(type, base, pc, fe, ctx, &hdata, &frame, ptrs);
     }
@@ -1060,27 +654,27 @@ static void rt_eh_api_virtual_unwind(CpuState *c) {
     c->rax = handler;
 }
 static void rt_eh_api_unwind_ex(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     rt_eh_unwind_ex(c, here, c->rcx, c->rdx, RT_U2P(RtExcRec, c->r8), c->r9, RT_U2P(RtCtx, RT_EH_ARG(4)), RT_EH_ARG(5));
 }
 static void rt_eh_api_unwind(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     rt_eh_unwind_ex(c, here, c->rcx, c->rdx, RT_U2P(RtExcRec, c->r8), c->r9, NULL, 0);
 }
 static void rt_eh_api_restore_context(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     RtCtx *ctx = RT_U2P(RtCtx, c->rcx);
     rt_eh_restore(c, here, ctx, RT_U2P(RtExcRec, c->rdx));
 }
 static void rt_eh_api_rtl_raise_exception(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     RtExcRec *rec = RT_U2P(RtExcRec, c->rcx);
     if (!rec) return;
     rec->ExceptionAddress = here;
     rt_eh_raise(c, here, rec);
 }
 static void rt_eh_api_raise_exception(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     RtExcRec r;
     memset(&r, 0, sizeof(r));
     r.ExceptionCode = (uint32_t)c->rcx;
@@ -1113,18 +707,19 @@ static void rt_eh_api_delete_function_table(CpuState *c) {
     pthread_mutex_unlock(&g_eh_dyn_mu);
 }
 static void rt_eh_api_capture_stack_back_trace(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     uint32_t skip = (uint32_t)c->rcx, want = (uint32_t)c->rdx, got = 0;
     uint64_t out = c->r8, hash_out = c->r9, hash = 0;
     _Alignas(16) RtCtx ctx;
     RtDispCtx d;
     RtEhCall *k;
     rt_eh_capture(c, here, &ctx);
+    RT_EH_CTX_MARK_CALL(&ctx);
     memset(&d, 0, sizeof(d));
     for (uint32_t i = 0; got < want && i < 4096; i++) {
-        if (ctx.Rip == 0) break;
-        if (ctx.Rip != RT_EH_SENTINEL) {
-            if (i >= skip) { wr64(out + 8u * got, ctx.Rip); hash += ctx.Rip; got++; }
+        if (RT_EH_PC(&ctx) == 0) break;
+        if (RT_EH_PC(&ctx) != RT_EH_SENTINEL) {
+            if (i >= skip) { wr64(out + 8u * got, RT_EH_PC(&ctx)); hash += RT_EH_PC(&ctx); got++; }
         } else {
             i--;
         }
@@ -1154,7 +749,7 @@ static void rt_eh_api_unhandled_filter(CpuState *c) {
     c->rax = 1;
 }
 static void rt_eh_api_debug_break(CpuState *c) {
-    uint64_t here = rt_eh_ret;
+    uint64_t here = RT_EH_HERE(c);
     RtExcRec r;
     memset(&r, 0, sizeof(r));
     r.ExceptionCode = RT_STATUS_BREAKPOINT;

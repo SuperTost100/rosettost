@@ -1035,7 +1035,7 @@ RT_GUI_API(rt_api_set_foreground_window) {
     if (!w) { GRET(0); return; }
     rt_wnd_activate(GA(0), false);
 #ifdef __APPLE__
-    if (!rt_gui_headless()) dispatch_async(dispatch_get_main_queue(), ^{ [NSApp activateIgnoringOtherApps:YES]; });
+    if (!rt_gui_headless() && rt_ns_may_activate()) dispatch_async(dispatch_get_main_queue(), ^{ [NSApp activateIgnoringOtherApps:YES]; });
 #endif
     GRET(1);
 }
