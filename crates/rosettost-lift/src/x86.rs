@@ -1,6 +1,6 @@
 use crate::x64::guest::Guest;
 use crate::x64::{bitops, simd, x87};
-use crate::{LiftError, Lifter};
+use crate::{FunctionSink, LiftError, Lifter};
 use iced_x86::{
     Code, ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic,
     OpKind, Register,
@@ -24,7 +24,8 @@ impl Lifter for X86Lifter {
         rva_offset: u32,
         _app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    ) -> Result<Vec<LiftedFunction>, LiftError> {
+        sink: &mut FunctionSink<'_>,
+    ) -> Result<(), LiftError> {
         let mut func_queue: VecDeque<u32> = VecDeque::new();
         let mut known_funcs: BTreeSet<u32> = BTreeSet::new();
 
@@ -175,9 +176,8 @@ impl Lifter for X86Lifter {
             .map(|r| r.rva)
             .collect();
 
-        let mut lifted = Vec::with_capacity(decoded_funcs.len());
         for (fn_rva, (insns, switch_targets)) in &decoded_funcs {
-            lifted.push(lift_function_x86(
+            sink(lift_function_x86(
                 pe,
                 &highlow_relocs,
                 rva_offset,
@@ -188,9 +188,9 @@ impl Lifter for X86Lifter {
                 iat_lowerings,
                 &iat_thunks,
                 resume.get(fn_rva).unwrap_or(&no_extra),
-            )?);
+            )?)?;
         }
-        Ok(lifted)
+        Ok(())
     }
 }
 

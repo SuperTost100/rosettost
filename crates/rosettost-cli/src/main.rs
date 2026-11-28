@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rosettost_codegen::{
-    BuildProgress, CompileTarget, EmitResult, UnsupportedSites, build_output_with_progress,
-    scan_unsupported_sites,
+    BuildProgress, CompileTarget, EmitResult, LiftedCode, LiftedCodeWriter, SiteScanner,
+    UnsupportedSites, build_output_from_code,
 };
-use rosettost_ir::audit_pe_graph;
+use rosettost_ir::{TranslatedModule, audit_pe_graph};
 use rosettost_lift::{
-    LiftOptions, add_runtime_dlls, default_dll_search_dirs, discover_companion_dlls,
-    lift_pe_with_dlls,
+    LiftError, LiftOptions, add_runtime_dlls, default_dll_search_dirs, discover_companion_dlls,
+    lift_pe_to_sink,
 };
 use rosettost_pe::PeFile;
 use std::fs;
@@ -166,16 +166,22 @@ fn cmd_inspect(
     let report = audit_pe_graph(main_exe_name, &pe, &dlls);
 
     // Lift with stubs allowed so the instruction scan also runs for binaries that are
-    // blocked by their imports; the import verdict comes from `report` either way.
+    // blocked by their imports; the import verdict comes from `report` either way. Each
+    // function is scanned and dropped as soon as it is lifted.
     let sites = if report.architecture_supported {
-        lift_pe_with_dlls(
+        let mut scanner = SiteScanner::default();
+        lift_pe_to_sink(
             &pe,
             main_exe_name,
             &dlls,
             &app_name_for(input),
             LiftOptions { allow_stubs: true },
+            &mut |f| {
+                scanner.add(&f);
+                Ok(())
+            },
         )
-        .map(|module| scan_unsupported_sites(&module))
+        .map(|_| scanner.finish())
         .map_err(|e| e.to_string())
     } else {
         Err("architecture not supported".to_string())
@@ -350,14 +356,8 @@ fn cmd_convert(
         .context("adding the DLLs named by --load-dll")?;
     let app_name = app_name_for(input);
 
-    let module = lift_pe_with_dlls(
-        &pe,
-        main_exe_name,
-        &dlls,
-        &app_name,
-        LiftOptions { allow_stubs },
-    )
-    .with_context(|| format!("lifting {}", input.display()))?;
+    let (module, code) = lift_to_code(&pe, main_exe_name, &dlls, &app_name, allow_stubs)
+        .with_context(|| format!("lifting {}", input.display()))?;
 
     let target = if emit_only {
         CompileTarget::EmitOnly
@@ -373,7 +373,7 @@ fn cmd_convert(
 
     let lift_time = progress.elapsed();
     let build_start = Instant::now();
-    let result = build_with_progress(&module, output, target, &progress)
+    let result = build_with_progress(&module, &code, output, target, &progress)
         .with_context(|| format!("generating output at {}", output.display()))?;
     let build_time = build_start.elapsed();
     progress.finish();
@@ -386,7 +386,7 @@ fn cmd_convert(
     println!(
         "Converted {} ({} lifted functions, {}/{} imports lowered{dll_note})",
         input.display(),
-        module.functions.len(),
+        code.len(),
         module.report.supported_imports,
         module.report.total_imports
     );
@@ -394,7 +394,7 @@ fn cmd_convert(
     if !result.frameworks.is_empty() {
         println!("Linked macOS frameworks: {}", result.frameworks.join(", "));
     }
-    let sites = scan_unsupported_sites(&module);
+    let sites = code.unsupported_sites();
     if !sites.is_empty() {
         println!(
             "Warning: {} unsupported instruction sites in {} functions compile to runtime traps; the app crashes if it reaches one (top: {})",
@@ -430,14 +430,36 @@ fn timing_summary(lift: Duration, build: Duration, result: &EmitResult) -> Strin
     )
 }
 
+/// Lifts the program with its functions written out as C while they are lifted, so a big
+/// program's C is never all in memory.
+fn lift_to_code(
+    pe: &PeFile,
+    main_exe_name: Option<&str>,
+    dlls: &[(String, PeFile)],
+    app_name: &str,
+    allow_stubs: bool,
+) -> Result<(TranslatedModule, LiftedCode), LiftError> {
+    let mut writer = LiftedCodeWriter::new().map_err(LiftError::Output)?;
+    let module = lift_pe_to_sink(
+        pe,
+        main_exe_name,
+        dlls,
+        app_name,
+        LiftOptions { allow_stubs },
+        &mut |f| writer.push(&f).map_err(LiftError::Output),
+    )?;
+    Ok((module, writer.finish().map_err(LiftError::Output)?))
+}
+
 fn build_with_progress(
-    module: &rosettost_ir::TranslatedModule,
+    module: &TranslatedModule,
+    code: &LiftedCode,
     output: &Path,
     target: CompileTarget,
     progress: &Progress,
 ) -> Result<EmitResult, rosettost_codegen::CodegenError> {
     progress.phase("writing C");
-    build_output_with_progress(module, output, target, &|p| match p {
+    build_output_from_code(module, code, output, target, &|p| match p {
         BuildProgress::Compiling(c) => progress.phase(&format!(
             "compiling {}% ({}/{} units, {} jobs)",
             c.percent(),
@@ -594,15 +616,9 @@ fn cmd_run(
         // Progress is erased when it drops here, before the translated app writes anything.
         let progress = Progress::new();
         progress.phase("lifting");
-        let module = lift_pe_with_dlls(
-            &pe,
-            main_exe_name,
-            &dlls,
-            &app_name,
-            LiftOptions { allow_stubs },
-        )
-        .with_context(|| format!("lifting {}", input.display()))?;
-        build_with_progress(&module, &dir.join(&out_name), target, &progress)
+        let (module, code) = lift_to_code(&pe, main_exe_name, &dlls, &app_name, allow_stubs)
+            .with_context(|| format!("lifting {}", input.display()))?;
+        build_with_progress(&module, &code, &dir.join(&out_name), target, &progress)
             .with_context(|| format!("building runnable output for {}", input.display()))?;
         Ok(())
     };
