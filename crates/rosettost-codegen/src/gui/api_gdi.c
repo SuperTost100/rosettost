@@ -543,6 +543,85 @@ RT_GUI_API(rt_api_bit_blt) {
     rt_gdi_unlock();
     GRET(ok);
 }
+/* DrawState(hdc, hbrFore, lpOutputFunc, lData, wData, x, y, cx, cy, uFlags): text (DST_TEXT 1,
+   DST_PREFIXTEXT 2), an icon (DST_ICON 3) or a bitmap (DST_BITMAP 4), normal or DSS_DISABLED,
+   which embosses text in the 3D highlight and shadow colors. The LCL's TBitBtn draws its
+   caption with it.
+   shortcut: DST_COMPLEX (an output callback), DSS_MONO, DSS_UNION, DSS_RIGHT and disabled icons
+   and bitmaps are drawn as normal or not at all; add them when an app draws with them. */
+static bool rt_draw_state_text(uint64_t hdc, const uint16_t *s, int n, RtRect r, uint32_t dt, bool disabled) {
+    if (!disabled) return rt_gdi_draw_text(hdc, s, n, &r, dt, 0) != 0;
+    rt_gdi_lock();
+    RtDC *dc = rt_dc_get(hdc);
+    if (!dc) { rt_gdi_unlock(); g_last_error = 6; return false; }
+    uint32_t old_color = dc->st.text_color;
+    int old_mode = dc->st.bk_mode;
+    dc->st.text_color = rt_sys_color(20); /* COLOR_3DHILIGHT, one pixel down and right */
+    dc->st.bk_mode = 1;                   /* TRANSPARENT */
+    rt_gdi_unlock();
+    RtRect lit = rt_rect(r.l + 1, r.t + 1, r.r + 1, r.b + 1);
+    rt_gdi_draw_text(hdc, s, n, &lit, dt, 0);
+    rt_gdi_lock();
+    if ((dc = rt_dc_get(hdc)) != NULL) dc->st.text_color = rt_sys_color(16); /* COLOR_3DSHADOW */
+    rt_gdi_unlock();
+    bool ok = rt_gdi_draw_text(hdc, s, n, &r, dt, 0) != 0;
+    rt_gdi_lock();
+    if ((dc = rt_dc_get(hdc)) != NULL) { dc->st.text_color = old_color; dc->st.bk_mode = old_mode; }
+    rt_gdi_unlock();
+    return ok;
+}
+static bool rt_draw_state_bitmap(uint64_t hdc, uint64_t hbmp, int x, int y, int cx, int cy) {
+    uint8_t bm[32];
+    if (rt_get_object(hbmp, (int)sizeof(bm), bm, true) <= 0) { g_last_error = 6; return false; }
+    int32_t bw, bh;
+    memcpy(&bw, bm + 4, 4);
+    memcpy(&bh, bm + 8, 4);
+    if (cx <= 0) cx = bw;
+    if (cy <= 0) cy = bh < 0 ? -bh : bh;
+    uint64_t mem = rt_gdi_create_compatible_dc(hdc);
+    if (!mem) return false;
+    uint64_t old = rt_gdi_select(mem, hbmp);
+    rt_gdi_lock();
+    RtDC *d = rt_dc_get(hdc), *s = rt_dc_get(mem);
+    bool ok = false;
+    if (d && s) {
+        RtBitmap *bd = rt_dc_dib_begin(d), *bs = rt_dc_dib_begin(s);
+        RtRect dd = rt_rect(rt_dc_lx(d, x), rt_dc_ly(d, y), rt_dc_lx(d, x + cx), rt_dc_ly(d, y + cy));
+        ok = rt_gdi_stretch_blt(d, dd.l, dd.t, dd.r - dd.l, dd.b - dd.t, s, 0, 0, cx, cy, 0x00CC0020u); /* SRCCOPY */
+        rt_dc_dib_end(bs);
+        rt_dc_dib_end(bd);
+    }
+    rt_gdi_unlock();
+    if (old) rt_gdi_select(mem, old);
+    rt_gdi_lock();
+    rt_dc_free(mem);
+    rt_gdi_unlock();
+    return ok;
+}
+static bool rt_draw_state(CpuState *c, bool wide) {
+    uint64_t hdc = GA(0), ldata = GA(3), wdata = GA(4);
+    int x = GI(5), y = GI(6), cx = GI(7), cy = GI(8);
+    uint32_t flags = GU(9), type = flags & 0xFu;
+    bool disabled = (flags & 0x20u) != 0; /* DSS_DISABLED */
+    if (type == 1 || type == 2) {
+        if (!ldata) { g_last_error = 87; return false; }
+        int n = wdata ? (int)wdata : -1;
+        uint16_t *conv = wide ? NULL : rt_gui_a2w((const char *)(uintptr_t)ldata, n);
+        const uint16_t *s = wide ? (const uint16_t *)(uintptr_t)ldata : conv;
+        uint32_t dt = RT_DT_NOCLIP | (type == 1 ? RT_DT_NOPREFIX : 0) | ((flags & 0x200u) ? RT_DT_HIDEPREFIX : 0) |
+                      ((flags & 0x400u) ? RT_DT_PREFIXONLY : 0);
+        RtRect r = rt_rect(x, y, x + (cx > 0 ? cx : 0x7FFF), y + (cy > 0 ? cy : 0x7FFF));
+        bool ok = rt_draw_state_text(hdc, s, wide ? n : -1, r, dt, disabled);
+        free(conv);
+        return ok;
+    }
+    if (type == 3) return rt_icon_draw(hdc, x, y, ldata, cx, cy, 0, RT_DI_MASK | RT_DI_IMAGE);
+    if (type == 4) return rt_draw_state_bitmap(hdc, ldata, x, y, cx, cy);
+    g_last_error = 120; /* ERROR_CALL_NOT_IMPLEMENTED: DST_COMPLEX */
+    return false;
+}
+RT_GUI_API(rt_api_draw_state_w) { GRET(rt_draw_state(c, true)); }
+RT_GUI_API(rt_api_draw_state_a) { GRET(rt_draw_state(c, false)); }
 RT_GUI_API(rt_api_stretch_blt) {
     rt_gdi_lock();
     RtDC *d = rt_dc_get(GA(0)), *s = GA(5) ? rt_dc_get(GA(5)) : NULL;

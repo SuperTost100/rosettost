@@ -432,6 +432,61 @@ static void test_paint_controls(void) {
     DeleteDC(dc);
 }
 
+#ifdef _WIN64
+/* DrawState: the LCL's TBitBtn draws its caption with DST_PREFIXTEXT, embossed when disabled. */
+static int count_pixels(const DWORD *bits, int n, int below) {
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        int r = (int)((bits[i] >> 16) & 0xFF), g = (int)((bits[i] >> 8) & 0xFF), b = (int)(bits[i] & 0xFF);
+        if (r < below && g < below && b < below) k++;
+    }
+    return k;
+}
+static void test_draw_state(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    DWORD *bits = NULL;
+    HBITMAP dib = make_dib(80, -20, &bits);
+    HGDIOBJ old = SelectObject(dc, dib);
+    RECT all = {0, 0, 80, 20};
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+    FillRect(dc, &all, white);
+    SetTextColor(dc, RGB(0, 0, 0));
+    SetBkMode(dc, TRANSPARENT);
+    check("draw_state_text", DrawStateW(dc, NULL, NULL, (LPARAM)L"&OK", 0, 2, 2, 0, 0, DST_PREFIXTEXT));
+    GdiFlush();
+    check_num("draw_state_text_drawn", count_pixels(bits, 80 * 20, 0x40) > 5, (unsigned)count_pixels(bits, 80 * 20, 0x40));
+    check("draw_state_keeps_text_color", GetTextColor(dc) == RGB(0, 0, 0));
+    /* Disabled text is embossed: the 3D highlight one pixel down and right, then the 3D shadow.
+       The checks look at the prefix underline, which every platform draws as a solid line. */
+    HBRUSH dark = CreateSolidBrush(RGB(64, 64, 64));
+    FillRect(dc, &all, dark);
+    check("draw_state_disabled", DrawStateA(dc, NULL, NULL, (LPARAM)"&OK", 0, 2, 2, 0, 0, DST_PREFIXTEXT | DSS_DISABLED));
+    GdiFlush();
+    int lit = 0, shade = 0;
+    for (int yy = 0; yy < 20; yy++)
+        for (int xx = 0; xx < 80; xx++) {
+            COLORREF px = GetPixel(dc, xx, yy);
+            if (px == GetSysColor(COLOR_3DHILIGHT)) lit++;
+            if (px == GetSysColor(COLOR_3DSHADOW)) shade++;
+        }
+    check_num("draw_state_disabled_embossed", lit > 2 && shade > 2, (unsigned)(lit * 1000 + shade));
+    DeleteObject(dark);
+    check("draw_state_restores_text_color", GetTextColor(dc) == RGB(0, 0, 0) && GetBkMode(dc) == TRANSPARENT);
+    FillRect(dc, &all, white);
+    DWORD *rb = NULL;
+    HBITMAP red = make_dib(4, -4, &rb);
+    for (int i = 0; i < 16; i++) rb[i] = 0x00FF0000u;
+    check("draw_state_bitmap", DrawStateW(dc, NULL, NULL, (LPARAM)red, 0, 40, 5, 0, 0, DST_BITMAP));
+    check_num("draw_state_bitmap_at_its_place", GetPixel(dc, 41, 6) == RGB(255, 0, 0) && GetPixel(dc, 44, 6) == RGB(255, 255, 255),
+              GetPixel(dc, 41, 6));
+    DeleteObject(red);
+    DeleteObject(white);
+    SelectObject(dc, old);
+    DeleteObject(dib);
+    DeleteDC(dc);
+}
+#endif
+
 static void test_pixels(void) {
     HDC dc = CreateCompatibleDC(NULL);
     DWORD *bits = NULL;
@@ -911,6 +966,10 @@ void entry(void) {
     test_text();
     test_pixels();
     test_paint_controls();
+#ifdef _WIN64
+    /* x86 has no DrawState adapter yet: lData is a string, an icon or a bitmap by uFlags */
+    test_draw_state();
+#endif
     test_helpers();
     test_console_imports();
     finish("gui_core");
