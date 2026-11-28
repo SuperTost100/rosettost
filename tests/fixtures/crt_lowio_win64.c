@@ -100,6 +100,42 @@ int main(void) {
     PIOINFO(sfd2)->osfhnd = (intptr_t)INVALID_HANDLE_VALUE;
     check("fclose_after_closesocket", fclose(f) == 0);
 
+    /* The same with buffered output, after another open reused the socket's descriptor
+       number: fclose must neither flush into nor close the new file. */
+    SOCKET s3 = WSASocketA(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, 0);
+    int sfd3 = _open_osfhandle((intptr_t)s3, _O_RDWR | _O_BINARY);
+    FILE *f3 = _fdopen(sfd3, "wb");
+    setvbuf(f3, NULL, _IOFBF, 4096);
+    fwrite("secret", 1, 6, f3);
+    closesocket(s3);
+    int victim = _open("lowio_victim.txt", _O_CREAT | _O_RDWR | _O_TRUNC | _O_BINARY, 0600);
+    check("descriptor_reused", victim == sfd3);
+    PIOINFO(sfd3)->osfhnd = (intptr_t)INVALID_HANDLE_VALUE;
+    check("fclose_detached_buffered", fclose(f3) == 0);
+    check("victim_still_open", _write(victim, "ok", 2) == 2);
+    check("victim_untouched", _lseek(victim, 0, SEEK_END) == 2);
+    _close(victim);
+    _unlink("lowio_victim.txt");
+
+    /* freopen that fails after the host closed the old stream frees its entry. */
+    FILE *fr = fopen("lowio_text.txt", "w");
+    int frfd = _fileno(fr);
+    check("freopen_fails", freopen("no_such_dir/x/y.txt", "w", fr) == NULL);
+    check("freopen_failure_frees_entry", !(PIOINFO(frfd)->osfile & FOPEN) && _get_osfhandle(frfd) == -1);
+
+    /* _setmode keeps FTEXT in step, and a binary pipe's duplicate stays binary. */
+    int mfd = _open("lowio_bin.txt", _O_CREAT | _O_RDWR | _O_TRUNC | _O_BINARY, 0600);
+    _setmode(mfd, _O_TEXT);
+    check("setmode_text_sets_ftext", (PIOINFO(mfd)->osfile & FTEXT) != 0);
+    _setmode(mfd, _O_BINARY);
+    check("setmode_binary_clears_ftext", (PIOINFO(mfd)->osfile & FTEXT) == 0);
+    _close(mfd);
+    int bp[2];
+    _pipe(bp, 256, _O_BINARY);
+    int bpd = _dup(bp[0]);
+    check("dup_of_binary_pipe_is_binary", bpd >= 0 && !(PIOINFO(bpd)->osfile & FTEXT));
+    _close(bpd); _close(bp[0]); _close(bp[1]);
+
     FILE *g = fopen("lowio_text.txt", "r");
     check("fopen_after", g != NULL && (PIOINFO(_fileno(g))->osfile & FOPEN));
     if (g) fclose(g);

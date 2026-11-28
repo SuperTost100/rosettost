@@ -73,6 +73,22 @@ static void network_checks(void) {
     r = GetBestRoute2(NULL, 0, NULL, &dst, 0, &route, &src);
     check_num("best_route_loopback", r == NO_ERROR && src.si_family == AF_INET && src.Ipv4.sin_addr.S_un.S_un_b.s_b1 == 127 &&
               route.InterfaceIndex != 0 && route.DestinationPrefix.PrefixLength == 32, r);
+    /* The interface and source constraints: the loopback interface and address work, an
+       interface that doesn't exist or a source address of no interface finds no route. */
+    NET_IFINDEX loop_index = route.InterfaceIndex;
+    r = GetBestRoute2(NULL, loop_index, NULL, &dst, 0, &route, &src);
+    check_num("best_route_on_interface", r == NO_ERROR && route.InterfaceIndex == loop_index, r);
+    r = GetBestRoute2(&route.InterfaceLuid, 0, NULL, &dst, 0, &route, &src);
+    check_num("best_route_on_luid", r == NO_ERROR && route.InterfaceIndex == loop_index, r);
+    r = GetBestRoute2(NULL, 999999, NULL, &dst, 0, &route, &src);
+    check_num("best_route_no_such_interface", r == ERROR_NOT_FOUND, r);
+    SOCKADDR_INET bad_src = dst;
+    bad_src.Ipv4.sin_addr.S_un.S_addr = 0x010200C0; /* 192.0.2.1, TEST-NET-1 */
+    r = GetBestRoute2(NULL, 0, &bad_src, &dst, 0, &route, &src);
+    check_num("best_route_foreign_source", r == ERROR_NOT_FOUND, r);
+    SOCKADDR_INET good_src = dst;
+    r = GetBestRoute2(NULL, 0, &good_src, &dst, 0, &route, &src);
+    check_num("best_route_with_source", r == NO_ERROR && src.Ipv4.sin_addr.S_un.S_addr == 0x0100007F, r);
 
     HANDLE nh = NULL;
     r = NotifyRouteChange2(AF_UNSPEC, route_cb, (void*)0x55, TRUE, &nh);
@@ -90,6 +106,12 @@ static void network_checks(void) {
     ds = DnsQuery_A("no-such-host.invalid", DNS_TYPE_A, DNS_QUERY_STANDARD, NULL, (PDNS_RECORD*)&rec, NULL);
     check_num("dns_name_error", ds == DNS_ERROR_RCODE_NAME_ERROR || ds == DNS_INFO_NO_RECORDS || ds == DNS_ERROR_RCODE_SERVER_FAILURE, (unsigned)ds);
     check("dns_mx_not_supported", DnsQuery_A("localhost", DNS_TYPE_MX, DNS_QUERY_STANDARD, NULL, (PDNS_RECORD*)&rec, NULL) == ERROR_NOT_SUPPORTED);
+    /* getaddrinfo always reads the hosts file, so a query that must skip it can't be answered. */
+    rec = NULL;
+    check("dns_no_hosts_file_not_supported", DnsQuery_A("localhost", DNS_TYPE_A, DNS_QUERY_NO_HOSTS_FILE, NULL, (PDNS_RECORD*)&rec, NULL) == ERROR_NOT_SUPPORTED && rec == NULL);
+    ds = DnsQuery_A("localhost", DNS_TYPE_A, DNS_QUERY_BYPASS_CACHE | DNS_QUERY_TREAT_AS_FQDN, NULL, (PDNS_RECORD*)&rec, NULL);
+    check_num("dns_harmless_options", ds == 0 && rec, (unsigned)ds);
+    if (rec) DnsFree(rec, DnsFreeRecordList);
 }
 
 static void topology_checks(void) {
@@ -99,6 +121,8 @@ static void topology_checks(void) {
     int ok = GetLogicalProcessorInformationEx(RelationAll, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)buf, &len);
     SYSTEM_INFO si;
     GetSystemInfo(&si);
+    /* The glue describes one processor group, so at most 64 processors. */
+    DWORD in_group = si.dwNumberOfProcessors > 64 ? 64 : si.dwNumberOfProcessors;
     DWORD cores = 0, logical = 0, groups = 0, sizes_ok = 1, caches = 0;
     for (DWORD off = 0; ok && off < len; ) {
         SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(buf + off);
@@ -109,14 +133,14 @@ static void topology_checks(void) {
             if (e->Processor.GroupCount != 1) sizes_ok = 0;
         } else if (e->Relationship == RelationGroup) {
             groups++;
-            if (e->Group.ActiveGroupCount != 1 || e->Group.GroupInfo[0].ActiveProcessorCount != si.dwNumberOfProcessors) sizes_ok = 0;
+            if (e->Group.ActiveGroupCount != 1 || e->Group.GroupInfo[0].ActiveProcessorCount != in_group) sizes_ok = 0;
         } else if (e->Relationship == RelationCache) {
             caches++;
         }
         off += e->Size;
     }
     check("lpi_records", ok && sizes_ok && groups == 1);
-    check_num("lpi_logical_matches_system_info", cores >= 1 && logical == si.dwNumberOfProcessors, logical);
+    check_num("lpi_logical_matches_system_info", cores >= 1 && logical == in_group, logical);
     len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &len);
     check("lpi_cores_only", len == cores * 48);
@@ -139,13 +163,16 @@ static void pool_checks(void) {
     Sleep(50);
     check("no_callback_after_unregister", g_wait_calls == 2);
     HANDLE wh2 = NULL;
+    ResetEvent(ev); /* the SetEvent above may still be pending: reset before the next wait */
     check("register_wait_timeout_once", RegisterWaitForSingleObject(&wh2, ev, wait_cb, NULL, 20, WT_EXECUTEONLYONCE));
-    ResetEvent(ev);
     check("wait_timed_out", sleep_until(&g_wait_timeouts, 1));
     Sleep(100);
     check("execute_only_once", g_wait_timeouts == 1);
     UnregisterWait(wh2);
     CloseHandle(ev);
+    HANDLE wh3 = (HANDLE)1;
+    check("register_wait_null_handle", !RegisterWaitForSingleObject(&wh3, NULL, wait_cb, NULL, INFINITE, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_HANDLE);
+    check("register_wait_closed_handle", !RegisterWaitForSingleObject(&wh3, ev, wait_cb, NULL, INFINITE, WT_EXECUTEDEFAULT) && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
 static void misc_checks(void) {
@@ -176,7 +203,15 @@ static void misc_checks(void) {
     check("create_file2", f != INVALID_HANDLE_VALUE && WriteFile(f, "abc", 3, &w, NULL) && w == 3);
     check("set_file_valid_data_privilege", !SetFileValidData(f, 3) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
     CloseHandle(f);
-    check("create_file2_no_params", (f = CreateFile2(L"winmisc_cf2.txt", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, NULL)) != INVALID_HANDLE_VALUE);
+    DWORD hflags = 1;
+    check("create_file2_no_params", (f = CreateFile2(L"winmisc_cf2.txt", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, NULL)) != INVALID_HANDLE_VALUE &&
+          GetHandleInformation(f, &hflags) && !(hflags & HANDLE_FLAG_INHERIT));
+    CloseHandle(f);
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    ep.lpSecurityAttributes = &sa;
+    hflags = 0;
+    check("create_file2_inheritable", (f = CreateFile2(L"winmisc_cf2.txt", GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, &ep)) != INVALID_HANDLE_VALUE &&
+          GetHandleInformation(f, &hflags) && (hflags & HANDLE_FLAG_INHERIT));
     CloseHandle(f);
     DeleteFileW(L"winmisc_cf2.txt");
 

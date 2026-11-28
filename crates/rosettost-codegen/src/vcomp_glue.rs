@@ -78,12 +78,13 @@ static void rt_omp_init_once(void) {
 static RtOmpThread *rt_omp_thread(void) {
     pthread_once(&g_omp_once, rt_omp_init_once);
     if (g_omp_cur) return g_omp_cur;
-    struct { RtOmpThread thread; RtOmpTask task; } *d = calloc(1, sizeof(*d));
-    if (!d) rt_trap("out of memory for OpenMP thread state");
-    d->thread.task = &d->task;
-    d->thread.single = 1;
-    d->thread.dynamic = 1;
-    g_omp_cur = &d->thread;
+    /* Thread-local, so a short-lived thread that only asks omp_get_max_threads leaks nothing. */
+    static _Thread_local struct { RtOmpThread thread; RtOmpTask task; } d;
+    memset(&d, 0, sizeof(d));
+    d.thread.task = &d.task;
+    d.thread.single = 1;
+    d.thread.dynamic = 1;
+    g_omp_cur = &d.thread;
     return g_omp_cur;
 }
 
@@ -483,11 +484,13 @@ static void rt_omp_destroy_lock(uint64_t slot) {
 }
 
 #ifdef RT_ARCH_ARM64
-#define RT_OMP_ARG(i) (c->x[i])
+/* Arguments past x7 are on the stack (the nine-argument static loop initializers pass
+   `lastchunk` there). */
+#define RT_OMP_ARG(i) rt_omp_fork_arg(c, (i))
 /* The first floating-point argument: d0 on ARM64, the third argument's xmm2 on x64. */
 #define RT_OMP_DBL_ARG3 (rt_a64_v[0].f64[0])
 #else
-#define RT_OMP_ARG(i) ((i) == 0 ? c->rcx : (i) == 1 ? c->rdx : (i) == 2 ? c->r8 : (i) == 3 ? c->r9 : rd64(c->rsp + 8u * (uint64_t)(i)))
+#define RT_OMP_ARG(i) rt_omp_fork_arg(c, (i))
 static inline double rt_omp_xmm_double(const CpuState *c, int i) { double d; memcpy(&d, c->xmm[i], 8); return d; }
 #define RT_OMP_DBL_ARG3 rt_omp_xmm_double(c, 2)
 #endif

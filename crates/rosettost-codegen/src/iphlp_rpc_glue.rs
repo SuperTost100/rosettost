@@ -490,32 +490,82 @@ static uint32_t rt_win_get_unicast_table(int32_t wfam, uint8_t *slot) {
 /* GetBestRoute2(InterfaceLuid, InterfaceIndex, SourceAddress, DestinationAddress,
    AddressSortOptions, BestRoute, BestSourceAddress): the host picks the source address the way
    it would for a datagram socket connected to the destination, and that address's interface
-   carries the route. ERROR_NOT_FOUND when the destination is unreachable.
+   carries the route. An interface (by LUID, or by index when the LUID is NULL) or a source
+   address limits the route to that interface or address; when none fits, or the destination
+   is unreachable, the result is ERROR_NOT_FOUND.
    shortcut: the route is reported as a host route to the destination with no next hop and
    metric 0; read the routing table for the real prefix and gateway if an app needs them. */
-static uint32_t rt_win_get_best_route2(const uint8_t *dst, uint8_t *route, uint8_t *best_src) {
+static bool rt_same_ip(const struct sockaddr_storage *a, const struct sockaddr_storage *b) {
+    if (a->ss_family != b->ss_family) return false;
+    if (a->ss_family == AF_INET)
+        return memcmp(&((const struct sockaddr_in*)(const void*)a)->sin_addr, &((const struct sockaddr_in*)(const void*)b)->sin_addr, 4) == 0;
+    return memcmp(&((const struct sockaddr_in6*)(const void*)a)->sin6_addr, &((const struct sockaddr_in6*)(const void*)b)->sin6_addr, 16) == 0;
+}
+static bool rt_ip_unspecified(const struct sockaddr_storage *a) {
+    static const uint8_t zero[16];
+    if (a->ss_family == AF_INET) return ((const struct sockaddr_in*)(const void*)a)->sin_addr.s_addr == 0;
+    return memcmp(&((const struct sockaddr_in6*)(const void*)a)->sin6_addr, zero, 16) == 0;
+}
+static uint32_t rt_win_get_best_route2(const uint64_t *want_luid, uint32_t want_index, const uint8_t *want_src,
+                                       const uint8_t *dst, uint8_t *route, uint8_t *best_src) {
     if (!dst || !route || !best_src) return 87u;
     struct sockaddr_storage hd;
     socklen_t hl = rt_sa_from_win(dst, 28, &hd);
     if (!hl || (hd.ss_family != AF_INET && hd.ss_family != AF_INET6)) return 87u;
-    if (hd.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&hd)->sin_port = htons(9);
-    else ((struct sockaddr_in6*)(void*)&hd)->sin6_port = htons(9);
-    int s = socket(hd.ss_family, SOCK_DGRAM, 0);
-    if (s < 0) return 8u;
-    struct sockaddr_storage src;
-    socklen_t sl = sizeof(src);
-    bool ok = connect(s, (struct sockaddr*)&hd, hl) == 0 && getsockname(s, (struct sockaddr*)&src, &sl) == 0;
-    close(s);
-    if (!ok) return 1168u;
+    unsigned want_if = 0;
+    if (want_luid && *want_luid) {
+        RtIface wf;
+        if (!rt_iface_find(want_luid, 0, NULL, &wf)) return 1168u;
+        want_if = wf.index;
+    } else if (want_index) {
+        RtIface wf;
+        if (!rt_iface_find(NULL, want_index, NULL, &wf)) return 1168u;
+        want_if = want_index;
+    }
+    struct sockaddr_storage bind_to;
+    bool do_bind = false;
+    memset(&bind_to, 0, sizeof(bind_to));
+    if (want_src) {
+        if (!rt_sa_from_win(want_src, 28, &bind_to) || bind_to.ss_family != hd.ss_family) return 87u;
+        do_bind = !rt_ip_unspecified(&bind_to);
+    }
     RtIfAddr *v = NULL;
     int n = rt_if_addrs(hd.ss_family, &v);
-    unsigned index = 0;
-    for (int i = 0; i < n && !index; i++) {
-        bool same = hd.ss_family == AF_INET
-            ? memcmp(&((struct sockaddr_in*)(void*)&v[i].addr)->sin_addr, &((struct sockaddr_in*)(void*)&src)->sin_addr, 4) == 0
-            : memcmp(&((struct sockaddr_in6*)(void*)&v[i].addr)->sin6_addr, &((struct sockaddr_in6*)(void*)&src)->sin6_addr, 16) == 0;
-        if (same) index = v[i].index;
+    if (n < 0) return 8u;
+    if (do_bind) {
+        /* The source must be an address of this host (on the requested interface, if any). */
+        bool mine = false;
+        for (int i = 0; i < n; i++) if (rt_same_ip(&v[i].addr, &bind_to) && (!want_if || v[i].index == want_if)) mine = true;
+        if (!mine) { free(v); return 1168u; }
+    } else if (want_if) {
+        /* Send from an address of the requested interface. */
+        for (int i = 0; i < n && !do_bind; i++) {
+            if (v[i].index != want_if) continue;
+            bind_to = v[i].addr;
+            do_bind = true;
+        }
+        if (!do_bind) { free(v); return 1168u; }
     }
+    if (hd.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&hd)->sin_port = htons(9);
+    else ((struct sockaddr_in6*)(void*)&hd)->sin6_port = htons(9);
+    if (do_bind) {
+        if (bind_to.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&bind_to)->sin_port = 0;
+        else ((struct sockaddr_in6*)(void*)&bind_to)->sin6_port = 0;
+    }
+    int s = socket(hd.ss_family, SOCK_DGRAM, 0);
+    if (s < 0) { free(v); return 8u; }
+    struct sockaddr_storage src;
+    socklen_t sl = sizeof(src);
+    socklen_t bl = bind_to.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+#ifdef __APPLE__
+    if (do_bind) ((struct sockaddr*)&bind_to)->sa_len = (uint8_t)bl;
+#endif
+    bool ok = (!do_bind || bind(s, (struct sockaddr*)&bind_to, bl) == 0) &&
+              connect(s, (struct sockaddr*)&hd, hl) == 0 && getsockname(s, (struct sockaddr*)&src, &sl) == 0;
+    close(s);
+    if (!ok) { free(v); return 1168u; }
+    unsigned index = 0;
+    for (int i = 0; i < n && !index; i++) if (rt_same_ip(&v[i].addr, &src) && (!want_if || v[i].index == want_if)) index = v[i].index;
     free(v);
     if (!index) return 1168u;
     RtIface f;

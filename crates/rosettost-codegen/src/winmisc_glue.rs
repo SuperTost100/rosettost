@@ -65,6 +65,8 @@ static uint64_t rt_reg_wait_worker(void *arg, uint64_t stack_top) {
    dwFlags). The wait handle is the RtRegWait. */
 static uint64_t rt_win_register_wait(uint64_t out, uint64_t obj, uint64_t fn, uint64_t ctx, uint32_t ms, uint32_t flags) {
     if (!out || !fn) { g_last_error = 87; return 0; }
+    /* An object nothing can wait on fails here, as Windows does, instead of in the worker. */
+    if (!rt_ko_wait_valid(1, &obj, false)) { g_last_error = 6; return 0; }
     RtRegWait *w = (RtRegWait*)calloc(1, sizeof(RtRegWait));
     if (!w) { g_last_error = 8; return 0; }
     w->magic = RT_REG_WAIT_MAGIC;
@@ -386,9 +388,17 @@ pub const GLUE_WINMISC_DNS_C: &str = r##"
    dwReserved 28, Data 32 (IP4_ADDRESS or IP6_ADDRESS). The name is stored after the record and
    the whole list is freed by DnsFree(list, DnsFreeRecordList). */
 #define RT_DNS_REC_SIZE 64u
-static uint32_t rt_dns_query_a(const char *name, uint32_t type, uint64_t *out) {
+/* Query options getaddrinfo can honor, because they only relax what the answer may come from:
+   ACCEPT_TRUNCATED_RESPONSE, BYPASS_CACHE, NO_NETBT, NO_MULTICAST, TREAT_AS_FQDN, ADDRCONFIG,
+   DONT_RESET_TTL_VALUES, DISABLE_IDN_ENCODING and APPEND_MULTILABEL. The others (no hosts
+   file, wire or cache only, TCP only, no recursion, DNSSEC, the raw message) ask for a source
+   or a transport the host resolver doesn't let a caller pick, so they fail with
+   ERROR_NOT_SUPPORTED instead of answering from the wrong place. */
+#define RT_DNS_HONORED_OPTIONS (0x1u | 0x8u | 0x80u | 0x800u | 0x1000u | 0x2000u | 0x100000u | 0x200000u | 0x800000u)
+static uint32_t rt_dns_query_a(const char *name, uint32_t type, uint32_t options, uint64_t *out) {
     if (!name || !out) return 87u;
     *out = 0;
+    if (options & ~RT_DNS_HONORED_OPTIONS) return 50u;
     /* shortcut: only A (1) and AAAA (28) records come from the host resolver, through
        getaddrinfo, with a TTL of 0. Other types (MX, TXT, SRV) need res_query and libresolv;
        until then they fail with ERROR_NOT_SUPPORTED. */
@@ -397,6 +407,7 @@ static uint32_t rt_dns_query_a(const char *name, uint32_t type, uint64_t *out) {
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = type == 1u ? AF_INET : AF_INET6;
     hints.ai_socktype = SOCK_STREAM;
+    if (options & 0x2000u) hints.ai_flags |= AI_ADDRCONFIG; /* DNS_QUERY_ADDRCONFIG */
     int rc = getaddrinfo(name, NULL, &hints, &res);
     if (rc != 0) {
         if (rc == EAI_NONAME) return 9003u;   /* DNS_ERROR_RCODE_NAME_ERROR */
@@ -462,7 +473,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_get_unicast_table((int32_t)(uint16_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx);"
         }
         "rt_api_get_best_route2" => {
-            "c->rax = rt_win_get_best_route2((const uint8_t*)(uintptr_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x30));"
+            "c->rax = rt_win_get_best_route2((const uint64_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (const uint8_t*)(uintptr_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x30));"
         }
         "rt_api_notify_route_change2" => {
             "c->rax = rt_win_notify_route_change2((int32_t)(uint16_t)c->rcx, c->rdx, c->r8, (uint8_t)c->r9, rd64(c->rsp + 0x20));"
@@ -484,7 +495,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_report_event(c->rcx, (uint16_t)c->rdx, (uint32_t)c->r9, (uint16_t)rd64(c->rsp + 0x28), (const uint64_t*)(uintptr_t)rd64(c->rsp + 0x38));"
         }
         "rt_api_dns_query_a" => {
-            "c->rax = rt_dns_query_a((const char*)(uintptr_t)c->rcx, (uint16_t)c->rdx, (uint64_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+            "c->rax = rt_dns_query_a((const char*)(uintptr_t)c->rcx, (uint16_t)c->rdx, (uint32_t)c->r8, (uint64_t*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_dns_free" => "rt_dns_free(c->rcx, (uint32_t)c->rdx);",
         // GetModuleHandleExA(dwFlags, lpModuleName, phModule): with
@@ -508,7 +519,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_create_file2" => {
             "uint32_t _fa = 0; uint64_t _p = rd64(c->rsp + 0x20); \
              if (_p) { if (rd32(_p) < 24u) { g_last_error = 87; c->rax = ~0ULL; return; } _fa = rd32(_p + 4) | rd32(_p + 8); } \
-             c->rax = rt_win_create_file_ex_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, _fa);"
+             c->rax = rt_win_create_file_ex_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, _fa); \
+             /* lpSecurityAttributes at 16; its bInheritHandle at 16, as CreateFileW reads it */ \
+             if (_p && rd64(_p + 16) && rd32(rd64(_p + 16) + 16) && rt_handle_to_fd(c->rax) >= 0) rt_fd_set_inherit(rt_handle_to_fd(c->rax), true);"
         }
         // HeapQueryInformation(HeapHandle, HeapInformationClass, HeapInformation,
         // HeapInformationLength, ReturnLength): HeapCompatibilityInformation (0) is 2, the

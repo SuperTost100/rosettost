@@ -276,6 +276,15 @@ static void rt_crt_ioinfo_open(int fd, int wflags) {
     pthread_mutex_unlock(&g_crt_pioinfo_mu);
 }
 
+/* _setmode: the entry's FTEXT follows the descriptor's mode. */
+static void rt_crt_ioinfo_set_text(int fd, bool text) {
+    if (!g_crt_pioinfo_on) return;
+    pthread_mutex_lock(&g_crt_pioinfo_mu);
+    RtCrtIoInfo *e = rt_crt_ioinfo_locked(fd, false);
+    if (e && (e->osfile & RT_FOPEN)) e->osfile = (uint8_t)(text ? (e->osfile | RT_FTEXT) : (e->osfile & ~RT_FTEXT));
+    pthread_mutex_unlock(&g_crt_pioinfo_mu);
+}
+
 /* Frees the entry of a closed descriptor. */
 static void rt_crt_ioinfo_close(int fd) {
     if (!g_crt_pioinfo_on) return;
@@ -562,6 +571,25 @@ static uint64_t rt_crt_wfopen(const uint16_t *wpath, const uint16_t *wmode, int 
     free(mode);
     return f;
 }
+/* Detaches a host stream from its descriptor before fclose: drops the buffered data and points
+   the FILE at a fresh /dev/null descriptor, which fclose then closes. */
+#if defined(__GLIBC__)
+#include <stdio_ext.h>
+#endif
+static void rt_crt_stream_drop_fd(FILE *fp) {
+    int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+#if defined(__APPLE__)
+    fpurge(fp);
+    if (nul >= 0 && nul <= SHRT_MAX) { fp->_file = (short)nul; return; }
+#elif defined(__GLIBC__)
+    __fpurge(fp);
+    if (nul >= 0) { fp->_fileno = nul; return; }
+#endif
+    /* shortcut: on other C libraries (or without /dev/null) the stream keeps its descriptor
+       number, so a reused number can still be flushed into and closed. Add that library's FILE
+       field here when Rosettost runs on one. */
+    if (nul >= 0) close(nul);
+}
 static int rt_crt_fclose(uint64_t g) {
     int i = rt_crt_stream_index(g);
     if (i < 0) { rt_crt_fail(RT_WEINVAL); return -1; }
@@ -576,22 +604,16 @@ static int rt_crt_fclose(uint64_t g) {
     int fd = fileno(fp);
     if (fd >= 0 && fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
     /* A descriptor whose handle the app cleared in __pioinfo (Perl, after closesocket) is freed
-       without closing the handle: keep the host descriptor open across the host fclose. */
+       without touching the handle. The host descriptor number may already belong to another
+       file, so the stream's buffer is dropped and the stream is closed on a descriptor of its
+       own: nothing is written to or closed on the old number. */
     bool detached = fd >= 0 && rt_crt_ioinfo_detached(fd);
-    int saved = -1, saved_flags = 0;
-    if (detached) {
-        saved_flags = fcntl(fd, F_GETFD);
-        if (saved_flags != -1) saved = fcntl(fd, F_DUPFD_CLOEXEC, 0);
-    } else if (fd >= 0) {
-        rt_crt_share_forget(fd);
-    }
+    if (detached) rt_crt_stream_drop_fd(fp);
+    else if (fd >= 0) rt_crt_share_forget(fd);
     if (fd >= 0) rt_crt_ioinfo_close(fd);
     int rc = fclose(fp);
     int err = errno;
-    if (detached) {
-        if (saved >= 0) { dup2(saved, fd); fcntl(fd, F_SETFD, saved_flags); close(saved); }
-        if (rc != 0 && err == EBADF) rc = 0; /* the handle was closed already (closesocket) */
-    }
+    if (detached) rc = 0; /* the handle was already closed or handed over, as on Windows */
     if (tmp) { unlink(tmp); free(tmp); }
     if (rc != 0) { rt_crt_fail_host(err); return -1; }
     return 0;
@@ -625,6 +647,8 @@ static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
         return 0;
     }
     FILE *nfp = freopen(host, hm, fp);
+    /* The host freopen closed the old descriptor whether or not the new open worked. */
+    if (old_fd >= 0) rt_crt_ioinfo_close(old_fd);
     if (nfp) rt_crt_share_record_locked(fileno(nfp), access, share);
     pthread_mutex_unlock(&g_open_files_mu);
     if (!nfp) {
@@ -634,7 +658,6 @@ static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
     }
     int fd = fileno(nfp);
     if (fd >= 0 && fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
-    if (old_fd >= 0) rt_crt_ioinfo_close(old_fd);
     rt_crt_ioinfo_open(fd, md.wflags);
     g_crt_iob[i].flag = rt_crt_mode_flag(md);
     g_crt_iob[i].file = fd;
@@ -1229,6 +1252,7 @@ static int rt_crt_setmode(int fd, int mode) {
     }
     uint32_t old = g_crt_fd_mode[fd];
     g_crt_fd_mode[fd] = (uint32_t)mode;
+    rt_crt_ioinfo_set_text(fd, mode != RT_O_BINARY);
     return old ? (int)old : RT_O_TEXT;
 }
 /* _locking(fd, mode, nbytes) from the current position: _LK_UNLCK 0, _LK_LOCK 1, _LK_NBLCK 2,

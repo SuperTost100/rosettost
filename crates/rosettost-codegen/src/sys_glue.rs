@@ -81,6 +81,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
             out.push_str("#define RT_HAVE_API_NAMES 1\n");
         }
         out.push_str(security_glue::GLUE_SECURITY_C);
+        out.push_str(bcrypt_glue::GLUE_AES_C);
         out.push_str(bcrypt_glue::GLUE_BCRYPT_KEYS_C);
         out.push_str(netapi_glue::GLUE_NETAPI_C);
         out.push_str(iphlp_rpc_glue::GLUE_RPC_UUID_C);

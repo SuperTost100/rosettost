@@ -79,6 +79,9 @@ static void aes_checks(void) {
     unhex(iv, "000102030405060708090a0b0c0d0e0f", 16);
     check("bad_padding", BCryptDecrypt(kc, pt, 32, NULL, iv, 16, back, sizeof(back), &n, BCRYPT_BLOCK_PADDING) == (NTSTATUS)0xC000003E);
     check("small_output", BCryptEncrypt(kc, pt, 32, NULL, NULL, 0, ct, 16, &n, 0) == (NTSTATUS)0xC0000023);
+    /* Padding 0xFFFFFFF8 bytes needs 2^32 bytes of output, more than a ULONG can count. */
+    n = 7;
+    check("padded_size_overflow", BCryptEncrypt(kc, pt, 0xFFFFFFF8u, NULL, NULL, 0, NULL, 0, &n, BCRYPT_BLOCK_PADDING) == (NTSTATUS)0xC0000095);
     check("destroy_key", BCryptDestroyKey(kc) == 0);
     BCryptCloseAlgorithmProvider(aes, 0);
 }
@@ -112,6 +115,11 @@ static void asymmetric_checks(void) {
     check("verify_invalid", BCryptVerifySignature((BCRYPT_KEY_HANDLE)0x1234, NULL, (PUCHAR)"x", 1, (PUCHAR)"y", 1, 0) == (NTSTATUS)0xC0000008);
 }
 
+static BYTE g_arena[256];
+static int g_custom_allocs;
+static LPVOID WINAPI custom_alloc(size_t n) { g_custom_allocs++; return n <= sizeof(g_arena) ? g_arena : NULL; }
+static VOID WINAPI custom_free(LPVOID p) { (void)p; }
+
 static void crypt32_checks(void) {
     /* SEQUENCE { INTEGER 0x00ff, OCTET STRING "ab" } */
     static const BYTE seq[] = { 0x30, 0x08, 0x02, 0x02, 0x00, 0xff, 0x04, 0x02, 'a', 'b' };
@@ -138,11 +146,23 @@ static void crypt32_checks(void) {
     size = sizeof(buf);
     check("decode_bad_tag", !CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY, notseq, sizeof(notseq), 0, NULL, buf, &size) && GetLastError() == (DWORD)CRYPT_E_ASN1_BADTAG);
 
-    static BYTE pfx[] = { 0x30, 0x05, 0x02, 0x01, 0x03, 0x30, 0x00 };
+    /* CRYPT_DECODE_PARA's allocator gets the allocation when the caller supplies one. */
+    CRYPT_DECODE_PARA para = { sizeof(para), custom_alloc, custom_free };
+    alloc = NULL;
+    size = 0;
+    check("decode_custom_alloc", CryptDecodeObjectEx(X509_ASN_ENCODING, X509_SEQUENCE_OF_ANY, seq, sizeof(seq), CRYPT_DECODE_ALLOC_FLAG, &para, &alloc, &size) &&
+          g_custom_allocs == 1 && alloc == g_arena && ((CRYPT_SEQUENCE_OF_ANY*)alloc)->cValue == 2);
+
+    /* PFX { version 3, authSafe ContentInfo { id-data, [0] { OCTET STRING } } } */
+    static BYTE pfx[] = { 0x30, 0x16, 0x02, 0x01, 0x03, 0x30, 0x11, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+                          0xa0, 0x04, 0x04, 0x02, 0x30, 0x00 };
     CRYPT_DATA_BLOB b = { sizeof(pfx), pfx };
     check("pfx_is_blob", PFXIsPFXBlob(&b));
     CRYPT_DATA_BLOB nb = { sizeof(seq), (BYTE*)seq };
     check("not_pfx_blob", !PFXIsPFXBlob(&nb));
+    static BYTE no_authsafe[] = { 0x30, 0x05, 0x02, 0x01, 0x03, 0x30, 0x00 };
+    CRYPT_DATA_BLOB eb = { sizeof(no_authsafe), no_authsafe };
+    check("pfx_needs_content_info", !PFXIsPFXBlob(&eb));
     check("pfx_import_fails", PFXImportCertStore(&b, L"", 0) == NULL && GetLastError() == ERROR_NOT_SUPPORTED);
 }
 

@@ -1507,7 +1507,7 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         "_pipe" => {
             "int fds[2]; if (!RT_A(0)) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } if (pipe(fds) != 0) { rt_crt_fail_host(errno); RT_RETI(-1); return; } \
              if (RT_I(2) & RT_O_NOINHERIT) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); } \
-             rt_crt_ioinfo_open(fds[0], RT_I(2)); rt_crt_ioinfo_open(fds[1], RT_I(2)); \
+             for (int k = 0; k < 2; k++) { if (fds[k] < RT_CRT_MAX_FD) g_crt_fd_mode[fds[k]] = (RT_I(2) & RT_O_BINARY) ? RT_O_BINARY : 0; rt_crt_ioinfo_open(fds[k], RT_I(2)); } \
              wr32(RT_A(0), (uint32_t)fds[0]); wr32(RT_A(0) + 4, (uint32_t)fds[1]); RT_RETI(0);"
         }
         "_locking" => "RT_RETI(rt_crt_locking(RT_I(0), RT_I(1), (long)RT_I(2)));",
