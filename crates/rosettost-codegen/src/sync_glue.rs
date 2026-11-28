@@ -554,7 +554,7 @@ static uint64_t rt_win_release_semaphore(uint64_t h, int32_t n, int32_t *prev) {
     return 1;
 }
 
-static uint64_t rt_win_create_timer(const char *name, bool manual) {
+static uint64_t rt_win_create_waitable_timer(const char *name, bool manual) {
     RtKObj *o = NULL; bool existed = false;
     uint64_t h = rt_ko_create(RT_KO_TIMER, name, &o, &existed);
     if (h && !existed) o->manual_reset = manual;
@@ -562,7 +562,7 @@ static uint64_t rt_win_create_timer(const char *name, bool manual) {
 }
 
 /* SetWaitableTimer: due < 0 is relative (100 ns units), due >= 0 an absolute UTC FILETIME. */
-static uint64_t rt_win_set_timer(uint64_t h, const int64_t *due, int32_t period, uint64_t fn, uint64_t arg, bool resume) {
+static uint64_t rt_win_set_waitable_timer(uint64_t h, const int64_t *due, int32_t period, uint64_t fn, uint64_t arg, bool resume) {
     if (!due || period < 0) { g_last_error = 87; return 0; }
     uint64_t now = rt_monotonic_ns();
     uint64_t due_ns;
@@ -589,7 +589,7 @@ static uint64_t rt_win_set_timer(uint64_t h, const int64_t *due, int32_t period,
     return 1;
 }
 
-static uint64_t rt_win_cancel_timer(uint64_t h) {
+static uint64_t rt_win_cancel_waitable_timer(uint64_t h) {
     pthread_mutex_lock(&g_ko_mu);
     RtKObj *o = rt_ko_get_locked(h);
     if (!o || o->type != RT_KO_TIMER) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
@@ -1014,27 +1014,27 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_release_semaphore(c->rcx, (int32_t)(uint32_t)c->rdx, (int32_t*)(uintptr_t)c->r8);"
         }
         "rt_api_create_waitable_timer_a" => {
-            "c->rax = rt_win_create_timer((const char*)(uintptr_t)c->r8, (uint32_t)c->rdx != 0);"
+            "c->rax = rt_win_create_waitable_timer((const char*)(uintptr_t)c->r8, (uint32_t)c->rdx != 0);"
         }
         "rt_api_create_waitable_timer_w" => {
-            "char _n[512]; bool _ok; const char *_name = rt_ko_name_w((const uint16_t*)(uintptr_t)c->r8, _n, sizeof(_n), &_ok); c->rax = _ok ? rt_win_create_timer(_name, (uint32_t)c->rdx != 0) : 0;"
+            "char _n[512]; bool _ok; const char *_name = rt_ko_name_w((const uint16_t*)(uintptr_t)c->r8, _n, sizeof(_n), &_ok); c->rax = _ok ? rt_win_create_waitable_timer(_name, (uint32_t)c->rdx != 0) : 0;"
         }
         "rt_api_create_waitable_timer_ex_a" => {
-            "c->rax = rt_win_create_timer((const char*)(uintptr_t)c->rdx, ((uint32_t)c->r8 & 1u) != 0);"
+            "c->rax = rt_win_create_waitable_timer((const char*)(uintptr_t)c->rdx, ((uint32_t)c->r8 & 1u) != 0);"
         }
         "rt_api_create_waitable_timer_ex_w" => {
-            "char _n[512]; bool _ok; const char *_name = rt_ko_name_w((const uint16_t*)(uintptr_t)c->rdx, _n, sizeof(_n), &_ok); c->rax = _ok ? rt_win_create_timer(_name, ((uint32_t)c->r8 & 1u) != 0) : 0;"
+            "char _n[512]; bool _ok; const char *_name = rt_ko_name_w((const uint16_t*)(uintptr_t)c->rdx, _n, sizeof(_n), &_ok); c->rax = _ok ? rt_win_create_waitable_timer(_name, ((uint32_t)c->r8 & 1u) != 0) : 0;"
         }
         "rt_api_open_waitable_timer_w" => {
             "char _n[512]; bool _ok; const char *_name = rt_ko_name_w((const uint16_t*)(uintptr_t)c->r8, _n, sizeof(_n), &_ok); c->rax = _ok ? rt_ko_open(RT_KO_TIMER, _name) : 0;"
         }
         "rt_api_set_waitable_timer" => {
-            "c->rax = rt_win_set_timer(c->rcx, (const int64_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8, c->r9, rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28) != 0);"
+            "c->rax = rt_win_set_waitable_timer(c->rcx, (const int64_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8, c->r9, rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28) != 0);"
         }
         "rt_api_set_waitable_timer_ex" => {
-            "c->rax = rt_win_set_timer(c->rcx, (const int64_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8, c->r9, rd64(c->rsp + 0x20), false);"
+            "c->rax = rt_win_set_waitable_timer(c->rcx, (const int64_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8, c->r9, rd64(c->rsp + 0x20), false);"
         }
-        "rt_api_cancel_waitable_timer" => "c->rax = rt_win_cancel_timer(c->rcx);",
+        "rt_api_cancel_waitable_timer" => "c->rax = rt_win_cancel_waitable_timer(c->rcx);",
         "rt_api_wait_for_single_object" => {
             "uint64_t _h = c->rcx; c->rax = rt_ko_wait(c, 1, &_h, false, (uint32_t)c->rdx, false);"
         }

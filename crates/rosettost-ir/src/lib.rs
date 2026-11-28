@@ -231,11 +231,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
                 "rt_api_exit_process"
             )
         }
-        ("kernel32.dll", "TerminateProcess") => direct!(
-            "kernel32!TerminateProcess",
-            "_exit(code) for self handle",
-            "rt_api_terminate_process"
-        ),
         ("kernel32.dll", "Sleep") => direct!("kernel32!Sleep", "nanosleep", "rt_api_sleep"),
         ("kernel32.dll", "GetTickCount") => direct!(
             "kernel32!GetTickCount",
@@ -479,18 +474,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::FileIo,
             "close(fd)",
             "rt_api_close_handle"
-        ),
-        ("kernel32.dll", "CreatePipe") => glue!(
-            "kernel32!CreatePipe",
-            Feature::FileIo,
-            "pipe()",
-            "rt_api_create_pipe"
-        ),
-        ("kernel32.dll", "PeekNamedPipe") => glue!(
-            "kernel32!PeekNamedPipe",
-            Feature::FileIo,
-            "ioctl FIONREAD",
-            "rt_api_peek_named_pipe"
         ),
         ("kernel32.dll", "GetFileSize") => glue!(
             "kernel32!GetFileSize",
@@ -849,18 +832,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::ProcessEnv,
             "real executable path as C:\\..., UTF-16",
             "rt_api_get_module_file_name_w"
-        ),
-        ("kernel32.dll", "CreateProcessW") => glue!(
-            "kernel32!CreateProcessW",
-            Feature::ProcessEnv,
-            "posix_spawn / unsupported error",
-            "rt_api_create_process_w"
-        ),
-        ("kernel32.dll", "GetExitCodeProcess") => glue!(
-            "kernel32!GetExitCodeProcess",
-            Feature::ProcessEnv,
-            "process exit status",
-            "rt_api_get_exit_code_process"
         ),
         ("kernel32.dll", "FormatMessageW") => glue!(
             "kernel32!FormatMessageW",

@@ -1,0 +1,1250 @@
+//! Child processes (CreateProcess through posix_spawn), process handles, anonymous pipes
+//! (socket pairs, so PeekNamedPipe can look ahead), named pipes (Unix domain sockets in a
+//! per-user folder) and Toolhelp snapshots.
+
+pub const GLUE_PROCESS_C: &str = r#"
+#include <spawn.h>
+#include <sys/wait.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/uio.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#include <mach/mach.h>
+#endif
+
+/* Windows has no SIGPIPE: writes to a closed pipe or socket fail with an error instead. Children
+   get the default disposition back (POSIX_SPAWN_SETSIGDEF). */
+static uint64_t g_proc_start_ft = 0;
+static uint64_t rt_now_ft(void) {
+    struct timeval tv; gettimeofday(&tv, NULL);
+    return ((uint64_t)tv.tv_sec + 11644473600ULL) * 10000000ULL + (uint64_t)tv.tv_usec * 10ULL;
+}
+static uint64_t rt_named_pipe_open(const char *path, uint32_t access);
+__attribute__((constructor)) static void rt_process_glue_init(void) {
+    signal(SIGPIPE, SIG_IGN);
+    g_proc_start_ft = rt_now_ft();
+    g_rt_pipe_open_hook = rt_named_pipe_open;
+}
+
+static uint64_t rt_tv_to_100ns(struct timeval tv) { return (uint64_t)tv.tv_sec * 10000000ULL + (uint64_t)tv.tv_usec * 10ULL; }
+
+typedef struct {
+    uint64_t creation_ft, exit_ft, kernel_100ns, user_100ns;
+    bool terminated;     /* TerminateProcess chose the exit code */
+    uint32_t term_code;
+    char image[1024];    /* host path of the program */
+} RtProcExt;
+
+/* --- Command line to argv, with the rules of the Microsoft C runtime --- */
+static char **rt_win_cmdline_to_argv(const char *cmd, int *argc_out) {
+    size_t cap = 8, n = 0;
+    char **argv = (char**)calloc(cap, sizeof(char*));
+    size_t len = strlen(cmd);
+    char *buf = (char*)malloc(len + 1);
+    if (!argv || !buf) { free(argv); free(buf); return NULL; }
+    const char *p = cmd;
+    bool first = true;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        size_t o = 0;
+        if (first) {
+            /* The program name: quotes group, backslashes are literal. */
+            if (*p == '"') { p++; while (*p && *p != '"') buf[o++] = *p++; if (*p == '"') p++; }
+            else { while (*p && *p != ' ' && *p != '\t') buf[o++] = *p++; }
+            first = false;
+        } else {
+            bool quoted = false;
+            while (*p && (quoted || (*p != ' ' && *p != '\t'))) {
+                if (*p == '\\') {
+                    size_t bs = 0;
+                    while (*p == '\\') { bs++; p++; }
+                    if (*p == '"') {
+                        for (size_t k = 0; k < bs / 2; k++) buf[o++] = '\\';
+                        if (bs % 2) { buf[o++] = '"'; p++; }
+                    } else {
+                        for (size_t k = 0; k < bs; k++) buf[o++] = '\\';
+                    }
+                } else if (*p == '"') {
+                    p++;
+                    if (quoted && *p == '"') { buf[o++] = '"'; p++; } /* "" inside quotes */
+                    else quoted = !quoted;
+                } else {
+                    buf[o++] = *p++;
+                }
+            }
+        }
+        if (n + 2 > cap) { cap *= 2; char **na = (char**)realloc(argv, cap * sizeof(char*)); if (!na) break; argv = na; }
+        argv[n] = (char*)malloc(o + 1);
+        if (!argv[n]) break;
+        memcpy(argv[n], buf, o); argv[n][o] = '\0';
+        n++;
+    }
+    free(buf);
+    argv[n] = NULL;
+    *argc_out = (int)n;
+    return argv;
+}
+
+static void rt_free_argv(char **argv) {
+    if (!argv) return;
+    for (char **a = argv; *a; a++) free(*a);
+    free(argv);
+}
+
+/* 0 when host_path is a native program we can start, else the Windows error code. */
+static uint32_t rt_check_program(const char *host_path) {
+    struct stat st;
+    if (stat(host_path, &st) != 0 || S_ISDIR(st.st_mode)) return 2;
+    int fd = open(host_path, O_RDONLY);
+    if (fd >= 0) {
+        char mz[2] = { 0, 0 };
+        ssize_t got = read(fd, mz, 2);
+        close(fd);
+        if (got == 2 && mz[0] == 'M' && mz[1] == 'Z') return 193; /* ERROR_BAD_EXE_FORMAT: a Windows program */
+    }
+    if (access(host_path, X_OK) != 0) return 193;
+    return 0;
+}
+
+static bool rt_ends_with_exe(const char *s) {
+    size_t n = strlen(s);
+    return n > 4 && strcasecmp(s + n - 4, ".exe") == 0;
+}
+
+/* Find the program the way CreateProcess does: a path names one file; a bare name is searched
+   for in the folder of this program, the current directory and PATH. A native program does not
+   end in ".exe", so "tool.exe" also matches a native "tool". Windows programs fail with
+   ERROR_BAD_EXE_FORMAT: they would need their own translation. */
+static uint32_t rt_resolve_program(const char *name, char *out, size_t cap) {
+    if (!name || !*name) return 2;
+    char cand[2048];
+    bool has_sep = strchr(name, '\\') || strchr(name, '/') || strchr(name, ':');
+    if (has_sep) {
+        char mapped[2048];
+        if (!rt_map_win_path(name, mapped, sizeof(mapped))) return g_last_error ? g_last_error : 3;
+        uint32_t err = rt_check_program(mapped);
+        if (err == 2 && rt_ends_with_exe(mapped)) {
+            snprintf(cand, sizeof(cand), "%.*s", (int)(strlen(mapped) - 4), mapped);
+            if (rt_check_program(cand) == 0) { snprintf(out, cap, "%s", cand); return 0; }
+        }
+        if (err == 0) snprintf(out, cap, "%s", mapped);
+        return err;
+    }
+    char dirs[64][1024];
+    int nd = 0;
+    char exe_dir[2048];
+    pthread_once(&g_host_exe_once, rt_find_host_exe);
+    snprintf(exe_dir, sizeof(exe_dir), "%s", g_host_exe);
+    char *slash = strrchr(exe_dir, '/');
+    if (slash) { *slash = '\0'; snprintf(dirs[nd++], sizeof(dirs[0]), "%s", exe_dir[0] ? exe_dir : "/"); }
+    if (getcwd(dirs[nd], sizeof(dirs[0]))) nd++;
+    const char *path = getenv("PATH");
+    if (path) {
+        /* PATH holds host folders split by ':', or Windows ones split by ';' if the app set it. */
+        char sep = strchr(path, ';') ? ';' : ':';
+        const char *s = path;
+        while (*s && nd < 64) {
+            const char *e = strchr(s, sep);
+            size_t l = e ? (size_t)(e - s) : strlen(s);
+            if (l > 0 && l < 1000) {
+                char part[1024]; memcpy(part, s, l); part[l] = '\0';
+                if (sep == ';') { if (!rt_map_win_path(part, dirs[nd], sizeof(dirs[0]))) dirs[nd][0] = '\0'; }
+                else snprintf(dirs[nd], sizeof(dirs[0]), "%s", part);
+                if (dirs[nd][0]) nd++;
+            }
+            if (!e) break;
+            s = e + 1;
+        }
+    }
+    uint32_t best = 2;
+    for (int i = 0; i < nd; i++) {
+        for (int variant = 0; variant < 2; variant++) {
+            if (variant == 0) snprintf(cand, sizeof(cand), "%s/%s", dirs[i], name);
+            else if (rt_ends_with_exe(name)) snprintf(cand, sizeof(cand), "%s/%.*s", dirs[i], (int)(strlen(name) - 4), name);
+            else continue;
+            uint32_t err = rt_check_program(cand);
+            if (err == 0) { snprintf(out, cap, "%s", cand); return 0; }
+            if (err != 2 && best == 2) best = err;
+        }
+    }
+    return best;
+}
+
+/* An environment block ("k=v\0...\0\0", UTF-16 or ANSI) as an envp array. */
+static char **rt_env_block_to_envp(const void *block, bool unicode) {
+    size_t cap = 32, n = 0;
+    char **envp = (char**)calloc(cap, sizeof(char*));
+    if (!envp) return NULL;
+    if (unicode) {
+        const uint16_t *w = (const uint16_t*)block;
+        while (*w) {
+            size_t l = 0; while (w[l]) l++;
+            char tmp[8192];
+            if (w[0] != '=' && rt_utf16_to_utf8(w, tmp, sizeof(tmp))) {
+                if (n + 2 > cap) { cap *= 2; char **ne = (char**)realloc(envp, cap * sizeof(char*)); if (!ne) break; envp = ne; }
+                envp[n++] = strdup(tmp);
+            }
+            w += l + 1;
+        }
+    } else {
+        const char *a = (const char*)block;
+        while (*a) {
+            size_t l = strlen(a);
+            if (a[0] != '=') {
+                if (n + 2 > cap) { cap *= 2; char **ne = (char**)realloc(envp, cap * sizeof(char*)); if (!ne) break; envp = ne; }
+                envp[n++] = strdup(a);
+            }
+            a += l + 1;
+        }
+    }
+    envp[n] = NULL;
+    return envp;
+}
+
+static void *rt_child_reaper(void *p) {
+    RtKObj *o = (RtKObj*)p;
+    int pid = o->pid;
+    int status = 0;
+    struct rusage ru; memset(&ru, 0, sizeof(ru));
+    while (wait4(pid, &status, 0, &ru) < 0 && errno == EINTR) {}
+    pthread_mutex_lock(&g_ko_mu);
+    RtProcExt *x = (RtProcExt*)o->ext;
+    uint32_t code;
+    if (x && x->terminated) code = x->term_code;
+    else if (WIFEXITED(status)) code = (uint32_t)WEXITSTATUS(status);
+    else if (WIFSIGNALED(status)) code = 128u + (uint32_t)WTERMSIG(status); /* shell convention */
+    else code = 1;
+    o->exit_code = code;
+    if (x) {
+        x->exit_ft = rt_now_ft();
+        x->user_100ns = rt_tv_to_100ns(ru.ru_utime);
+        x->kernel_100ns = rt_tv_to_100ns(ru.ru_stime);
+    }
+    o->signaled = true;
+    rt_ko_broadcast_locked();
+    rt_ko_unref_locked(o); /* the reaper's reference */
+    pthread_mutex_unlock(&g_ko_mu);
+    return NULL;
+}
+
+static int rt_std_fd_for(uint64_t h, int fallback_fd, int *opened) {
+    int fd = rt_handle_to_fd(h);
+    if (fd >= 0) return fd;
+    if (h == 0 || h == RT_INVALID_HANDLE) {
+        /* No handle: the native child gets /dev/null rather than a stray descriptor. */
+        int nfd = open("/dev/null", O_RDWR);
+        if (nfd >= 0) { *opened = nfd; return nfd; }
+    }
+    return fallback_fd;
+}
+
+/* CreateProcessA/W after string conversion. si points at STARTUPINFO(EX)W/A (the layouts match
+   for the fields used here), pi at PROCESS_INFORMATION. */
+static uint64_t rt_win_create_process(const char *app, const char *cmdline, uint32_t flags, const void *env,
+                                      const char *cwd, const uint8_t *si, uint8_t *pi) {
+    if (!app && !cmdline) { g_last_error = 87; return 0; }
+    if (flags & 4u) { g_last_error = 50; return 0; } /* CREATE_SUSPENDED: a native child cannot start suspended here */
+    int argc = 0;
+    char **argv = rt_win_cmdline_to_argv(cmdline ? cmdline : app, &argc);
+    if (!argv) { g_last_error = 8; return 0; }
+    if (argc == 0) { rt_free_argv(argv); g_last_error = 87; return 0; }
+    char prog[2048];
+    uint32_t err = rt_resolve_program(app ? app : argv[0], prog, sizeof(prog));
+    if (err) { rt_free_argv(argv); g_last_error = err; return 0; }
+
+    if (si && (flags & 0x80000u)) { /* EXTENDED_STARTUPINFO_PRESENT */
+        uint64_t list = 0; memcpy(&list, si + 104, 8);
+        if (list) {
+            uint32_t used = 0; memcpy(&used, (const void*)(uintptr_t)(list + 4), 4);
+            for (uint32_t i = 0; i < used && i < 64; i++) {
+                uint64_t attr = 0; memcpy(&attr, (const void*)(uintptr_t)(list + 16 + 24ULL * i), 8);
+                /* Reparenting, pseudo consoles and job lists have no POSIX equivalent; the other
+                   attributes (handle lists, mitigation policies) only narrow what a child gets. */
+                if (attr == 0x20000u || attr == 0x20016u || attr == 0x2000Du) { rt_free_argv(argv); g_last_error = 50; return 0; }
+            }
+        }
+    }
+
+    char host_cwd[2048];
+    if (cwd && !rt_map_win_path(cwd, host_cwd, sizeof(host_cwd))) { rt_free_argv(argv); return 0; }
+    if (cwd) {
+        struct stat st;
+        if (stat(host_cwd, &st) != 0 || !S_ISDIR(st.st_mode)) { rt_free_argv(argv); g_last_error = 267; return 0; } /* ERROR_DIRECTORY */
+    }
+    char **envp = env ? rt_env_block_to_envp(env, (flags & 0x400u) != 0) : NULL;
+
+    uint64_t hs[3] = { g_std_handles[0], g_std_handles[1], g_std_handles[2] };
+    if (si) {
+        uint32_t si_flags = 0; memcpy(&si_flags, si + 60, 4);
+        if (si_flags & 0x100u) { memcpy(&hs[0], si + 80, 8); memcpy(&hs[1], si + 88, 8); memcpy(&hs[2], si + 96, 8); }
+    }
+    int opened[3] = { -1, -1, -1 };
+    int fds[3];
+    for (int i = 0; i < 3; i++) fds[i] = rt_std_fd_for(hs[i], i, &opened[i]);
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t at;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawnattr_init(&at);
+    short sflags = POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK;
+    sigset_t def, empty;
+    sigemptyset(&def); sigaddset(&def, SIGPIPE);
+    sigemptyset(&empty);
+    posix_spawnattr_setsigdefault(&at, &def);
+    posix_spawnattr_setsigmask(&at, &empty);
+    if (flags & 0x200u) { sflags |= POSIX_SPAWN_SETPGROUP; posix_spawnattr_setpgroup(&at, 0); } /* CREATE_NEW_PROCESS_GROUP */
+#ifdef __APPLE__
+    sflags |= POSIX_SPAWN_CLOEXEC_DEFAULT; /* only the three standard descriptors reach the child */
+#endif
+    posix_spawnattr_setflags(&at, sflags);
+    /* Move the sources out of the way first so one dup2 cannot clobber another's source. */
+    int tmp[3];
+    for (int i = 0; i < 3; i++) {
+        tmp[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 10);
+        if (tmp[i] < 0) tmp[i] = fds[i];
+    }
+    for (int i = 0; i < 3; i++) posix_spawn_file_actions_adddup2(&fa, tmp[i], i);
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+    posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+#endif
+    if (cwd) posix_spawn_file_actions_addchdir_np(&fa, host_cwd);
+
+    RtProcExt *x = (RtProcExt*)calloc(1, sizeof(RtProcExt));
+    pid_t pid = -1;
+    int rc = x ? posix_spawn(&pid, prog, &fa, &at, argv, envp ? envp : environ) : ENOMEM;
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&at);
+    for (int i = 0; i < 3; i++) { if (tmp[i] != fds[i]) close(tmp[i]); if (opened[i] >= 0) close(opened[i]); }
+    rt_free_argv(argv);
+    if (envp) rt_free_argv(envp);
+    if (rc != 0) { free(x); g_last_error = (rc == ENOENT) ? 2u : (rc == ENOEXEC) ? 193u : rt_errno_to_win32(rc); return 0; }
+
+    x->creation_ft = rt_now_ft();
+    snprintf(x->image, sizeof(x->image), "%s", prog);
+    RtKObj *o = NULL;
+    uint64_t hp = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
+    if (!hp) { free(x); kill(pid, SIGKILL); waitpid(pid, NULL, 0); return 0; }
+    pthread_mutex_lock(&g_ko_mu);
+    o->pid = (int)pid;
+    o->ext = x; o->ext_free = free;
+    uint64_t ht = rt_ko_add_handle_locked(o); /* the primary thread handle names the same object */
+    o->refs++;                                /* the reaper's reference */
+    pthread_mutex_unlock(&g_ko_mu);
+    pthread_t rt;
+    if (pthread_create(&rt, NULL, rt_child_reaper, o) == 0) pthread_detach(rt);
+    else { pthread_mutex_lock(&g_ko_mu); rt_ko_unref_locked(o); pthread_mutex_unlock(&g_ko_mu); }
+    if (pi) {
+        uint32_t upid = (uint32_t)pid;
+        memcpy(pi + 0, &hp, 8);
+        memcpy(pi + 8, &ht, 8);
+        memcpy(pi + 16, &upid, 4);
+        memcpy(pi + 20, &upid, 4);
+    } else {
+        rt_win_close_handle(hp);
+        rt_win_close_handle(ht);
+    }
+    g_last_error = 0;
+    return 1;
+}
+
+static uint64_t rt_win_create_process_w(const uint16_t *app, const uint16_t *cmd, uint32_t flags, const void *env,
+                                        const uint16_t *cwd, const uint8_t *si, uint8_t *pi) {
+    char app8[2048], cwd8[2048];
+    size_t clen = 0;
+    if (cmd) while (cmd[clen]) clen++;
+    char *cmd8 = cmd ? (char*)malloc(clen * 3 + 1) : NULL;
+    if ((app && !rt_utf16_to_utf8(app, app8, sizeof(app8))) || (cwd && !rt_utf16_to_utf8(cwd, cwd8, sizeof(cwd8)))
+        || (cmd && (!cmd8 || !rt_utf16_to_utf8(cmd, cmd8, clen * 3 + 1)))) {
+        free(cmd8); g_last_error = 206; return 0;
+    }
+    uint64_t r = rt_win_create_process(app ? app8 : NULL, cmd8, flags, env, cwd ? cwd8 : NULL, si, pi);
+    free(cmd8);
+    return r;
+}
+
+/* The process object a handle names (with g_ko_mu held), or NULL. */
+static RtKObj *rt_proc_get_locked(uint64_t h) {
+    RtKObj *o = rt_ko_get_locked(h);
+    return (o && o->type == RT_KO_PROCESS) ? o : NULL;
+}
+
+static uint64_t rt_win_get_exit_code_process(uint64_t h, uint32_t *code) {
+    if (!code) { g_last_error = 998; return 0; }
+    if (h == RT_PSEUDO_PROCESS) { *code = 259; return 1; } /* STILL_ACTIVE */
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_proc_get_locked(h);
+    if (!o) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    if (!o->signaled && o->foreign && kill(o->pid, 0) != 0 && errno == ESRCH) o->signaled = true;
+    *code = o->signaled ? o->exit_code : 259u;
+    pthread_mutex_unlock(&g_ko_mu);
+    return 1;
+}
+
+static uint64_t rt_win_open_process(uint32_t pid) {
+    if (pid == 0) { g_last_error = 87; return 0; }
+    if (pid == (uint32_t)getpid()) return rt_ko_self_process_handle();
+    pthread_mutex_lock(&g_ko_mu);
+    for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
+        if (g_kobjs[i].type == RT_KO_PROCESS && g_kobjs[i].pid == (int)pid && !g_kobjs[i].foreign) {
+            uint64_t h = rt_ko_add_handle_locked(&g_kobjs[i]);
+            pthread_mutex_unlock(&g_ko_mu);
+            return h;
+        }
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+    if (kill((pid_t)pid, 0) != 0 && errno == ESRCH) { g_last_error = 87; return 0; }
+    RtKObj *o = NULL;
+    uint64_t h = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
+    if (h) { pthread_mutex_lock(&g_ko_mu); o->pid = (int)pid; o->foreign = true; pthread_mutex_unlock(&g_ko_mu); }
+    return h;
+}
+
+static uint64_t rt_win_terminate_process(uint64_t h, uint32_t code) {
+    /* Like Windows, terminating this process runs no DLL detach and flushes no CRT buffers. */
+    if (rt_is_self_process(h)) { rt_run_exit_hook(); _exit((int)code); }
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_proc_get_locked(h);
+    if (!o) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    if (o->signaled) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 5; return 0; } /* already ended */
+    int pid = o->pid;
+    RtProcExt *x = (RtProcExt*)o->ext;
+    if (x) { x->terminated = true; x->term_code = code; }
+    if (kill(pid, SIGKILL) != 0) {
+        int e = errno;
+        if (x) x->terminated = false;
+        pthread_mutex_unlock(&g_ko_mu);
+        g_last_error = (e == EPERM) ? 5u : (e == ESRCH) ? 5u : rt_errno_to_win32(e);
+        return 0;
+    }
+    if (o->foreign) { o->exit_code = code; o->signaled = true; rt_ko_broadcast_locked(); }
+    pthread_mutex_unlock(&g_ko_mu);
+    return 1;
+}
+
+static uint64_t rt_win_get_process_id(uint64_t h) {
+    if (h == RT_PSEUDO_PROCESS) return (uint64_t)(uint32_t)getpid();
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_proc_get_locked(h);
+    uint64_t pid = o ? (uint64_t)(uint32_t)o->pid : 0;
+    pthread_mutex_unlock(&g_ko_mu);
+    if (!pid) g_last_error = 6;
+    return pid;
+}
+
+static void rt_put_ft(uint8_t *dst, uint64_t v) { if (dst) memcpy(dst, &v, 8); }
+
+static uint64_t rt_win_get_process_times(uint64_t h, uint8_t *create, uint8_t *exitt, uint8_t *kern, uint8_t *user) {
+    if (rt_is_self_process(h)) {
+        struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        rt_put_ft(create, g_proc_start_ft); rt_put_ft(exitt, 0);
+        rt_put_ft(kern, rt_tv_to_100ns(ru.ru_stime)); rt_put_ft(user, rt_tv_to_100ns(ru.ru_utime));
+        return 1;
+    }
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_proc_get_locked(h);
+    RtProcExt *x = o ? (RtProcExt*)o->ext : NULL;
+    if (!o || !x) { pthread_mutex_unlock(&g_ko_mu); g_last_error = o ? 5u : 6u; return 0; }
+    rt_put_ft(create, x->creation_ft); rt_put_ft(exitt, o->signaled ? x->exit_ft : 0);
+    rt_put_ft(kern, x->kernel_100ns); rt_put_ft(user, x->user_100ns);
+    pthread_mutex_unlock(&g_ko_mu);
+    return 1;
+}
+
+/* CPU times of the calling thread. Other threads fail with ERROR_NOT_SUPPORTED. */
+static uint64_t rt_win_get_thread_times(uint64_t h, uint8_t *create, uint8_t *exitt, uint8_t *kern, uint8_t *user) {
+    if (rt_handle_thread_id(h) != (uint32_t)rt_thread_id()) { g_last_error = rt_handle_thread_id(h) ? 50u : 6u; return 0; }
+    uint64_t k = 0, u = 0;
+#ifdef __APPLE__
+    mach_port_t t = mach_thread_self();
+    thread_basic_info_data_t info;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(t, THREAD_BASIC_INFO, (thread_info_t)&info, &cnt) == KERN_SUCCESS) {
+        u = (uint64_t)info.user_time.seconds * 10000000ULL + (uint64_t)info.user_time.microseconds * 10ULL;
+        k = (uint64_t)info.system_time.seconds * 10000000ULL + (uint64_t)info.system_time.microseconds * 10ULL;
+    }
+    mach_port_deallocate(mach_task_self(), t);
+#else
+    struct rusage ru;
+    if (getrusage(RUSAGE_THREAD, &ru) == 0) { u = rt_tv_to_100ns(ru.ru_utime); k = rt_tv_to_100ns(ru.ru_stime); }
+#endif
+    rt_put_ft(create, g_proc_start_ft); rt_put_ft(exitt, 0);
+    rt_put_ft(kern, k); rt_put_ft(user, u);
+    return 1;
+}
+
+static uint64_t rt_full_affinity(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 0) n = 1;
+    return n >= 64 ? ~0ULL : ((1ULL << n) - 1ULL);
+}
+
+/* Priority classes map onto nice values. Raising priority needs root on the Mac, as on Linux. */
+static int rt_class_to_nice(uint32_t cls) {
+    switch (cls) {
+    case 0x40u: return 19;     /* IDLE */
+    case 0x4000u: return 10;   /* BELOW_NORMAL */
+    case 0x20u: return 0;      /* NORMAL */
+    case 0x8000u: return -5;   /* ABOVE_NORMAL */
+    case 0x80u: return -10;    /* HIGH */
+    case 0x100u: return -20;   /* REALTIME */
+    default: return 100;
+    }
+}
+
+static uint64_t rt_win_set_priority_class(uint64_t h, uint32_t cls) {
+    uint32_t pid = (uint32_t)rt_win_get_process_id(h);
+    if (!pid) return 0;
+    if (cls == 0x100000u) cls = 0x40u; else if (cls == 0x200000u) cls = 0x20u; /* background mode */
+    int nice_v = rt_class_to_nice(cls);
+    if (nice_v == 100) { g_last_error = 87; return 0; }
+    if (setpriority(PRIO_PROCESS, (id_t)pid, nice_v) != 0) { g_last_error = (errno == EACCES || errno == EPERM) ? 1314u : rt_errno_to_win32(errno); return 0; }
+    return 1;
+}
+
+static uint64_t rt_win_get_priority_class(uint64_t h) {
+    uint32_t pid = (uint32_t)rt_win_get_process_id(h);
+    if (!pid) return 0;
+    errno = 0;
+    int n = getpriority(PRIO_PROCESS, (id_t)pid);
+    if (n == -1 && errno) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    if (n >= 15) return 0x40u;
+    if (n >= 5) return 0x4000u;
+    if (n > -5) return 0x20u;
+    if (n > -10) return 0x8000u;
+    if (n > -20) return 0x80u;
+    return 0x100u;
+}
+
+static uint64_t rt_win_query_image_name(uint64_t h, uint32_t flags, char *out, size_t cap) {
+    char host[2048];
+    if (rt_is_self_process(h)) {
+        pthread_once(&g_host_exe_once, rt_find_host_exe);
+        snprintf(host, sizeof(host), "%s", g_host_exe);
+    } else {
+        pthread_mutex_lock(&g_ko_mu);
+        RtKObj *o = rt_proc_get_locked(h);
+        RtProcExt *x = o ? (RtProcExt*)o->ext : NULL;
+        if (x) snprintf(host, sizeof(host), "%s", x->image);
+        pthread_mutex_unlock(&g_ko_mu);
+        if (!x) { g_last_error = o ? 5u : 6u; return 0; }
+    }
+    if (flags & 1u) { /* PROCESS_NAME_NATIVE */
+        snprintf(out, cap, "\\Device\\HarddiskVolume1%s", host);
+        for (char *p = out; *p; p++) if (*p == '/') *p = '\\';
+        return 1;
+    }
+    if (!rt_host_to_win_path(host, out, cap)) { g_last_error = 122; return 0; }
+    return 1;
+}
+
+/* ReadProcessMemory / WriteProcessMemory on this process: copy through a pipe so a bad address
+   fails with ERROR_PARTIAL_COPY instead of crashing. Other processes: ERROR_ACCESS_DENIED. */
+static uint64_t rt_win_rw_process_memory(uint64_t h, uint8_t *dst, const uint8_t *src, size_t n, size_t *done_out) {
+    if (done_out) *done_out = 0;
+    if (!rt_is_self_process(h)) { g_last_error = 5; return 0; }
+    int p[2];
+    if (pipe(p) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    fcntl(p[0], F_SETFL, O_NONBLOCK); fcntl(p[1], F_SETFL, O_NONBLOCK);
+    size_t done = 0;
+    bool ok = true;
+    while (done < n) {
+        size_t chunk = n - done > 4096 ? 4096 : n - done;
+        ssize_t w = write(p[1], src + done, chunk);
+        if (w <= 0) { ok = false; break; }
+        ssize_t r = read(p[0], dst + done, (size_t)w);
+        if (r != w) { char sink[4096]; while (read(p[0], sink, sizeof(sink)) > 0) {} ok = false; break; }
+        done += (size_t)w;
+    }
+    close(p[0]); close(p[1]);
+    if (done_out) *done_out = done;
+    if (!ok) { g_last_error = 299; return 0; } /* ERROR_PARTIAL_COPY */
+    return 1;
+}
+
+/* CTRL_C_EVENT / CTRL_BREAK_EVENT. Group 0 reaches this process's children (this process's own
+   console handler is not modeled); a group ID made with CREATE_NEW_PROCESS_GROUP reaches it. */
+static uint64_t rt_win_generate_ctrl_event(uint32_t ev, uint32_t group) {
+    if (ev > 1) { g_last_error = 87; return 0; }
+    int sig = ev == 0 ? SIGINT : SIGQUIT;
+    if (group != 0) {
+        if (kill(-(pid_t)group, sig) != 0) { g_last_error = 87; return 0; }
+        return 1;
+    }
+    pthread_mutex_lock(&g_ko_mu);
+    for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
+        RtKObj *o = &g_kobjs[i];
+        if (o->type == RT_KO_PROCESS && !o->foreign && o->pid > 0 && o->pid != (int)getpid() && !o->signaled) kill(o->pid, sig);
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+    return 1;
+}
+
+/* --- Anonymous pipes: socket pairs, marked as Windows pipes --- */
+static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const uint8_t *sa) {
+    if (!r_out || !w_out) { g_last_error = 998; return 0; }
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    shutdown(sv[0], SHUT_WR);
+    shutdown(sv[1], SHUT_RD);
+#ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    rt_mark_win_pipe(sv[0], true);
+    rt_mark_win_pipe(sv[1], true);
+    *r_out = RT_HANDLE_FD_OFFSET + (uint64_t)sv[0];
+    *w_out = RT_HANDLE_FD_OFFSET + (uint64_t)sv[1];
+    uint32_t inherit = 0;
+    if (sa) memcpy(&inherit, sa + 16, 4);
+    if (inherit) { rt_win_handle_info(*r_out, true, 1, 1, NULL); rt_win_handle_info(*w_out, true, 1, 1, NULL); }
+    return 1;
+}
+
+static uint64_t rt_win_peek_pipe(uint64_t h, void *buf, uint32_t size, uint32_t *read_out, uint32_t *avail_out, uint32_t *left_out) {
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) { g_last_error = 6; return 0; }
+    int avail = 0;
+    if (ioctl(fd, FIONREAD, &avail) != 0) avail = 0;
+    uint32_t got = 0;
+    if (buf && size > 0 && avail > 0) {
+        ssize_t n = recv(fd, buf, size, MSG_PEEK | MSG_DONTWAIT);
+        if (n < 0) { g_last_error = (errno == ENOTSOCK) ? 50u : rt_errno_to_win32(errno); return 0; }
+        got = (uint32_t)n;
+    } else if (avail == 0) {
+        /* No data: a pipe whose writer closed reports ERROR_BROKEN_PIPE. */
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (poll(&pf, 1, 0) > 0 && (pf.revents & (POLLHUP | POLLIN))) {
+            char c1;
+            ssize_t n = recv(fd, &c1, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOTSOCK)) { g_last_error = 109; return 0; }
+        }
+    }
+    if (read_out) *read_out = got;
+    if (avail_out) *avail_out = (uint32_t)avail;
+    if (left_out) *left_out = 0;
+    return 1;
+}
+
+/* --- Named pipes: \\.\pipe\name is a Unix domain socket in /tmp/rosettost-pipes-<uid> --- */
+typedef struct RtPipeServer {
+    struct RtPipeServer *next;
+    char path[108];
+    int listen_fd;
+    uint32_t instances, max_instances;
+    bool overlapped;
+} RtPipeServer;
+typedef struct { RtPipeServer *srv; bool connected; } RtPipeInst;
+static RtPipeServer *g_pipe_servers = NULL;
+static RtPipeInst g_pipe_inst[4096];
+static pthread_mutex_t g_pipe_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Socket path for a pipe name ("\\.\pipe\x"): long names are hashed to fit sun_path. */
+static bool rt_pipe_socket_path(const char *win_name, char *out, size_t cap) {
+    const char *p = win_name;
+    if (!(rt_is_path_sep(p[0]) && rt_is_path_sep(p[1]) && p[2] == '.' && rt_is_path_sep(p[3]) && strncasecmp(p + 4, "pipe", 4) == 0 && rt_is_path_sep(p[8]))) {
+        g_last_error = 123; return false; /* ERROR_INVALID_NAME */
+    }
+    const char *name = p + 9;
+    if (!*name) { g_last_error = 123; return false; }
+    char dir[64];
+    snprintf(dir, sizeof(dir), "/tmp/rosettost-pipes-%u", (unsigned)getuid());
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) { g_last_error = rt_errno_to_win32(errno); return false; }
+    struct stat st;
+    if (lstat(dir, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) { g_last_error = 5; return false; }
+    char clean[256];
+    size_t o = 0;
+    for (const char *s = name; *s && o + 1 < sizeof(clean); s++) clean[o++] = (*s == '/' || *s == '\\') ? '_' : *s;
+    clean[o] = '\0';
+    if (strlen(dir) + 1 + o + 1 > 100) {
+        uint64_t hsh = 1469598103934665603ULL;
+        for (const char *s = name; *s; s++) { hsh ^= (uint8_t)*s; hsh *= 1099511628211ULL; }
+        snprintf(out, cap, "%s/h%016llx", dir, (unsigned long long)hsh);
+    } else {
+        snprintf(out, cap, "%s/%s", dir, clean);
+    }
+    return true;
+}
+
+static int rt_unix_connect(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sun; memset(&sun, 0, sizeof(sun));
+    sun.sun_family = AF_UNIX;
+    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr*)&sun, sizeof(sun)) != 0) { int e = errno; close(fd); errno = e; return -1; }
+#ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    return fd;
+}
+
+static bool rt_close_pipe_instance(uint64_t h);
+
+static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, uint32_t pipe_mode, uint32_t max_inst) {
+    if (pipe_mode & 4u) { g_last_error = 50; return RT_INVALID_HANDLE; } /* PIPE_TYPE_MESSAGE: no message boundaries on stream sockets */
+    if (max_inst == 0 || (max_inst > 254 && max_inst != 255)) { g_last_error = 87; return RT_INVALID_HANDLE; }
+    char path[108];
+    if (!rt_pipe_socket_path(name, path, sizeof(path))) return RT_INVALID_HANDLE;
+    rt_register_typed_closer(rt_close_pipe_instance);
+    pthread_mutex_lock(&g_pipe_mu);
+    RtPipeServer *srv = g_pipe_servers;
+    while (srv && strcmp(srv->path, path) != 0) srv = srv->next;
+    if (srv && (open_mode & 0x80000u)) { pthread_mutex_unlock(&g_pipe_mu); g_last_error = 5; return RT_INVALID_HANDLE; } /* FIRST_PIPE_INSTANCE */
+    if (srv && srv->max_instances != 255 && srv->instances >= srv->max_instances) { pthread_mutex_unlock(&g_pipe_mu); g_last_error = 231; return RT_INVALID_HANDLE; }
+    if (!srv) {
+        int probe = rt_unix_connect(path);
+        if (probe >= 0) { close(probe); pthread_mutex_unlock(&g_pipe_mu); g_last_error = 5; return RT_INVALID_HANDLE; } /* served by another process */
+        unlink(path); /* a stale socket left by a process that ended */
+        int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+        struct sockaddr_un sun; memset(&sun, 0, sizeof(sun));
+        sun.sun_family = AF_UNIX;
+        snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", path);
+        if (lfd < 0 || bind(lfd, (struct sockaddr*)&sun, sizeof(sun)) != 0 || listen(lfd, 16) != 0) {
+            int e = errno; if (lfd >= 0) close(lfd);
+            pthread_mutex_unlock(&g_pipe_mu); g_last_error = rt_errno_to_win32(e); return RT_INVALID_HANDLE;
+        }
+        fcntl(lfd, F_SETFD, FD_CLOEXEC);
+        srv = (RtPipeServer*)calloc(1, sizeof(RtPipeServer));
+        snprintf(srv->path, sizeof(srv->path), "%s", path);
+        srv->listen_fd = lfd;
+        srv->max_instances = max_inst;
+        srv->next = g_pipe_servers;
+        g_pipe_servers = srv;
+    }
+    int fd = dup(srv->listen_fd);
+    if (fd < 0 || fd >= 4096) { if (fd >= 0) close(fd); pthread_mutex_unlock(&g_pipe_mu); g_last_error = 4; return RT_INVALID_HANDLE; }
+    srv->instances++;
+    srv->overlapped = (open_mode & 0x40000000u) != 0;
+    g_pipe_inst[fd].srv = srv;
+    g_pipe_inst[fd].connected = false;
+    rt_mark_win_pipe(fd, true);
+    pthread_mutex_unlock(&g_pipe_mu);
+    g_last_error = 0;
+    return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
+}
+
+static bool rt_close_pipe_instance(uint64_t h) {
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0 || fd >= 4096) return false;
+    pthread_mutex_lock(&g_pipe_mu);
+    RtPipeServer *srv = g_pipe_inst[fd].srv;
+    if (!srv) { pthread_mutex_unlock(&g_pipe_mu); return false; }
+    g_pipe_inst[fd].srv = NULL;
+    rt_mark_win_pipe(fd, false);
+    close(fd);
+    if (--srv->instances == 0) {
+        close(srv->listen_fd);
+        unlink(srv->path);
+        RtPipeServer **pp = &g_pipe_servers;
+        while (*pp && *pp != srv) pp = &(*pp)->next;
+        if (*pp) *pp = srv->next;
+        free(srv);
+    }
+    pthread_mutex_unlock(&g_pipe_mu);
+    return true;
+}
+
+/* Accept a client into the instance descriptor in place, so the handle value stays the same. */
+static uint32_t rt_pipe_accept_into(int fd) {
+    int c;
+    do { c = accept(fd, NULL, NULL); } while (c < 0 && errno == EINTR);
+    if (c < 0) return rt_errno_to_win32(errno);
+#ifdef SO_NOSIGPIPE
+    int one = 1; setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    pthread_mutex_lock(&g_pipe_mu);
+    bool still = g_pipe_inst[fd].srv != NULL;
+    if (still) { dup2(c, fd); g_pipe_inst[fd].connected = true; }
+    pthread_mutex_unlock(&g_pipe_mu);
+    close(c);
+    return still ? 0u : 6u;
+}
+
+typedef struct { int fd; uint8_t *ov; } RtPipeConnectJob;
+static void *rt_pipe_connect_thread(void *p) {
+    RtPipeConnectJob *j = (RtPipeConnectJob*)p;
+    uint32_t err = rt_pipe_accept_into(j->fd);
+    uint64_t status = err ? 0xC000014BULL : 0ULL, zero = 0, ev = 0; /* STATUS_PIPE_BROKEN */
+    memcpy(j->ov + 8, &zero, 8);
+    __atomic_store_n((uint64_t*)(void*)j->ov, status, __ATOMIC_RELEASE);
+    memcpy(&ev, j->ov + 24, 8);
+    if (ev) rt_win_event_op(ev, 0); else rt_ko_broadcast();
+    free(j);
+    return NULL;
+}
+
+static uint64_t rt_win_connect_named_pipe(uint64_t h, uint8_t *ov) {
+    int fd = rt_handle_to_fd(h);
+    pthread_mutex_lock(&g_pipe_mu);
+    RtPipeServer *srv = (fd >= 0 && fd < 4096) ? g_pipe_inst[fd].srv : NULL;
+    bool connected = srv && g_pipe_inst[fd].connected;
+    bool overlapped = srv && srv->overlapped;
+    pthread_mutex_unlock(&g_pipe_mu);
+    if (!srv) { g_last_error = 6; return 0; }
+    if (connected) { g_last_error = 535; return 0; } /* ERROR_PIPE_CONNECTED */
+    if (ov && overlapped) {
+        uint64_t pending = 0x103; /* STATUS_PENDING */
+        memcpy(ov, &pending, 8);
+        uint64_t ev = 0; memcpy(&ev, ov + 24, 8);
+        if (ev) rt_win_event_op(ev, 1);
+        RtPipeConnectJob *j = (RtPipeConnectJob*)malloc(sizeof(RtPipeConnectJob));
+        pthread_t t;
+        if (!j) { g_last_error = 8; return 0; }
+        j->fd = fd; j->ov = ov;
+        if (pthread_create(&t, NULL, rt_pipe_connect_thread, j) != 0) { free(j); g_last_error = 8; return 0; }
+        pthread_detach(t);
+        g_last_error = 997; /* ERROR_IO_PENDING */
+        return 0;
+    }
+    uint32_t err = rt_pipe_accept_into(fd);
+    if (err) { g_last_error = err; return 0; }
+    return 1;
+}
+
+static uint64_t rt_win_disconnect_named_pipe(uint64_t h) {
+    int fd = rt_handle_to_fd(h);
+    pthread_mutex_lock(&g_pipe_mu);
+    RtPipeServer *srv = (fd >= 0 && fd < 4096) ? g_pipe_inst[fd].srv : NULL;
+    if (!srv) { pthread_mutex_unlock(&g_pipe_mu); g_last_error = 6; return 0; }
+    if (g_pipe_inst[fd].connected) {
+        shutdown(fd, SHUT_RDWR);
+        dup2(srv->listen_fd, fd); /* back to waiting for the next client */
+        g_pipe_inst[fd].connected = false;
+    }
+    pthread_mutex_unlock(&g_pipe_mu);
+    return 1;
+}
+
+/* Client side of CreateFile("\\.\pipe\name"). */
+static uint64_t rt_named_pipe_open(const char *path, uint32_t access) {
+    (void)access;
+    char sock[108];
+    if (!rt_pipe_socket_path(path, sock, sizeof(sock))) return RT_INVALID_HANDLE;
+    int fd = rt_unix_connect(sock);
+    if (fd < 0) { g_last_error = (errno == ENOENT) ? 2u : (errno == ECONNREFUSED) ? 231u : rt_errno_to_win32(errno); return RT_INVALID_HANDLE; }
+    rt_mark_win_pipe(fd, true);
+    g_last_error = 0;
+    return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
+}
+
+static uint64_t rt_win_wait_named_pipe(const char *name, uint32_t ms) {
+    char sock[108];
+    if (!rt_pipe_socket_path(name, sock, sizeof(sock))) return 0;
+    /* A listening socket means an instance can take a connection. Connecting to check would
+       hand the server a client, so only the socket file is tested. */
+    struct stat st;
+    if (stat(sock, &st) != 0) { g_last_error = 2; return 0; }
+    (void)ms;
+    if (!S_ISSOCK(st.st_mode)) { g_last_error = 2; return 0; }
+    return 1;
+}
+
+static uint64_t rt_win_set_pipe_state(uint64_t h, const uint32_t *mode) {
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) { g_last_error = 6; return 0; }
+    if (mode) {
+        if (*mode & 2u) { g_last_error = 50; return 0; } /* PIPE_READMODE_MESSAGE */
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0) fcntl(fd, F_SETFL, (*mode & 1u) ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+    }
+    return 1;
+}
+
+static uint64_t rt_win_get_pipe_state(uint64_t h, uint32_t *state, uint32_t *cur, uint16_t *user, uint32_t user_cap) {
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) { g_last_error = 6; return 0; }
+    if (state) { int fl = fcntl(fd, F_GETFL); *state = (fl >= 0 && (fl & O_NONBLOCK)) ? 1u : 0u; }
+    if (cur) {
+        pthread_mutex_lock(&g_pipe_mu);
+        *cur = (fd < 4096 && g_pipe_inst[fd].srv) ? g_pipe_inst[fd].srv->instances : 1u;
+        pthread_mutex_unlock(&g_pipe_mu);
+    }
+    if (user && user_cap) {
+        const char *u = getenv("USER");
+        if (!u) u = "";
+        if (rt_utf8_to_utf16_n(u, -1, NULL, 0) > user_cap) { g_last_error = 122; return 0; }
+        rt_utf8_to_utf16_n(u, -1, user, user_cap);
+    }
+    return 1;
+}
+
+/* --- Proc/thread attribute lists: a header and up to `count` (attribute, value, size) --- */
+static uint64_t rt_win_init_attr_list(uint8_t *list, uint32_t count, uint32_t flags, size_t *size) {
+    if (flags || !size) { g_last_error = 87; return 0; }
+    size_t need = 16 + 24 * (size_t)count;
+    if (!list || *size < need) { *size = need; g_last_error = 122; return 0; }
+    memset(list, 0, need);
+    memcpy(list, &count, 4);
+    return 1;
+}
+
+static uint64_t rt_win_update_attr_list(uint8_t *list, uint64_t attr, uint64_t value, uint64_t size) {
+    if (!list) { g_last_error = 87; return 0; }
+    uint32_t max = 0, used = 0;
+    memcpy(&max, list, 4); memcpy(&used, list + 4, 4);
+    if (used >= max) { g_last_error = 122; return 0; }
+    uint8_t *e = list + 16 + 24 * (size_t)used;
+    memcpy(e, &attr, 8); memcpy(e + 8, &value, 8); memcpy(e + 16, &size, 8);
+    used++;
+    memcpy(list + 4, &used, 4);
+    return 1;
+}
+
+/* --- Toolhelp snapshots --- */
+typedef struct { uint32_t pid, ppid, threads; char name[260]; } RtSnapProc;
+typedef struct { uint32_t tid, owner; } RtSnapThread;
+typedef struct {
+    RtSnapProc *procs; size_t nprocs, proc_pos;
+    RtSnapThread *threads; size_t nthreads, thread_pos;
+    bool modules; uint32_t mod_pid; size_t mod_pos;
+} RtSnapshot;
+
+static void rt_snapshot_free(void *p) {
+    RtSnapshot *s = (RtSnapshot*)p;
+    if (!s) return;
+    free(s->procs); free(s->threads); free(s);
+}
+
+static void rt_snap_add_proc(RtSnapshot *s, size_t *cap, uint32_t pid, uint32_t ppid, uint32_t threads, const char *name) {
+    if (s->nprocs == *cap) {
+        size_t nc = *cap ? *cap * 2 : 128;
+        RtSnapProc *np = (RtSnapProc*)realloc(s->procs, nc * sizeof(RtSnapProc));
+        if (!np) return;
+        s->procs = np; *cap = nc;
+    }
+    RtSnapProc *e = &s->procs[s->nprocs++];
+    e->pid = pid; e->ppid = ppid; e->threads = threads ? threads : 1;
+    snprintf(e->name, sizeof(e->name), "%s", name);
+}
+
+static void rt_snap_processes(RtSnapshot *s) {
+    size_t cap = 0;
+    uint32_t self = (uint32_t)getpid();
+    char self_name[260] = "";
+    {
+        char win[2048]; rt_win_exe_path(win, sizeof(win));
+        const char *b = strrchr(win, '\\');
+        snprintf(self_name, sizeof(self_name), "%s", b ? b + 1 : win);
+    }
+#ifdef __APPLE__
+    int n = proc_listallpids(NULL, 0);
+    if (n <= 0) return;
+    pid_t *pids = (pid_t*)calloc((size_t)n + 64, sizeof(pid_t));
+    if (!pids) return;
+    n = proc_listallpids(pids, (int)(((size_t)n + 64) * sizeof(pid_t)));
+    for (int i = 0; i < n; i++) {
+        struct proc_bsdinfo bi;
+        uint32_t ppid = 0, threads = 1;
+        char name[260] = "";
+        if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof(bi)) == (int)sizeof(bi)) {
+            ppid = bi.pbi_ppid;
+            snprintf(name, sizeof(name), "%s", bi.pbi_name[0] ? bi.pbi_name : bi.pbi_comm);
+        } else {
+            proc_name(pids[i], name, sizeof(name));
+        }
+        struct proc_taskinfo ti;
+        if (proc_pidinfo(pids[i], PROC_PIDTASKINFO, 0, &ti, sizeof(ti)) == (int)sizeof(ti)) threads = (uint32_t)ti.pti_threadnum;
+        rt_snap_add_proc(s, &cap, (uint32_t)pids[i], ppid, threads, (uint32_t)pids[i] == self ? self_name : name);
+    }
+    free(pids);
+#else
+    DIR *d = opendir("/proc");
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        char *end;
+        long pid = strtol(de->d_name, &end, 10);
+        if (*end || pid <= 0) continue;
+        char path[64], buf[1024];
+        snprintf(path, sizeof(path), "/proc/%ld/stat", pid);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        ssize_t got = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (got <= 0) continue;
+        buf[got] = '\0';
+        char *lp = strchr(buf, '('), *rp = strrchr(buf, ')');
+        if (!lp || !rp || rp < lp) continue;
+        char name[260];
+        snprintf(name, sizeof(name), "%.*s", (int)(rp - lp - 1), lp + 1);
+        /* After ")": state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime
+           stime cutime cstime priority nice num_threads */
+        long ppid = 0, threads = 1;
+        char st;
+        long f[17];
+        if (sscanf(rp + 2, "%c %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld %ld", &st, &ppid,
+                   &f[0], &f[1], &f[2], &f[3], &f[4], &f[5], &f[6], &f[7], &f[8], &f[9], &f[10], &f[11], &f[12], &f[13], &f[14], &threads) >= 2) {}
+        rt_snap_add_proc(s, &cap, (uint32_t)pid, (uint32_t)ppid, (uint32_t)threads, (uint32_t)pid == self ? self_name : name);
+    }
+    closedir(d);
+#endif
+}
+
+static void rt_snap_threads(RtSnapshot *s) {
+    /* Threads of this process only: other processes' threads are not visible without privileges. */
+    size_t cap = 1 + 256;
+    s->threads = (RtSnapThread*)calloc(cap, sizeof(RtSnapThread));
+    if (!s->threads) return;
+    s->threads[s->nthreads].tid = (uint32_t)rt_thread_id();
+    s->threads[s->nthreads++].owner = (uint32_t)getpid();
+#ifdef RT_HAVE_THREADS
+    for (int i = 0; i < 1024 && s->nthreads < cap; i++) {
+        uint32_t tid = 0;
+        if (rt_thread_handle_state(RT_HANDLE_THREAD_OFFSET + (uint64_t)i, NULL, &tid) == 0 && tid != s->threads[0].tid) {
+            s->threads[s->nthreads].tid = tid;
+            s->threads[s->nthreads++].owner = (uint32_t)getpid();
+        }
+        if (rt_thread_handle_index(RT_HANDLE_THREAD_OFFSET + (uint64_t)i + 1) < 0) break;
+    }
+#endif
+}
+
+static uint64_t rt_win_toolhelp_snapshot(uint32_t flags, uint32_t pid) {
+    if ((flags & 0x18u) && pid != 0 && pid != (uint32_t)getpid()) { g_last_error = 5; return RT_INVALID_HANDLE; }
+    RtSnapshot *s = (RtSnapshot*)calloc(1, sizeof(RtSnapshot));
+    if (!s) { g_last_error = 8; return RT_INVALID_HANDLE; }
+    if (flags & 2u) rt_snap_processes(s);
+    if (flags & 4u) rt_snap_threads(s);
+    if (flags & 0x18u) { s->modules = true; s->mod_pid = (uint32_t)getpid(); }
+    RtKObj *o = NULL;
+    uint64_t h = rt_ko_create(RT_KO_OTHER, NULL, &o, NULL);
+    if (!h) { rt_snapshot_free(s); return RT_INVALID_HANDLE; }
+    pthread_mutex_lock(&g_ko_mu);
+    o->ext = s; o->ext_free = rt_snapshot_free;
+    pthread_mutex_unlock(&g_ko_mu);
+    return h;
+}
+
+static RtSnapshot *rt_snapshot_get_locked(uint64_t h) {
+    RtKObj *o = rt_ko_get_locked(h);
+    return (o && o->type == RT_KO_OTHER && o->ext_free == rt_snapshot_free) ? (RtSnapshot*)o->ext : NULL;
+}
+
+/* PROCESSENTRY32(W): wide selects the UTF-16 name. */
+static uint64_t rt_win_process32(uint64_t h, uint8_t *e, bool first, bool wide) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtSnapshot *s = rt_snapshot_get_locked(h);
+    if (!s || !e) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    uint32_t size = 0; memcpy(&size, e, 4);
+    if (size < (wide ? 568u : 304u)) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 24; return 0; } /* ERROR_BAD_LENGTH */
+    if (first) s->proc_pos = 0;
+    if (s->proc_pos >= s->nprocs) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 18; return 0; }
+    RtSnapProc p = s->procs[s->proc_pos++];
+    pthread_mutex_unlock(&g_ko_mu);
+    memset(e + 4, 0, (wide ? 568u : 304u) - 4);
+    uint32_t one = 1, prio = 8;
+    memcpy(e + 4, &one, 4);
+    memcpy(e + 8, &p.pid, 4);
+    memcpy(e + 28, &p.threads, 4);
+    memcpy(e + 32, &p.ppid, 4);
+    memcpy(e + 36, &prio, 4);
+    if (wide) rt_utf8_to_utf16_n(p.name, -1, (uint16_t*)(void*)(e + 44), 260);
+    else snprintf((char*)e + 44, 260, "%s", p.name);
+    return 1;
+}
+
+static uint64_t rt_win_thread32(uint64_t h, uint8_t *e, bool first) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtSnapshot *s = rt_snapshot_get_locked(h);
+    if (!s || !e) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    uint32_t size = 0; memcpy(&size, e, 4);
+    if (size < 28u) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 24; return 0; }
+    if (first) s->thread_pos = 0;
+    if (s->thread_pos >= s->nthreads) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 18; return 0; }
+    RtSnapThread t = s->threads[s->thread_pos++];
+    pthread_mutex_unlock(&g_ko_mu);
+    memset(e + 4, 0, 24);
+    uint32_t prio = 8;
+    memcpy(e + 8, &t.tid, 4);
+    memcpy(e + 12, &t.owner, 4);
+    memcpy(e + 16, &prio, 4);
+    return 1;
+}
+
+/* MODULEENTRY32(W): the modules of this process (the program and its statically linked DLLs). */
+static uint64_t rt_win_module32(uint64_t h, uint8_t *e, bool first, bool wide) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtSnapshot *s = rt_snapshot_get_locked(h);
+    if (!s || !e || !s->modules) { pthread_mutex_unlock(&g_ko_mu); g_last_error = s ? 18u : 6u; return 0; }
+    uint32_t size = 0; memcpy(&size, e, 4);
+    uint32_t need = wide ? 1080u : 568u;
+    if (size < need) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 24; return 0; }
+    if (first) s->mod_pos = 0;
+    size_t count = 0;
+    while (g_loaded_modules[count].name) count++;
+    size_t idx = s->mod_pos;
+    if ((count == 0 && idx > 0) || (count > 0 && idx >= count)) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 18; return 0; }
+    s->mod_pos++;
+    pthread_mutex_unlock(&g_ko_mu);
+    char exe[2048]; rt_win_exe_path(exe, sizeof(exe));
+    const char *exe_base = strrchr(exe, '\\'); exe_base = exe_base ? exe_base + 1 : exe;
+    uint64_t base = g_image_base;
+    uint32_t msize = (uint32_t)g_pe_image_size;
+    char modname[256], modpath[2048];
+    if (count > 0 && idx > 0) {
+        base = g_image_base + g_loaded_modules[idx].rva_offset;
+        msize = g_loaded_modules[idx].image_size;
+        snprintf(modname, sizeof(modname), "%s", g_loaded_modules[idx].name);
+        snprintf(modpath, sizeof(modpath), "%.*s%s", (int)(exe_base - exe), exe, g_loaded_modules[idx].name);
+    } else {
+        if (count > 0) msize = g_loaded_modules[0].image_size;
+        snprintf(modname, sizeof(modname), "%s", exe_base);
+        snprintf(modpath, sizeof(modpath), "%s", exe);
+    }
+    memset(e + 4, 0, need - 4);
+    uint32_t one = 1, pid = s->mod_pid;
+    memcpy(e + 4, &one, 4);
+    memcpy(e + 8, &pid, 4);
+    memcpy(e + 12, &one, 4);
+    memcpy(e + 16, &one, 4);
+    memcpy(e + 24, &base, 8);
+    memcpy(e + 32, &msize, 4);
+    memcpy(e + 40, &base, 8);
+    if (wide) {
+        rt_utf8_to_utf16_n(modname, -1, (uint16_t*)(void*)(e + 48), 256);
+        rt_utf8_to_utf16_n(modpath, -1, (uint16_t*)(void*)(e + 560), 260);
+    } else {
+        snprintf((char*)e + 48, 256, "%s", modname);
+        snprintf((char*)e + 304, 260, "%s", modpath);
+    }
+    return 1;
+}
+"#;
+
+/// Lowering bodies for the process family.
+pub fn api_body(sym: &str) -> Option<&'static str> {
+    Some(match sym {
+        "rt_api_create_process_a" => {
+            "c->rax = rt_win_create_process((const char*)(uintptr_t)c->rcx, (const char*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x28), (const void*)(uintptr_t)rd64(c->rsp + 0x30), (const char*)(uintptr_t)rd64(c->rsp + 0x38), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x40), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x48));"
+        }
+        "rt_api_create_process_w" => {
+            "c->rax = rt_win_create_process_w((const uint16_t*)(uintptr_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint32_t)rd64(c->rsp + 0x28), (const void*)(uintptr_t)rd64(c->rsp + 0x30), (const uint16_t*)(uintptr_t)rd64(c->rsp + 0x38), (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x40), (uint8_t*)(uintptr_t)rd64(c->rsp + 0x48));"
+        }
+        "rt_api_get_exit_code_process" => {
+            "c->rax = rt_win_get_exit_code_process(c->rcx, (uint32_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_open_process" => "c->rax = rt_win_open_process((uint32_t)c->r8);",
+        "rt_api_terminate_process" => {
+            "c->rax = rt_win_terminate_process(c->rcx, (uint32_t)c->rdx);"
+        }
+        "rt_api_get_process_id" => "c->rax = rt_win_get_process_id(c->rcx);",
+        "rt_api_get_process_times" => {
+            "c->rax = rt_win_get_process_times(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_get_thread_times" => {
+            "c->rax = rt_win_get_thread_times(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_get_process_affinity_mask" => {
+            "if (!rt_win_get_process_id(c->rcx)) c->rax = 0; else { uint64_t _m = rt_full_affinity(); if (c->rdx) wr64(c->rdx, _m); if (c->r8) wr64(c->r8, _m); c->rax = 1; }"
+        }
+        "rt_api_set_process_affinity_mask" => {
+            "if (!rt_win_get_process_id(c->rcx)) c->rax = 0; else if (c->rdx == rt_full_affinity()) c->rax = 1; else { g_last_error = 50; c->rax = 0; }"
+        }
+        "rt_api_set_thread_affinity_mask" => {
+            "uint64_t _m = rt_full_affinity(); if (!rt_handle_thread_id(c->rcx)) { g_last_error = 6; c->rax = 0; } else if ((c->rdx & _m) == _m) c->rax = _m; else { g_last_error = 50; c->rax = 0; }"
+        }
+        "rt_api_get_thread_group_affinity" => {
+            "if (!c->rdx) { g_last_error = 998; c->rax = 0; } else { memset((void*)(uintptr_t)c->rdx, 0, 16); wr64(c->rdx, rt_full_affinity()); c->rax = 1; }"
+        }
+        "rt_api_get_priority_class" => "c->rax = rt_win_get_priority_class(c->rcx);",
+        "rt_api_set_priority_class" => {
+            "c->rax = rt_win_set_priority_class(c->rcx, (uint32_t)c->rdx);"
+        }
+        "rt_api_is_wow64_process" => {
+            "if (!c->rdx) { g_last_error = 998; c->rax = 0; } else {\n#ifdef RT_ARCH_X86\n    wr32(c->rdx, 1);\n#else\n    wr32(c->rdx, 0);\n#endif\n    c->rax = 1; }"
+        }
+        "rt_api_query_full_process_image_name_w" => {
+            "char _p[2048]; uint32_t *_sz = (uint32_t*)(uintptr_t)c->r9; if (!_sz || !c->r8) { g_last_error = 87; c->rax = 0; } else if (!rt_win_query_image_name(c->rcx, (uint32_t)c->rdx, _p, sizeof(_p))) c->rax = 0; else { size_t _need = rt_utf8_to_utf16_n(_p, -1, NULL, 0); if (_need > *_sz) { g_last_error = 122; c->rax = 0; } else { rt_utf8_to_utf16_n(_p, -1, (uint16_t*)(uintptr_t)c->r8, *_sz); *_sz = (uint32_t)(_need - 1); c->rax = 1; } }"
+        }
+        "rt_api_query_full_process_image_name_a" => {
+            "char _p[2048]; uint32_t *_sz = (uint32_t*)(uintptr_t)c->r9; if (!_sz || !c->r8) { g_last_error = 87; c->rax = 0; } else if (!rt_win_query_image_name(c->rcx, (uint32_t)c->rdx, _p, sizeof(_p))) c->rax = 0; else { size_t _n = strlen(_p); if (_n + 1 > *_sz) { g_last_error = 122; c->rax = 0; } else { memcpy((void*)(uintptr_t)c->r8, _p, _n + 1); *_sz = (uint32_t)_n; c->rax = 1; } }"
+        }
+        "rt_api_read_process_memory" => {
+            "size_t _d = 0; c->rax = rt_win_rw_process_memory(c->rcx, (uint8_t*)(uintptr_t)c->r8, (const uint8_t*)(uintptr_t)c->rdx, (size_t)c->r9, &_d); if (rd64(c->rsp + 0x20)) wr64(rd64(c->rsp + 0x20), _d);"
+        }
+        "rt_api_write_process_memory" => {
+            "size_t _d = 0; c->rax = rt_win_rw_process_memory(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (size_t)c->r9, &_d); if (rd64(c->rsp + 0x20)) wr64(rd64(c->rsp + 0x20), _d);"
+        }
+        "rt_api_flush_instruction_cache" => "c->rax = 1;",
+        "rt_api_generate_console_ctrl_event" => {
+            "c->rax = rt_win_generate_ctrl_event((uint32_t)c->rcx, (uint32_t)c->rdx);"
+        }
+        "rt_api_create_pipe" => {
+            "c->rax = rt_win_create_pipe_ex((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_peek_named_pipe" => {
+            "c->rax = rt_win_peek_pipe(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28));"
+        }
+        "rt_api_create_named_pipe_a" => {
+            "c->rax = c->rcx ? rt_win_create_named_pipe((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9) : (g_last_error = 87, RT_INVALID_HANDLE);"
+        }
+        "rt_api_create_named_pipe_w" => {
+            "char _n[1024]; c->rax = (c->rcx && rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _n, sizeof(_n))) ? rt_win_create_named_pipe(_n, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9) : (g_last_error = 87, RT_INVALID_HANDLE);"
+        }
+        "rt_api_connect_named_pipe" => {
+            "c->rax = rt_win_connect_named_pipe(c->rcx, (uint8_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_disconnect_named_pipe" => "c->rax = rt_win_disconnect_named_pipe(c->rcx);",
+        "rt_api_wait_named_pipe_a" => {
+            "c->rax = c->rcx ? rt_win_wait_named_pipe((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx) : (g_last_error = 87, 0);"
+        }
+        "rt_api_wait_named_pipe_w" => {
+            "char _n[1024]; c->rax = (c->rcx && rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _n, sizeof(_n))) ? rt_win_wait_named_pipe(_n, (uint32_t)c->rdx) : (g_last_error = 87, 0);"
+        }
+        "rt_api_set_named_pipe_handle_state" => {
+            "c->rax = rt_win_set_pipe_state(c->rcx, (const uint32_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_get_named_pipe_handle_state_w" => {
+            "if (c->r9) wr32(c->r9, 0); if (rd64(c->rsp + 0x20)) wr32(rd64(c->rsp + 0x20), 0); c->rax = rt_win_get_pipe_state(c->rcx, (uint32_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30));"
+        }
+        "rt_api_init_proc_thread_attr_list" => {
+            "c->rax = rt_win_init_attr_list((uint8_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (size_t*)(uintptr_t)c->r9);"
+        }
+        "rt_api_update_proc_thread_attr" => {
+            "c->rax = rt_win_update_attr_list((uint8_t*)(uintptr_t)c->rcx, c->r8, c->r9, rd64(c->rsp + 0x20));"
+        }
+        "rt_api_create_job_object" => "g_last_error = 50; c->rax = 0;",
+        "rt_api_job_object_op" => "g_last_error = 6; c->rax = 0;",
+        "rt_api_is_process_in_job" => {
+            "if (!c->r8) { g_last_error = 87; c->rax = 0; } else { wr32(c->r8, 0); c->rax = 1; }"
+        }
+        "rt_api_create_toolhelp_snapshot" => {
+            "c->rax = rt_win_toolhelp_snapshot((uint32_t)c->rcx, (uint32_t)c->rdx);"
+        }
+        "rt_api_process32_first" => {
+            "c->rax = rt_win_process32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, true, false);"
+        }
+        "rt_api_process32_next" => {
+            "c->rax = rt_win_process32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, false, false);"
+        }
+        "rt_api_process32_first_w" => {
+            "c->rax = rt_win_process32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, true, true);"
+        }
+        "rt_api_process32_next_w" => {
+            "c->rax = rt_win_process32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, false, true);"
+        }
+        "rt_api_thread32_first" => {
+            "c->rax = rt_win_thread32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, true);"
+        }
+        "rt_api_thread32_next" => {
+            "c->rax = rt_win_thread32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_module32_first" => {
+            "c->rax = rt_win_module32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, true, false);"
+        }
+        "rt_api_module32_next" => {
+            "c->rax = rt_win_module32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, false, false);"
+        }
+        "rt_api_module32_first_w" => {
+            "c->rax = rt_win_module32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, true, true);"
+        }
+        "rt_api_module32_next_w" => {
+            "c->rax = rt_win_module32(c->rcx, (uint8_t*)(uintptr_t)c->rdx, false, true);"
+        }
+        "rt_api_pss_capture_snapshot" => "c->rax = 50;", /* ERROR_NOT_SUPPORTED */
+        "rt_api_pss_free_snapshot" | "rt_api_pss_query_snapshot" => "c->rax = 6;", /* ERROR_INVALID_HANDLE */
+        _ => return None,
+    })
+}

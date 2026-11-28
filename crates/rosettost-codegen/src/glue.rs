@@ -316,6 +316,7 @@ static uint32_t rt_errno_to_win32(int err) {
     case ENAMETOOLONG: return 206;
     case ENOSPC: return 112;
     case EROFS: return 19;
+    case EPIPE: return 109; /* ERROR_BROKEN_PIPE */
     default: return 31;
     }
 }
@@ -673,6 +674,18 @@ pub const GLUE_FILE_IO_C: &str = r#"
 /* Descriptors whose guest handle was closed but which stay open because closing them would drop
    the locks other handles hold on the same file (see rt_close_fd). Their handles decode to -1. */
 static uint8_t g_fd_retired[RT_MAX_HANDLE_FD / 8];
+/* Descriptors that are Windows pipes (CreatePipe and named pipes): reading one whose writer has
+   closed fails with ERROR_BROKEN_PIPE, as on Windows. Host pipes keep the POSIX end of file. */
+static uint8_t g_fd_win_pipe[4096];
+static void rt_mark_win_pipe(int fd, bool on) {
+    if (fd >= 0 && fd < 4096) __atomic_store_n(&g_fd_win_pipe[fd], (uint8_t)(on ? 1 : 0), __ATOMIC_RELEASE);
+}
+static bool rt_is_win_pipe(int fd) {
+    return fd >= 0 && fd < 4096 && __atomic_load_n(&g_fd_win_pipe[fd], __ATOMIC_ACQUIRE) != 0;
+}
+/* Opens the client end of "\\.\pipe\name"; set by the process glue when it is compiled in. */
+static uint64_t (*g_rt_pipe_open_hook)(const char *path, uint32_t access) = NULL;
+
 static void rt_set_fd_retired(int fd, bool retired) {
     uint8_t bit = (uint8_t)(1u << (fd & 7));
     if (retired) __atomic_fetch_or(&g_fd_retired[fd >> 3], bit, __ATOMIC_RELEASE);
@@ -941,6 +954,12 @@ static const char *rt_device_path(const char *path) {
 
 static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
     if (!path) { g_last_error = 87; return RT_INVALID_HANDLE; }
+    if (rt_is_path_sep(path[0]) && rt_is_path_sep(path[1]) && path[2] == '.' && rt_is_path_sep(path[3])
+        && strncasecmp(path + 4, "pipe", 4) == 0 && rt_is_path_sep(path[8])) {
+        if (g_rt_pipe_open_hook) return g_rt_pipe_open_hook(path, access);
+        g_last_error = 2;
+        return RT_INVALID_HANDLE;
+    }
     /* Generic and specific rights both grant data access: GENERIC_READ, GENERIC_ALL or
        FILE_READ_DATA read; GENERIC_WRITE, GENERIC_ALL or FILE_WRITE_DATA write; FILE_APPEND_DATA
        on its own writes at the end of the file. */
@@ -1045,6 +1064,7 @@ static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uin
            writes at the end on Windows, whatever the offset. pwrite ignores O_APPEND on Darwin. */
         int fl = fcntl(fd, F_GETFL);
         n = (fl >= 0 && (fl & O_APPEND)) ? write(fd, buf, (size_t)len) : pwrite(fd, buf, (size_t)len, off);
+        if (n < 0 && errno == ESPIPE) n = write(fd, buf, (size_t)len); /* pipes and sockets have no offset */
         if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_write(fd, (const char*)buf, (size_t)len) ? (ssize_t)len : -1;
@@ -1066,12 +1086,14 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
         n = pread(fd, buf, (size_t)len, off);
+        if (n < 0 && errno == ESPIPE) n = read(fd, buf, (size_t)len); /* pipes and sockets have no offset */
         if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_read_line(fd, (char*)buf, (size_t)len);
     } else {
         n = read(fd, buf, (size_t)len);
     }
+    if (rt_is_win_pipe(fd) && len > 0 && (n == 0 || (n < 0 && errno == ECONNRESET))) { g_last_error = 109; return 0; }
     if (n < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     if (got) *got = (uint32_t)n;
     return 1;
@@ -1088,6 +1110,7 @@ static uint64_t rt_win_close_handle(uint64_t h) {
         if (g_open_files[i].in_use && g_open_files[i].fd == fd) { g_open_files[i].in_use = false; break; }
     }
     pthread_mutex_unlock(&g_open_files_mu);
+    rt_mark_win_pipe(fd, false);
     if (rt_close_fd(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1111,25 +1134,8 @@ static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
         }
     }
     pthread_mutex_unlock(&g_open_files_mu);
+    rt_mark_win_pipe(nfd, rt_is_win_pipe(fd));
     *dst_out = RT_HANDLE_FD_OFFSET + (uint64_t)nfd;
-    return 1;
-}
-
-static uint64_t rt_win_create_pipe(uint64_t *r_out, uint64_t *w_out) {
-    int fds[2];
-    if (pipe(fds) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
-    if (r_out) *r_out = RT_HANDLE_FD_OFFSET + (uint64_t)fds[0];
-    if (w_out) *w_out = RT_HANDLE_FD_OFFSET + (uint64_t)fds[1];
-    return 1;
-}
-
-static uint64_t rt_win_peek_named_pipe(uint64_t h, void *buf, uint32_t buf_sz, uint32_t *avail_out) {
-    int fd = rt_handle_to_fd(h);
-    if (fd < 0) { g_last_error = 6; return 0; }
-    if (buf && buf_sz > 0) { g_last_error = 50; return 0; } /* ERROR_NOT_SUPPORTED for buffered peek */
-    int avail = 0;
-    if (ioctl(fd, FIONREAD, &avail) != 0) avail = 0;
-    if (avail_out) *avail_out = (uint32_t)avail;
     return 1;
 }
 
@@ -1215,7 +1221,7 @@ static uint64_t rt_win_get_file_type(uint64_t h) {
     if (fd < 0 || fstat(fd, &st) != 0) return 0;
     if (S_ISREG(st.st_mode)) return 1;
     if (S_ISCHR(st.st_mode)) return 2;
-    if (S_ISFIFO(st.st_mode)) return 3;
+    if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3; /* FILE_TYPE_PIPE, as Windows reports sockets */
     return 0;
 }
 

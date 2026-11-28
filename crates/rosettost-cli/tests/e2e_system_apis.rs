@@ -85,3 +85,14 @@ fn kernel_objects_and_waits_behave_like_windows() {
     assert_all_checks_passed(&out, "glue_sync=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn child_processes_pipes_and_named_pipes() {
+    let tmp = fresh_dir("process");
+    let Some(bin) = build_fixture(&tmp, "glue_process_win64", &[]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_process=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

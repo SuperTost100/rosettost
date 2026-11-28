@@ -14,9 +14,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "rt_detach_dlls(); fflush(NULL); rt_run_exit_hook(); _exit((int)(uint32_t)c->rcx);"
         }
         "rt_api_crt_exit" => "rt_detach_dlls(); exit((int)(uint32_t)c->rcx);",
-        "rt_api_terminate_process" => {
-            "if (c->rcx == ~0ULL) { rt_run_exit_hook(); _exit((int)(uint32_t)c->rdx); } g_last_error = 6; c->rax = 0;"
-        }
         "rt_api_sleep" => "rt_win_sleep((uint32_t)c->rcx);",
         "rt_api_get_tick_count" => "c->rax = (uint32_t)(rt_monotonic_ns() / 1000000ULL);",
         "rt_api_get_tick_count64" => "c->rax = rt_monotonic_ns() / 1000000ULL;",
@@ -95,12 +92,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_create_file_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_close_handle" => "c->rax = rt_win_close_handle(c->rcx);",
-        "rt_api_create_pipe" => {
-            "c->rax = rt_win_create_pipe((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_peek_named_pipe" => {
-            "c->rax = rt_win_peek_named_pipe(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
-        }
         "rt_api_get_file_size" => {
             "c->rax = rt_win_get_file_size(c->rcx, (uint32_t*)(uintptr_t)c->rdx);"
         }
@@ -234,8 +225,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_get_module_file_name_w" => {
             "c->rax = rt_win_get_module_file_name_w((uint16_t*)(uintptr_t)c->rdx, (uint32_t)c->r8);"
         }
-        "rt_api_create_process_w" => "g_last_error = 50; c->rax = 0;", /* ERROR_NOT_SUPPORTED */
-        "rt_api_get_exit_code_process" => "if (c->rdx) wr32(c->rdx, 0); c->rax = 1;",
 
         // --- Sync & Threading ---
         "rt_api_init_critical_section" => "rt_win_init_cs((void*)(uintptr_t)c->rcx); c->rax = 1;",

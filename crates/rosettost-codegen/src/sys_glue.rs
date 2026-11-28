@@ -1,7 +1,7 @@
 //! Emits the system API glue families (`sync_glue`, `process_glue`, `files_glue`,
 //! `sysinfo_glue`, `net_glue`, `security_glue`) and finds their lowering bodies.
 
-use crate::sync_glue;
+use crate::{process_glue, sync_glue};
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
 
@@ -34,11 +34,14 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::Threading) {
         out.push_str(sync_glue::GLUE_THREADPOOL_C);
     }
+    if f.contains(&Feature::Process) {
+        out.push_str(process_glue::GLUE_PROCESS_C);
+    }
 }
 
 /// The C body of a system API lowering, when one of the families implements it.
 pub fn api_body(sym: &str) -> Option<&'static str> {
-    sync_glue::api_body(sym)
+    sync_glue::api_body(sym).or_else(|| process_glue::api_body(sym))
 }
 
 #[cfg(test)]
@@ -86,6 +89,7 @@ mod tests {
             Feature::ProcessEnv,
             Feature::Locale,
             Feature::GuiAlerts,
+            Feature::GuiWindowing,
             Feature::Registry,
             Feature::SyncPrimitives,
             Feature::Threading,
