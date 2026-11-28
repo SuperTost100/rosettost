@@ -372,7 +372,7 @@ static uint64_t rt_scrollbar_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint
     RtScrollCtl *sc = (RtScrollCtl *)w->ctl;
     switch (msg) {
     case WM_NCCREATE:
-        if (!sc) { sc = (RtScrollCtl *)rt_gui_xalloc(sizeof(RtScrollCtl)); sc->vert = (w->style & 1u) != 0; sc->s.max = 100; w->ctl = sc; w->ctl_free = free; }
+        if (!sc) { sc = (RtScrollCtl *)rt_gui_xalloc(sizeof(RtScrollCtl)); sc->vert = (w->style & 1u) != 0; sc->s.max = 100; w->ctl = sc; w->ctl_free = rt_gui_free; }
         return rt_def_window_proc(hwnd, msg, wp, lp, true);
     case WM_PAINT: {
         uint8_t ps[72];

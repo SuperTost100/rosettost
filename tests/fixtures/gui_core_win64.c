@@ -3,6 +3,7 @@
    read back from DIBs. Runs headless (ROSETTOST_HEADLESS_GUI=1). */
 #include <winsock2.h>
 #include "glue_common.h"
+#include <shlobj.h>
 
 #define IDD_FORM 100
 #define IDC_NAME 101
@@ -688,6 +689,31 @@ static void test_async_select(void) {
     WSACleanup();
 }
 
+/* Character stepping, class removal and a known folder: as an x86 build, these go through
+   adapters that translate the pointers, the module handle and the PWSTR output slot. */
+static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+static void test_helpers(void) {
+    char a[] = "ab";
+    WCHAR wz[] = L"xy";
+    check("char_next_prev_a", CharNextA(a) == a + 1 && CharNextA(a + 2) == a + 2 && CharPrevA(a, a + 2) == a + 1 && CharPrevA(a, a) == a);
+    check("char_next_prev_w", CharNextW(wz) == wz + 1 && CharPrevW(wz, wz + 1) == wz);
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = plain_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtCoreUnreg";
+    BOOL reg = RegisterClassW(&wc) != 0;
+    check("unregister_class", reg && UnregisterClassW(L"RtCoreUnreg", GetModuleHandleW(NULL)));
+    SetLastError(0);
+    check_num("unregister_class_twice", !UnregisterClassW(L"RtCoreUnreg", GetModuleHandleW(NULL)) && GetLastError() == ERROR_CLASS_DOES_NOT_EXIST, GetLastError());
+    static const GUID profile = { 0x5e6c858f, 0x0e22, 0x4760, { 0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73 } };
+    static const GUID bogus = { 0x12345678, 0x1234, 0x1234, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    PWSTR kp = NULL;
+    HRESULT hr = SHGetKnownFolderPath(&profile, 0, NULL, &kp);
+    check_num("known_folder_profile", hr == S_OK && kp && kp[0] == L'C' && kp[1] == L':' && kp[2] == L'\\', (unsigned long long)hr);
+    CoTaskMemFree(kp);
+    kp = (PWSTR)1;
+    hr = SHGetKnownFolderPath(&bogus, 0, NULL, &kp);
+    check("known_folder_unknown", hr == E_INVALIDARG && kp == NULL);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
@@ -699,5 +725,6 @@ void entry(void) {
     test_dialog();
     test_text();
     test_pixels();
+    test_helpers();
     finish("gui_core");
 }

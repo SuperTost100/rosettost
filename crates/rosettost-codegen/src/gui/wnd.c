@@ -502,10 +502,12 @@ static void rt_wnd_end_paint(uint64_t hwnd, const uint8_t *ps);
 static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode);
 
 static bool rt_msg_has_text_lp(RtWnd *w, uint32_t msg);
-static uint64_t rt_call_proc_raw(uint64_t proc, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp) {
+/* `unicode`: the character set of the text in the message, which is the procedure's. */
+static uint64_t rt_call_proc_raw(uint64_t proc, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode) {
     RtWndProcC fn = rt_builtin_proc_fn(proc);
     if (fn) return fn(hwnd, msg, wp, lp);
-    return rt_gui_call4(proc, hwnd, (uint64_t)msg, wp, lp);
+    uint64_t args[4] = { hwnd, (uint64_t)msg, wp, lp };
+    return rt_gui_call_msgproc(proc, 4, args, unicode);
 }
 
 /* Hook for WH_CALLWNDPROC / WH_CALLWNDPROCRET (msg.c). */
@@ -516,7 +518,7 @@ static void rt_hook_callwndprocret(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
    `msg_unicode` form. */
 static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
     if (!proc) return 0;
-    if (proc_unicode == msg_unicode) return rt_call_proc_raw(proc, hwnd, msg, wp, lp);
+    if (proc_unicode == msg_unicode) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
     RtWnd *w = rt_wnd(hwnd);
     switch (msg) {
     case WM_CHAR: case WM_DEADCHAR: case WM_SYSCHAR: case WM_SYSDEADCHAR: case WM_IME_CHAR: {
@@ -524,18 +526,18 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
             /* UTF-16 unit -> UTF-8 bytes, one message per byte. Surrogate halves are passed
                through as they are. */
             uint16_t u = (uint16_t)wp;
-            if (u < 0x80) return rt_call_proc_raw(proc, hwnd, msg, u, lp);
-            if (u >= 0xD800 && u < 0xE000) return rt_call_proc_raw(proc, hwnd, msg, '?', lp);
+            if (u < 0x80) return rt_call_proc_raw(proc, hwnd, msg, u, lp, proc_unicode);
+            if (u >= 0xD800 && u < 0xE000) return rt_call_proc_raw(proc, hwnd, msg, '?', lp, proc_unicode);
             char b[4]; uint16_t one[2] = { u, 0 };
             size_t n = 0; rt_utf16_to_utf8_n(one, 1, b, sizeof(b), &n);
             uint64_t r = 0;
-            for (size_t i = 0; i < n; i++) r = rt_call_proc_raw(proc, hwnd, msg, (uint8_t)b[i], lp);
+            for (size_t i = 0; i < n; i++) r = rt_call_proc_raw(proc, hwnd, msg, (uint8_t)b[i], lp, proc_unicode);
             return r;
         }
         /* ANSI byte -> UTF-16: lead bytes of UTF-8 sequences are collected per window. */
         static _Thread_local uint8_t pend[4]; static _Thread_local int npend = 0, need = 0;
         uint8_t ch = (uint8_t)wp;
-        if (ch < 0x80) { npend = 0; return rt_call_proc_raw(proc, hwnd, msg, ch, lp); }
+        if (ch < 0x80) { npend = 0; return rt_call_proc_raw(proc, hwnd, msg, ch, lp, proc_unicode); }
         if ((ch & 0xC0) == 0xC0) { pend[0] = ch; npend = 1; need = (ch & 0xF0) == 0xF0 ? 4 : (ch & 0xE0) == 0xE0 ? 3 : 2; return 0; }
         if (npend > 0 && npend < 4) {
             pend[npend++] = ch;
@@ -543,51 +545,51 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
                 uint16_t u[3]; size_t n = rt_utf8_to_utf16_n((const char *)pend, need, u, 2);
                 npend = 0;
                 uint64_t r = 0;
-                for (size_t i = 0; i < n && i < 2; i++) r = rt_call_proc_raw(proc, hwnd, msg, u[i], lp);
+                for (size_t i = 0; i < n && i < 2; i++) r = rt_call_proc_raw(proc, hwnd, msg, u[i], lp, proc_unicode);
                 return r;
             }
         }
         return 0;
     }
     case WM_SETTEXT: case WM_SETTINGCHANGE: {
-        if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp);
+        if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
         if (msg_unicode) {
             char *a = rt_gui_w2a((const uint16_t *)(uintptr_t)lp, -1);
-            uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)a);
+            uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)a, proc_unicode);
             free(a);
             return r;
         }
         uint16_t *u = rt_gui_a2w((const char *)(uintptr_t)lp, -1);
-        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)u);
+        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)u, proc_unicode);
         free(u);
         return r;
     }
     case WM_GETTEXT: {
         int cap = (int)wp;
-        if (cap <= 0 || !lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp);
+        if (cap <= 0 || !lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
         if (msg_unicode) {
             /* the receiver writes ANSI, the caller wants UTF-16 */
             char *tmp = (char *)rt_gui_xalloc((size_t)cap * 3 + 4);
-            rt_call_proc_raw(proc, hwnd, msg, (uint64_t)cap * 3 + 3, (uint64_t)(uintptr_t)tmp);
+            rt_call_proc_raw(proc, hwnd, msg, (uint64_t)cap * 3 + 3, (uint64_t)(uintptr_t)tmp, proc_unicode);
             uint16_t *u = rt_gui_a2w(tmp, -1);
             int n = rt_gui_copy_w((uint16_t *)(uintptr_t)lp, cap, u);
             free(u); free(tmp);
             return (uint64_t)n;
         }
         uint16_t *tmp = (uint16_t *)rt_gui_xalloc((size_t)cap * 2 + 2);
-        rt_call_proc_raw(proc, hwnd, msg, (uint64_t)cap, (uint64_t)(uintptr_t)tmp);
+        rt_call_proc_raw(proc, hwnd, msg, (uint64_t)cap, (uint64_t)(uintptr_t)tmp, proc_unicode);
         int n = rt_gui_copy_a((char *)(uintptr_t)lp, cap, tmp);
         free(tmp);
         return (uint64_t)n;
     }
     case WM_GETTEXTLENGTH: {
-        uint64_t n = rt_call_proc_raw(proc, hwnd, msg, wp, lp);
+        uint64_t n = rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
         /* lengths may differ between the two forms; Windows allows overestimates here */
         return msg_unicode ? n : n * 3;
     }
     case WM_NCCREATE: case WM_CREATE: {
         /* CREATESTRUCT: lpszName at 56, lpszClass at 64 */
-        if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp);
+        if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
         uint8_t cs[80];
         memcpy(cs, (const void *)(uintptr_t)lp, 80);
         uint64_t name, cls;
@@ -597,7 +599,7 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
         if (cls && !RT_IS_INTRES(cls)) c2 = msg_unicode ? (void *)rt_gui_w2a((const uint16_t *)(uintptr_t)cls, -1) : (void *)rt_gui_a2w((const char *)(uintptr_t)cls, -1);
         uint64_t nn = n2 ? (uint64_t)(uintptr_t)n2 : name, cc = c2 ? (uint64_t)(uintptr_t)c2 : cls;
         memcpy(cs + 56, &nn, 8); memcpy(cs + 64, &cc, 8);
-        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)cs);
+        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)cs, proc_unicode);
         /* The procedure may change the CREATESTRUCT (its style fields); copy those back. */
         memcpy((void *)(uintptr_t)lp, cs, 56);
         free(n2); free(c2);
@@ -609,16 +611,16 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
     if (w && rt_msg_has_text_lp(w, msg) && lp) {
         if (msg_unicode) {
             char *a = rt_gui_w2a((const uint16_t *)(uintptr_t)lp, -1);
-            uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)a);
+            uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)a, proc_unicode);
             free(a);
             return r;
         }
         uint16_t *u = rt_gui_a2w((const char *)(uintptr_t)lp, -1);
-        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)u);
+        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)u, proc_unicode);
         free(u);
         return r;
     }
-    return rt_call_proc_raw(proc, hwnd, msg, wp, lp);
+    return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
 }
 
 /* Messages to builtin controls whose lParam is a string in the sender's character set. */

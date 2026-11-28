@@ -65,6 +65,36 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("ole_dnd.c", include_str!("gui/ole_dnd.c")),
 ];
 
+/// The 32-bit side of the GUI glue (`gui/x86.c`): message and structure thunks and the
+/// hand-written x86 adapters. Emitted for x86 guests after the x86 runtime it builds on.
+pub const GUI_X86_C: &str = include_str!("gui/x86.c");
+
+/// Appends the x86 part of the GUI glue.
+pub fn emit_gui_x86(out: &mut String) {
+    out.push_str(
+        "
+/* ---- gui/x86.c ---- */
+",
+    );
+    out.push_str(GUI_X86_C);
+}
+
+/// Every lowering whose x86 adapter `gui/x86.c` writes by hand: the first argument of an
+/// `RT_X86_GUI_ADAPTER(name)` or `RT_X86_GUI_ADAPTER_<kind>(name, ...)`.
+#[cfg(test)]
+pub fn x86_adapters_defined() -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for (i, _) in GUI_X86_C.match_indices("RT_X86_GUI_ADAPTER") {
+        let rest = &GUI_X86_C[i + "RT_X86_GUI_ADAPTER".len()..];
+        let rest = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if let Some(arg) = rest.strip_prefix("(rt_api_") {
+            let end = arg.find([')', ',']).unwrap_or(arg.len());
+            set.insert(format!("rt_api_{}", &arg[..end]));
+        }
+    }
+    set
+}
+
 /// Appends the GUI glue. It comes after the system glue it builds on (kernel objects,
 /// resources, the heap).
 pub fn emit_gui_runtime(out: &mut String) {
@@ -198,111 +228,158 @@ int main(void) {{
         );
     }
 
-    /// The GUI glue, with every lowering imported, compiles warning-free for both 64-bit
-    /// guest architectures (as Objective-C on macOS, as C elsewhere).
-    #[test]
-    fn gui_glue_compiles_for_64_bit_guests() {
+    /// A module importing every GUI lowering, for the compile checks.
+    fn module_with_every_gui_lowering(
+        arch: rosettost_pe::Architecture,
+    ) -> rosettost_ir::TranslatedModule {
         use rosettost_ir::{
             CompatibilityReport, Feature, LiftedFunction, ResolvedImport, TranslatedModule,
         };
         use rosettost_pe::{Architecture, Subsystem};
         use std::collections::BTreeSet;
-        use std::io::Write as _;
-        use std::process::Stdio;
-        for arch in [Architecture::X64, Architecture::Arm64] {
-            let mut iat_lowerings = std::collections::BTreeMap::new();
-            for (i, sym) in rosettost_ir::gui_lowering_symbols().into_iter().enumerate() {
-                iat_lowerings.insert(
-                    0x3000 + 8 * i as u32,
-                    ResolvedImport {
-                        dll: "user32.dll".to_string(),
-                        symbol: sym.to_string(),
-                        lowering_symbol: sym.to_string(),
-                        is_stub: false,
-                        macos_equivalent: String::new(),
-                    },
-                );
-            }
-            let features: BTreeSet<Feature> = [
-                Feature::GuiWindowing,
-                Feature::SyncPrimitives,
-                Feature::SystemInfo,
-                Feature::Heap,
-                Feature::FileIo,
-                Feature::ProcessEnv,
-                Feature::StdIoHandles,
-            ]
-            .into_iter()
-            .collect();
-            let module = TranslatedModule {
-                app_name: "gui".to_string(),
-                architecture: arch,
-                subsystem: Subsystem::WindowsGui,
-                image_base: 0x1_4000_0000,
-                entry_point_rva: 0x1000,
-                virtual_image: vec![0; 16],
-                relocations: Vec::new(),
-                loaded_modules: Vec::new(),
-                functions: vec![LiftedFunction {
-                    rva: 0x1000,
-                    name: "fn_1000".to_string(),
-                    body_statements: vec!["return;".to_string()],
-                    label_rvas: Vec::new(),
-                }],
-                iat_lowerings,
-                dynamic_lowerings: Vec::new(),
-                iat_patches: Default::default(),
-                required_features: features.clone(),
-                report: CompatibilityReport {
-                    architecture: arch,
-                    architecture_supported: true,
-                    subsystem: Subsystem::WindowsGui,
-                    is_dll: false,
-                    is_dotnet: false,
-                    relocs_stripped: false,
-                    relocs_stripped_unsupported: false,
-                    has_tls: false,
-                    has_delay_imports: false,
-                    entry_point_executable: true,
-                    entry_point_rva: 0x1000,
-                    total_imports: 0,
-                    supported_imports: 0,
-                    unsupported_imports: Vec::new(),
-                    supported_details: Vec::new(),
-                    required_features: features,
-                    companion_dlls: Vec::new(),
-                    warnings: Vec::new(),
+        let mut iat_lowerings = std::collections::BTreeMap::new();
+        for (i, sym) in rosettost_ir::gui_lowering_symbols().into_iter().enumerate() {
+            iat_lowerings.insert(
+                0x3000 + 8 * i as u32,
+                ResolvedImport {
+                    dll: "user32.dll".to_string(),
+                    symbol: sym.to_string(),
+                    lowering_symbol: sym.to_string(),
+                    is_stub: false,
+                    macos_equivalent: String::new(),
                 },
-            };
-            let src = crate::emit_c_source(&module);
-            let mut clang = Command::new("clang")
-                .args([
-                    "-fsyntax-only",
-                    "-Wall",
-                    "-Werror",
-                    "-Wno-unused-function",
-                    "-Wno-unused-variable",
-                    "-Wno-unused-label",
-                    "-Wno-unused-but-set-variable",
-                ])
-                .args(crate::syntax_check_args(&module))
-                .arg("-")
-                .stdin(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("clang is required to build Rosettost output");
-            clang
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(src.as_bytes())
-                .unwrap();
-            let out = clang.wait_with_output().unwrap();
-            assert!(
-                out.status.success(),
-                "{arch:?} GUI glue does not compile:\n{}",
-                String::from_utf8_lossy(&out.stderr)
             );
         }
+        let features: BTreeSet<Feature> = [
+            Feature::GuiWindowing,
+            Feature::SyncPrimitives,
+            Feature::SystemInfo,
+            Feature::Heap,
+            Feature::FileIo,
+            Feature::ProcessEnv,
+            Feature::StdIoHandles,
+        ]
+        .into_iter()
+        .collect();
+        let image_base = if arch == Architecture::X86 {
+            0x40_0000
+        } else {
+            0x1_4000_0000
+        };
+        TranslatedModule {
+            app_name: "gui".to_string(),
+            architecture: arch,
+            subsystem: Subsystem::WindowsGui,
+            image_base,
+            entry_point_rva: 0x1000,
+            virtual_image: vec![0; 16],
+            relocations: Vec::new(),
+            loaded_modules: Vec::new(),
+            functions: vec![LiftedFunction {
+                rva: 0x1000,
+                name: "fn_1000".to_string(),
+                body_statements: vec!["return;".to_string()],
+                label_rvas: Vec::new(),
+            }],
+            iat_lowerings,
+            dynamic_lowerings: Vec::new(),
+            iat_patches: Default::default(),
+            required_features: features.clone(),
+            report: CompatibilityReport {
+                architecture: arch,
+                architecture_supported: true,
+                subsystem: Subsystem::WindowsGui,
+                is_dll: false,
+                is_dotnet: false,
+                relocs_stripped: false,
+                relocs_stripped_unsupported: false,
+                has_tls: false,
+                has_delay_imports: false,
+                entry_point_executable: true,
+                entry_point_rva: 0x1000,
+                total_imports: 0,
+                supported_imports: 0,
+                unsupported_imports: Vec::new(),
+                supported_details: Vec::new(),
+                required_features: features,
+                companion_dlls: Vec::new(),
+                warnings: Vec::new(),
+            },
+        }
+    }
+
+    fn assert_compiles(module: &rosettost_ir::TranslatedModule, src: &str, what: &str) {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut clang = Command::new("clang")
+            .args([
+                "-fsyntax-only",
+                "-Wall",
+                "-Werror",
+                "-Wno-unused-function",
+                "-Wno-unused-variable",
+                "-Wno-unused-label",
+                "-Wno-unused-but-set-variable",
+            ])
+            .args(crate::syntax_check_args(module))
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("clang is required to build Rosettost output");
+        clang
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(src.as_bytes())
+            .unwrap();
+        let out = clang.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{what} does not compile:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The GUI glue, with every lowering imported, compiles warning-free for both 64-bit
+    /// guest architectures (as Objective-C on macOS, as C elsewhere).
+    #[test]
+    fn gui_glue_compiles_for_64_bit_guests() {
+        for arch in [
+            rosettost_pe::Architecture::X64,
+            rosettost_pe::Architecture::Arm64,
+        ] {
+            let module = module_with_every_gui_lowering(arch);
+            let src = crate::emit_c_source(&module);
+            assert_compiles(&module, &src, &format!("{arch:?} GUI glue"));
+        }
+    }
+
+    /// Every x86 GUI adapter, generated from its signature or written by hand in gui/x86.c,
+    /// compiles with the GUI glue for a 32-bit guest, and every `!:` signature has its
+    /// hand-written adapter (and no other lowering does).
+    #[test]
+    fn every_x86_gui_adapter_compiles() {
+        let module = module_with_every_gui_lowering(rosettost_pe::Architecture::X86);
+        let src = crate::emit_c_source(&module);
+        let missing: Vec<&str> = rosettost_ir::gui_lowering_symbols()
+            .into_iter()
+            .filter(|s| rosettost_ir::is_x86_supported_lowering(s))
+            .filter(|s| src.contains(&format!("missing x86 adapter for {s}\"")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "supported x86 GUI lowerings without an adapter: {missing:?}"
+        );
+        let glue: std::collections::BTreeSet<String> = rosettost_ir::x86_gui_glue_adapters()
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            glue,
+            super::x86_adapters_defined(),
+            "`!:` signatures and RT_X86_GUI_ADAPTER definitions differ"
+        );
+        assert_compiles(&module, &src, "the x86 GUI glue with every adapter");
     }
 }
