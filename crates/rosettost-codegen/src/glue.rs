@@ -563,7 +563,7 @@ static void rt_win_get_system_info(void *buf) {
     uint16_t arch = 9; /* PROCESSOR_ARCHITECTURE_AMD64 */
     uint32_t ptype = 8664; /* PROCESSOR_AMD_X8664 */
 #endif
-    uint32_t page = (uint32_t)sysconf(_SC_PAGESIZE);
+    uint32_t page = 4096; /* Windows' page, whatever the host's (16 KiB on Apple Silicon) */
     uint32_t ncpu = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t gran = 65536;
     uint64_t min_addr = 0x10000ULL, max_addr = 0x7FFFFFFEFFFFULL;
@@ -2276,24 +2276,34 @@ static uintptr_t rt_host_page(void) {
     return p < RT_GPAGE ? RT_GPAGE : p;
 }
 
-typedef struct { void *addr; size_t len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx; /* pages: per 4 KiB */
+/* A VirtualAlloc region: len is its size in 4 KiB pages, as Windows reports it; map_len rounds
+   the host mapping up to whole host pages, and the tail past len belongs to no region. */
+typedef struct { void *addr; size_t len, map_len; uint32_t alloc_protect; uint32_t *pages; } RtVmapEx; /* pages: per 4 KiB */
 static uint32_t rt_logical_prot_locked(uintptr_t gpage);
 static RtVmapEx g_vregions[RT_MAX_VMAPS];
 
-static RtVmapEx *rt_vregion_locked(uintptr_t a) {
+/* The region whose host mapping holds a; *tail says a is past the region's own pages. */
+static RtVmapEx *rt_vmapping_locked(uintptr_t a, bool *tail) {
     for (int i = 0; i < RT_MAX_VMAPS; i++) {
         uintptr_t b = (uintptr_t)g_vregions[i].addr;
-        if (b && a >= b && a < b + g_vregions[i].len) return &g_vregions[i];
+        if (b && a >= b && a < b + g_vregions[i].map_len) { *tail = a >= b + g_vregions[i].len; return &g_vregions[i]; }
     }
+    *tail = false;
     return NULL;
 }
 
-static bool rt_vregion_add_locked(void *p, size_t len, uint32_t protect) {
+static RtVmapEx *rt_vregion_locked(uintptr_t a) {
+    bool tail;
+    RtVmapEx *r = rt_vmapping_locked(a, &tail);
+    return tail ? NULL : r;
+}
+
+static bool rt_vregion_add_locked(void *p, size_t len, size_t map_len, uint32_t protect) {
     for (int i = 0; i < RT_MAX_VMAPS; i++) {
         if (!g_vregions[i].addr) {
             uint32_t *pages = (uint32_t*)calloc(len / RT_GPAGE + 1, sizeof(uint32_t));
             if (!pages) return false;
-            g_vregions[i].addr = p; g_vregions[i].len = len; g_vregions[i].alloc_protect = protect; g_vregions[i].pages = pages;
+            g_vregions[i].addr = p; g_vregions[i].len = len; g_vregions[i].map_len = map_len; g_vregions[i].alloc_protect = protect; g_vregions[i].pages = pages;
             return true;
         }
     }
@@ -2331,8 +2341,9 @@ static RtProtRec *rt_prot_find_locked(uintptr_t page, bool insert) {
 
 /* The logical protection of a 4 KiB page: 0 for reserved region pages. */
 static uint32_t rt_logical_prot_locked(uintptr_t gpage) {
-    RtVmapEx *r = rt_vregion_locked(gpage);
-    if (r) return r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE];
+    bool tail;
+    RtVmapEx *r = rt_vmapping_locked(gpage, &tail);
+    if (r) return tail ? 0 : r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE];
     RtProtRec *e = rt_prot_find_locked(gpage, false);
     return e ? e->prot : 0x04u;
 }
@@ -2412,7 +2423,7 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uin
         if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
         if ((uintptr_t)p != base) { munmap(p, len); g_last_error = 487; return 0; }
         pthread_mutex_lock(&g_vmaps_mu);
-        bool added = rt_vregion_add_locked(p, len, protect);
+        bool added = rt_vregion_add_locked(p, hi - base, len, protect);
         bool done = added && (!commit || rt_vcommit_locked(lo, hi, protect));
         pthread_mutex_unlock(&g_vmaps_mu);
         if (!added) { munmap(p, len); g_last_error = 8; return 0; }
@@ -2430,8 +2441,8 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uin
     if (tail > 0) munmap((void*)(start + len), tail);
     void *p = (void*)start;
     pthread_mutex_lock(&g_vmaps_mu);
-    bool added = rt_vregion_add_locked(p, len, protect);
     uintptr_t chi = start + ((size + RT_GPAGE - 1) & ~(size_t)(RT_GPAGE - 1));
+    bool added = rt_vregion_add_locked(p, chi - start, len, protect);
     bool done = added && (!commit || rt_vcommit_locked(start, chi, protect));
     if (added && !done) { RtVmapEx *r = rt_vregion_locked(start); free(r->pages); memset(r, 0, sizeof(*r)); }
     pthread_mutex_unlock(&g_vmaps_mu);
@@ -2448,7 +2459,7 @@ static uint64_t rt_win_virtual_free(void *addr, size_t size, uint32_t free_type)
         pthread_mutex_lock(&g_vmaps_mu);
         RtVmapEx *r = rt_vregion_locked((uintptr_t)addr);
         if (!r || r->addr != addr) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
-        size_t len = r->len;
+        size_t len = r->map_len;
         free(r->pages);
         memset(r, 0, sizeof(*r));
         pthread_mutex_unlock(&g_vmaps_mu);
@@ -2489,8 +2500,10 @@ static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect
             if (!r->pages[(a - (uintptr_t)r->addr) / RT_GPAGE]) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* not committed */
         }
     } else {
+        bool tail;
         for (uintptr_t a = lo; a < hi; a += RT_GPAGE) {
-            if (rt_vregion_locked(a)) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* runs into a region */
+            /* runs into a region, or into the free tail of one's host pages */
+            if (rt_vmapping_locked(a, &tail)) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
         }
     }
     uint32_t first = rt_logical_prot_locked(lo);
@@ -2526,8 +2539,13 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
     uint64_t alloc_base = 0, region = 0;
     uint32_t alloc_prot = 0, state, prot = 0, type = 0;
     pthread_mutex_lock(&g_vmaps_mu);
-    RtVmapEx *r = rt_vregion_locked(base);
-    if (r) {
+    bool tail;
+    RtVmapEx *r = rt_vmapping_locked(base, &tail);
+    if (r && tail) {
+        /* host pages past a region's 4 KiB pages: free, as the rest of a 64 KiB granule is */
+        region = (uintptr_t)r->addr + r->map_len - base;
+        state = 0x10000u; /* MEM_FREE */
+    } else if (r) {
         uintptr_t rb = (uintptr_t)r->addr, re = rb + r->len;
         uint32_t first = r->pages[(base - rb) / RT_GPAGE];
         uintptr_t a = base;

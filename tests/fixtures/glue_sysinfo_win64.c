@@ -206,9 +206,24 @@ void entry(void) {
     check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
     CloseHandle(f);
 
-    /* Virtual memory with real protections. */
+    /* Virtual memory with real protections. Windows' pages are 4 KiB and regions start on 64 KiB
+       boundaries, whatever the host's page size (16 KiB on Apple Silicon). */
     SYSTEM_INFO msi; GetSystemInfo(&msi);
     DWORD psz = msi.dwPageSize;
+    check_num("page_size_4k", psz == 4096 && msi.dwAllocationGranularity == 65536, psz);
+    MEMORY_BASIC_INFORMATION pmb;
+    char *one = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    check_num("one_page_region", one && ((ULONG_PTR)one & 0xFFFF) == 0 && VirtualQuery(one, &pmb, sizeof(pmb)) && pmb.RegionSize == 4096 &&
+              pmb.State == MEM_COMMIT, (unsigned long long)pmb.RegionSize);
+    check_num("past_one_page_is_free", one && VirtualQuery(one + 4096, &pmb, sizeof(pmb)) && pmb.State == MEM_FREE, pmb.State);
+    DWORD pold = 0;
+    SetLastError(0);
+    check_num("protect_past_region_fails", one && !VirtualProtect(one + 4096, 4096, PAGE_READONLY, &pold) && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
+    check("one_page_release", one && VirtualFree(one, 0, MEM_RELEASE));
+    char *three = (char *)VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+    check_num("three_page_reservation", three && VirtualQuery(three, &pmb, sizeof(pmb)) && pmb.RegionSize == 3 * 4096 && pmb.State == MEM_RESERVE,
+              (unsigned long long)pmb.RegionSize);
+    check("three_page_release", three && VirtualFree(three, 0, MEM_RELEASE));
     char *vr = (char *)VirtualAlloc(NULL, 16 * psz, MEM_RESERVE, PAGE_NOACCESS);
     MEMORY_BASIC_INFORMATION mbi;
     check("query_reserved", vr && VirtualQuery(vr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_RESERVE && mbi.AllocationBase == vr && mbi.RegionSize == 16 * psz);
