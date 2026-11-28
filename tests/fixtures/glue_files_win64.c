@@ -186,6 +186,14 @@ void entry(void) {
     check("delete_on_close_open", f != INVALID_HANDLE_VALUE && GetFileAttributesA("tree\\temp.txt") != INVALID_FILE_ATTRIBUTES);
     CloseHandle(f);
     check("delete_on_close", GetFileAttributesA("tree\\temp.txt") == INVALID_FILE_ATTRIBUTES);
+    /* A new file at the old name of a renamed delete-on-close file must survive the close. */
+    f = CreateFileA("tree\\doc.tmp", GENERIC_WRITE, FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    check("rename_marked_file", f != INVALID_HANDLE_VALUE && MoveFileA("tree\\doc.tmp", "tree\\doc-moved.tmp"));
+    touch("tree\\doc.tmp", "keep");
+    CloseHandle(f);
+    check("replacement_survives_close", GetFileAttributesA("tree\\doc.tmp") != INVALID_FILE_ATTRIBUTES);
+    DeleteFileA("tree\\doc.tmp");
+    DeleteFileA("tree\\doc-moved.tmp");
 
     /* Paths. */
     static char tmpname[MAX_PATH], lp[MAX_PATH], found[MAX_PATH], full[MAX_PATH];

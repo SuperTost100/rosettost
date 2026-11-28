@@ -705,23 +705,37 @@ static bool rt_is_win_pipe(int fd) {
 /* Completes an OVERLAPPED that finished synchronously (signals its event); set by the kernel
    object glue when it is compiled in. */
 static void (*g_rt_ov_complete_hook)(void *ov) = NULL;
-/* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes. */
+/* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes, with the identity
+   of the open file, so a file renamed away is not confused with a new file at the old name. */
 static char *g_fd_delete_path[4096];
+static dev_t g_fd_delete_dev[4096];
+static ino_t g_fd_delete_ino[4096];
 static pthread_mutex_t g_fd_delete_mu = PTHREAD_MUTEX_INITIALIZER;
 static void rt_set_delete_on_close(int fd, const char *host_path) {
     if (fd < 0 || fd >= 4096) return;
+    struct stat st;
+    bool known = host_path && fstat(fd, &st) == 0;
     pthread_mutex_lock(&g_fd_delete_mu);
     free(g_fd_delete_path[fd]);
-    g_fd_delete_path[fd] = host_path ? strdup(host_path) : NULL;
+    g_fd_delete_path[fd] = known ? strdup(host_path) : NULL;
+    if (known) { g_fd_delete_dev[fd] = st.st_dev; g_fd_delete_ino[fd] = st.st_ino; }
     pthread_mutex_unlock(&g_fd_delete_mu);
 }
-static char *rt_take_delete_on_close(int fd) {
-    if (fd < 0 || fd >= 4096) return NULL;
+/* Delete the file a closing descriptor was marked for, if that path still names it. shortcut:
+   a file renamed after it was marked is left in place; find its current name through
+   F_GETPATH or /proc/self/fd if an app relies on that. */
+static void rt_delete_on_close(int fd) {
+    if (fd < 0 || fd >= 4096) return;
     pthread_mutex_lock(&g_fd_delete_mu);
     char *p = g_fd_delete_path[fd];
     g_fd_delete_path[fd] = NULL;
+    dev_t dev = g_fd_delete_dev[fd];
+    ino_t ino = g_fd_delete_ino[fd];
     pthread_mutex_unlock(&g_fd_delete_mu);
-    return p;
+    if (!p) return;
+    struct stat st;
+    if (lstat(p, &st) == 0 && st.st_dev == dev && st.st_ino == ino) unlink(p);
+    free(p);
 }
 /* Opens the client end of "\\.\pipe\name"; set by the process glue when it is compiled in. */
 static uint64_t (*g_rt_pipe_open_hook)(const char *path, uint32_t access) = NULL;
@@ -1212,8 +1226,7 @@ static uint64_t rt_win_close_handle(uint64_t h) {
     }
     pthread_mutex_unlock(&g_open_files_mu);
     rt_mark_win_pipe(fd, false);
-    char *delete_path = rt_take_delete_on_close(fd);
-    if (delete_path) { unlink(delete_path); free(delete_path); }
+    rt_delete_on_close(fd);
     if (rt_close_fd(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }

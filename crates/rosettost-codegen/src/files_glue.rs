@@ -483,6 +483,11 @@ static uint64_t rt_win_set_file_info(uint64_t h, uint32_t cls, const uint8_t *bu
         struct stat dst_st;
         if (!replace && lstat(dst, &dst_st) == 0) { g_last_error = 183; return 0; }
         if (rename(path, dst) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+        /* A delete-on-close mark follows the file to its new name. */
+        pthread_mutex_lock(&g_fd_delete_mu);
+        bool marked = fd < 4096 && g_fd_delete_path[fd] != NULL;
+        pthread_mutex_unlock(&g_fd_delete_mu);
+        if (marked) rt_set_delete_on_close(fd, dst);
         return 1;
     }
     case 4: /* FileDispositionInfo */
