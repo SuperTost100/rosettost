@@ -68,6 +68,7 @@ fn build_mingw(dir: &Path, fixture: &str) -> Option<PathBuf> {
             "-Wno-format",
             "-D__USE_MINGW_ANSI_STDIO=0",
         ])
+        .args(common::mingw_msvcrt_flags("x86_64-w64-mingw32-gcc"))
         .arg("-I")
         .arg(fixtures())
         .arg(fixtures().join(format!("{fixture}.c")))

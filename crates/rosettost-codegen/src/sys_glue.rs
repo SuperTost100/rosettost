@@ -195,7 +195,7 @@ mod tests {
     }
 
     /// Checks that `src` compiles warning-free.
-    fn assert_compiles(src: &str, what: &str) {
+    fn assert_compiles(module: &TranslatedModule, src: &str, what: &str) {
         let mut clang = Command::new("clang")
             .args([
                 "-fsyntax-only",
@@ -205,10 +205,9 @@ mod tests {
                 "-Wno-unused-variable",
                 "-Wno-unused-label",
                 "-Wno-unused-but-set-variable",
-                "-x",
-                "c",
-                "-",
             ])
+            .args(crate::syntax_check_args(module))
+            .arg("-")
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -250,7 +249,7 @@ mod tests {
             missing.is_empty(),
             "supported x86 lowerings without an adapter: {missing:?}"
         );
-        assert_compiles(&src, "the x86 runtime with every adapter");
+        assert_compiles(&module, &src, "the x86 runtime with every adapter");
     }
 
     /// The system API glue must compile, warning-free, for every guest architecture.
@@ -267,10 +266,9 @@ mod tests {
                     "-Wno-unused-variable",
                     "-Wno-unused-label",
                     "-Wno-unused-but-set-variable",
-                    "-x",
-                    "c",
-                    "-",
                 ])
+                .args(crate::syntax_check_args(&module_with_all_apis(arch)))
+                .arg("-")
                 .stdin(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()

@@ -777,7 +777,7 @@ static inline uint64_t rt_pext(uint64_t src, uint64_t mask) {
     return r;
 }
 
-/* fnstenv/fldenv, for the double and the long double x87 stack alike (they touch no ST(i)):
+/* fnstenv/fldenv, for the double and the RtF80 x87 stack alike (they touch no ST(i)):
    control, status and tag words in the 28-byte layout (4 bytes each) or, with an
    operand-size prefix, the 14-byte one (2 bytes each). The instruction and operand pointers
    are stored as zero. */
