@@ -227,6 +227,26 @@ fn ldap_behaves_like_wldap32() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// True when the host has a CA bundle for the ROOT certificate store to serve (the same paths
+/// the glue reads).
+fn host_has_ca_bundle() -> bool {
+    if std::env::var_os("SSL_CERT_FILE").is_some_and(|p| Path::new(&p).is_file()) {
+        return true;
+    }
+    let paths: &[&str] = if cfg!(target_os = "macos") {
+        &["/etc/ssl/cert.pem"]
+    } else {
+        &[
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ]
+    };
+    paths.iter().any(|p| Path::new(p).is_file())
+}
+
 #[test]
 fn security_tokens_descriptors_and_hashes() {
     let tmp = fresh_dir("security");
@@ -241,7 +261,13 @@ fn security_tokens_descriptors_and_hashes() {
     let Some(bin) = build_fixture(&tmp, "glue_security_win64", &libs) else {
         return;
     };
-    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(&tmp);
+    if !host_has_ca_bundle() {
+        eprintln!("no CA bundle on this host: skipping the ROOT certificate store content checks");
+        cmd.env("ROSETTOST_NO_CA_BUNDLE", "1");
+    }
+    let out = cmd.output().unwrap();
     assert_all_checks_passed(&out, "glue_security=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
