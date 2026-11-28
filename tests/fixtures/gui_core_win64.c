@@ -426,6 +426,27 @@ static void test_pixels(void) {
     ReleaseDC(NULL, sdc);
     DeleteObject(alpha);
 
+    /* CopyImage keeps a DIB section's format and alpha with LR_CREATEDIBSECTION */
+    DWORD *src_bits = NULL;
+    HBITMAP src = make_dib(2, 2, &src_bits);
+    src_bits[0] = 0x80102030u;
+    HBITMAP copy = (HBITMAP)CopyImage(src, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+    BITMAP bmc;
+    zero(&bmc, sizeof bmc);
+    check("copyimage_dib_section", copy && GetObjectW(copy, sizeof bmc, &bmc) == sizeof bmc && bmc.bmBits &&
+                                       bmc.bmBitsPixel == 32 && ((DWORD *)bmc.bmBits)[0] == 0x80102030u);
+    check("copyimage_returnorg", CopyImage(src, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION | LR_COPYRETURNORG) == src);
+    HBITMAP mono = (HBITMAP)CopyImage(src, IMAGE_BITMAP, 4, 4, LR_MONOCHROME);
+    zero(&bmc, sizeof bmc);
+    check("copyimage_monochrome", mono && GetObjectW(mono, sizeof bmc, &bmc) && bmc.bmBitsPixel == 1 && bmc.bmWidth == 4);
+    HBITMAP plain = (HBITMAP)CopyImage(src, IMAGE_BITMAP, 0, 0, 0);
+    zero(&bmc, sizeof bmc);
+    check("copyimage_ddb", plain && GetObjectW(plain, sizeof bmc, &bmc) && bmc.bmBits == NULL);
+    DeleteObject(copy); DeleteObject(mono); DeleteObject(plain);
+    HBITMAP gone = (HBITMAP)CopyImage(src, IMAGE_BITMAP, 0, 0, LR_COPYDELETEORG);
+    check("copyimage_deleteorg", gone && GetObjectType(src) == 0);
+    DeleteObject(gone);
+
     /* GetDIBits reads a device-dependent bitmap back */
     HDC screen = GetDC(NULL);
     HBITMAP ddb = CreateCompatibleBitmap(screen, 2, 2);

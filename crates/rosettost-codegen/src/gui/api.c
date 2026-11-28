@@ -1424,27 +1424,77 @@ RT_GUI_API(rt_api_load_cursor_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false,
 RT_GUI_API(rt_api_load_cursor_w) { GRET(rt_load_cursor_icon(GA(0), GA(1), true, true)); }
 RT_GUI_API(rt_api_load_icon_a) { GRET(rt_load_cursor_icon(GA(0), GA(1), false, false)); }
 RT_GUI_API(rt_api_load_icon_w) { GRET(rt_load_cursor_icon(GA(0), GA(1), true, false)); }
+/* Copy `w` x `h` of bitmap `b` scaled into bitmap `n` (both locked by the caller). */
+static void rt_copy_bitmap_pixels(RtBitmap *b, RtBitmap *n) {
+    RtDC s, d; memset(&s, 0, sizeof(s)); memset(&d, 0, sizeof(d));
+    s.kind = d.kind = RT_DC_INFO; s.surf = b->surf; d.surf = n->surf;
+    rt_dc_state_default(&s.st); rt_dc_state_default(&d.st);
+    rt_rgn_init(&d.vis); rt_rgn_set_rect(&d.vis, rt_rect(0, 0, n->w, n->h)); rt_rgn_init(&d.eff); rt_rgn_init(&s.vis); rt_rgn_init(&s.eff);
+    if (b->dib) rt_dib_section_pull(b);
+    rt_gdi_stretch_blt(&d, 0, 0, n->w, n->h, &s, 0, 0, b->w, b->h, 0x00CC0020u);
+    if (n->dib) rt_dib_section_push(n);
+    rt_rgn_free(&d.vis); rt_rgn_free(&d.eff); rt_rgn_free(&s.vis); rt_rgn_free(&s.eff);
+}
+
+/* CopyImage of a bitmap. LR_CREATEDIBSECTION makes a DIB section, in the source's own format
+   when the source is one (same-size copies keep the bits exactly, alpha included) and 32 bits
+   per pixel otherwise; LR_MONOCHROME a monochrome bitmap; anything else a device-dependent
+   bitmap. LR_COPYRETURNORG returns the source when it already fits, and LR_COPYDELETEORG
+   deletes it after copying. */
+#define RT_LR_MONOCHROME 0x1u
+#define RT_LR_COPYRETURNORG 0x4u
+#define RT_LR_COPYDELETEORG 0x8u
+#define RT_LR_CREATEDIB 0x2000u
+static uint64_t rt_copy_bitmap(uint64_t hsrc, int cx, int cy, uint32_t flags) {
+    rt_gdi_lock();
+    RtBitmap *b = rt_bmp_get(hsrc);
+    if (!b) { rt_gdi_unlock(); g_last_error = 6; return 0; }
+    int w = cx ? cx : b->w, h = cy ? cy : b->h;
+    bool mono = (flags & RT_LR_MONOCHROME) != 0, dib = !mono && (flags & RT_LR_CREATEDIB);
+    if ((flags & RT_LR_COPYRETURNORG) && w == b->w && h == b->h && (!mono || b->bpp == 1) && (!dib || b->dib)) {
+        rt_gdi_unlock();
+        return hsrc;
+    }
+    uint64_t nb;
+    if (dib) {
+        uint8_t bi[40 + 1024]; memset(bi, 0, sizeof(bi));
+        uint32_t hs = 40; uint16_t planes = 1, bpp = 32; int32_t height = h;
+        if (b->dib) {
+            memcpy(bi, b->bih, 40);
+            int32_t sh; memcpy(&sh, b->bih + 8, 4);
+            if (sh < 0) height = -h;
+            bpp = (uint16_t)b->bpp;
+            uint32_t comp; memcpy(&comp, b->bih + 16, 4);
+            if (comp == 3) memcpy(bi + 40, b->masks, 12);
+            else if (b->bpp <= 8) { uint32_t used = (uint32_t)b->ncolors; memcpy(bi + 32, &used, 4); memcpy(bi + 40, b->colors, 4 * (size_t)b->ncolors); }
+        }
+        memcpy(bi, &hs, 4); memcpy(bi + 4, &w, 4); memcpy(bi + 8, &height, 4); memcpy(bi + 12, &planes, 2); memcpy(bi + 14, &bpp, 2);
+        memset(bi + 20, 0, 4); /* biSizeImage */
+        rt_gdi_unlock();
+        uint64_t bits = 0;
+        nb = rt_gdi_create_dib_section(0, bi, 0, &bits, 0, 0);
+        if (!nb) return 0;
+        rt_gdi_lock();
+        b = rt_bmp_get(hsrc);
+    } else {
+        nb = rt_bmp_new_ddb(w, h, mono || b->bpp == 1 ? 1 : 32);
+    }
+    RtBitmap *n = rt_bmp_get(nb);
+    if (n && b) {
+        if (n->dib && b->dib && n->w == b->w && n->h == b->h && n->bpp == b->bpp && n->width_bytes == b->width_bytes)
+            memcpy(n->bits, b->bits, (size_t)n->width_bytes * (size_t)n->h);
+        else rt_copy_bitmap_pixels(b, n);
+    }
+    rt_gdi_unlock();
+    if (flags & RT_LR_COPYDELETEORG) rt_gdi_delete(hsrc);
+    return nb;
+}
+
 RT_GUI_API(rt_api_copy_image) {
     /* CopyImage(h, type, cx, cy, flags): icons and cursors are copied by res.c */
     if (GU(1) == 1 || GU(1) == 2) { GRET(rt_icon_copy_image(GA(0), GI(2), GI(3), GU(4))); return; }
     if (GU(1) != 0) { g_last_error = 87; GRET(0); return; }
-    rt_gdi_lock();
-    RtBitmap *b = rt_bmp_get(GA(0));
-    if (!b) { rt_gdi_unlock(); g_last_error = 6; GRET(0); return; }
-    int w = GI(2) ? GI(2) : b->w, h = GI(3) ? GI(3) : b->h;
-    uint64_t nb = rt_bmp_new_ddb(w, h, b->bpp == 1 ? 1 : 32);
-    RtBitmap *n = rt_bmp_get(nb);
-    if (n) {
-        RtDC s, d; memset(&s, 0, sizeof(s)); memset(&d, 0, sizeof(d));
-        s.kind = d.kind = RT_DC_INFO; s.surf = b->surf; d.surf = n->surf;
-        rt_dc_state_default(&s.st); rt_dc_state_default(&d.st);
-        rt_rgn_init(&d.vis); rt_rgn_set_rect(&d.vis, rt_rect(0, 0, w, h)); rt_rgn_init(&d.eff); rt_rgn_init(&s.vis); rt_rgn_init(&s.eff);
-        if (b->dib) rt_dib_section_pull(b);
-        rt_gdi_stretch_blt(&d, 0, 0, w, h, &s, 0, 0, b->w, b->h, 0x00CC0020u);
-        rt_rgn_free(&d.vis); rt_rgn_free(&d.eff); rt_rgn_free(&s.vis); rt_rgn_free(&s.eff);
-    }
-    rt_gdi_unlock();
-    GRET(nb);
+    GRET(rt_copy_bitmap(GA(0), GI(2), GI(3), GU(4)));
 }
 
 /* ---- dialog item helpers (messages to a child by its control ID) ---- */
