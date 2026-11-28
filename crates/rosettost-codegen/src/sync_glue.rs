@@ -757,6 +757,10 @@ static uint64_t rt_win_handle_info(uint64_t h, bool set, uint32_t mask, uint32_t
 #if defined(RT_HANDLE_FD_OFFSET)
     if (!slot) { int fd = rt_handle_to_fd(h); if (fd >= 0 && fd < 4096) slot = &g_fd_handle_flags[fd]; }
 #endif
+#if defined(RT_HANDLE_MAP_OFFSET)
+    if (!slot && h >= RT_HANDLE_MAP_OFFSET && h < RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS && g_file_maps[h - RT_HANDLE_MAP_OFFSET].in_use)
+        slot = &g_map_handle_flags[h - RT_HANDLE_MAP_OFFSET];
+#endif
 #ifdef RT_HAVE_THREADS
     static uint8_t thread_flags[1024];
     int ti = rt_thread_handle_index(h);

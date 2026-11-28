@@ -154,6 +154,24 @@ fn strings_numbers_locale_and_sorting() {
 }
 
 #[test]
+fn programs_that_start_themselves_run_the_translation() {
+    let tmp = fresh_dir("self_spawn");
+    let Some(bin) = build_mingw(&tmp, "crt_self_spawn") else {
+        return;
+    };
+    let out = run(&bin, &tmp, &[], &[], "");
+    let stdout = assert_checks(&out, "crt_self_spawn");
+    assert_ok("crt_self_spawn", &out);
+    // Both _spawnv children print their arguments to the inherited standard output.
+    assert_eq!(
+        stdout.matches("child argc=4 [a] [b] [c]\n").count(),
+        2,
+        "{stdout}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn streams_descriptors_and_file_system() {
     let tmp = fresh_dir("stdio");
     let Some(bin) = build_mingw(&tmp, "crt_stdio_win64") else {

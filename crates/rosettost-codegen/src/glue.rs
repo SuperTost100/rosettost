@@ -691,6 +691,40 @@ static void rt_win_exe_path(char *out, size_t cap) {
     if (!rt_host_to_win_path(g_host_exe, out, cap)) snprintf(out, cap, "C:\\%s.exe", g_app_name);
 }
 
+/* The native executable this process runs, even under `rosettost run`, where
+   GetModuleFileName names the .exe it was translated from. */
+static bool rt_native_self_exe(char *out, size_t cap) {
+    char raw[2048] = "";
+#ifdef __APPLE__
+    uint32_t sz = sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) return false;
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+    if (n <= 0) return false;
+    raw[n] = '\0';
+#endif
+    char *resolved = realpath(raw, NULL);
+    snprintf(out, cap, "%s", resolved ? resolved : raw);
+    free(resolved);
+    return true;
+}
+
+/* A program to start that is this program (the .exe it was translated from, or its native
+   executable) starts the native executable: busybox and other programs run themselves for
+   pipelines and subshells, and their .exe is a Windows binary the host can't run. Writes the
+   native path to `out`. */
+static bool rt_self_program(const char *host_path, char *out, size_t cap) {
+    pthread_once(&g_host_exe_once, rt_find_host_exe);
+    char native[2048];
+    if (!host_path || !rt_native_self_exe(native, sizeof(native))) return false;
+    char *real = realpath(host_path, NULL);
+    if (!real) return false;
+    bool self = strcmp(real, g_host_exe) == 0 || strcmp(real, native) == 0;
+    free(real);
+    if (self) snprintf(out, cap, "%s", native);
+    return self;
+}
+
 /* Map a Win32 path to the host path it names: C:\ is "/", so only the separators change. */
 static bool rt_map_win_path(const char *win_path, char *out, size_t out_cap) {
     if (!win_path || out_cap == 0) { g_last_error = 87; return false; }
@@ -1515,6 +1549,71 @@ typedef struct { void *addr; size_t len; } RtMapView;
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
 static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
+/* HANDLE_FLAG_INHERIT (1) and HANDLE_FLAG_PROTECT_FROM_CLOSE (2) of each mapping handle, set
+   from SECURITY_ATTRIBUTES.bInheritHandle and SetHandleInformation. */
+static uint8_t g_map_handle_flags[RT_MAX_FILE_MAPS];
+
+/* The inheritable mappings for a child: "ROSETTOST_INHERITED_MAPS=idx:fd:size:prot:access;..."
+   in env (empty when there are none) and their descriptors in fds. Returns the count. */
+static int rt_map_inherit_list(char *env, size_t cap, int *fds, int max) {
+    int n = 0;
+    size_t len = 0;
+    env[0] = '\0';
+    pthread_mutex_lock(&g_maps_mu);
+    for (size_t i = 0; i < RT_MAX_FILE_MAPS && n < max; i++) {
+        if (!g_file_maps[i].in_use || g_file_maps[i].fd < 0 || !(g_map_handle_flags[i] & 1u)) continue;
+        int w = snprintf(env + len, cap - len, "%s%zu:%d:%llu:%u:%u", n ? ";" : "ROSETTOST_INHERITED_MAPS=", i,
+                         g_file_maps[i].fd, (unsigned long long)g_file_maps[i].size, g_file_maps[i].prot, g_file_maps[i].access);
+        if (w < 0 || (size_t)w >= cap - len) break;
+        len += (size_t)w;
+        fds[n++] = g_file_maps[i].fd;
+    }
+    pthread_mutex_unlock(&g_maps_mu);
+    if (n == 0) env[0] = '\0';
+    return n;
+}
+
+/* bInheritHandle of the SECURITY_ATTRIBUTES (x64 layout) a mapping was created with. */
+static void rt_map_inherit_from_sa(uint64_t h, uint64_t sa) {
+    if (h < RT_HANDLE_MAP_OFFSET || h >= RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS) return;
+    uint32_t inherit = 0;
+    if (sa) memcpy(&inherit, (const void *)(uintptr_t)(sa + 16u), 4);
+    pthread_mutex_lock(&g_maps_mu);
+    g_map_handle_flags[h - RT_HANDLE_MAP_OFFSET] = inherit ? 1u : 0u;
+    pthread_mutex_unlock(&g_maps_mu);
+}
+
+static bool rt_close_file_map_handle(uint64_t h);
+/* A child started with inheritable mappings finds them at the same handle values. */
+__attribute__((constructor)) static void rt_map_inherit_init(void) {
+    const char *v = getenv("ROSETTOST_INHERITED_MAPS");
+    if (!v || !*v) return;
+    while (*v) {
+        unsigned long idx, size, prot, access;
+        long fd;
+        char *end;
+        idx = strtoul(v, &end, 10); if (*end != ':') break;
+        fd = strtol(end + 1, &end, 10); if (*end != ':') break;
+        size = strtoul(end + 1, &end, 10); if (*end != ':') break;
+        prot = strtoul(end + 1, &end, 10); if (*end != ':') break;
+        access = strtoul(end + 1, &end, 10);
+        if (idx < RT_MAX_FILE_MAPS && fd >= 0 && fcntl((int)fd, F_GETFD) != -1 && !g_file_maps[idx].in_use) {
+            fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+            g_file_maps[idx].in_use = true;
+            g_file_maps[idx].fd = (int)fd;
+            g_file_maps[idx].size = (size_t)size;
+            g_file_maps[idx].prot = (uint32_t)prot;
+            g_file_maps[idx].access = (uint32_t)access;
+            g_file_maps[idx].name[0] = '\0';
+            g_file_maps[idx].shm[0] = '\0';
+            g_map_handle_flags[idx] = 1u;
+        }
+        if (*end != ';') break;
+        v = end + 1;
+    }
+    unsetenv("ROSETTOST_INHERITED_MAPS");
+    rt_register_typed_closer(rt_close_file_map_handle);
+}
 
 static bool rt_close_file_map_handle(uint64_t h) {
     if (h < RT_HANDLE_MAP_OFFSET || h >= RT_HANDLE_MAP_OFFSET + RT_MAX_FILE_MAPS) return false;
@@ -1523,6 +1622,7 @@ static bool rt_close_file_map_handle(uint64_t h) {
     bool ok = g_file_maps[idx].in_use;
     if (ok) {
         if (g_file_maps[idx].fd >= 0) rt_close_fd(g_file_maps[idx].fd);
+        g_map_handle_flags[idx] = 0;
         g_file_maps[idx].in_use = false;
         g_file_maps[idx].fd = -1;
         if (g_file_maps[idx].shm[0]) {
@@ -2360,10 +2460,23 @@ static size_t rt_quote_win_arg(const char *arg, char *dst) {
     return n;
 }
 
+/* argv[0] of the guest: its Windows install path, the same path GetModuleFileName returns,
+   since the host's argv[0] is the native executable. A child this program started as itself
+   (rt_self_program) has the argv[0] its parent chose instead, as on Windows (busybox starts
+   itself as "sh"); ROSETTOST_KEEP_ARGV0 marks such a child. */
+static const char *rt_guest_argv0(int argc, char **argv) {
+    static int keep = -1;
+    if (keep < 0) {
+        const char *v = getenv("ROSETTOST_KEEP_ARGV0");
+        keep = v && strcmp(v, "1") == 0;
+        unsetenv("ROSETTOST_KEEP_ARGV0");
+    }
+    return (keep && argc >= 1 && argv && argv[0]) ? argv[0] : g_exe_path;
+}
+
 static void rt_init_cmdline(int argc, char **argv) {
-    /* The guest sees its Windows install path as argv[0], the same path GetModuleFileName returns. */
     rt_win_exe_path(g_exe_path, sizeof(g_exe_path));
-    const char *arg0 = g_exe_path;
+    const char *arg0 = rt_guest_argv0(argc, argv);
     if (argc < 1) argc = 1;
     size_t total = 1;
     for (int i = 0; i < argc; i++) {
