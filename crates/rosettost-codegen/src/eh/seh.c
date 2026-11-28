@@ -621,7 +621,16 @@ static void rt_eh_restore(CpuState *c, uint64_t here, RtCtx *ctx, RtExcRec *rec)
 /* ---- the API lowerings ---- */
 static void rt_eh_api_capture_context(CpuState *c) {
     uint64_t here = RT_EH_HERE(c);
-    if (c->rcx) rt_eh_capture(c, here, RT_U2P(RtCtx, c->rcx));
+    if (!c->rcx) return;
+    /* Windows writes ContextFlags through the end of the XMM save area (0x30 to 0x300) but not
+       the debug registers (0x48 to 0x78), the home area or the AVX part. Free Pascal captures
+       into a smaller buffer, so writing the whole CONTEXT overwrote its stack frame. */
+    RtCtx full;
+    rt_eh_capture(c, here, &full);
+    unsigned char *dst = RT_U2P(unsigned char, c->rcx);
+    const unsigned char *src = (const unsigned char *)&full;
+    memcpy(dst + 0x30, src + 0x30, 0x48 - 0x30);
+    memcpy(dst + 0x78, src + 0x78, 0x300 - 0x78);
 }
 static void rt_eh_api_lookup_function_entry(CpuState *c) {
     uint64_t base = 0, fe = rt_eh_lookup(c->rcx, &base);
