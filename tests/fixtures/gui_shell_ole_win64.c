@@ -310,6 +310,30 @@ static void test_this_pc(void) {
     check_hr("drives_parse", IShellFolder_ParseDisplayName(desk, NULL, NULL, L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", &eaten, &parsed, NULL), S_OK);
     check("drives_parse_same_item", parsed && HRESULT_CODE(IShellFolder_CompareIDs(desk, 0, parsed, drives)) == 0);
     CoTaskMemFree(parsed);
+    /* SHParseDisplayName takes the same parsing name. */
+    parsed = NULL;
+    at = 0;
+    check_hr("drives_shparse", SHParseDisplayName(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", NULL, &parsed, SFGAO_FOLDER | SFGAO_FILESYSTEM, &at), S_OK);
+    check_num("drives_shparse_item", parsed && at == SFGAO_FOLDER && HRESULT_CODE(IShellFolder_CompareIDs(desk, 0, parsed, drives)) == 0, at);
+    CoTaskMemFree(parsed);
+    /* SHGetFileInfo describes the folder without looking for a file. */
+    SHFILEINFOW sfi;
+    zero(&sfi, sizeof(sfi));
+    check_num("drives_file_info", SHGetFileInfoW((LPCWSTR)drives, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_ATTRIBUTES | SHGFI_DISPLAYNAME | SHGFI_TYPENAME) &&
+                                      sfi.dwAttributes == (SFGAO_FOLDER | SFGAO_FILESYSANCESTOR | SFGAO_HASSUBFOLDER) &&
+                                      wseq(sfi.szDisplayName, L"This PC") && wseq(sfi.szTypeName, L"System Folder"),
+              sfi.dwAttributes);
+    /* The desktop lists This PC among its folders, whatever the Desktop folder holds. */
+    IEnumIDList *de = NULL;
+    LPITEMIDLIST item;
+    int desk_has_pc = 0;
+    check_hr("desktop_enum", IShellFolder_EnumObjects(desk, NULL, SHCONTF_FOLDERS, &de), S_OK);
+    while (de && IEnumIDList_Next(de, 1, &item, NULL) == S_OK) {
+        if (HRESULT_CODE(IShellFolder_CompareIDs(desk, 0, item, drives)) == 0) desk_has_pc++;
+        CoTaskMemFree(item);
+    }
+    if (de) IEnumIDList_Release(de);
+    check_num("desktop_lists_this_pc", desk_has_pc == 1, (unsigned)desk_has_pc);
     check_hr("drives_bind", IShellFolder_BindToObject(desk, drives, NULL, &k_iid_shell_folder, (void **)&pc), S_OK);
     if (pc) {
         IEnumIDList *e = NULL;
@@ -321,7 +345,28 @@ static void test_this_pc(void) {
             static WCHAR shown[MAX_PATH];
             IShellFolder_GetDisplayNameOf(pc, child, SHGDN_INFOLDER, &sr);
             StrRetToBufW(&sr, child, shown, MAX_PATH);
-            if (SHGetPathFromIDListW(child, path) && wseq(path, L"C:\\")) saw_c = wseq(shown, L"Local Disk (C:)");
+            if (SHGetPathFromIDListW(child, path) && wseq(path, L"C:\\")) {
+                saw_c = wseq(shown, L"Local Disk (C:)");
+                /* This PC's ID joined to the drive's: its parent is This PC, which lists the drive */
+                UINT a = 0, b = 0;
+                while (((BYTE *)drives)[a] || ((BYTE *)drives)[a + 1]) a += *(USHORT *)((BYTE *)drives + a);
+                while (((BYTE *)child)[b] || ((BYTE *)child)[b + 1]) b += *(USHORT *)((BYTE *)child + b);
+                BYTE *joined = (BYTE *)CoTaskMemAlloc(a + b + 2);
+                memcpy(joined, drives, a);
+                memcpy(joined + a, child, b + 2);
+                IShellFolder *parent = NULL;
+                LPCITEMIDLIST last = NULL;
+                IEnumIDList *pe = NULL;
+                LPITEMIDLIST first = NULL;
+                int parent_ok = SHBindToParent((LPCITEMIDLIST)joined, &k_iid_shell_folder, (void **)&parent, &last) == S_OK && parent &&
+                                last == (LPCITEMIDLIST)(joined + a) && IShellFolder_EnumObjects(parent, NULL, SHCONTF_FOLDERS, &pe) == S_OK &&
+                                pe && IEnumIDList_Next(pe, 1, &first, NULL) == S_OK && SHGetPathFromIDListW(first, path) && wseq(path, L"C:\\");
+                check("drive_parent_is_this_pc", parent_ok);
+                CoTaskMemFree(first);
+                if (pe) IEnumIDList_Release(pe);
+                if (parent) IShellFolder_Release(parent);
+                CoTaskMemFree(joined);
+            }
             CoTaskMemFree(child);
         }
         check_num("drives_lists_c", n == 1 && saw_c, (unsigned)n);

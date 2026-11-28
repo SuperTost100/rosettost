@@ -119,9 +119,6 @@ RT_GUI_API(rt_shfolder_release) {
     if (r == 0) { free(f->path); free(f); }
     GRET(r);
 }
-/* SFGAO_FOLDER | SFGAO_FILESYSANCESTOR | SFGAO_HASSUBFOLDER */
-#define RT_SFGAO_THIS_PC 0xB0000000u
-
 /* ParseDisplayName(hwnd, pbc, name, pchEaten, ppidl, pdwAttributes): a path, absolute from the
    desktop and relative to the folder otherwise. */
 RT_GUI_API(rt_shfolder_parse_display_name) {
@@ -133,11 +130,9 @@ RT_GUI_API(rt_shfolder_parse_display_name) {
     if (!name || !out) { GRET(RT_E_INVALIDARG_HR); return; }
     size_t nl = rt_wcslen16(name);
     if (!f->path && rt_w_is_this_pc(name)) {
-        *out = rt_pidl_from_win(k_this_pc);
-        if (!*out) { GRET(RT_E_OUTOFMEMORY_HR); return; }
-        if (GP(4)) { uint32_t eaten = (uint32_t)nl; memcpy(GP(4), &eaten, 4); }
-        if (attrs) *attrs &= RT_SFGAO_THIS_PC;
-        GRET(RT_S_OK_HR);
+        uint32_t hr = rt_parse_this_pc(out, attrs);
+        if (!hr && GP(4)) { uint32_t eaten = (uint32_t)nl; memcpy(GP(4), &eaten, 4); }
+        GRET(hr);
         return;
     }
     uint16_t *full;
@@ -184,19 +179,27 @@ RT_GUI_API(rt_shfolder_enum_objects) {
         return;
     }
     char host[2048];
-    if (f->path) { if (!rt_w_host_path(f->path, host, sizeof(host))) { GRET(RT_HR_FILE_NOT_FOUND); return; } }
-    else {
+    DIR *d = NULL;
+    if (f->path) {
+        if (!rt_w_host_path(f->path, host, sizeof(host))) { GRET(RT_HR_FILE_NOT_FOUND); return; }
+        d = opendir(host);
+        if (!d) { GRET(RT_HR_FROM_WIN32(errno == ENOENT ? 3 : rt_errno_to_win32(errno))); return; }
+    } else {
+        /* the desktop: This PC, then what the Desktop folder holds when the Mac has one */
         char desk[2048];
-        if (rt_folder_path(&k_folders[0], false, desk, sizeof(desk)) > RT_S_FALSE_HR || !rt_map_win_path(desk, host, sizeof(host))) { GRET(RT_E_FAIL_HR); return; }
+        if (rt_folder_path(&k_folders[0], false, desk, sizeof(desk)) <= RT_S_FALSE_HR && rt_map_win_path(desk, host, sizeof(host))) d = opendir(host);
     }
-    DIR *d = opendir(host);
-    if (!d) { GRET(RT_HR_FROM_WIN32(errno == ENOENT ? 3 : rt_errno_to_win32(errno))); return; }
     RtShEnum *e = (RtShEnum *)rt_gui_xalloc(sizeof(RtShEnum));
     e->vtbl = (uint64_t)(uintptr_t)g_shenum_vtbl;
     e->refs = 1;
     int cap = 0;
+    if (!f->path && (flags & 0x20u)) {
+        cap = 32;
+        e->paths = (uint16_t **)rt_gui_xalloc((size_t)cap * sizeof(uint16_t *));
+        e->paths[e->n++] = rt_gui_wdup(k_this_pc, -1);
+    }
     struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
+    while (d && (de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         char full[4096];
         snprintf(full, sizeof(full), "%s%s%s", host, host[strlen(host) - 1] == '/' ? "" : "/", de->d_name);
@@ -215,7 +218,7 @@ RT_GUI_API(rt_shfolder_enum_objects) {
         }
         e->paths[e->n++] = rt_gui_a2w(win, -1);
     }
-    closedir(d);
+    if (d) closedir(d);
     *out = (uint64_t)(uintptr_t)e;
     GRET(RT_S_OK_HR);
 }
@@ -1102,11 +1105,12 @@ RT_GUI_API(rt_api_sh_bind_to_parent) {
     uint64_t folder;
     if (!path || rd16((uint64_t)(uintptr_t)pidl) == 0) folder = rt_shfolder_new(NULL);
     else {
-        /* the parent directory of the item's path; a drive root's parent is the desktop */
+        /* the parent directory of the item's path; a drive root's parent is This PC */
         uint16_t *slash = NULL;
         for (uint16_t *p = path; *p; p++) if ((*p == '\\' || *p == '/') && p[1]) slash = p;
         if (slash && slash > path + 2) { *slash = 0; folder = rt_shfolder_new(path); }
         else if (slash) { slash[1] = 0; folder = rt_shfolder_new(path); }
+        else if (rt_wcslen16(path) == 3 && path[1] == ':' && path[2] == '\\') folder = rt_shfolder_new(k_this_pc);
         else folder = rt_shfolder_new(NULL);
     }
     free(path);
