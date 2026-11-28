@@ -655,7 +655,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
         return;
     }
 
-    // All imports are supported, but one lifted AVX2 instruction compiles to rt_trap,
+    // All imports are supported, but one lifted AVX-512 instruction compiles to rt_trap,
     // so the status must not be plain READY.
     let inspect = Command::new(rosettost_bin())
         .arg("inspect")
@@ -665,7 +665,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     assert!(inspect.status.success(), "{inspect:?}");
     let text = String::from_utf8_lossy(&inspect.stdout);
     assert!(
-        text.contains("Unsupported instructions: 1 sites in 1 functions (top: vpermq ×1)"),
+        text.contains("Unsupported instructions: 1 sites in 1 functions (top: vpermb ×1)"),
         "inspect output:\n{text}"
     );
     assert!(
@@ -684,7 +684,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     assert_eq!(report["unsupported_instructions"]["total_sites"], 1);
     assert_eq!(
         report["unsupported_instructions"]["by_mnemonic"][0]["mnemonic"],
-        "vpermq"
+        "vpermb"
     );
 
     // convert warns about the site, and the binary still runs because the path is never taken.
@@ -710,7 +710,7 @@ fn inspect_and_convert_report_unsupported_instruction_sites() {
     assert!(run.status.success(), "{run:?}");
     assert_eq!(
         String::from_utf8_lossy(&run.stdout).trim(),
-        "avx2_gate=skipped"
+        "avx512_gate=skipped"
     );
 
     let _ = fs::remove_dir_all(&tmp);

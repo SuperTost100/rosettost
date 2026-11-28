@@ -3,6 +3,7 @@ mod arm64_glue;
 mod glue;
 mod gui_glue;
 mod registry_glue;
+mod x64_simd_glue;
 mod x86_bridge;
 
 use rosettost_ir::{Feature, TranslatedModule};
@@ -573,6 +574,9 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     // Guest MXCSR, per thread like the real register (read by stmxcsr and cvtsd2si).
     out.push_str("extern _Thread_local uint32_t rt_mxcsr;\n");
     out.push_str(X87_HELPERS_C);
+    if module.architecture == Architecture::X64 {
+        out.push_str(x64_simd_glue::X64_SIMD_HELPERS_H);
+    }
     if !single_file {
         out.push_str("extern uint64_t g_image_base;\n");
         out.push_str("extern const size_t g_pe_image_size;\n");
@@ -643,6 +647,8 @@ fn emit_runtime_c(module: &TranslatedModule, single_file: bool) -> String {
     )
     .unwrap();
     out.push_str("_Thread_local uint32_t rt_mxcsr = 0x1F80u;\n");
+    // RFLAGS bits the lifted code does not keep in CpuState (AF, AC, ID), for pushfq/popfq.
+    out.push_str("_Thread_local uint64_t rt_rflags_rest = 0;\n");
     out.push_str("_Thread_local double rt_x87[8];\n_Thread_local unsigned rt_x87_top;\n_Thread_local uint16_t rt_x87_sw;\n");
     out.push_str(glue::CORE_RUNTIME_C);
     if module.architecture == Architecture::Arm64 {

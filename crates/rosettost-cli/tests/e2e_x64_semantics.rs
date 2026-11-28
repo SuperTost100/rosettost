@@ -124,6 +124,113 @@ fn lifted_x64_semantics_match_the_real_cpu() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Every SSE/AVX/AVX2/FMA/F16C/AES/PCLMUL/SHA/BMI/ADX form in `x64sem_simd_cases.h`, run
+/// over five input sets (random bits, ordinary floats and doubles, NaN/infinity/denormal edge
+/// cases, strings) and compared with the real CPU: all 256 bits of ymm0-ymm3, rax, rcx, rdx,
+/// the defined flags and the memory operand.
+#[test]
+fn lifted_x64_vector_and_bit_instructions_match_the_real_cpu() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let missing: Vec<&str> = [
+            ("avx2", std::arch::is_x86_feature_detected!("avx2")),
+            ("fma", std::arch::is_x86_feature_detected!("fma")),
+            ("f16c", std::arch::is_x86_feature_detected!("f16c")),
+            ("bmi1", std::arch::is_x86_feature_detected!("bmi1")),
+            ("bmi2", std::arch::is_x86_feature_detected!("bmi2")),
+            ("adx", std::arch::is_x86_feature_detected!("adx")),
+            ("aes", std::arch::is_x86_feature_detected!("aes")),
+            (
+                "pclmulqdq",
+                std::arch::is_x86_feature_detected!("pclmulqdq"),
+            ),
+            ("sse4.2", std::arch::is_x86_feature_detected!("sse4.2")),
+            ("popcnt", std::arch::is_x86_feature_detected!("popcnt")),
+            ("lzcnt", std::arch::is_x86_feature_detected!("lzcnt")),
+            ("movbe", std::arch::is_x86_feature_detected!("movbe")),
+        ]
+        .into_iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(f, _)| f)
+        .collect();
+        if !missing.is_empty() {
+            eprintln!("skipping: the native reference run needs {missing:?}, which this CPU lacks");
+            return;
+        }
+    }
+    if !cfg!(target_arch = "x86_64") {
+        eprintln!("skipping: the reference run needs an x86-64 host");
+        return;
+    }
+    let dir = scratch_dir("x64sem_simd");
+    let src = repo_root().join("tests/fixtures/x64sem_simd.c");
+    let Some(lifted) = lift_fixture(&src, &dir) else {
+        eprintln!("skipping: x86_64-w64-mingw32-gcc not installed");
+        return;
+    };
+    let native = dir.join("fixture_native");
+    let status = Command::new("gcc")
+        .args(["-O2", "-mno-red-zone"])
+        .arg(&src)
+        .arg("-o")
+        .arg(&native)
+        .status()
+        .unwrap();
+    assert!(status.success(), "native build failed");
+
+    let expected = run(&native);
+    assert!(expected.status.success(), "native reference failed");
+    let actual = run(&lifted);
+    let expected = String::from_utf8_lossy(&expected.stdout).into_owned();
+    let actual_out = String::from_utf8_lossy(&actual.stdout).into_owned();
+    // Cases needing an extension this CPU lacks (SHA-NI on older Intel) print "skipped" natively.
+    let skipped = expected.lines().filter(|l| l.ends_with(" skipped")).count();
+    if skipped > 0 {
+        eprintln!("note: {skipped} lines skipped because this CPU lacks SHA-NI");
+    }
+    let mismatches: Vec<String> = expected
+        .lines()
+        .zip(actual_out.lines())
+        .filter(|(e, a)| e != a && !e.ends_with(" skipped"))
+        .take(20)
+        .map(|(e, a)| format!("  real CPU {e}\n  lifted   {a}"))
+        .collect();
+    assert!(
+        mismatches.is_empty() && expected.lines().count() == actual_out.lines().count(),
+        "lines differ (lifted printed {} of {} lines, exit {:?}, stderr: {})\n{}",
+        actual_out.lines().count(),
+        expected.lines().count(),
+        actual.status.code(),
+        String::from_utf8_lossy(&actual.stderr),
+        mismatches.join("\n")
+    );
+    assert!(actual.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The lifted CPUID reports exactly the extensions the lifter implements: AVX2, FMA, BMI2,
+/// SHA and friends, and XCR0 with AVX state; no AVX-512.
+#[test]
+fn lifted_cpuid_reports_the_implemented_extensions() {
+    let dir = scratch_dir("x64sem_cpuid");
+    let src = repo_root().join("tests/fixtures/x64sem_cpuid.c");
+    let Some(lifted) = lift_fixture(&src, &dir) else {
+        eprintln!("skipping: x86_64-w64-mingw32-gcc not installed");
+        return;
+    };
+    let out = run(&lifted);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "max=7 vendor=GenuineIntel\n\
+         leaf1.ecx=3ad81203 leaf1.edx=078bfbff\n\
+         leaf7.ebx=20080128 leaf7.ecx=00000000 leaf7.edx=00000000\n\
+         ext.ecx=00000121 ext.edx=20100000\n\
+         xcr0=00000007\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn unmodelled_register_traps_instead_of_writing_rax() {
     let dir = scratch_dir("x64sem_mmx");

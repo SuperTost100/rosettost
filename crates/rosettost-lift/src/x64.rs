@@ -7,6 +7,9 @@ use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+mod bitops;
+mod simd;
+
 pub struct X64Lifter;
 
 impl Lifter for X64Lifter {
@@ -858,18 +861,22 @@ fn lift_instruction(
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
 
-    // Only GPRs, XMM registers and (for the modelled x87 subset) ST(i) have state in CpuState.
-    // Anything else (MMX, segment, control registers) must not silently alias rax.
+    // Only GPRs, XMM/YMM registers and (for the modelled x87 subset) ST(i) have state in
+    // CpuState. Anything else (MMX, AVX-512 zmm and mask registers, segment and control
+    // registers) must not silently alias rax.
     let has_unmodelled_reg = (0..instr.op_count()).any(|op| {
         instr.op_kind(op) == OpKind::Register && {
             let reg = instr.op_register(op);
-            !(reg.is_gpr() || reg.is_xmm() || (reg.is_st() && is_modelled_x87(m)))
+            !(reg.is_gpr() || reg.is_xmm() || reg.is_ymm() || (reg.is_st() && is_modelled_x87(m)))
         }
     });
     if has_unmodelled_reg {
         out.push(format!(
             "rt_trap(\"unsupported register at RVA 0x{rva:x}: {instr}\");"
         ));
+        return Ok(());
+    }
+    if bitops::lift_bitops(pe, instr, out) || simd::lift_vector(pe, instr, out) {
         return Ok(());
     }
 
@@ -1499,19 +1506,6 @@ fn lift_instruction(
                 ));
             }
         }
-        Mnemonic::Addsd | Mnemonic::Subsd | Mnemonic::Mulsd | Mnemonic::Divsd => {
-            let op = match m {
-                Mnemonic::Addsd => "+",
-                Mnemonic::Subsd => "-",
-                Mnemonic::Mulsd => "*",
-                _ => "/",
-            };
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f64(pe, instr, 1);
-            out.push(format!(
-                "{{ double _a; memcpy(&_a, c->xmm[{d}], 8); double _r = _a {op} ({rhs}); memcpy(c->xmm[{d}], &_r, 8); }}"
-            ));
-        }
         Mnemonic::Cvtsi2sd => {
             let d = xmm_index(instr.op0_register());
             let bits = op_bit_width(instr, 1);
@@ -1536,16 +1530,14 @@ fn lift_instruction(
                 "{{ double _a; memcpy(&_a, c->xmm[{d}], 8); double _b = ({rhs}); rt_ucomisd(c, _a, _b); }}"
             ));
         }
-        Mnemonic::Cpuid => {
-            // Report basic x86-64 + SSE2 so MSVC/GCC CRT picks standard SSE2 paths (no AVX/AVX2).
-            out.push(
-                "if ((uint32_t)c->rax == 0u) { c->rax = 1; c->rbx = 0x756e6547ULL; c->rdx = 0x49656e69ULL; c->rcx = 0x6c65746eULL; } else if ((uint32_t)c->rax == 1u) { c->rax = 0x000306A9ULL; c->rbx = 0; c->rcx = 0x00000201ULL; c->rdx = 0x078BFBFFULL; } else { c->rax = 0; c->rbx = 0; c->rcx = 0; c->rdx = 0; }"
-                    .to_string(),
-            );
+        // Both report exactly what this lifter implements (see rt_cpuid in x64_simd_glue).
+        Mnemonic::Pushfq => {
+            out.push("{ uint64_t _f = rt_rflags(c); c->rsp -= 8; wr64(c->rsp, _f); }".to_string())
         }
-        Mnemonic::Xgetbv => {
-            out.push("c->rax = 3ULL; c->rdx = 0ULL;".to_string());
-        }
+        Mnemonic::Popfq => out
+            .push("{ uint64_t _f = rd64(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string()),
+        Mnemonic::Cpuid => out.push("rt_cpuid(c);".to_string()),
+        Mnemonic::Xgetbv => out.push("rt_xgetbv(c);".to_string()),
         Mnemonic::Pause
         | Mnemonic::Mfence
         | Mnemonic::Sfence
@@ -1659,49 +1651,6 @@ fn lift_instruction(
                 write_op(pe, instr, 0, "(uint64_t)_w", out);
                 out.push("}".to_string());
             }
-        }
-        Mnemonic::Addss | Mnemonic::Subss | Mnemonic::Mulss | Mnemonic::Divss => {
-            let op = match m {
-                Mnemonic::Addss => "+",
-                Mnemonic::Subss => "-",
-                Mnemonic::Mulss => "*",
-                _ => "/",
-            };
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f32(pe, instr, 1);
-            out.push(format!(
-                "{{ float _a; memcpy(&_a, c->xmm[{d}], 4); float _r = _a {op} ({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
-            ));
-        }
-        Mnemonic::Sqrtsd => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f64(pe, instr, 1);
-            out.push(format!(
-                "{{ double _r = __builtin_sqrt({rhs}); memcpy(c->xmm[{d}], &_r, 8); }}"
-            ));
-        }
-        Mnemonic::Sqrtss => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f32(pe, instr, 1);
-            out.push(format!(
-                "{{ float _r = __builtin_sqrtf({rhs}); memcpy(c->xmm[{d}], &_r, 4); }}"
-            ));
-        }
-        Mnemonic::Minsd | Mnemonic::Maxsd => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f64(pe, instr, 1);
-            let cmp = if m == Mnemonic::Minsd { "<" } else { ">" };
-            out.push(format!(
-                "{{ double _a = rt_xmm_f64(c->xmm[{d}]), _b = ({rhs}); double _r = (_a {cmp} _b) ? _a : _b; memcpy(c->xmm[{d}], &_r, 8); }}"
-            ));
-        }
-        Mnemonic::Minss | Mnemonic::Maxss => {
-            let d = xmm_index(instr.op0_register());
-            let rhs = read_xmm_f32(pe, instr, 1);
-            let cmp = if m == Mnemonic::Minss { "<" } else { ">" };
-            out.push(format!(
-                "{{ float _a = rt_xmm_f32(c->xmm[{d}]), _b = ({rhs}); float _r = (_a {cmp} _b) ? _a : _b; memcpy(c->xmm[{d}], &_r, 4); }}"
-            ));
         }
         Mnemonic::Ucomiss | Mnemonic::Comiss => {
             let d = xmm_index(instr.op0_register());
@@ -2084,19 +2033,6 @@ fn lift_instruction(
                 "{{ uint8_t _b[16]; {rhs} double _a[2]; memcpy(_a, _b, 16); int32_t _r[4] = {{ {}, {}, 0, 0 }}; memcpy(c->xmm[{d}], _r, 16); }}",
                 lane(0),
                 lane(1)
-            ));
-        }
-        Mnemonic::Addpd | Mnemonic::Subpd | Mnemonic::Mulpd | Mnemonic::Divpd => {
-            let op = match m {
-                Mnemonic::Addpd => "+",
-                Mnemonic::Subpd => "-",
-                Mnemonic::Mulpd => "*",
-                _ => "/",
-            };
-            let d = xmm_index(instr.op0_register());
-            let rhs = load_xmm_16(pe, instr, 1);
-            out.push(format!(
-                "{{ uint8_t _b[16]; {rhs} double _x[2], _y[2]; memcpy(_x, c->xmm[{d}], 16); memcpy(_y, _b, 16); for (int _i = 0; _i < 2; _i++) _x[_i] = _x[_i] {op} _y[_i]; memcpy(c->xmm[{d}], _x, 16); }}"
             ));
         }
         Mnemonic::Roundsd | Mnemonic::Roundss => {
