@@ -273,9 +273,10 @@ fn arm64_static_tls_callbacks_and_threads() {
     let _ = fs::remove_dir_all(&tc.dir);
 }
 
-/// x86 has no CreateThread lowering yet, so only the main thread runs.
+/// x86 guest threads: each CreateThread thread gets its own TEB, TLS blocks and thread
+/// notifications, with and without a TLS DLL, and the main thread can ExitThread.
 #[test]
-fn x86_static_tls_and_callbacks() {
+fn x86_static_tls_callbacks_and_threads() {
     let Some(tc) = toolchain("x86_tls") else {
         return;
     };
@@ -283,18 +284,38 @@ fn x86_static_tls_and_callbacks() {
         common::tool_missing("i686-w64-mingw32 libkernel32.a");
         return;
     };
-    let obj = tc.compile(
-        "i686-pc-windows-msvc",
-        "tls_static.c",
-        "tls_x86.obj",
-        &["TLS_NO_THREADS"],
-    );
-    let exe = tc.link(
-        &["/entry:entry", "/subsystem:console", "/safeseh:no"],
-        &[&obj, &k32],
-        "tls_x86.exe",
-    );
+    let target = "i686-pc-windows-msvc";
+    let entry = ["/entry:entry", "/subsystem:console", "/safeseh:no"];
+    let obj = tc.compile(target, "tls_static.c", "tls_x86.obj", &[]);
+    let exe = tc.link(&entry, &[&obj, &k32], "tls_x86.exe");
     assert_tls_fixture_passed(&translate_and_run(&exe), "x86 TLS exe");
+
+    let dll_obj = tc.compile(target, "tls_dll.c", "tls_dll_x86.obj", &[]);
+    let implib = tc.path("tls_dll.lib");
+    tc.link(
+        &[
+            "/dll",
+            "/entry:DllMain",
+            "/safeseh:no",
+            &format!("/implib:{}", implib.display()),
+        ],
+        &[&dll_obj, &k32],
+        "tls_dll.dll",
+    );
+    let obj = tc.compile(target, "tls_static.c", "tls_app_x86.obj", &["WITH_DLL"]);
+    let exe = tc.link(&entry, &[&obj, &k32, &implib], "tls_app_x86.exe");
+    assert_tls_fixture_passed(&translate_and_run(&exe), "x86 TLS exe with a TLS DLL");
+
+    let obj = tc.compile(target, "tls_main_exit.c", "tls_main_exit_x86.obj", &[]);
+    let exe = tc.link(&entry, &[&obj, &k32, &implib], "tls_main_exit_x86.exe");
+    let out = translate_and_run(&exe);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && !stdout.contains("FAIL") && stdout.ends_with("tls_main_exit=ok\n"),
+        "x86 main-thread ExitThread exited {:?}:\n{stdout}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = fs::remove_dir_all(&tc.dir);
 }
 

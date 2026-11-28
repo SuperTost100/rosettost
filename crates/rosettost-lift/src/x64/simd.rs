@@ -6,9 +6,9 @@
 //! register, a VEX.128 write zeroes them and a VEX.256 write sets all 256 bits, as on the CPU.
 //! EVEX (AVX-512) encodings are left to trap: CPUID does not report AVX-512.
 
-use super::{emit_cvt_to_int, mem_addr_expr, op_bit_width, read_op, read_xmm_f64, write_op};
+use super::emit_cvt_to_int;
+use super::guest::Guest;
 use iced_x86::{EncodingKind, Instruction, OpKind, Register};
-use rosettost_pe::PeFile;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
@@ -17,107 +17,6 @@ enum Shape {
     /// One source: `op0 = f(op1)`.
     Un,
 }
-
-/// Legacy SSE forms that the main match in x64.rs lifts itself.
-const LEGACY_ELSEWHERE: &[&str] = &[
-    "xorps",
-    "xorpd",
-    "pxor",
-    "movaps",
-    "movups",
-    "movapd",
-    "movupd",
-    "movdqa",
-    "movdqu",
-    "movntdq",
-    "movntps",
-    "movntpd",
-    "movq",
-    "movsd",
-    "movss",
-    "movd",
-    "cvtsi2sd",
-    "cvttsd2si",
-    "cvtsd2si",
-    "ucomisd",
-    "comisd",
-    "ucomiss",
-    "comiss",
-    "cvtsi2ss",
-    "cvttss2si",
-    "cvtss2si",
-    "cvtss2sd",
-    "cvtsd2ss",
-    "pand",
-    "andps",
-    "andpd",
-    "por",
-    "orps",
-    "orpd",
-    "pandn",
-    "andnps",
-    "andnpd",
-    "pcmpeqb",
-    "pcmpeqw",
-    "pcmpeqd",
-    "pcmpgtb",
-    "pmovmskb",
-    "pshufd",
-    "punpcklbw",
-    "punpcklwd",
-    "punpckldq",
-    "unpcklps",
-    "punpcklqdq",
-    "unpcklpd",
-    "movlhps",
-    "movhlps",
-    "pslldq",
-    "psrldq",
-    "pminub",
-    "pmaxub",
-    "paddb",
-    "psubb",
-    "paddd",
-    "psubd",
-    "paddq",
-    "psubq",
-    "movhpd",
-    "movhps",
-    "movlpd",
-    "movlps",
-    "pshuflw",
-    "pshufhw",
-    "packuswb",
-    "cvtps2pd",
-    "cvtpd2ps",
-    "cvtdq2pd",
-    "cvtdq2ps",
-    "pinsrw",
-    "pextrw",
-    "pmaxsd",
-    "pminsd",
-    "paddw",
-    "psubw",
-    "psllq",
-    "psrlq",
-    "pslld",
-    "psrld",
-    "psrad",
-    "shufpd",
-    "punpckhbw",
-    "punpckhwd",
-    "punpckhdq",
-    "unpckhps",
-    "punpckhqdq",
-    "unpckhpd",
-    "cvttpd2dq",
-    "roundsd",
-    "roundss",
-    "cmpsd",
-    "cmpss",
-    "pmovsxdq",
-    "pinsrb",
-];
 
 /// Instructions with one `rt_v_<helper>` call; the first name is the mnemonic without the VEX
 /// `v`, the second the helper.
@@ -412,25 +311,25 @@ fn imm8(instr: &Instruction) -> u32 {
 }
 
 /// C that fills the `RtV` named `var` from operand `op`.
-fn load(pe: &PeFile, instr: &Instruction, op: u32, var: &str) -> String {
+fn load(g: &dyn Guest, instr: &Instruction, op: u32, var: &str) -> String {
     match instr.op_kind(op) {
         OpKind::Register if is_vec(instr.op_register(op)) => {
             format!("rt_vget(c, &{var}, {});", instr.op_register(op).number())
         }
         OpKind::Memory => format!(
             "rt_vmem(&{var}, {}, {});",
-            mem_addr_expr(pe, instr),
+            g.host(&g.mem_addr(instr), mem_bytes(instr)),
             mem_bytes(instr)
         ),
         _ => format!(
             "memset(&{var}, 0, 32); {var}.q[0] = (uint64_t)({});",
-            read_op(pe, instr, op)
+            g.read_op(instr, op)
         ),
     }
 }
 
 /// C that writes the `RtV` named `var` to operand 0.
-fn store(pe: &PeFile, instr: &Instruction, var: &str, mode: usize) -> String {
+fn store(g: &dyn Guest, instr: &Instruction, var: &str, mode: usize) -> String {
     match instr.op0_kind() {
         OpKind::Register if is_vec(instr.op0_register()) => format!(
             "rt_vput(c, {}, &{var}, {mode});",
@@ -438,19 +337,19 @@ fn store(pe: &PeFile, instr: &Instruction, var: &str, mode: usize) -> String {
         ),
         OpKind::Memory => format!(
             "memcpy((void*)(uintptr_t)({}), {var}.b, {});",
-            mem_addr_expr(pe, instr),
+            g.host(&g.mem_addr(instr), mem_bytes(instr)),
             mem_bytes(instr)
         ),
         _ => {
             let mut v = Vec::new();
-            write_op(pe, instr, 0, &format!("{var}.q[0]"), &mut v);
+            g.write_op(instr, 0, &format!("{var}.q[0]"), &mut v);
             v.join(" ")
         }
     }
 }
 
 fn emit_generic(
-    pe: &PeFile,
+    g: &dyn Guest,
     instr: &Instruction,
     vex: bool,
     helper: &str,
@@ -461,22 +360,24 @@ fn emit_generic(
     let (a, b) = match shape {
         Shape::Bin if vex => (1, Some(2)),
         Shape::Bin => (0, Some(1)),
+        // Legacy `pslldq xmm, imm`: the destination is also the source.
+        Shape::Un if !vex && is_imm(instr.op_kind(1)) => (0, None),
         Shape::Un => (1, None),
     };
     let vl = vlen(instr);
-    let la = load(pe, instr, a, "_a");
+    let la = load(g, instr, a, "_a");
     let (lb, bvar) = match b {
-        Some(b) => (load(pe, instr, b, "_b"), "_b"),
+        Some(b) => (load(g, instr, b, "_b"), "_b"),
         None => (String::new(), "_a"),
     };
-    let st = store(pe, instr, "_r", put_mode(instr, vex));
+    let st = store(g, instr, "_r", put_mode(instr, vex));
     out.push(format!(
         "{{ RtV _a, _b, _r; (void)_b; {la} {lb} rt_v_{helper}(&_r, &_a, &{bvar}, {vl}, {imm}); {st} }}"
     ));
 }
 
 /// Lifts `instr` if it is a vector instruction this module handles.
-pub(super) fn lift_vector(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) -> bool {
+pub(crate) fn lift_vector(g: &dyn Guest, instr: &Instruction, out: &mut Vec<String>) -> bool {
     let vex = match instr.encoding() {
         EncodingKind::VEX => true,
         EncodingKind::Legacy => false,
@@ -493,12 +394,20 @@ pub(super) fn lift_vector(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
     }
     let full = format!("{:?}", instr.mnemonic()).to_ascii_lowercase();
     let name = if vex {
+        if !g.lifts_vex() {
+            return false;
+        }
         match full.strip_prefix('v') {
             Some(n) => n,
             None => return false,
         }
     } else {
-        if LEGACY_ELSEWHERE.contains(&full.as_str()) || !regs().any(is_vec) {
+        // The legacy forms that can have no vector register operand.
+        let no_vec = matches!(
+            full.as_str(),
+            "ldmxcsr" | "stmxcsr" | "cvtsd2si" | "cvttsd2si" | "cvtss2si" | "cvttss2si"
+        );
+        if g.legacy_elsewhere(&full) || !(no_vec || regs().any(is_vec)) {
             return false;
         }
         full.as_str()
@@ -514,35 +423,44 @@ pub(super) fn lift_vector(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
                 && is_vec(instr.op0_register())
                 && is_vec(instr.op1_register());
             let helper = if reg_to_reg { "movq" } else { "mov" };
-            emit_generic(pe, instr, vex, helper, Shape::Un, imm, out);
+            emit_generic(g, instr, vex, helper, Shape::Un, imm, out);
             return true;
         }
-        "movss" | "movsd" if n == 3 => {
+        // Legacy `movss xmm, xmm` keeps bits 127:32 like the VEX three-operand form.
+        "movss" | "movsd"
+            if n == 3
+                || (!vex
+                    && instr.op0_kind() == OpKind::Register
+                    && instr.op1_kind() == OpKind::Register) =>
+        {
             let helper = if name == "movss" { "movss3" } else { "movsd3" };
-            emit_generic(pe, instr, vex, helper, Shape::Bin, imm, out);
+            emit_generic(g, instr, vex, helper, Shape::Bin, imm, out);
             return true;
         }
         "movss" | "movsd" => {
-            emit_generic(pe, instr, vex, "mov", Shape::Un, imm, out);
+            emit_generic(g, instr, vex, "mov", Shape::Un, imm, out);
             return true;
         }
         "movlps" | "movlpd" | "movhps" | "movhpd" => {
             let high = name.starts_with("movh");
-            let (helper, shape) = match (n == 3, high) {
+            // A legacy load (`movlps xmm, m64`) keeps the other half like the VEX
+            // three-operand form.
+            let merge = n == 3 || (!vex && instr.op0_kind() == OpKind::Register);
+            let (helper, shape) = match (merge, high) {
                 (true, false) => ("movlps3", Shape::Bin),
                 (true, true) => ("movhps3", Shape::Bin),
                 (false, false) => ("mov", Shape::Un),
                 (false, true) => ("movhigh", Shape::Un),
             };
-            emit_generic(pe, instr, vex, helper, shape, imm, out);
+            emit_generic(g, instr, vex, helper, shape, imm, out);
             return true;
         }
         "permilps" | "permilpd" => {
             if is_imm(instr.op_kind(n - 1)) {
                 let helper = format!("{name}_imm");
-                emit_generic(pe, instr, vex, &helper, Shape::Un, imm, out);
+                emit_generic(g, instr, vex, &helper, Shape::Un, imm, out);
             } else {
-                emit_generic(pe, instr, vex, name, Shape::Bin, imm, out);
+                emit_generic(g, instr, vex, name, Shape::Bin, imm, out);
             }
             return true;
         }
@@ -554,20 +472,20 @@ pub(super) fn lift_vector(pe: &PeFile, instr: &Instruction, out: &mut Vec<String
             } else {
                 imm
             };
-            emit_generic(pe, instr, vex, name, Shape::Bin, imm, out);
+            emit_generic(g, instr, vex, name, Shape::Bin, imm, out);
             return true;
         }
         _ => {}
     }
     if let Some(&(_, helper, shape)) = GENERIC.iter().find(|(m, _, _)| *m == name) {
-        emit_generic(pe, instr, vex, helper, shape, imm, out);
+        emit_generic(g, instr, vex, helper, shape, imm, out);
         return true;
     }
-    lift_special(pe, instr, vex, name, imm, out)
+    lift_special(g, instr, vex, name, imm, out)
 }
 
 fn lift_special(
-    pe: &PeFile,
+    g: &dyn Guest,
     instr: &Instruction,
     vex: bool,
     name: &str,
@@ -590,13 +508,13 @@ fn lift_special(
                 _ => 2,
             };
             let (src, cnt) = if vex { (1, 2) } else { (0, 1) };
-            let la = load(pe, instr, src, "_a");
+            let la = load(g, instr, src, "_a");
             let (lb, count) = if is_imm(instr.op_kind(cnt)) {
                 (String::new(), format!("{}ULL", instr.immediate(cnt) & 0xFF))
             } else {
-                (load(pe, instr, cnt, "_b"), "_b.q[0]".to_string())
+                (load(g, instr, cnt, "_b"), "_b.q[0]".to_string())
             };
-            let st = store(pe, instr, "_r", mode);
+            let st = store(g, instr, "_r", mode);
             out.push(format!(
                 "{{ RtV _a, _b, _r; (void)_b; {la} {lb} rt_v_shift(&_r, &_a, {count}, {vl}, {esz}, {kind}); {st} }}"
             ));
@@ -614,16 +532,16 @@ fn lift_special(
             } else {
                 0
             };
-            let la = load(pe, instr, a, "_a");
-            let lb = load(pe, instr, b, "_b");
-            let st = store(pe, instr, "_r", mode);
+            let la = load(g, instr, a, "_a");
+            let lb = load(g, instr, b, "_b");
+            let st = store(g, instr, "_r", mode);
             out.push(format!(
                 "{{ RtV _a, _b, _m, _r; {la} {lb} rt_vget(c, &_m, {mask}); rt_v_blendv(&_r, &_a, &_b, &_m, {vl}, {esz}); {st} }}"
             ));
         }
         "sha256rnds2" => {
-            let lb = load(pe, instr, 1, "_b");
-            let st = store(pe, instr, "_r", mode);
+            let lb = load(g, instr, 1, "_b");
+            let st = store(g, instr, "_r", mode);
             out.push(format!(
                 "{{ RtV _a, _b, _k, _r; rt_vget(c, &_a, {}); {lb} rt_vget(c, &_k, 0); rt_v_sha256rnds2(&_r, &_a, &_b, &_k); {st} }}",
                 instr.op0_register().number()
@@ -636,16 +554,10 @@ fn lift_special(
                 "pextrq" => ("q", 2),
                 _ => ("d", 4),
             };
-            let la = load(pe, instr, 1, "_a");
+            let la = load(g, instr, 1, "_a");
             let mut w = Vec::new();
             let lane = imm as usize % lanes;
-            write_op(
-                pe,
-                instr,
-                0,
-                &format!("(uint64_t)_a.{field}[{lane}]"),
-                &mut w,
-            );
+            g.write_op(instr, 0, &format!("(uint64_t)_a.{field}[{lane}]"), &mut w);
             out.push(format!("{{ RtV _a; {la} {} }}", w.join(" ")));
         }
         "pinsrb" | "pinsrw" | "pinsrd" | "pinsrq" => {
@@ -656,10 +568,10 @@ fn lift_special(
                 _ => ("d", "uint32_t", 4),
             };
             let (base, val) = if vex { (1, 2) } else { (0, 1) };
-            let la = load(pe, instr, base, "_r");
-            let v = read_op(pe, instr, val);
+            let la = load(g, instr, base, "_r");
+            let v = g.read_op(instr, val);
             let lane = imm as usize % lanes;
-            let st = store(pe, instr, "_r", mode);
+            let st = store(g, instr, "_r", mode);
             out.push(format!(
                 "{{ RtV _r; {la} _r.{field}[{lane}] = ({ty})({v}); {st} }}"
             ));
@@ -670,9 +582,9 @@ fn lift_special(
                 "movmskpd" => 8,
                 _ => 1,
             };
-            let la = load(pe, instr, 1, "_a");
+            let la = load(g, instr, 1, "_a");
             let mut w = Vec::new();
-            write_op(pe, instr, 0, "_m", &mut w);
+            g.write_op(instr, 0, "_m", &mut w);
             out.push(format!(
                 "{{ RtV _a; {la} uint32_t _m = 0; for (int _i = 0; _i < {}; _i++) _m |= (uint32_t)(_a.b[_i * {esz} + {}] >> 7) << _i; {} }}",
                 vl / esz,
@@ -686,8 +598,8 @@ fn lift_special(
                 "testpd" => "0x8000000000000000ULL",
                 _ => "~0ULL",
             };
-            let la = load(pe, instr, 0, "_a");
-            let lb = load(pe, instr, 1, "_b");
+            let la = load(g, instr, 0, "_a");
+            let lb = load(g, instr, 1, "_b");
             out.push(format!(
                 "{{ RtV _a, _b; {la} {lb} uint64_t _z = 0, _n = 0; for (int _i = 0; _i < {}; _i++) {{ _z |= _a.q[_i] & _b.q[_i] & {mask}; _n |= ~_a.q[_i] & _b.q[_i] & {mask}; }} c->zf = _z == 0; c->cf = _n == 0; c->of = 0; c->sf = 0; c->pf = 0; }}",
                 vl / 8
@@ -695,15 +607,16 @@ fn lift_special(
         }
         "comiss" | "ucomiss" | "comisd" | "ucomisd" => {
             let field = if name.ends_with("ss") { "f" } else { "df" };
-            let la = load(pe, instr, 0, "_a");
-            let lb = load(pe, instr, 1, "_b");
+            let la = load(g, instr, 0, "_a");
+            let lb = load(g, instr, 1, "_b");
             out.push(format!(
                 "{{ RtV _a, _b; {la} {lb} rt_ucomisd(c, (double)_a.{field}[0], (double)_b.{field}[0]); }}"
             ));
         }
         "cvtsi2ss" | "cvtsi2sd" => {
-            let bits = op_bit_width(instr, 2);
-            let src = read_op(pe, instr, 2);
+            let (base, from) = if vex { (1, 2) } else { (0, 1) };
+            let bits = g.op_bit_width(instr, from);
+            let src = g.read_op(instr, from);
             let int = if bits == 32 {
                 format!("(int32_t)(uint32_t)({src})")
             } else {
@@ -714,20 +627,20 @@ fn lift_special(
             } else {
                 ("df", "double")
             };
-            let la = load(pe, instr, 1, "_r");
-            let st = store(pe, instr, "_r", mode);
+            let la = load(g, instr, base, "_r");
+            let st = store(g, instr, "_r", mode);
             out.push(format!(
                 "{{ RtV _r; {la} _r.{field}[0] = ({ty}){int}; {st} }}"
             ));
         }
         "cvtsd2si" | "cvttsd2si" => {
-            let src = read_xmm_f64(pe, instr, 1);
-            emit_cvt_to_int(pe, instr, &src, name == "cvttsd2si", out);
+            let src = xmm_scalar(g, instr, 1, true);
+            emit_cvt_to_int(g, instr, &src, name == "cvttsd2si", out);
         }
         "cvtss2si" | "cvttss2si" => {
-            let src = super::read_xmm_f32(pe, instr, 1);
+            let src = xmm_scalar(g, instr, 1, false);
             emit_cvt_to_int(
-                pe,
+                g,
                 instr,
                 &format!("(double)({src})"),
                 name == "cvttss2si",
@@ -735,12 +648,12 @@ fn lift_special(
             );
         }
         "ldmxcsr" => {
-            let val = read_op(pe, instr, 0);
+            let val = g.read_op(instr, 0);
             out.push(format!(
                 "{{ uint32_t _m = (uint32_t)({val}); unsigned _rc = (_m >> 13) & 3u; rt_mxcsr = _m; fesetround(_rc == 0 ? FE_TONEAREST : _rc == 1 ? FE_DOWNWARD : _rc == 2 ? FE_UPWARD : FE_TOWARDZERO); }}"
             ));
         }
-        "stmxcsr" => write_op(pe, instr, 0, "rt_mxcsr", out),
+        "stmxcsr" => g.write_op(instr, 0, "rt_mxcsr", out),
         "zeroupper" => out.push("memset(c->ymmh, 0, sizeof c->ymmh);".to_string()),
         "zeroall" => out.push(
             "memset(c->xmm, 0, sizeof c->xmm); memset(c->ymmh, 0, sizeof c->ymmh);".to_string(),
@@ -750,23 +663,25 @@ fn lift_special(
                 "maskmovps" | "pmaskmovd" => 4,
                 _ => 8,
             };
-            let addr = mem_addr_expr(pe, instr);
+            let addr = g.mem_addr(instr);
             // Elements whose mask bit is clear are neither read nor written, so they cannot fault.
             if instr.op0_kind() == OpKind::Memory {
                 out.push(format!(
-                    "{{ RtV _m, _v; rt_vget(c, &_m, {}); rt_vget(c, &_v, {}); uint64_t _ea = {addr}; for (int _i = 0; _i < {}; _i++) if (_m.b[_i * {esz} + {}] & 0x80) memcpy((void*)(uintptr_t)(_ea + _i * {esz}), _v.b + _i * {esz}, {esz}); }}",
+                    "{{ RtV _m, _v; rt_vget(c, &_m, {}); rt_vget(c, &_v, {}); uint64_t _ea = {addr}; for (int _i = 0; _i < {}; _i++) if (_m.b[_i * {esz} + {}] & 0x80) memcpy((void*)(uintptr_t)({}), _v.b + _i * {esz}, {esz}); }}",
                     instr.op1_register().number(),
                     instr.op2_register().number(),
                     vl / esz,
-                    esz - 1
+                    esz - 1,
+                    g.host(&format!("_ea + _i * {esz}"), esz)
                 ));
             } else {
-                let st = store(pe, instr, "_r", mode);
+                let st = store(g, instr, "_r", mode);
                 out.push(format!(
-                    "{{ RtV _m, _r; rt_vget(c, &_m, {}); memset(&_r, 0, 32); uint64_t _ea = {addr}; for (int _i = 0; _i < {}; _i++) if (_m.b[_i * {esz} + {}] & 0x80) memcpy(_r.b + _i * {esz}, (const void*)(uintptr_t)(_ea + _i * {esz}), {esz}); {st} }}",
+                    "{{ RtV _m, _r; rt_vget(c, &_m, {}); memset(&_r, 0, 32); uint64_t _ea = {addr}; for (int _i = 0; _i < {}; _i++) if (_m.b[_i * {esz} + {}] & 0x80) memcpy(_r.b + _i * {esz}, (const void*)(uintptr_t)({}), {esz}); {st} }}",
                     instr.op1_register().number(),
                     vl / esz,
-                    esz - 1
+                    esz - 1,
+                    g.host(&format!("_ea + _i * {esz}"), esz)
                 ));
             }
         }
@@ -781,7 +696,8 @@ fn lift_special(
                 return false;
             };
             out.push(format!(
-                "{{ RtV _v, _m; rt_vget(c, &_v, {data}); rt_vget(c, &_m, {mask}); for (int _i = 0; _i < 16; _i++) if (_m.b[_i] & 0x80) wr8(c->rdi + _i, _v.b[_i]); }}"
+                "{{ RtV _v, _m; rt_vget(c, &_v, {data}); rt_vget(c, &_m, {mask}); for (int _i = 0; _i < 16; _i++) if (_m.b[_i] & 0x80) wr8({}, _v.b[_i]); }}",
+                g.host("c->rdi + _i", 1)
             ));
         }
         "gatherdps" | "gatherdpd" | "gatherqps" | "gatherqpd" | "pgatherdd" | "pgatherdq"
@@ -803,13 +719,7 @@ fn lift_special(
                 16
             };
             let count = (dst_bytes / dsz).min(idx_reg.size() / isz);
-            let base = instr.memory_base();
-            let base_expr = if base == Register::None {
-                "0ULL".to_string()
-            } else {
-                super::read_reg(base)
-            };
-            let disp = instr.memory_displacement64();
+            let base = g.vsib_base(instr);
             let scale = instr.memory_index_scale();
             let index = if wide_index {
                 "_x.sq[_i]"
@@ -817,19 +727,20 @@ fn lift_special(
                 "(int64_t)_x.sd[_i]"
             };
             out.push(format!(
-                "{{ RtV _d, _m, _x, _z; rt_vget(c, &_d, {d}); rt_vget(c, &_m, {m}); rt_vget(c, &_x, {x}); uint64_t _base = {base_expr} + 0x{disp:x}ULL; for (int _i = 0; _i < {count}; _i++) if (_m.b[_i * {dsz} + {top}] & 0x80) memcpy(_d.b + _i * {dsz}, (const void*)(uintptr_t)(_base + (uint64_t)({index} * {scale})), {dsz}); memset(_d.b + {used}, 0, {rest}); memset(&_z, 0, 32); rt_vput(c, {d}, &_d, 32); rt_vput(c, {m}, &_z, 32); }}",
+                "{{ RtV _d, _m, _x, _z; rt_vget(c, &_d, {d}); rt_vget(c, &_m, {m}); rt_vget(c, &_x, {x}); uint64_t _base = {base}; for (int _i = 0; _i < {count}; _i++) if (_m.b[_i * {dsz} + {top}] & 0x80) memcpy(_d.b + _i * {dsz}, (const void*)(uintptr_t)({elem}), {dsz}); memset(_d.b + {used}, 0, {rest}); memset(&_z, 0, 32); rt_vput(c, {d}, &_d, 32); rt_vput(c, {m}, &_z, 32); }}",
                 d = instr.op0_register().number(),
                 m = instr.op2_register().number(),
                 x = idx_reg.number(),
                 top = dsz - 1,
                 used = count * dsz,
                 rest = 32 - count * dsz,
+                elem = g.host(&format!("_base + (uint64_t)({index} * {scale})"), dsz),
             ));
         }
         "pcmpestri" | "pcmpestri64" | "pcmpestrm" | "pcmpestrm64" | "pcmpistri" | "pcmpistrm" => {
             let words = imm & 1;
-            let la = load(pe, instr, 0, "_a");
-            let lb = load(pe, instr, 1, "_b");
+            let la = load(g, instr, 0, "_a");
+            let lb = load(g, instr, 1, "_b");
             let lens = if name.starts_with("pcmpe") {
                 let (ax, dx) = if name.ends_with("64") {
                     ("(int64_t)c->rax", "(int64_t)c->rdx")
@@ -857,15 +768,29 @@ fn lift_special(
             ));
         }
         _ if name.starts_with("fm") || name.starts_with("fnm") => {
-            return emit_fma(pe, instr, name, out);
+            return emit_fma(g, instr, name, out);
         }
         _ => return false,
     }
     true
 }
 
+/// Scalar double (`double_`) or float in the low lane of an XMM register or memory operand.
+fn xmm_scalar(g: &dyn Guest, instr: &Instruction, op: u32, double_: bool) -> String {
+    let (get, rd, n) = if double_ {
+        ("rt_xmm_f64", "rt_rd_f64", 8)
+    } else {
+        ("rt_xmm_f32", "rt_rd_f32", 4)
+    };
+    if instr.op_kind(op) == OpKind::Register {
+        format!("{get}(c->xmm[{}])", instr.op_register(op).number())
+    } else {
+        format!("{rd}({})", g.host(&g.mem_addr(instr), n))
+    }
+}
+
 /// vfmadd/vfmsub/vfnmadd/vfnmsub/vfmaddsub/vfmsubadd with operand order 132, 213 or 231.
-fn emit_fma(pe: &PeFile, instr: &Instruction, name: &str, out: &mut Vec<String>) -> bool {
+fn emit_fma(g: &dyn Guest, instr: &Instruction, name: &str, out: &mut Vec<String>) -> bool {
     let kinds = [
         ("fmaddsub", 4),
         ("fmsubadd", 5),
@@ -903,9 +828,9 @@ fn emit_fma(pe: &PeFile, instr: &Instruction, name: &str, out: &mut Vec<String>)
     } else {
         vl / if dbl == 1 { 8 } else { 4 }
     };
-    let lb = load(pe, instr, 1, "_b");
-    let lc = load(pe, instr, 2, "_c");
-    let st = store(pe, instr, "_r", put_mode(instr, true));
+    let lb = load(g, instr, 1, "_b");
+    let lc = load(g, instr, 2, "_c");
+    let st = store(g, instr, "_r", put_mode(instr, true));
     out.push(format!(
         "{{ RtV _a, _b, _c, _r; rt_vget(c, &_a, {}); {lb} {lc} rt_v_fma(&_r, &_a, &_b, &_c, {count}, {dbl}, {order}, {kind}); {st} }}",
         instr.op0_register().number()

@@ -6,10 +6,13 @@ use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-mod bitops;
+pub(crate) mod bitops;
 mod eh;
-mod simd;
-mod x87;
+pub(crate) mod guest;
+pub(crate) mod simd;
+pub(crate) mod x87;
+
+use guest::{Guest, X64Guest};
 
 pub struct X64Lifter;
 
@@ -1176,9 +1179,10 @@ fn lift_instruction(
         ));
         return Ok(());
     }
-    if bitops::lift_bitops(pe, instr, out)
-        || simd::lift_vector(pe, instr, out)
-        || x87::lift_x87(pe, rva, instr, out)
+    let g = X64Guest(pe);
+    if bitops::lift_bitops(&g, instr, out)
+        || simd::lift_vector(&g, instr, out)
+        || x87::lift_x87(&g, rva, instr, out)
     {
         return Ok(());
     }
@@ -1854,7 +1858,7 @@ fn lift_instruction(
         }
         Mnemonic::Cvttsd2si | Mnemonic::Cvtsd2si => {
             let rhs = read_xmm_f64(pe, instr, 1);
-            emit_cvt_to_int(pe, instr, &rhs, m == Mnemonic::Cvttsd2si, out);
+            emit_cvt_to_int(&g, instr, &rhs, m == Mnemonic::Cvttsd2si, out);
         }
         Mnemonic::Ucomisd | Mnemonic::Comisd => {
             let d = xmm_index(instr.op0_register());
@@ -1871,10 +1875,11 @@ fn lift_instruction(
             .push("{ uint64_t _f = rd64(c->rsp); c->rsp += 8; rt_set_rflags(c, _f); }".to_string()),
         Mnemonic::Cpuid => out.push("rt_cpuid(c);".to_string()),
         Mnemonic::Xgetbv => out.push("rt_xgetbv(c);".to_string()),
+        // Guest threads run on host threads, so a fence orders the host's memory accesses too.
+        Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence => {
+            out.push("__atomic_thread_fence(__ATOMIC_SEQ_CST);".to_string())
+        }
         Mnemonic::Pause
-        | Mnemonic::Mfence
-        | Mnemonic::Sfence
-        | Mnemonic::Lfence
         | Mnemonic::Prefetcht0
         | Mnemonic::Prefetcht1
         | Mnemonic::Prefetcht2
@@ -1900,36 +1905,6 @@ fn lift_instruction(
             out.push(format!(
                 "{{ uint32_t _m = (uint32_t)({val}); unsigned _rc = (_m >> 13) & 3u; rt_mxcsr = _m; fesetround(_rc == 0 ? FE_TONEAREST : _rc == 1 ? FE_DOWNWARD : _rc == 2 ? FE_UPWARD : FE_TOWARDZERO); }}"
             ));
-        }
-        Mnemonic::Popcnt => {
-            let bits = op_bit_width(instr, 1);
-            let src = read_op(pe, instr, 1);
-            out.push(format!(
-                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (uint64_t)__builtin_popcountll(_v); c->zf = (_v == 0); c->cf = c->of = c->sf = c->pf = 0;",
-                mask_for_bits(bits)
-            ));
-            write_op(pe, instr, 0, "_r", out);
-            out.push("}".to_string());
-        }
-        Mnemonic::Tzcnt => {
-            let bits = op_bit_width(instr, 1);
-            let src = read_op(pe, instr, 1);
-            out.push(format!(
-                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)__builtin_ctzll(_v); c->cf = (_v == 0); c->zf = (_r == 0);",
-                mask_for_bits(bits)
-            ));
-            write_op(pe, instr, 0, "_r", out);
-            out.push("}".to_string());
-        }
-        Mnemonic::Lzcnt => {
-            let bits = op_bit_width(instr, 1);
-            let src = read_op(pe, instr, 1);
-            out.push(format!(
-                "{{ uint64_t _v = ({src}) & {}; uint64_t _r = (_v == 0) ? {bits}ULL : (uint64_t)(__builtin_clzll(_v) - (64 - {bits})); c->cf = (_v == 0); c->zf = (_r == 0);",
-                mask_for_bits(bits)
-            ));
-            write_op(pe, instr, 0, "_r", out);
-            out.push("}".to_string());
         }
         Mnemonic::Shld => {
             let bits = op_bit_width(instr, 0);
@@ -2007,7 +1982,7 @@ fn lift_instruction(
         }
         Mnemonic::Cvttss2si | Mnemonic::Cvtss2si => {
             let rhs = format!("(double)({})", read_xmm_f32(pe, instr, 1));
-            emit_cvt_to_int(pe, instr, &rhs, m == Mnemonic::Cvttss2si, out);
+            emit_cvt_to_int(&g, instr, &rhs, m == Mnemonic::Cvttss2si, out);
         }
         Mnemonic::Cvtss2sd => {
             let d = xmm_index(instr.op0_register());
@@ -2485,13 +2460,13 @@ fn lift_instruction(
 /// cvt(t)sd2si / cvt(t)ss2si. `src` is a double expression. Out-of-range and NaN inputs give
 /// the x86 "integer indefinite" value instead of a C cast (which is undefined behaviour).
 fn emit_cvt_to_int(
-    pe: &PeFile,
+    g: &dyn Guest,
     instr: &Instruction,
     src: &str,
     truncate: bool,
     out: &mut Vec<String>,
 ) {
-    let (lo, hi, indefinite) = if op_bit_width(instr, 0) == 32 {
+    let (lo, hi, indefinite) = if g.op_bit_width(instr, 0) == 32 {
         ("-2147483648.0", "2147483648.0", "0x80000000ULL")
     } else {
         (
@@ -2504,7 +2479,7 @@ fn emit_cvt_to_int(
     out.push(format!(
         "{{ double _x = ({src}); double _t = {rounded}; uint64_t _r = (_t >= {lo} && _t < {hi}) ? (uint64_t)(int64_t)_t : {indefinite};"
     ));
-    write_op(pe, instr, 0, "_r", out);
+    g.write_op(instr, 0, "_r", out);
     out.push("}".to_string());
 }
 
