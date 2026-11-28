@@ -20,7 +20,7 @@ macro_rules! kind_of {
 
 macro_rules! sys_table {
     ($( $dll:literal : $($name:literal)|+ => $feat:ident, $sym:literal, $eq:literal; )*) => {
-        pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
+        fn lookup_table(dll: &str, name: &str) -> Option<ApiSpec> {
             match (dll, name) {
                 $(
                     (concat!($dll, ".dll"), $($name)|+) => {
@@ -51,6 +51,16 @@ macro_rules! sys_table {
             vec![$($( (concat!($dll, ".dll"), $name) ),+),*]
         }
     };
+}
+
+/// The catalog entry for `dll!name`. wsock32.dll (Winsock 1.1) forwards to ws2_32.dll.
+pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
+    let dll = if dll == "wsock32.dll" {
+        "ws2_32.dll"
+    } else {
+        dll
+    };
+    lookup_table(dll, name)
 }
 
 /// Features whose glue needs the glue of other features.
@@ -553,6 +563,87 @@ sys_table! {
     "kernel32": "ReadConsoleInputW" => Console, "rt_api_read_console_input_w", "terminal bytes as key events";
     "kernel32": "FlushConsoleInputBuffer" => Console, "rt_api_flush_console_input_buffer", "tcflush";
     "kernel32": "Beep" => Console, "rt_api_beep", "terminal bell";
+    // --- Winsock (ws2_32) ---
+    "ws2_32": "WSAStartup" => Sockets, "rt_api_ws_startup", "WSADATA for Winsock 2.2";
+    "ws2_32": "WSACleanup" => Sockets, "rt_api_ws_cleanup", "startup count";
+    "ws2_32": "WSAGetLastError" => Sockets, "rt_api_ws_get_last_error", "thread last error";
+    "ws2_32": "WSASetLastError" => Sockets, "rt_api_ws_set_last_error", "thread last error";
+    "ws2_32": "socket" => Sockets, "rt_api_ws_socket", "socket(2), SOCKET = descriptor handle";
+    "ws2_32": "WSASocketA" => Sockets, "rt_api_ws_socket_ex", "socket(2)";
+    "ws2_32": "WSASocketW" => Sockets, "rt_api_ws_socket_ex", "socket(2)";
+    "ws2_32": "closesocket" => Sockets, "rt_api_ws_closesocket", "close(2)";
+    "ws2_32": "bind" => Sockets, "rt_api_ws_bind", "bind(2) with sockaddr conversion";
+    "ws2_32": "listen" => Sockets, "rt_api_ws_listen", "listen(2)";
+    "ws2_32": "accept" => Sockets, "rt_api_ws_accept", "accept(2), inherits non-blocking mode";
+    "ws2_32": "connect" => Sockets, "rt_api_ws_connect", "connect(2), EINPROGRESS as WSAEWOULDBLOCK";
+    "ws2_32": "send" => Sockets, "rt_api_ws_send", "send(2) without SIGPIPE";
+    "ws2_32": "sendto" => Sockets, "rt_api_ws_sendto", "sendto(2)";
+    "ws2_32": "recv" => Sockets, "rt_api_ws_recv", "recv(2)";
+    "ws2_32": "recvfrom" => Sockets, "rt_api_ws_recvfrom", "recvfrom(2)";
+    "ws2_32": "WSASend" => Sockets, "rt_api_ws_wsasend", "sendmsg(2), no overlapped I/O";
+    "ws2_32": "WSASendTo" => Sockets, "rt_api_ws_wsasendto", "sendmsg(2), no overlapped I/O";
+    "ws2_32": "WSARecv" => Sockets, "rt_api_ws_wsarecv", "recvmsg(2), no overlapped I/O";
+    "ws2_32": "WSARecvFrom" => Sockets, "rt_api_ws_wsarecvfrom", "recvmsg(2), no overlapped I/O";
+    "ws2_32": "shutdown" => Sockets, "rt_api_ws_shutdown", "shutdown(2)";
+    "ws2_32": "getsockname" => Sockets, "rt_api_ws_getsockname", "getsockname(2)";
+    "ws2_32": "getpeername" => Sockets, "rt_api_ws_getpeername", "getpeername(2)";
+    "ws2_32": "setsockopt" => Sockets, "rt_api_ws_setsockopt", "setsockopt(2) with Windows option numbers";
+    "ws2_32": "getsockopt" => Sockets, "rt_api_ws_getsockopt", "getsockopt(2) with Windows option numbers";
+    "ws2_32": "ioctlsocket" => Sockets, "rt_api_ws_ioctlsocket", "FIONBIO / FIONREAD / SIOCATMARK";
+    "ws2_32": "WSAIoctl" => Sockets, "rt_api_ws_wsaioctl", "SIO_KEEPALIVE_VALS and FIONBIO/FIONREAD";
+    "ws2_32": "select" => Sockets, "rt_api_ws_select", "poll(2) over Windows fd_sets";
+    "ws2_32": "__WSAFDIsSet" => Sockets, "rt_api_ws_fd_isset", "Windows fd_set lookup";
+    "ws2_32": "WSAPoll" => Sockets, "rt_api_ws_poll", "poll(2)";
+    "ws2_32": "getaddrinfo" => Sockets, "rt_api_ws_getaddrinfo", "getaddrinfo(3), Windows addrinfo layout";
+    "ws2_32": "GetAddrInfoW" => Sockets, "rt_api_ws_getaddrinfo_w", "getaddrinfo(3), Windows addrinfo layout";
+    "ws2_32": "freeaddrinfo" => Sockets, "rt_api_ws_freeaddrinfo", "free the converted list";
+    "ws2_32": "FreeAddrInfoW" => Sockets, "rt_api_ws_freeaddrinfo", "free the converted list";
+    "ws2_32": "getnameinfo" => Sockets, "rt_api_ws_getnameinfo", "getnameinfo(3)";
+    "ws2_32": "GetNameInfoW" => Sockets, "rt_api_ws_getnameinfo_w", "getnameinfo(3)";
+    "ws2_32": "gethostbyname" => Sockets, "rt_api_ws_gethostbyname", "getaddrinfo(3) into a per-thread hostent";
+    "ws2_32": "gethostbyaddr" => Sockets, "rt_api_ws_gethostbyaddr", "getnameinfo(3) into a per-thread hostent";
+    "ws2_32": "gethostname" => Sockets, "rt_api_ws_gethostname", "gethostname(3)";
+    "ws2_32": "getservbyname" => Sockets, "rt_api_ws_getservbyname", "getservbyname(3)";
+    "ws2_32": "getservbyport" => Sockets, "rt_api_ws_getservbyport", "getservbyport(3)";
+    "ws2_32": "getprotobyname" => Sockets, "rt_api_ws_getprotobyname", "getprotobyname(3)";
+    "ws2_32": "getprotobynumber" => Sockets, "rt_api_ws_getprotobynumber", "getprotobynumber(3)";
+    "ws2_32": "inet_addr" => Sockets, "rt_api_ws_inet_addr", "inet_addr(3)";
+    "ws2_32": "inet_ntoa" => Sockets, "rt_api_ws_inet_ntoa", "per-thread dotted quad";
+    "ws2_32": "inet_pton" => Sockets, "rt_api_ws_inet_pton", "inet_pton(3)";
+    "ws2_32": "InetPtonW" => Sockets, "rt_api_ws_inet_pton_w", "inet_pton(3)";
+    "ws2_32": "inet_ntop" => Sockets, "rt_api_ws_inet_ntop", "inet_ntop(3)";
+    "ws2_32": "InetNtopW" => Sockets, "rt_api_ws_inet_ntop_w", "inet_ntop(3)";
+    "ws2_32": "htons" => Sockets, "rt_api_ws_htons", "byte swap";
+    "ws2_32": "ntohs" => Sockets, "rt_api_ws_ntohs", "byte swap";
+    "ws2_32": "htonl" => Sockets, "rt_api_ws_htonl", "byte swap";
+    "ws2_32": "ntohl" => Sockets, "rt_api_ws_ntohl", "byte swap";
+    "ws2_32": "WSAAddressToStringA" => Sockets, "rt_api_ws_address_to_string_a", "address[:port] text";
+    "ws2_32": "WSAAddressToStringW" => Sockets, "rt_api_ws_address_to_string_w", "address[:port] text";
+    "ws2_32": "WSAStringToAddressA" => Sockets, "rt_api_ws_string_to_address_a", "parse address[:port]";
+    "ws2_32": "WSAStringToAddressW" => Sockets, "rt_api_ws_string_to_address_w", "parse address[:port]";
+    "ws2_32": "WSAEventSelect" => Sockets, "rt_api_ws_event_select", "watcher thread posting network events";
+    "ws2_32": "WSAEnumNetworkEvents" => Sockets, "rt_api_ws_enum_network_events", "recorded network events";
+    "ws2_32": "WSACreateEvent" => Sockets, "rt_api_ws_create_event", "manual-reset kernel event";
+    "ws2_32": "WSACloseEvent" => Sockets, "rt_api_ws_close_event", "close the event";
+    "ws2_32": "WSASetEvent" => Sockets, "rt_api_ws_set_event", "SetEvent";
+    "ws2_32": "WSAResetEvent" => Sockets, "rt_api_ws_reset_event", "ResetEvent";
+    "ws2_32": "WSAWaitForMultipleEvents" => Sockets, "rt_api_ws_wait_for_multiple_events", "WaitForMultipleObjectsEx";
+    "ws2_32": "WSAAsyncSelect" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncGetHostByAddr" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncGetHostByName" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncGetProtoByNumber" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncGetProtoByName" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncGetServByPort" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSAAsyncGetServByName" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (window messages are not delivered)";
+    "ws2_32": "WSACancelAsyncRequest" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP";
+    "ws2_32": "WSASetBlockingHook" => Sockets, "rt_api_ws_unsupported_ptr", "WSAEOPNOTSUPP (removed in Winsock 2)";
+    "ws2_32": "WSAUnhookBlockingHook" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (removed in Winsock 2)";
+    "ws2_32": "WSACancelBlockingCall" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (removed in Winsock 2)";
+    "ws2_32": "WSAIsBlocking" => Sockets, "rt_api_ws_is_blocking", "FALSE (no blocking hooks)";
+    "ws2_32": "WSADuplicateSocketA" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (sockets cannot cross processes)";
+    "ws2_32": "WSADuplicateSocketW" => Sockets, "rt_api_ws_unsupported_int", "WSAEOPNOTSUPP (sockets cannot cross processes)";
+    "iphlpapi": "if_nametoindex" => Sockets, "rt_api_if_nametoindex", "if_nametoindex(3)";
+    "iphlpapi": "if_indextoname" => Sockets, "rt_api_if_indextoname", "if_indextoname(3)";
 }
 
 #[cfg(test)]
@@ -580,6 +671,30 @@ mod tests {
             let spec = lookup_api(dll, &ImportSymbol::ByName(name.to_string()))
                 .unwrap_or_else(|| panic!("{dll}!{name} does not resolve"));
             assert!(spec.lowering_symbol.starts_with("rt_api_"), "{dll}!{name}");
+        }
+    }
+
+    #[test]
+    fn ws2_32_ordinal_imports_resolve_to_socket_lowerings() {
+        for (dll, ord, sym) in [
+            ("ws2_32.dll", 19u16, "rt_api_ws_send"),
+            ("ws2_32.dll", 16, "rt_api_ws_recv"),
+            ("ws2_32.dll", 111, "rt_api_ws_get_last_error"),
+            ("ws2_32.dll", 115, "rt_api_ws_startup"),
+            ("ws2_32.dll", 151, "rt_api_ws_fd_isset"),
+            ("wsock32.dll", 3, "rt_api_ws_closesocket"),
+        ] {
+            let spec = lookup_api(dll, &ImportSymbol::ByOrdinal(ord))
+                .unwrap_or_else(|| panic!("{dll}#{ord} does not resolve"));
+            assert_eq!(spec.lowering_symbol, sym, "{dll}#{ord}");
+        }
+        for ord in 1u16..=151 {
+            if let Some(name) = ordinal_name("ws2_32.dll", ord) {
+                assert!(
+                    lookup_api("ws2_32.dll", &ImportSymbol::ByOrdinal(ord)).is_some(),
+                    "ws2_32#{ord} ({name}) has no lowering"
+                );
+            }
         }
     }
 
