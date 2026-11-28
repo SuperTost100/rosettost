@@ -15,10 +15,27 @@ const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
-const KNOWN_PACKER_SECTIONS: &[&str] = &[
-    "upx0", "upx1", "upx2", ".vmp0", ".vmp1", ".themida", ".aspack", ".adata", ".nsp0", ".nsp1",
-    ".petite", ".mpress1", ".mpress2",
+/// Section names that packers and protectors give the sections holding the compressed or
+/// encrypted program, with the tool's name. Such a program writes its real code into memory
+/// when it starts, so there is nothing to translate ahead of time.
+const KNOWN_PACKER_SECTIONS: &[(&str, &str)] = &[
+    ("upx0", "UPX"),
+    ("upx1", "UPX"),
+    ("upx2", "UPX"),
+    (".vmp0", "VMProtect"),
+    (".vmp1", "VMProtect"),
+    (".themida", "Themida"),
+    (".aspack", "ASPack"),
+    (".adata", "ASPack"),
+    (".nsp0", "NsPack"),
+    (".nsp1", "NsPack"),
+    (".petite", "Petite"),
+    (".mpress1", "MPRESS"),
+    (".mpress2", "MPRESS"),
 ];
+
+/// The marker of the build information section of every Go program.
+const GO_BUILDINFO_MAGIC: &[u8] = b"\xff Go buildinf:";
 
 #[derive(Debug, Error)]
 pub enum PeError {
@@ -190,6 +207,10 @@ pub struct PeFile {
     pub relocations: Vec<Relocation>,
     pub runtime_functions: Vec<RuntimeFunction>,
     pub is_dotnet: bool,
+    /// The packer or protector whose section names the file has (`UPX`, `VMProtect`...).
+    pub packer: Option<&'static str>,
+    /// A Go program (it has Go's build information).
+    pub is_go: bool,
     pub warnings: Vec<PackerWarning>,
     iat_index: HashMap<u32, usize>,
 }
@@ -340,6 +361,17 @@ impl PeFile {
         let runtime_functions = parse_pdata(&bytes, &sections, dir(3), architecture)?;
 
         let mut warnings = Vec::new();
+        let mut packer = None;
+        let is_go = bytes
+            .windows(GO_BUILDINFO_MAGIC.len())
+            .any(|w| w == GO_BUILDINFO_MAGIC);
+        if is_go {
+            warnings.push(PackerWarning {
+                kind: "go_runtime".to_string(),
+                detail: "Go program: its scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, which translated code can't do yet"
+                    .to_string(),
+            });
+        }
         if is_dotnet {
             warnings.push(PackerWarning {
                 kind: "dotnet_clr".to_string(),
@@ -356,11 +388,12 @@ impl PeFile {
         }
         for section in &sections {
             let lower = section.name.to_ascii_lowercase();
-            if KNOWN_PACKER_SECTIONS.iter().any(|p| *p == lower) {
+            if let Some(&(_, tool)) = KNOWN_PACKER_SECTIONS.iter().find(|(s, _)| *s == lower) {
+                packer.get_or_insert(tool);
                 warnings.push(PackerWarning {
                     kind: "known_packer_section".to_string(),
                     detail: format!(
-                        "section '{}' matches a known executable packer or protector",
+                        "section '{}' is where {tool} keeps the packed program",
                         section.name
                     ),
                 });
@@ -410,6 +443,8 @@ impl PeFile {
             relocations,
             runtime_functions,
             is_dotnet,
+            packer,
+            is_go,
             warnings,
             iat_index,
         })

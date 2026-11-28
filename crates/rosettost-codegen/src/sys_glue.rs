@@ -195,6 +195,8 @@ mod tests {
                 subsystem: Subsystem::Console,
                 is_dll: false,
                 is_dotnet: false,
+                packer: None,
+                is_go: false,
                 relocs_stripped: false,
                 relocs_stripped_unsupported: false,
                 has_tls: false,

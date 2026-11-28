@@ -95,6 +95,38 @@ Before generating code, `rosettost` runs a pre-flight audit of the input PE and 
 
 The long-term goal is full coverage across native Windows apps so nothing stays unsupported by the end of development. Early versions (`0.0.x-dev` and `0.1.0-alpha`) report unsupported APIs explicitly while coverage expands milestone by milestone.
 
+## Limits of translating ahead of time
+
+Rosettost translates the machine code a program contains when it is converted. Code that only exists once the program runs has no translation, so these programs stop with a message that says why, instead of crashing somewhere later.
+
+### Code generated at run time
+
+JIT compilers (V8 and Node.js, LuaJIT, the .NET and Java runtimes, browser JavaScript engines) write machine code into memory and then run it. When a translated program calls or jumps into memory it made executable with `VirtualAlloc` or `VirtualProtect` (`PAGE_EXECUTE*`), it stops with this message and exit code 125:
+
+```text
+[rosettost] the program called code at 0x... that it wrote into executable memory while running, as a JIT compiler does. Rosettost translates a program's code before it runs, so code made at run time can't run.
+```
+
+`inspect` warns about it in advance (`runtime_code`) when the program imports `FlushInstructionCache`, which programs call after writing such code. The warning doesn't block the conversion, because many programs only generate code on some paths, or only when a CPU feature check passes. 32-bit x86 guests run in one read-write arena without page protections, so there the call ends with the general "indirect call target outside guest image" trap instead.
+
+### Packed executables
+
+A packed executable (UPX, MPRESS, ASPack, NsPack, Petite) keeps the real program compressed and unpacks it into memory when it starts, and a protector (VMProtect, Themida) encrypts or virtualizes it. `inspect` reports such a file as `BLOCKED` with the packer's name, found by the section names the packers use, and `convert` refuses it:
+
+```text
+the program is packed with UPX: its real code is unpacked into memory when it starts, so it can't be translated ahead of time. Unpack it first with `upx -d` and convert the unpacked file
+```
+
+`upx -d app.exe` restores the original file, which converts like any other. Protected executables can't be converted. Self-extracting programs (PyInstaller one-file builds, installers) aren't detected: they write their real program and DLLs to disk when they start, and then fail when they load a DLL that wasn't linked in or start a Windows `.exe` (see the next section).
+
+### DLLs and programs loaded at run time
+
+`convert` links every DLL next to the `.exe` and the ones passed with `--load-dll` into the app. A DLL the program loads by name that is in neither place, such as a plugin it finds later or a module it extracts at run time, isn't there: `LoadLibrary` fails with `ERROR_MOD_NOT_FOUND`, as on Windows when the file is missing, and the program reports that the way it would on Windows. Python's and Perl's extension modules are this case, so pass them with `--load-dll` (see [What Rosettost runs](compatibility.md#console-apps)). Another Windows `.exe` can't be started either, because it would need its own translation: `CreateProcess` fails with `ERROR_BAD_EXE_FORMAT`.
+
+### Go programs
+
+Go programs are refused for now. `inspect` reports them as `BLOCKED` (`go_runtime`), and `convert` says why. The Go scheduler switches goroutines, and moves a goroutine to a larger stack when it grows, by jumping to a saved address in the middle of a function on another stack (`runtime.gogo`). A translated function can only be entered at its start, and its C frame lives on the host stack of the call that entered it, so there is nowhere to jump to. Supporting Go needs the lifter to generate resumable continuation points at call sites and to switch host stacks with the guest stack. Translated without this check, a Go 1.27 hello world got through the runtime's start-up and stopped at its first stack growth.
+
 ## Milestones
 
 | Milestone | Scope | Verification targets |

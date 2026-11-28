@@ -103,6 +103,10 @@ pub struct CompatibilityReport {
     pub subsystem: Subsystem,
     pub is_dll: bool,
     pub is_dotnet: bool,
+    /// The packer or protector the main executable or a companion DLL is packed with.
+    pub packer: Option<String>,
+    /// A Go program, whose runtime switches stacks in a way translated code can't follow yet.
+    pub is_go: bool,
     pub relocs_stripped: bool,
     /// A module without relocations can't be placed at its preferred base: only an x86 main
     /// executable whose whole combined image fits at its preferred base is supported.
@@ -124,6 +128,8 @@ impl CompatibilityReport {
     pub fn is_clean(&self) -> bool {
         self.architecture_supported
             && !self.is_dotnet
+            && self.packer.is_none()
+            && !self.is_go
             && !self.is_dll
             && self.entry_point_executable
             && !self.relocs_stripped_unsupported
@@ -1189,6 +1195,22 @@ pub fn audit_pe_graph(
         dll_map.insert(lower, dll);
         warnings.extend(dll.warnings.iter().cloned());
     }
+    // Programs flush the instruction cache after writing machine code they then run, as JIT
+    // compilers do. That code doesn't exist at conversion time; running it stops the app.
+    let flushes_code = std::iter::once(pe)
+        .chain(companion_dlls.iter().map(|(_, d)| d))
+        .flat_map(|m| &m.imports)
+        .any(|imp| {
+            matches!(&imp.symbol, ImportSymbol::ByName(n)
+                if n == "FlushInstructionCache" || n == "NtFlushInstructionCache")
+        });
+    if flushes_code {
+        warnings.push(PackerWarning {
+            kind: "runtime_code".to_string(),
+            detail: "imports FlushInstructionCache, which programs call after writing machine code they run (a JIT compiler); code made at run time can't be translated, so the app stops if it calls into it"
+                .to_string(),
+        });
+    }
 
     let mut audit_module_imports = |module_pe: &PeFile| {
         for imp in &module_pe.imports {
@@ -1222,6 +1244,10 @@ pub fn audit_pe_graph(
             .is_some_and(|s| s.executable && pe.rva_to_offset(pe.entry_point_rva).is_some());
 
     let any_dotnet = pe.is_dotnet || companion_dlls.iter().any(|(_, d)| d.is_dotnet);
+    let packer = std::iter::once(pe)
+        .chain(companion_dlls.iter().map(|(_, d)| d))
+        .find_map(|m| m.packer)
+        .map(str::to_string);
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
@@ -1244,6 +1270,8 @@ pub fn audit_pe_graph(
         subsystem: pe.subsystem,
         is_dll: pe.is_dll,
         is_dotnet: any_dotnet,
+        packer,
+        is_go: pe.is_go,
         relocs_stripped: any_relocs_stripped,
         relocs_stripped_unsupported,
         has_tls: any_tls,

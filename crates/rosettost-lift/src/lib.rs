@@ -37,6 +37,15 @@ pub enum LiftError {
     UnsupportedArchitecture(&'static str),
     #[error(".NET managed assemblies are deferred beyond v1")]
     DotNetUnsupported,
+    #[error(
+        "the program is packed with {0}: its real code is unpacked into memory when it starts, so it can't be translated ahead of time{hint}",
+        hint = if .0 == "UPX" { ". Unpack it first with `upx -d` and convert the unpacked file" } else { "" }
+    )]
+    Packed(String),
+    #[error(
+        "Go programs are not supported yet: the Go scheduler resumes goroutines and grown stacks at saved addresses in the middle of functions, which translated code can't do"
+    )]
+    GoUnsupported,
     #[error("standalone DLL conversion requires a main executable (.exe)")]
     DllUnsupported,
     #[error("PE entry point RVA 0x{0:x} is missing or not inside an executable section")]
@@ -276,6 +285,12 @@ pub fn lift_pe_with_dlls(
     let report = audit_pe_graph(Some(&main_name_lower), pe, companion_dlls);
     if report.is_dotnet {
         return Err(LiftError::DotNetUnsupported);
+    }
+    if let Some(packer) = &report.packer {
+        return Err(LiftError::Packed(packer.clone()));
+    }
+    if report.is_go {
+        return Err(LiftError::GoUnsupported);
     }
     if report.is_dll {
         return Err(LiftError::DllUnsupported);

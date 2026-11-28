@@ -1495,6 +1495,8 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
         out.push_str(
             "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
         );
+        // Code the program generated at run time (a JIT compiler) gets its own explanation.
+        out.push_str("        rt_foreign_code_check(target);\n");
     }
     if arch == Architecture::X64 && tail {
         out.push_str("        fprintf(stderr, \"[rosettost trap] indirect tail jump target 0x%llx outside guest image (ret RVA 0x%llx)\\n\", (unsigned long long)target, (unsigned long long)(rd64(c->rsp) - g_image_base)); _exit(125);\n    }\n");
@@ -1889,6 +1891,8 @@ mod tests {
                 subsystem: Subsystem::Console,
                 is_dll: false,
                 is_dotnet: false,
+                packer: None,
+                is_go: false,
                 relocs_stripped: false,
                 relocs_stripped_unsupported: false,
                 has_tls: false,
