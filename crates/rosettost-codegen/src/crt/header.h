@@ -10,7 +10,7 @@ typedef struct RtSjFrame {
     struct RtSjFrame *outer;
     struct RtSjEntry *entries;
     int active;
-    /* x64: the lowest address of the function's frame records when it also has an exception
+    /* x64 and x86: the lowest address of the function's frame records when it also has an exception
        resume record (see eh/header.h); null means this record. */
     const void *low;
 } RtSjFrame;

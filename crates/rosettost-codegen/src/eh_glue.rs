@@ -1,25 +1,31 @@
-//! Windows exceptions for x64 guests: the ntdll primitives (`eh/seh.c`), vcruntime's language
-//! handlers (`eh/msvc.c`) and the lowering bodies of the exception APIs
-//! (`rosettost_ir::eh_lowering_symbols`). The runtime is part of every x64 translation, because
-//! lifted code raises guest exceptions itself (divide errors, int3, ud2).
+//! Windows exceptions: the ntdll primitives, vcruntime's language handlers and the lowering
+//! bodies of the exception APIs (`rosettost_ir::eh_lowering_symbols`). The runtime is part of
+//! every translation, because lifted code raises guest exceptions itself (divide errors, int3,
+//! ud2, brk).
 //!
-//! ARM64 and x86 guests keep what these APIs did before: no-ops, or a trap for the ones that
-//! raise. Their unwind formats (ARM64 .xdata, x86 `fs:[0]` chains) are not modelled yet.
+//! - x64 and ARM64 (table-based unwinding): `eh/seh.c` with `eh/arch_x64.c` or
+//!   `eh/arch_arm64.c`, and `eh/msvc.c`.
+//! - x86 (the `fs:[0]` registration chain): `eh/seh_x86.c` and `eh/msvc_x86.c`, which the x86
+//!   adapters (`x86_custom.rs`) call.
+//!
+//! `eh/common.c` comes first for all of them.
 
 use rosettost_ir::TranslatedModule;
 use rosettost_pe::Architecture;
 use std::fmt::Write as _;
 
-/// Declarations lifted x64 code needs (the resume frame, the fault raise), for the common header.
+/// Declarations lifted code needs (the resume frame, the fault raise), for the common header.
 pub const EH_HEADER_H: &str = include_str!("eh/header.h");
 
+const EH_COMMON_C: &str = include_str!("eh/common.c");
 const EH_SEH_C: &str = include_str!("eh/seh.c");
+const EH_SEH_X86_C: &str = include_str!("eh/seh_x86.c");
+const EH_MSVC_X86_C: &str = include_str!("eh/msvc_x86.c");
+const EH_ARCH_X64_C: &str = include_str!("eh/arch_x64.c");
+const EH_ARCH_ARM64_C: &str = include_str!("eh/arch_arm64.c");
 const EH_MSVC_C: &str = include_str!("eh/msvc.c");
-
-/// True when the module gets the exception runtime.
-pub fn uses_eh(module: &TranslatedModule) -> bool {
-    module.architecture == Architecture::X64
-}
+/// The line in seh.c the architecture's part goes after.
+const ARCH_MARKER: &str = "/* @ARCH@";
 
 /// Emits the runtime: the module names for reports, then the C sources. It goes after the
 /// other glue (it uses the CRT's type-name and abort helpers when they are there).
@@ -37,7 +43,22 @@ pub fn emit_eh_runtime(out: &mut String, module: &TranslatedModule) {
     out.push_str(
         "    };\n    return (i >= 0 && (size_t)i < sizeof(names) / sizeof(names[0])) ? names[i] : \"?\";\n}\n",
     );
-    out.push_str(EH_SEH_C);
+    out.push_str(EH_COMMON_C);
+    let arch = match module.architecture {
+        Architecture::X86 => {
+            out.push_str(EH_SEH_X86_C);
+            out.push_str(EH_MSVC_X86_C);
+            return;
+        }
+        Architecture::Arm64 => EH_ARCH_ARM64_C,
+        Architecture::X64 => EH_ARCH_X64_C,
+    };
+    let at = EH_SEH_C
+        .find(ARCH_MARKER)
+        .expect("seh.c has the architecture marker");
+    out.push_str(&EH_SEH_C[..at]);
+    out.push_str(arch);
+    out.push_str(&EH_SEH_C[at..]);
     out.push_str(EH_MSVC_C);
 }
 
@@ -52,8 +73,9 @@ fn escape(s: &str) -> String {
         .collect()
 }
 
-/// The body of an exception API lowering, or None for other symbols. On x64 it calls the
-/// runtime; elsewhere it keeps the behaviour from before.
+/// The body of an exception API lowering, or None for other symbols. On x64 and ARM64 it calls
+/// the runtime. x86 guests call the x86 adapters instead, which use their own runtime; the
+/// other branch only keeps the plain lowering compiling there.
 pub fn eh_api_body(sym: &str) -> Option<String> {
     let (x64, other) = match sym {
         "rt_api_eh_capture_context" => ("rt_eh_api_capture_context(c);", "c->rax = 0;"),
@@ -64,15 +86,15 @@ pub fn eh_api_body(sym: &str) -> Option<String> {
         "rt_api_eh_unwind_ex" => ("rt_eh_api_unwind_ex(c);", "c->rax = 0;"),
         "rt_api_eh_restore_context" => (
             "rt_eh_api_restore_context(c);",
-            "rt_trap(\"RtlRestoreContext is only supported for x64 guests\");",
+            "rt_trap(\"RtlRestoreContext does not exist for x86 guests\");",
         ),
         "rt_api_eh_rtl_raise_exception" => (
             "rt_eh_api_rtl_raise_exception(c);",
-            "rt_trap(\"guest called RtlRaiseException (exceptions are only supported for x64 guests)\");",
+            "rt_trap(\"x86 guests raise exceptions through the x86 adapter\");",
         ),
         "rt_api_eh_raise_exception" => (
             "rt_eh_api_raise_exception(c);",
-            "rt_trap(\"guest called RaiseException (exceptions are only supported for x64 guests)\");",
+            "rt_trap(\"x86 guests raise exceptions through the x86 adapter\");",
         ),
         "rt_api_eh_add_function_table" => ("rt_eh_api_add_function_table(c);", "c->rax = 1;"),
         "rt_api_eh_delete_function_table" => ("rt_eh_api_delete_function_table(c);", "c->rax = 1;"),
@@ -101,7 +123,7 @@ pub fn eh_api_body(sym: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "\n#ifdef RT_ARCH_X64\n    {x64}\n#else\n    {other}\n#endif"
+        "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    {x64}\n#else\n    {other}\n#endif"
     ))
 }
 

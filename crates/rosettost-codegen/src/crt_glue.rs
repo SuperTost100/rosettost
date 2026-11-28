@@ -402,7 +402,7 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         "__current_exception" => "RT_RETP(&g_crt_cur_exception);",
         "__current_exception_context" => "RT_RETP(&g_crt_cur_exception_ctx);",
         "__uncaught_exception" | "__uncaught_exceptions" => {
-            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_uncaught_exceptions(c);\n#else\n    RT_RETI(0);\n#endif"
+            "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    rt_eh_api_uncaught_exceptions(c);\n#else\n    RT_RETI(0);\n#endif"
         }
         "__processing_throw" => "static _Thread_local int n = 0; RT_RETP(&n);",
         "type_info_dtor" => {
@@ -413,21 +413,22 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
             "void *p = malloc(RT_A(0) ? (size_t)RT_A(0) : 1); if (!p) rt_trap(\"operator new: out of memory (std::bad_alloc can't be thrown yet)\"); RT_RETP(p);"
         }
         "operator_delete" => "free(RT_P(0));",
-        // The exception runtime (eh_glue.rs) implements these for x64 guests.
+        // The exception runtime (eh_glue.rs) implements these for x64 and ARM64 guests; x86
+        // guests reach their own through the x86 adapters (x86_custom.rs).
         "cxx_throw" => {
-            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_cxx_throw(c);\n#else\n    rt_crt_cxx_throw(RT_A(0), RT_A(1));\n#endif"
+            "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    rt_eh_api_cxx_throw(c);\n#else\n    rt_crt_cxx_throw(RT_A(0), RT_A(1));\n#endif"
         }
         "cxx_frame_handler" => {
-            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_cxx_frame_handler3(c);\n#else\n    rt_trap(\"C++ exception dispatch reached a frame handler; exceptions are only supported for x64 guests\");\n#endif"
+            "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    rt_eh_api_cxx_frame_handler3(c);\n#else\n    rt_trap(\"x86 guests call __CxxFrameHandler3 through the x86 adapter\");\n#endif"
         }
         "cxx_frame_handler4" => {
-            "rt_trap(\"a C++ exception reached __CxxFrameHandler4 (vcruntime140_1.dll), which is not lowered yet\");"
+            "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    rt_eh_api_cxx_frame_handler4(c);\n#else\n    rt_trap(\"__CxxFrameHandler4 does not exist for x86 guests\");\n#endif"
         }
         "c_specific_handler" => {
-            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_c_specific_handler(c);\n#else\n    rt_trap(\"structured exception dispatch reached __C_specific_handler; exceptions are only supported for x64 guests\");\n#endif"
+            "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    rt_eh_api_c_specific_handler(c);\n#else\n    rt_trap(\"__C_specific_handler does not exist for x86 guests\");\n#endif"
         }
         "local_unwind" => {
-            "\n#ifdef RT_ARCH_X64\n    rt_eh_api_local_unwind(c);\n#else\n    rt_trap(\"_local_unwind (SEH __finally unwinding) is only supported for x64 guests\");\n#endif"
+            "\n#if defined(RT_ARCH_X64) || defined(RT_ARCH_ARM64)\n    rt_eh_api_local_unwind(c);\n#else\n    rt_trap(\"_local_unwind does not exist for x86 guests\");\n#endif"
         }
         "setjmp" => {
             "#ifdef RT_ARCH_ARM64\n    rt_trap(\"setjmp is not supported for ARM64 guests yet\");\n#else\n    rt_trap(\"setjmp reached through an indirect call; only direct calls to setjmp are translated\");\n#endif"

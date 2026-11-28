@@ -1,10 +1,20 @@
 /* Structured exceptions in an MSVC-ABI program, built by clang for x86_64-pc-windows-msvc
-   without the Windows SDK: imports resolve through eh_kernel32.def and eh_vcruntime.def.
+   (and aarch64 and i686) without the Windows SDK: imports resolve through eh_kernel32.def and eh_vcruntime.def.
    __try/__except/__finally compile to __C_specific_handler scope tables (vcruntime140.dll).
    Prints "ok <check>" or "FAIL <check>" per check and "eh_seh=ok" at the end. The harness also
    runs it with "unhandled", "filter" and "breakpoint" to check how the process ends. */
 typedef unsigned long DWORD;
+#ifdef _WIN64
 typedef unsigned long long ULONG_PTR;
+#else
+typedef unsigned long ULONG_PTR;
+#endif
+/* The system APIs and callbacks are stdcall on x86. */
+#ifdef _M_IX86
+#define WINAPI __stdcall
+#else
+#define WINAPI
+#endif
 typedef void *HANDLE;
 typedef long LONG;
 
@@ -21,9 +31,9 @@ typedef struct EXCEPTION_POINTERS {
     EXCEPTION_RECORD *ExceptionRecord;
     CONTEXT *ContextRecord;
 } EXCEPTION_POINTERS;
-typedef LONG (*VECTORED_HANDLER)(EXCEPTION_POINTERS *);
+typedef LONG (WINAPI *VECTORED_HANDLER)(EXCEPTION_POINTERS *);
 
-#define IMP __declspec(dllimport)
+#define IMP __declspec(dllimport) WINAPI
 IMP HANDLE GetStdHandle(DWORD n);
 IMP int WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov);
 IMP void ExitProcess(unsigned code);
@@ -160,12 +170,22 @@ __declspec(noinline) static int continues(void) {
 /* Hardware exceptions raised by the translated code itself. clang only keeps a __try around
    calls (it has no /EHa), so the faulting instructions sit in callees. */
 static volatile int sink;
-__declspec(noinline) static int divide(int a, int b) { return a / b; }
+__declspec(noinline) static int divide(int a, int b) {
+#ifdef _M_ARM64
+    /* ARM64 division doesn't trap: MSVC checks the divisor and raises with brk #0xf004. */
+    if (b == 0) __asm__ volatile("brk #0xf004");
+#endif
+    return a / b;
+}
 __declspec(noinline) static void do_break(void) { __debugbreak(); }
+/* Called through pointers: x86 clang keeps the try level set only around calls it can't
+   prove don't throw, and it sees through direct calls to these leaves. */
+static int (*volatile divide_fn)(int, int) = divide;
+static void (*volatile break_fn)(void) = do_break;
 __declspec(noinline) static int divide_by_zero(void) {
     DWORD code = 0;
     __try {
-        sink = divide(10, zero);
+        sink = divide_fn(10, zero);
     } __except (code = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
         return code == 0xC0000094;
     }
@@ -173,7 +193,7 @@ __declspec(noinline) static int divide_by_zero(void) {
 }
 __declspec(noinline) static int breakpoint(void) {
     __try {
-        do_break();
+        break_fn();
     } __except (GetExceptionCode() == 0x80000003 ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return 1;
     }
@@ -182,7 +202,7 @@ __declspec(noinline) static int breakpoint(void) {
 
 /* Vectored handlers see the exception before any frame handler. */
 static int veh_calls;
-static LONG veh(EXCEPTION_POINTERS *p) {
+static LONG WINAPI veh(EXCEPTION_POINTERS *p) {
     if (p->ExceptionRecord->ExceptionCode == 0xE0000005) {
         veh_calls++;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -222,7 +242,7 @@ __declspec(noinline) static int nested_in_one_function(void) {
     return where == 2;
 }
 
-static LONG top_filter(EXCEPTION_POINTERS *p) {
+static LONG WINAPI top_filter(EXCEPTION_POINTERS *p) {
     put("top-level filter saw ");
     put_hex(p->ExceptionRecord->ExceptionCode);
     put("\n");
