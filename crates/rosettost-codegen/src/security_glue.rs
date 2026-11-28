@@ -673,7 +673,7 @@ static const uint32_t g_calg_of[6] = { 0, 0x8003, 0x8004, 0x800C, 0x800D, 0x800E
 
 /* bcrypt algorithm providers: a tag word and the algorithm (6 is the RNG). */
 #define RT_BALG_MAGIC 0x5254424341554CULL
-typedef struct { uint64_t magic; int alg; bool hmac; } RtBAlg;
+typedef struct { uint64_t magic; int alg; bool hmac; int chain; /* block ciphers: 0 ECB, 1 CBC */ } RtBAlg;
 static RtBAlg *rt_balg(uint64_t h) { RtBAlg *a = (RtBAlg*)(uintptr_t)h; return (a && a->magic == RT_BALG_MAGIC) ? a : NULL; }
 
 static uint32_t rt_bcrypt_open(uint64_t *out, const uint16_t *walg, uint32_t flags) {
@@ -682,11 +682,13 @@ static uint32_t rt_bcrypt_open(uint64_t *out, const uint16_t *walg, uint32_t fla
     int a = 0;
     if (!strcmp(alg, "MD5")) a = 1; else if (!strcmp(alg, "SHA1")) a = 2; else if (!strcmp(alg, "SHA256")) a = 3;
     else if (!strcmp(alg, "SHA384")) a = 4; else if (!strcmp(alg, "SHA512")) a = 5; else if (!strcmp(alg, "RNG")) a = 6;
+    else if (!strcmp(alg, "AES")) a = 7; /* bcrypt_glue.rs */
     if (!a) return 0xC0000225u; /* STATUS_NOT_FOUND */
-    if ((flags & 8u) && a == 6) return 0xC000000Du;
+    if ((flags & 8u) && a >= 6) return 0xC000000Du;
     RtBAlg *p = (RtBAlg*)calloc(1, sizeof(RtBAlg));
     if (!p) return 0xC0000017u;
     p->magic = RT_BALG_MAGIC; p->alg = a; p->hmac = (flags & 8u) != 0; /* BCRYPT_ALG_HANDLE_HMAC_FLAG */
+    p->chain = 1; /* CBC, CNG's default for block ciphers */
     *out = (uint64_t)(uintptr_t)p;
     return 0;
 }
@@ -702,7 +704,7 @@ static uint32_t rt_bcrypt_property(uint64_t h, const uint16_t *wprop, uint8_t *o
     else if (!strcmp(prop, "HashDigestLength")) v = (uint32_t)rt_hash_digest_size(alg);
     else if (!strcmp(prop, "BlockLength") || !strcmp(prop, "HashBlockLength")) v = (uint32_t)rt_hash_block_size(alg);
     else return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
-    if (alg == 6) return 0xC00000BBu;
+    if (alg >= 6) return 0xC00000BBu;
     if (got) *got = 4;
     if (!out) return 0;
     if (cb < 4) return 0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
@@ -1600,10 +1602,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RtBAlg *_a = rt_balg(c->rcx); if (!_a) c->rax = 0xC0000008u; else { _a->magic = 0; free(_a); c->rax = 0; }"
         }
         "rt_api_bcrypt_get_property" => {
-            "c->rax = rt_bcrypt_property(c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+            "c->rax = rt_bcrypt_get_property_any(c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_bcrypt_create_hash" => {
-            "RtBAlg *_a = rt_balg(c->rcx); if (!_a || _a->alg == 6) c->rax = 0xC0000008u; else if (!c->rdx) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), _a->hmac); if (!_h) c->rax = 0xC0000017u; else { wr64(c->rdx, (uint64_t)(uintptr_t)_h); c->rax = 0; } } /* the caller's hash object buffer is not needed */"
+            "RtBAlg *_a = rt_balg(c->rcx); if (!_a || _a->alg >= 6) c->rax = 0xC0000008u; else if (!c->rdx) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), _a->hmac); if (!_h) c->rax = 0xC0000017u; else { wr64(c->rdx, (uint64_t)(uintptr_t)_h); c->rax = 0; } } /* the caller's hash object buffer is not needed */"
         }
         "rt_api_bcrypt_hash_data" => {
             "RtHashObj *_h = rt_hash_obj(c->rcx); if (!_h || _h->done) c->rax = 0xC0000008u; else { rt_hash_update(&_h->inner, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8); c->rax = 0; }"
@@ -1615,7 +1617,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RtHashObj *_h = rt_hash_obj(c->rcx); if (!_h) c->rax = 0xC0000008u; else { _h->magic = 0; free(_h); c->rax = 0; }"
         }
         "rt_api_bcrypt_hash" => {
-            "RtBAlg *_a = rt_balg(c->rcx); uint8_t *_out = (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28); uint32_t _ol = (uint32_t)rd64(c->rsp + 0x30); if (!_a || _a->alg == 6) c->rax = 0xC0000008u; else if (!_out || _ol != rt_hash_digest_size(_a->alg)) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, _a->hmac); if (!_h) c->rax = 0xC0000017u; else { rt_hash_update(&_h->inner, (const uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20)); rt_hash_obj_finish(_h); memcpy(_out, _h->digest, _ol); free(_h); c->rax = 0; } }"
+            "RtBAlg *_a = rt_balg(c->rcx); uint8_t *_out = (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28); uint32_t _ol = (uint32_t)rd64(c->rsp + 0x30); if (!_a || _a->alg >= 6) c->rax = 0xC0000008u; else if (!_out || _ol != rt_hash_digest_size(_a->alg)) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, _a->hmac); if (!_h) c->rax = 0xC0000017u; else { rt_hash_update(&_h->inner, (const uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20)); rt_hash_obj_finish(_h); memcpy(_out, _h->digest, _ol); free(_h); c->rax = 0; } }"
         }
         // --- userenv, dbghelp, VEH ---
         "rt_api_get_user_profile_directory_w" => {

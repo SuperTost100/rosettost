@@ -479,9 +479,77 @@ static uint64_t rt_wsa_socket(int32_t af, int32_t type, int32_t proto) {
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
 }
 
+/* The transport providers WSCEnumProtocols reports: the four base protocols of the Windows
+   MSAFD Tcpip provider, all with IFS handles (a SOCKET is a file handle), which Perl checks
+   for before it makes a socket. */
+typedef struct { int32_t af, type, proto; uint32_t svc1, max_addr, msg_size; const char *name; } RtWsProto;
+static const RtWsProto g_ws_protocols[] = {
+    { 2, 1, 6, 0x00020066u, 16, 0, "MSAFD Tcpip [TCP/IP]" },
+    { 2, 2, 17, 0x00020609u, 16, 0xFFBBu, "MSAFD Tcpip [UDP/IP]" },
+    { 23, 1, 6, 0x00020066u, 28, 0, "MSAFD Tcpip [TCP/IPv6]" },
+    { 23, 2, 17, 0x00020609u, 28, 0xFFBBu, "MSAFD Tcpip [UDP/IPv6]" },
+};
+#define RT_WS_PROTO_COUNT (sizeof(g_ws_protocols) / sizeof(g_ws_protocols[0]))
+#define RT_WS_CATALOG_BASE 1001u
+#define RT_WSAPROTOCOL_INFOW_SIZE 628u
+
+/* Fills a WSAPROTOCOL_INFOW (628 bytes, no pointers, so one layout on every architecture). */
+static void rt_ws_fill_protocol(uint8_t *o, size_t i) {
+    const RtWsProto *p = &g_ws_protocols[i];
+    /* The MSAFD Tcpip provider GUID, E70F1AA0-AB8B-11CF-8CA3-00805F48A192. */
+    static const uint8_t provider[16] = { 0xA0, 0x1A, 0x0F, 0xE7, 0x8B, 0xAB, 0xCF, 0x11, 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 };
+    memset(o, 0, RT_WSAPROTOCOL_INFOW_SIZE);
+    uint32_t v;
+    memcpy(o + 0, &p->svc1, 4);                      /* dwServiceFlags1 */
+    v = 0x8u; memcpy(o + 16, &v, 4);                 /* dwProviderFlags: PFL_MATCHES_PROTOCOL_ZERO */
+    memcpy(o + 20, provider, 16);                    /* ProviderId */
+    v = RT_WS_CATALOG_BASE + (uint32_t)i; memcpy(o + 36, &v, 4); /* dwCatalogEntryId */
+    v = 1; memcpy(o + 40, &v, 4);                    /* ProtocolChain.ChainLen: BASE_PROTOCOL */
+    v = 2; memcpy(o + 72, &v, 4);                    /* iVersion */
+    memcpy(o + 76, &p->af, 4);
+    memcpy(o + 80, &p->max_addr, 4);                 /* iMaxSockAddr */
+    memcpy(o + 84, &p->max_addr, 4);                 /* iMinSockAddr */
+    memcpy(o + 88, &p->type, 4);
+    memcpy(o + 92, &p->proto, 4);
+    memcpy(o + 108, &p->msg_size, 4);                /* dwMessageSize */
+    for (size_t k = 0; p->name[k] && k < 255; k++) { uint16_t ch = (uint8_t)p->name[k]; memcpy(o + 116 + 2 * k, &ch, 2); }
+}
+
+/* WSCEnumProtocols(lpiProtocols, lpProtocolBuffer, lpdwBufferLength, lpErrno): the providers
+   whose protocol is in the zero-terminated lpiProtocols list (all when NULL). A buffer that is
+   too small gets WSAENOBUFS and the size needed. */
+static uint32_t rt_wsc_enum_protocols(const int32_t *filter, uint8_t *buf, uint32_t *len, int32_t *err) {
+    if (!len) { if (err) *err = 10014; return RT_SOCKET_ERROR; } /* WSAEFAULT */
+    size_t picked[RT_WS_PROTO_COUNT], n = 0;
+    for (size_t i = 0; i < RT_WS_PROTO_COUNT; i++) {
+        bool want = !filter;
+        for (const int32_t *f = filter; f && *f; f++) if (*f == g_ws_protocols[i].proto) want = true;
+        if (want) picked[n++] = i;
+    }
+    uint32_t need = (uint32_t)n * RT_WSAPROTOCOL_INFOW_SIZE;
+    if (!buf || *len < need) {
+        *len = need;
+        if (err) *err = 10055; /* WSAENOBUFS */
+        return RT_SOCKET_ERROR;
+    }
+    for (size_t k = 0; k < n; k++) rt_ws_fill_protocol(buf + k * RT_WSAPROTOCOL_INFOW_SIZE, picked[k]);
+    *len = need;
+    return (uint32_t)n;
+}
+
+/* WSASocket with a WSAPROTOCOL_INFO from WSCEnumProtocols: FROM_PROTOCOL_INFO (-1) arguments
+   take the provider's values. An info that names no provider of ours is WSAEINVAL. */
 static uint64_t rt_wsa_socket_ex(int32_t af, int32_t type, int32_t proto, uint64_t info, uint32_t group, uint32_t flags) {
     (void)flags; /* WSA_FLAG_OVERLAPPED sockets still complete every call synchronously */
-    if (info || group) { g_last_error = 10022; return RT_INVALID_SOCKET; }
+    if (group) { g_last_error = 10022; return RT_INVALID_SOCKET; }
+    if (info) {
+        uint32_t id = rd32(info + 36);
+        if (id < RT_WS_CATALOG_BASE || id >= RT_WS_CATALOG_BASE + RT_WS_PROTO_COUNT) { g_last_error = 10022; return RT_INVALID_SOCKET; }
+        const RtWsProto *p = &g_ws_protocols[id - RT_WS_CATALOG_BASE];
+        if (af == -1) af = p->af;
+        if (type == -1) type = p->type;
+        if (proto == -1) proto = p->proto;
+    }
     return rt_wsa_socket(af, type, proto);
 }
 
@@ -1642,6 +1710,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_wsa_socket_ex((int32_t)c->rcx, (int32_t)c->rdx, (int32_t)c->r8, c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
         }
         "rt_api_ws_closesocket" => "c->rax = rt_wsa_closesocket(c->rcx);",
+        "rt_api_wsc_enum_protocols" => {
+            "c->rax = rt_wsc_enum_protocols((const int32_t*)(uintptr_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, (int32_t*)(uintptr_t)c->r9);"
+        }
         "rt_api_ws_bind" => {
             "c->rax = rt_wsa_bind(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (int32_t)c->r8);"
         }

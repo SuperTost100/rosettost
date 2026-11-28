@@ -104,6 +104,7 @@ fn data_address(name: &str) -> Option<&'static str> {
         "_fmode" => "&g_crt_fmode",
         "_commode" => "&g_crt_commode",
         "_iob" => "g_crt_iob",
+        "__pioinfo" => "rt_crt_pioinfo()",
         "_pctype" => "&g_crt_pctype",
         "_pwctype" => "&g_crt_pwctype",
         "_ctype" => "g_crt_ctype",
@@ -1484,25 +1485,29 @@ fn crt_body(sym: &str) -> Option<Cow<'static, str>> {
         }
         "_dup" => {
             "int fd = dup(RT_I(0)); if (fd < 0) { rt_crt_fail_host(errno); RT_RETI(-1); return; } \
-             if (fd < RT_CRT_MAX_FD && RT_I(0) >= 0 && RT_I(0) < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = g_crt_fd_mode[RT_I(0)]; RT_RETI(fd);"
+             if (fd < RT_CRT_MAX_FD && RT_I(0) >= 0 && RT_I(0) < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = g_crt_fd_mode[RT_I(0)]; \
+             rt_crt_ioinfo_open(fd, fd < RT_CRT_MAX_FD ? (int)g_crt_fd_mode[fd] : 0); RT_RETI(fd);"
         }
         "_dup2" => {
             "int a = RT_I(0), b = RT_I(1); if (b < 0) { rt_crt_fail(RT_WEBADF); RT_RETI(-1); return; } if (b == 1 || b == 2) fflush(b == 1 ? stdout : stderr); \
              if (dup2(a, b) < 0) { rt_crt_fail_host(errno); RT_RETI(-1); return; } \
-             if (a >= 0 && a < RT_CRT_MAX_FD && b < RT_CRT_MAX_FD) g_crt_fd_mode[b] = g_crt_fd_mode[a]; RT_RETI(0);"
+             if (a >= 0 && a < RT_CRT_MAX_FD && b < RT_CRT_MAX_FD) g_crt_fd_mode[b] = g_crt_fd_mode[a]; \
+             rt_crt_ioinfo_open(b, b < RT_CRT_MAX_FD ? (int)g_crt_fd_mode[b] : 0); RT_RETI(0);"
         }
         "_isatty" => "RT_RETI(isatty(RT_I(0)) ? 1 : 0);",
         "_get_osfhandle" => {
-            "int fd = RT_I(0); if (!rt_crt_fd_valid(fd)) { rt_crt_fail(RT_WEBADF); RT_RET(~0ULL); return; } RT_RET(RT_HANDLE_FD_OFFSET + (uint64_t)fd);"
+            "int fd = RT_I(0); uint64_t h = rt_crt_ioinfo_handle(fd); if (h) { RT_RET(h); return; } \
+             if (!rt_crt_fd_valid(fd)) { rt_crt_fail(RT_WEBADF); RT_RET(~0ULL); return; } RT_RET(RT_HANDLE_FD_OFFSET + (uint64_t)fd);"
         }
         "_open_osfhandle" => {
             "int fd = rt_handle_to_fd(RT_A(0)); if (fd < 0 || !rt_crt_fd_valid(fd)) { rt_crt_fail(RT_WEMFILE); RT_RETI(-1); return; } \
-             if (fd < RT_CRT_MAX_FD) { int f = RT_I(1); g_crt_fd_mode[fd] = (f & RT_O_BINARY) ? RT_O_BINARY : (f & RT_O_U16TEXT) ? RT_O_U16TEXT : (f & RT_O_U8TEXT) ? RT_O_U8TEXT : (f & RT_O_WTEXT) ? RT_O_WTEXT : 0; } RT_RETI(fd);"
+             if (fd < RT_CRT_MAX_FD) { int f = RT_I(1); g_crt_fd_mode[fd] = (f & RT_O_BINARY) ? RT_O_BINARY : (f & RT_O_U16TEXT) ? RT_O_U16TEXT : (f & RT_O_U8TEXT) ? RT_O_U8TEXT : (f & RT_O_WTEXT) ? RT_O_WTEXT : 0; } rt_crt_ioinfo_open(fd, RT_I(1)); RT_RETI(fd);"
         }
         "_setmode" => "RT_RETI(rt_crt_setmode(RT_I(0), RT_I(1)));",
         "_pipe" => {
             "int fds[2]; if (!RT_A(0)) { rt_crt_fail(RT_WEINVAL); RT_RETI(-1); return; } if (pipe(fds) != 0) { rt_crt_fail_host(errno); RT_RETI(-1); return; } \
              if (RT_I(2) & RT_O_NOINHERIT) { fcntl(fds[0], F_SETFD, FD_CLOEXEC); fcntl(fds[1], F_SETFD, FD_CLOEXEC); } \
+             rt_crt_ioinfo_open(fds[0], RT_I(2)); rt_crt_ioinfo_open(fds[1], RT_I(2)); \
              wr32(RT_A(0), (uint32_t)fds[0]); wr32(RT_A(0) + 4, (uint32_t)fds[1]); RT_RETI(0);"
         }
         "_locking" => "RT_RETI(rt_crt_locking(RT_I(0), RT_I(1), (long)RT_I(2)));",

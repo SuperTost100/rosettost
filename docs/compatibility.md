@@ -27,7 +27,9 @@ These are the official Windows builds, translated and run with `rosettost run` (
 | Ninja 1.13.2                | x64           | Builds a two-step `build.ninja` whose rules run native programs, then finds nothing to do on the second run   |
 | just 1.59.0                 | x64           | Lists a justfile's recipes and runs recipes with arguments through `/bin/sh`                                  |
 | bat 0.27.0                  | x64           | Prints a Lua file with syntax highlighting                                                                     |
-| Perl 5.32 (Strawberry Perl) | x64           | `perl -e` scripts, and ExifTool 13.64 reading the size and comment of a PNG (with `--allow-stubs`, see below) |
+| Perl 5.32 (Strawberry Perl) | x64           | `perl -e` scripts, TCP sockets, and ExifTool 13.64 reading the size and comment of a PNG                      |
+| aria2 1.37.0                | x64           | Downloads a file from a local HTTP server, over one connection and over four, to the same bytes               |
+| ImageMagick 7.1.2 (Q16)     | x64           | `magick` resizes a PNG to half its size on OpenMP threads (with `--allow-stubs`, see below)                   |
 
 Python loads its extension modules by name, so pass the ones a script needs with `--load-dll`:
 
@@ -41,10 +43,10 @@ Perl does the same with its XS modules, which ExifTool's package keeps in `exift
 E=exiftool_files
 DLLS=""
 for m in Fcntl POSIX File/Glob List/Util Cwd Encode Time/HiRes Data/Dumper Digest/MD5 MIME/Base64 IO Storable Compress/Raw/Zlib re mro; do DLLS="$DLLS --load-dll $E/lib/auto/$m/${m##*/}.xs.dll"; done
-rosettost run --allow-stubs $DLLS $E/perl.exe -- $E/exiftool.pl photo.png
+rosettost run $DLLS $E/perl.exe -- $E/exiftool.pl photo.png
 ```
 
-Perl imports `WSCEnumProtocols` and msvcrt's `__pioinfo` table, which Rosettost doesn't lower yet. `--allow-stubs` links them as stubs, and Perl doesn't use them for the tasks above.
+ImageMagick imports five GDI+ calls (`GdipLoadImageFromFile` and others) and urlmon's `URLDownloadToFileA`, which belong to the GUI lowerings and aren't there yet. `--allow-stubs` links them as stubs, and `magick` doesn't call them to read, resize and write PNG files.
 
 ### GUI apps
 
@@ -77,7 +79,7 @@ The lifted CPUID reports exactly the x64 set above, so code behind a CPUID check
 
 - **C runtime.** About 1,100 exports of `msvcrt.dll` (MinGW apps), the UCRT (`ucrtbase.dll` and the `api-ms-win-crt-*` DLLs of MSVC `/MD` apps) and `vcruntime140.dll`: startup and exit handlers, stdio with the Windows `FILE` layout, file descriptors, the Windows `printf` and `scanf` rules, strings, wide strings, locale, time, math, threads, signals and `setjmp`/`longjmp`. Details in [scope.md](scope.md#the-c-runtime).
 - **Exceptions.** Structured exceptions (`__try`/`__except`/`__finally`, `RaiseException`, vectored handlers, the unhandled-exception filter) and C++ exceptions work on x64, ARM64 and x86, both when the handlers are guest code (MinGW, MSVC `/MT`) and when they are C runtime imports (`/MD`, `__CxxFrameHandler3` and `__CxxFrameHandler4`). Divide errors, `int3`, `ud2` and ARM64 `brk` raise the matching Windows exception. Details in [scope.md](scope.md#exceptions).
-- **System APIs.** Kernel objects and `WaitForMultipleObjects`, I/O completion ports, native child processes with pipes (also the unnamed pipes Rust makes with `NtCreateNamedPipeFile`), named pipes and inherited handles, the Windows file calls on the Mac's own disk, Winsock over BSD sockets, the system root certificates through crypt32, tokens and SIDs for the current user, random numbers and hashes, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files, serial ports and the `KUSER_SHARED_DATA` page. Calls that can't work on a Mac fail with the documented Windows error.
+- **System APIs.** Kernel objects and `WaitForMultipleObjects`, I/O completion ports, native child processes with pipes (also the unnamed pipes Rust makes with `NtCreateNamedPipeFile`), named pipes and inherited handles, the Windows file calls on the Mac's own disk, Winsock over BSD sockets, the network adapters and addresses (`GetAdaptersAddresses`) from the host's interfaces, the system root certificates through crypt32, tokens and SIDs for the current user, random numbers, hashes, AES and PBKDF2 through bcrypt (no RSA or elliptic-curve keys yet), the MSVC OpenMP runtime (`vcomp140.dll`) on threads of the app's own, `FormatMessage`, versions (Windows 10 22H2), locale data (en-US), INI files, serial ports and the `KUSER_SHARED_DATA` page. Calls that can't work on a Mac fail with the documented Windows error.
 - **Registry.** `advapi32` keys and values go to `CFPreferences` plists in `~/Library/Preferences/`.
 - **Classic Win32 GUI.** A window manager and GDI rasterizer of Rosettost's own, written against Windows behaviour and drawn into AppKit windows: messages and timers, dialogs from resources, the standard controls, the comctl32 controls (tree view, list view, toolbar, status bar, tabs and others), the common file dialogs as Mac open and save panels, the clipboard on `NSPasteboard`, and menus in the Mac menu bar. Quit (<kbd>Cmd</kbd>+<kbd>Q</kbd>) sends `WM_CLOSE`, so the app shuts down through its own code. Apps draw the classic Windows look, because there are no visual styles, and printing fails as it does with no printer installed.
 

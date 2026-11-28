@@ -3066,6 +3066,10 @@ typedef struct {
     uint64_t arg2, arg3;     /* second and third start arguments (thread pool callbacks) */
     void (*on_exit)(void *); /* runs after the start routine returns */
     void *on_exit_arg;
+    /* A runtime worker (the OpenMP team threads) runs this host function instead of guest code
+       at start_va; it gets the top of the thread's guest stack for the guest calls it makes. */
+    uint64_t (*native_start)(void *arg, uint64_t guest_stack_top);
+    void *native_arg;
     uint32_t win_tid;
     pthread_t tid;
     pthread_mutex_t mu;
@@ -3201,22 +3205,27 @@ static void *rt_thread_trampoline(void *p) {
 #endif
     rt_loader_thread_attach(rt_guest_stack_top(stack));
     CpuState cpu; memset(&cpu, 0, sizeof(cpu));
+    uint64_t ret_val;
+    if (slot->native_start) {
+        ret_val = slot->native_start(slot->native_arg, rt_guest_stack_top(stack));
+    } else {
 #ifdef RT_ARCH_ARM64
-    cpu.sp = rt_guest_stack_top(stack);
-    cpu.x[18] = rt_teb_base();
-    cpu.x[0] = slot->param;
-    cpu.x[1] = slot->arg2;
-    cpu.x[2] = slot->arg3;
-    rt_call_indirect(&cpu, slot->start_va, 0ULL);
-    uint64_t ret_val = cpu.x[0];
+        cpu.sp = rt_guest_stack_top(stack);
+        cpu.x[18] = rt_teb_base();
+        cpu.x[0] = slot->param;
+        cpu.x[1] = slot->arg2;
+        cpu.x[2] = slot->arg3;
+        rt_call_indirect(&cpu, slot->start_va, 0ULL);
+        ret_val = cpu.x[0];
 #else
-    cpu.rsp = rt_guest_stack_top(stack);
-    cpu.rcx = slot->param;
-    cpu.rdx = slot->arg2;
-    cpu.r8 = slot->arg3;
-    rt_call_indirect(&cpu, slot->start_va, 0ULL);
-    uint64_t ret_val = cpu.rax;
+        cpu.rsp = rt_guest_stack_top(stack);
+        cpu.rcx = slot->param;
+        cpu.rdx = slot->arg2;
+        cpu.r8 = slot->arg3;
+        rt_call_indirect(&cpu, slot->start_va, 0ULL);
+        ret_val = cpu.rax;
 #endif
+    }
     slot->exit_code = (uint32_t)ret_val;
     rt_loader_thread_detach(rt_guest_stack_top(stack));
     rt_stack_unregister((uint64_t)(uintptr_t)stack);
@@ -3272,6 +3281,65 @@ static uint64_t rt_win_create_thread_ex(uint64_t start_va, uint64_t param, uint6
 static uint64_t rt_win_create_thread(uint64_t start_va, uint64_t param, uint32_t *tid_out) {
     return rt_win_create_thread_ex(start_va, param, 0, 0, 0, NULL, NULL, tid_out);
 }
+
+#ifndef RT_ARCH_X86
+/* A guest thread (TEB, guest stack, DLL thread notifications) that runs the host function `fn`
+   instead of guest code. Returns its thread handle, or 0 with the last error set. */
+static uint64_t rt_win_create_native_thread(uint64_t (*fn)(void *, uint64_t), void *arg) {
+    uint64_t h = rt_win_create_thread_ex(0, 0, 0, 0, 4u /* CREATE_SUSPENDED */, NULL, NULL, NULL);
+    if (!h) return 0;
+    RtThreadSlot *slot = &g_threads[h - RT_HANDLE_THREAD_OFFSET];
+    pthread_mutex_lock(&slot->mu);
+    slot->native_start = fn;
+    slot->native_arg = arg;
+    slot->suspended = false;
+    pthread_cond_broadcast(&slot->cv);
+    pthread_mutex_unlock(&slot->mu);
+    return h;
+}
+
+/* Calls guest `fn(args...)` (pointer-sized arguments, the normal x64 or ARM64 convention) on the
+   guest stack below `stack_top`, from the registers in `base`, or from zeroed ones with this
+   thread's TEB for a native worker. Returns the integer result. */
+static uint64_t rt_guest_call_at(const CpuState *base, uint64_t stack_top, uint64_t fn, int nargs, const uint64_t *args) {
+    CpuState cb;
+    if (base) cb = *base; else memset(&cb, 0, sizeof(cb));
+#ifdef RT_ARCH_ARM64
+    int stack_args = nargs > 8 ? nargs - 8 : 0;
+    cb.sp = (stack_top - 0x100u - 8u * (uint64_t)stack_args) & ~0xFULL;
+    if (!base) cb.x[18] = rt_teb_base();
+    for (int i = 0; i < 8; i++) cb.x[i] = i < nargs ? args[i] : 0;
+    for (int i = 8; i < nargs; i++) wr64(cb.sp + 8u * (uint64_t)(i - 8), args[i]);
+    cb.x[30] = 0;
+    rt_call_indirect(&cb, fn, 0ULL);
+    return cb.x[0];
+#else
+    int stack_args = nargs > 4 ? nargs - 4 : 0;
+    cb.rsp = ((stack_top - 0x100u - 8u * (uint64_t)stack_args) & ~0xFULL) - 0x20u;
+    uint64_t *regs[4] = { &cb.rcx, &cb.rdx, &cb.r8, &cb.r9 };
+    for (int i = 0; i < 4; i++) {
+        *regs[i] = i < nargs ? args[i] : 0;
+        memcpy(cb.xmm[i], regs[i], 8); /* a double passed by value also travels in xmm0-3 */
+    }
+    for (int i = 4; i < nargs; i++) wr64(cb.rsp + 8u * (uint64_t)i, args[i]);
+    rt_call_indirect(&cb, fn, 0ULL);
+    return cb.rax;
+#endif
+}
+#else
+/* shortcut: x86 guests start no native workers (no x86 vcomp adapters exist yet); add the x86
+   path to rt_thread_trampoline when they do. */
+static uint64_t rt_win_create_native_thread(uint64_t (*fn)(void *, uint64_t), void *arg) {
+    (void)fn; (void)arg;
+    g_last_error = 50; /* ERROR_NOT_SUPPORTED */
+    return 0;
+}
+static uint64_t rt_guest_call_at(const CpuState *base, uint64_t stack_top, uint64_t fn, int nargs, const uint64_t *args) {
+    (void)base; (void)stack_top; (void)fn; (void)nargs; (void)args;
+    rt_trap("native workers calling guest code are not available for x86 guests");
+    return 0;
+}
+#endif
 
 /* The slot index a thread handle value encodes, or -1. */
 static int rt_thread_handle_index(uint64_t h) {
