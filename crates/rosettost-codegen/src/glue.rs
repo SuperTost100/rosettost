@@ -1479,7 +1479,12 @@ pub const GLUE_FILE_MAPPING_C: &str = r#"
 /* Pagefile-backed mappings (no file) are POSIX shared memory objects, so every view of one
    mapping sees the same pages. Named ones keep their shm name ("/rt<uid><hash>"), which lets
    other converted processes open them; unnamed ones are unlinked at once. */
-typedef struct { bool in_use; int fd; uint32_t prot; size_t size; char name[256]; char shm[40]; } RtFileMap;
+/* access: the FILE_MAP_* rights of the handle (all of them unless OpenFileMapping asked for less).
+   shortcut: a named mapping's name lives as long as this process has a handle to it; another
+   process keeps its own handles and views, but once this process closes its last handle the name
+   is gone for processes that open it later. Count users in the shared object itself if
+   converted apps need a name to outlive its creator. */
+typedef struct { bool in_use; int fd; uint32_t prot; uint32_t access; size_t size; char name[256]; char shm[40]; } RtFileMap;
 typedef struct { void *addr; size_t len; } RtMapView;
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
@@ -1520,6 +1525,7 @@ static uint64_t rt_map_add_locked(int fd, uint32_t prot, size_t size, const char
             g_file_maps[i].fd = fd;
             g_file_maps[i].prot = prot;
             g_file_maps[i].size = size;
+            g_file_maps[i].access = 0xF001Fu;
             snprintf(g_file_maps[i].name, sizeof(g_file_maps[i].name), "%s", name ? name : "");
             snprintf(g_file_maps[i].shm, sizeof(g_file_maps[i].shm), "%s", shm ? shm : "");
             return RT_HANDLE_MAP_OFFSET + i;
@@ -1592,12 +1598,13 @@ static uint64_t rt_win_create_file_mapping_ex(uint64_t hfile, uint32_t fl_protec
 }
 
 /* OpenFileMapping: a mapping of this process, or a pagefile-backed one another process made. */
-static uint64_t rt_win_open_file_mapping(const char *name) {
+static uint64_t rt_win_open_file_mapping(uint32_t access, const char *name) {
     name = rt_map_strip_ns(name);
     if (!name || !*name) { g_last_error = 87; return 0; }
     rt_register_typed_closer(rt_close_file_map_handle);
     pthread_mutex_lock(&g_maps_mu);
     uint64_t h = rt_map_find_named_locked(name);
+    if (h) g_file_maps[h - RT_HANDLE_MAP_OFFSET].access = access;
     pthread_mutex_unlock(&g_maps_mu);
     if (h) return h;
     char shm[40];
@@ -1609,6 +1616,7 @@ static uint64_t rt_win_open_file_mapping(const char *name) {
     size_t size = fstat(fd, &st) == 0 ? (size_t)st.st_size : 0;
     pthread_mutex_lock(&g_maps_mu);
     h = rt_map_add_locked(fd, 0x04u, size, name, shm);
+    if (h) g_file_maps[h - RT_HANDLE_MAP_OFFSET].access = access;
     pthread_mutex_unlock(&g_maps_mu);
     if (!h) close(fd);
     return h;
@@ -1652,6 +1660,7 @@ static uint64_t rt_win_create_file_mapping(uint64_t hfile, uint32_t fl_protect, 
             g_file_maps[i].in_use = true;
             g_file_maps[i].fd = owned_fd;
             g_file_maps[i].prot = fl_protect;
+            g_file_maps[i].access = 0xF001Fu;
             g_file_maps[i].size = req_size;
             pthread_mutex_unlock(&g_maps_mu);
             return RT_HANDLE_MAP_OFFSET + i;
@@ -1670,9 +1679,18 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     if (!g_file_maps[idx].in_use) { pthread_mutex_unlock(&g_maps_mu); g_last_error = 6; return 0; }
     int fd = g_file_maps[idx].fd;
     size_t map_sz = g_file_maps[idx].size;
+    uint32_t sec_prot = g_file_maps[idx].prot & 0xFFu, granted = g_file_maps[idx].access;
     pthread_mutex_unlock(&g_maps_mu);
 
     uint64_t off = ((uint64_t)off_hi << 32) | off_lo;
+    /* The view needs both the section's protection and the handle's rights. */
+    bool wants_write = (access & 2u) != 0 && (access & 0xF001Fu) != 0x1u;
+    bool section_writable = sec_prot == 0x04u || sec_prot == 0x40u;
+    bool handle_writes = (granted & 2u) != 0, handle_reads = (granted & 6u) != 0;
+    if ((wants_write && (!section_writable || !handle_writes)) || (!wants_write && !handle_reads)) { g_last_error = 5; return 0; }
+    if (off % 0x10000u) { g_last_error = 1132; return 0; } /* ERROR_MAPPED_ALIGNMENT */
+    /* A view may not reach past the section: the pages beyond a shared memory object fault. */
+    if (map_sz && (off > map_sz || (len && len > map_sz - off))) { g_last_error = 5; return 0; }
     if (len == 0) {
         if (map_sz > off) len = map_sz - (size_t)off;
         else if (fd >= 0) { struct stat st; if (fstat(fd, &st) == 0 && (uint64_t)st.st_size > off) len = (size_t)((uint64_t)st.st_size - off); }

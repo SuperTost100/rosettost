@@ -256,7 +256,21 @@ void entry(void) {
     char *a1 = (char *)MapViewOfFile(anon, FILE_MAP_WRITE, 0, 0, 0), *a2 = (char *)MapViewOfFile(anon, FILE_MAP_READ, 0, 0, 0);
     if (a1) a1[4000] = 'z';
     check("unnamed_mapping_views_share", a1 && a2 && a1 != a2 && a2[4000] == 'z');
+    SetLastError(0);
+    check_num("view_past_section_end", MapViewOfFile(anon, FILE_MAP_READ, 0, 0, 3 * 4096) == NULL && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
     UnmapViewOfFile(a1); UnmapViewOfFile(a2); CloseHandle(anon);
+    /* Views need the section's protection and the handle's rights. */
+    HANDLE ro = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READONLY, 0, 4096, "rosettost-fixture-ro");
+    SetLastError(0);
+    check_num("write_view_of_read_only_section", ro && MapViewOfFile(ro, FILE_MAP_WRITE, 0, 0, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+    HANDLE rw = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rosettost-fixture-rw");
+    HANDLE rdonly = OpenFileMappingA(FILE_MAP_READ, FALSE, "rosettost-fixture-rw");
+    SetLastError(0);
+    check_num("write_view_needs_write_right", rdonly && MapViewOfFile(rdonly, FILE_MAP_WRITE, 0, 0, 0) == NULL && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
+    char *rview = rdonly ? (char *)MapViewOfFile(rdonly, FILE_MAP_READ, 0, 0, 0) : NULL;
+    check("read_view_with_read_right", rview != NULL);
+    UnmapViewOfFile(rview);
+    CloseHandle(rdonly); CloseHandle(rw); CloseHandle(ro);
 
     /* Console calls on a redirected handle behave like Windows. */
     SetLastError(0);

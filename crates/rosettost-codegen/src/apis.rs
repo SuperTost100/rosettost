@@ -140,10 +140,10 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_create_file_mapping_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (const char*)(uintptr_t)rd64(c->rsp + 0x28));"
         }
         "rt_api_open_file_mapping_a" => {
-            "c->rax = rt_win_open_file_mapping((const char*)(uintptr_t)c->r8);"
+            "c->rax = rt_win_open_file_mapping((uint32_t)c->rcx, (const char*)(uintptr_t)c->r8);"
         }
         "rt_api_open_file_mapping_w" => {
-            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)c->r8; if (!_wn || !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else c->rax = rt_win_open_file_mapping(_n);"
+            "char _n[512]; const uint16_t *_wn = (const uint16_t*)(uintptr_t)c->r8; if (!_wn || !rt_utf16_to_utf8(_wn, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else c->rax = rt_win_open_file_mapping((uint32_t)c->rcx, _n);"
         }
         "rt_api_map_view_of_file" => {
             "c->rax = rt_win_map_view_of_file(c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9, (size_t)rd64(c->rsp + 0x20));"
