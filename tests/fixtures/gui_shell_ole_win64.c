@@ -82,6 +82,12 @@ static void test_wsprintf(void) {
         for (int k = 0; k < 8; k++) af[k] = (char)('a' + k);
         wsprintfA(a, "[%.8s]", af);
         check("wsprintfa_precision_bounds_read", seq(a, "[abcdefgh]"));
+        /* the same with the argument in the other width, which converts as it reads */
+        wsprintfW(b, L"[%.8S]", af);
+        check_w("wsprintf_precision_bounds_read_narrow_arg", b, L"[abcdefgh]");
+        for (int k = 0; k < 8; k++) { wf[k] = (WCHAR)('A' + k); }
+        wsprintfA(a, "[%.8S]", wf);
+        check("wsprintfa_precision_bounds_read_wide_arg", seq(a, "[ABCDEFGH]"));
     }
     n = wsprintfA(a, "%s-%S-%d-%c-%C", "a", L"b", -7, 'z', L'Q');
     check("wsprintfa_mixed", seq(a, "a-b--7-z-Q") && n == 10);

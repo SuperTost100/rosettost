@@ -124,6 +124,28 @@ static void rt_loader_unlock(void) { pthread_mutex_unlock(&g_loader_mu); }
 #define RT_MOD_VA(off) (g_image_base + (uint64_t)(off))
 #endif
 
+/* DisableThreadLibraryCalls: rows whose DllMain gets no DLL_THREAD_ATTACH or DETACH. */
+static bool g_mod_no_thread_calls[RT_MOD_INIT_COUNT + 1];
+
+/* DisableThreadLibraryCalls(hLibModule). Windows documents that the call fails for a DLL with
+   static TLS, which keeps its thread notifications (its TLS blocks depend on them); it names no
+   error code, so ERROR_NOT_SUPPORTED stands for it. An address that is no loaded module fails
+   with ERROR_MOD_NOT_FOUND. */
+static uint64_t rt_win_disable_thread_library_calls(uint64_t hmod) {
+    for (int i = 0; i < RT_MOD_INIT_COUNT; i++) {
+        if (RT_MOD_VA(g_mod_inits[i].mod_offset) != hmod) continue;
+        if (g_mod_inits[i].tls >= 0) { g_last_error = 50; return 0; }
+        __atomic_store_n(&g_mod_no_thread_calls[i], true, __ATOMIC_RELEASE);
+        return 1;
+    }
+    /* A module with neither DllMain nor TLS has no row and gets no notifications anyway. */
+    for (size_t i = 0; i < sizeof(g_mod_meta) / sizeof(g_mod_meta[0]); i++) {
+        if (RT_MOD_VA(g_mod_meta[i].rva_offset) == hmod) return 1;
+    }
+    g_last_error = 126;
+    return 0;
+}
+
 /* Calls the guest function at `va` as fn(a0, a1, a2) (stdcall on x86, like DllMain and
    PIMAGE_TLS_CALLBACK) on a fresh frame just below `stack_top`, and returns its result. */
 static uint64_t rt_guest_call3(uint64_t stack_top, uint64_t va, uint64_t a0, uint64_t a1, uint64_t a2) {
@@ -174,6 +196,7 @@ static bool rt_notify_module(uint64_t stack_top, int i, uint32_t reason, uint64_
     const RtModInit *m = &g_mod_inits[i];
     if (m->tls >= 0) rt_tls_run_callbacks(stack_top, m->tls, reason);
     if (m->entry_rva == 0) return true;
+    if ((reason == 2u || reason == 3u) && __atomic_load_n(&g_mod_no_thread_calls[i], __ATOMIC_ACQUIRE)) return true;
     uint64_t r = rt_guest_call3(stack_top, RT_MOD_VA(m->mod_offset + m->entry_rva),
                                 RT_MOD_VA(m->mod_offset), reason, reserved);
     return (uint32_t)r != 0u;

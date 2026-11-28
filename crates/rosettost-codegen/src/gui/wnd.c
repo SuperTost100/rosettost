@@ -1313,9 +1313,20 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
 #define DWL_DLGPROC 8
 #define DWL_USER 16
 
+/* 64-bit user32 keeps pointer-sized values out of GetWindowLong and SetWindowLong: the window
+   procedure, the instance and the parent fail with ERROR_INVALID_INDEX there. */
+static bool rt_wnd_long_index_bad(int idx, int size) {
+#ifdef RT_ARCH_X86
+    (void)idx; (void)size;
+    return false;
+#else
+    return size == 4 && (idx == GWL_WNDPROC || idx == GWL_HINSTANCE || idx == GWL_HWNDPARENT);
+#endif
+}
 static uint64_t rt_wnd_get_long(uint64_t hwnd, int idx, int size, bool unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) { g_last_error = 1400; return 0; }
+    if (rt_wnd_long_index_bad(idx, size)) { g_last_error = 1413; return 0; }
     if (idx >= 0) {
         if (idx + size > w->nextra) { g_last_error = 1413; return 0; } /* ERROR_INVALID_INDEX */
         uint64_t v = 0; memcpy(&v, w->extra + idx, (size_t)size);
@@ -1337,6 +1348,7 @@ static uint64_t rt_wnd_get_long(uint64_t hwnd, int idx, int size, bool unicode) 
 static uint64_t rt_wnd_set_long(uint64_t hwnd, int idx, uint64_t val, int size, bool unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) { g_last_error = 1400; return 0; }
+    if (rt_wnd_long_index_bad(idx, size)) { g_last_error = 1413; return 0; }
     uint64_t old = 0;
     if (idx >= 0) {
         if (idx + size > w->nextra) { g_last_error = 1413; return 0; }

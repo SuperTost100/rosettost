@@ -836,10 +836,6 @@ comctl32 PropertySheetW rt_api_property_sheet
 comctl32 CreateToolbarEx rt_api_create_toolbar_ex
 comctl32 CreateMappedBitmap rt_api_create_mapped_bitmap
 comctl32 #8 rt_api_create_mapped_bitmap
-user32 wsprintfA rt_api_wsprintf_a
-user32 wsprintfW rt_api_wsprintf_w
-user32 wvsprintfA rt_api_wvsprintf_a
-user32 wvsprintfW rt_api_wvsprintf_w
 user32 ShowOwnedPopups rt_api_show_owned_popups
 user32 DrawAnimatedRects rt_api_draw_animated_rects
 user32 DrawFrameControl rt_api_draw_frame_control

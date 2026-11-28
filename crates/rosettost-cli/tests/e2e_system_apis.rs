@@ -1,7 +1,7 @@
 //! End-to-end tests for the system API lowerings: kernel objects and waits, child processes
-//! and pipes, file system calls, system information, sockets and security. Each test
-//! cross-compiles a `tests/fixtures/glue_*.c` fixture with MinGW, translates it to a host
-//! binary and runs it. Fixtures print `ok <check>` or `FAIL <check>` per check.
+//! and pipes, file system calls, system information, sockets, IDN conversions and security.
+//! Each test cross-compiles a `tests/fixtures/glue_*.c` fixture with MinGW, translates it to a
+//! host binary and runs it. Fixtures print `ok <check>` or `FAIL <check>` per check.
 
 mod common;
 
@@ -156,6 +156,103 @@ fn sockets_behave_like_winsock() {
 }
 
 #[test]
+fn console_program_helpers_behave_like_windows() {
+    let tmp = fresh_dir("console_apps");
+    let libs = [
+        "-luser32",
+        "-lshell32",
+        "-lole32",
+        "-lnetapi32",
+        "-ladvapi32",
+    ];
+    let Some(bin) = build_fixture(&tmp, "glue_console_apps_win64", &libs) else {
+        return;
+    };
+    let out = Command::new(&bin)
+        .current_dir(&tmp)
+        .env("ROSETTOST_HEADLESS_GUI", "1")
+        .output()
+        .unwrap();
+    assert_all_checks_passed(&out, "glue_console_apps=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn idn_conversions_behave_like_normaliz() {
+    let tmp = fresh_dir("idn");
+    let Some(bin) = build_fixture(&tmp, "glue_idn_win64", &["-lnormaliz"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_idn=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ldap_behaves_like_wldap32() {
+    // The fixture runs its own LDAP server on 127.0.0.1, so nothing outside the test is needed.
+    let tmp = fresh_dir("ldap");
+    let Some(bin) = build_fixture(&tmp, "glue_ldap_win64", &["-lwldap32", "-lws2_32"]) else {
+        return;
+    };
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_ldap=ok");
+
+    // The same program as a 32-bit app: the cdecl calls and the x86 layouts of LDAP,
+    // LDAPMessage and berval. -fno-builtin keeps GCC from turning the fixture's string loops
+    // into calls to a C library it doesn't link.
+    if !common::require_tool("i686-w64-mingw32-gcc") {
+        return;
+    }
+    let exe = tmp.join("glue_ldap_x86.exe");
+    let status = Command::new("i686-w64-mingw32-gcc")
+        .args(["-O2", "-fno-builtin", "-nostdlib", "-e", "_entry"])
+        .arg(repo_root().join("tests/fixtures/glue_ldap_win64.c"))
+        .arg("-o")
+        .arg(&exe)
+        .args(["-lwldap32", "-lws2_32", "-lkernel32"])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to compile the x86 LDAP fixture");
+    let bin = tmp.join("glue_ldap_x86");
+    let conv = Command::new(env!("CARGO_BIN_EXE_rosettost"))
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    assert_all_checks_passed(&out, "glue_ldap=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// True when the host has a CA bundle for the ROOT certificate store to serve (the same paths
+/// the glue reads).
+fn host_has_ca_bundle() -> bool {
+    if std::env::var_os("SSL_CERT_FILE").is_some_and(|p| Path::new(&p).is_file()) {
+        return true;
+    }
+    let paths: &[&str] = if cfg!(target_os = "macos") {
+        &["/etc/ssl/cert.pem"]
+    } else {
+        &[
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/ssl/cert.pem",
+        ]
+    };
+    paths.iter().any(|p| Path::new(p).is_file())
+}
+
+#[test]
 fn security_tokens_descriptors_and_hashes() {
     let tmp = fresh_dir("security");
     let libs = [
@@ -169,7 +266,13 @@ fn security_tokens_descriptors_and_hashes() {
     let Some(bin) = build_fixture(&tmp, "glue_security_win64", &libs) else {
         return;
     };
-    let out = Command::new(&bin).current_dir(&tmp).output().unwrap();
+    let mut cmd = Command::new(&bin);
+    cmd.current_dir(&tmp);
+    if !host_has_ca_bundle() {
+        eprintln!("no CA bundle on this host: skipping the ROOT certificate store content checks");
+        cmd.env("ROSETTOST_NO_CA_BUNDLE", "1");
+    }
+    let out = cmd.output().unwrap();
     assert_all_checks_passed(&out, "glue_security=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
