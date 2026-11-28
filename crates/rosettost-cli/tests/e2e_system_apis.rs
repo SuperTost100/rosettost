@@ -96,3 +96,16 @@ fn child_processes_pipes_and_named_pipes() {
     assert_all_checks_passed(&out, "glue_process=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn file_system_calls_follow_windows_rules() {
+    let tmp = fresh_dir("files");
+    let Some(bin) = build_fixture(&tmp, "glue_files_win64", &[]) else {
+        return;
+    };
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let out = Command::new(&bin).current_dir(&work).output().unwrap();
+    assert_all_checks_passed(&out, "glue_files=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}

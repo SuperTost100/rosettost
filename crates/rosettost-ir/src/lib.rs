@@ -547,30 +547,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "fstat -> FILE_TYPE_*",
             "rt_api_get_file_type"
         ),
-        ("kernel32.dll", "GetFileAttributesW") => glue!(
-            "kernel32!GetFileAttributesW",
-            Feature::FileIo,
-            "stat -> FILE_ATTRIBUTE_*",
-            "rt_api_get_file_attributes_w"
-        ),
-        ("kernel32.dll", "GetFileAttributesExW") => glue!(
-            "kernel32!GetFileAttributesExW",
-            Feature::FileIo,
-            "stat -> WIN32_FILE_ATTRIBUTE_DATA",
-            "rt_api_get_file_attributes_ex_w"
-        ),
-        ("kernel32.dll", "SetFileAttributesW") => glue!(
-            "kernel32!SetFileAttributesW",
-            Feature::FileIo,
-            "chmod/return 1",
-            "rt_api_return_one"
-        ),
-        ("kernel32.dll", "GetFileInformationByHandle") => glue!(
-            "kernel32!GetFileInformationByHandle",
-            Feature::FileIo,
-            "fstat -> BY_HANDLE_FILE_INFORMATION",
-            "rt_api_get_file_info_by_handle"
-        ),
         ("kernel32.dll", "GetFullPathNameW") => glue!(
             "kernel32!GetFullPathNameW",
             Feature::FileIo,
@@ -583,11 +559,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             "host $TMPDIR as C:\\..., UTF-16",
             "rt_api_get_temp_path_w"
         ),
-        ("kernel32.dll", "GetDriveTypeW") => direct!(
-            "kernel32!GetDriveTypeW",
-            "DRIVE_FIXED (3)",
-            "rt_api_get_drive_type"
-        ),
         ("kernel32.dll", "LockFileEx") => glue!(
             "kernel32!LockFileEx",
             Feature::FileIo,
@@ -599,36 +570,6 @@ pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
             Feature::FileIo,
             "fcntl F_UNLCK",
             "rt_api_unlock_file_ex"
-        ),
-        ("kernel32.dll", "GetOverlappedResult") => glue!(
-            "kernel32!GetOverlappedResult",
-            Feature::FileIo,
-            "synchronous I/O result",
-            "rt_api_return_one"
-        ),
-        ("kernel32.dll", "FindFirstFileW") => glue!(
-            "kernel32!FindFirstFileW",
-            Feature::FileIo,
-            "opendir/readdir glob",
-            "rt_api_find_first_file_w"
-        ),
-        ("kernel32.dll", "FindFirstFileExW") => glue!(
-            "kernel32!FindFirstFileExW",
-            Feature::FileIo,
-            "opendir/readdir glob",
-            "rt_api_find_first_file_ex_w"
-        ),
-        ("kernel32.dll", "FindNextFileW") => glue!(
-            "kernel32!FindNextFileW",
-            Feature::FileIo,
-            "readdir next match",
-            "rt_api_find_next_file_w"
-        ),
-        ("kernel32.dll", "FindClose") => glue!(
-            "kernel32!FindClose",
-            Feature::FileIo,
-            "closedir",
-            "rt_api_find_close"
         ),
 
         // --- File Mapping ---

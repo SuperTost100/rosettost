@@ -36,7 +36,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
         "rt_api_get_utf8_cp" => "c->rax = 65001ULL;",
         "rt_api_get_default_lcid" => "c->rax = 0x0409ULL;",
-        "rt_api_get_drive_type" => "c->rax = 3ULL;", /* DRIVE_FIXED */
         "rt_api_query_performance_counter" => {
             "if (c->rcx) wr64(c->rcx, rt_monotonic_ns()); c->rax = 1;"
         }
@@ -86,10 +85,10 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
             "c->rax = rt_win_read_file(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_create_file_a" => {
-            "c->rax = rt_win_create_file_a((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20));"
+            "c->rax = rt_win_create_file_ex((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
         }
         "rt_api_create_file_w" => {
-            "c->rax = rt_win_create_file_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20));"
+            "c->rax = rt_win_create_file_ex_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
         }
         "rt_api_close_handle" => "c->rax = rt_win_close_handle(c->rcx);",
         "rt_api_get_file_size" => {
@@ -120,15 +119,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         }
         "rt_api_flush_file_buffers" => "c->rax = rt_win_flush_file_buffers(c->rcx);",
         "rt_api_get_file_type" => "c->rax = rt_win_get_file_type(c->rcx);",
-        "rt_api_get_file_attributes_w" => {
-            "c->rax = rt_win_get_file_attributes_w((const uint16_t*)(uintptr_t)c->rcx);"
-        }
-        "rt_api_get_file_attributes_ex_w" => {
-            "c->rax = rt_win_get_file_attributes_ex_w((const uint16_t*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->r8);"
-        }
-        "rt_api_get_file_info_by_handle" => {
-            "c->rax = rt_win_get_file_info_by_handle(c->rcx, (void*)(uintptr_t)c->rdx);"
-        }
         "rt_api_get_full_path_name_w" => {
             "c->rax = rt_win_get_full_path_name_w((const uint16_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint16_t*)(uintptr_t)c->r8, (uint64_t*)(uintptr_t)c->r9);"
         }
@@ -141,16 +131,6 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_unlock_file_ex" => {
             "c->rax = rt_win_unlock_file_ex(c->rcx, (uint32_t)c->r8, (uint32_t)c->r9, (const void*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
-        "rt_api_find_first_file_w" => {
-            "c->rax = rt_win_find_first_file_w((const uint16_t*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_find_first_file_ex_w" => {
-            "c->rax = rt_win_find_first_file_w((const uint16_t*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->r8);"
-        }
-        "rt_api_find_next_file_w" => {
-            "c->rax = rt_win_find_next_file_w(c->rcx, (void*)(uintptr_t)c->rdx);"
-        }
-        "rt_api_find_close" => "c->rax = rt_win_find_close(c->rcx);",
 
         // --- File Mapping ---
         "rt_api_create_file_mapping_w" => {

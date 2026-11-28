@@ -317,6 +317,13 @@ static uint32_t rt_errno_to_win32(int err) {
     case ENOSPC: return 112;
     case EROFS: return 19;
     case EPIPE: return 109; /* ERROR_BROKEN_PIPE */
+    case ENOTEMPTY: return 145; /* ERROR_DIR_NOT_EMPTY */
+    case EXDEV: return 17;      /* ERROR_NOT_SAME_DEVICE */
+    case ELOOP: return 1921;    /* ERROR_CANT_RESOLVE_FILENAME */
+    case EBUSY: return 170;     /* ERROR_BUSY */
+    case EMFILE: case ENFILE: return 4; /* ERROR_TOO_MANY_OPEN_FILES */
+    case EFBIG: return 223;     /* ERROR_FILE_TOO_LARGE */
+    case ETXTBSY: return 32;    /* ERROR_SHARING_VIOLATION */
     default: return 31;
     }
 }
@@ -683,6 +690,27 @@ static void rt_mark_win_pipe(int fd, bool on) {
 static bool rt_is_win_pipe(int fd) {
     return fd >= 0 && fd < 4096 && __atomic_load_n(&g_fd_win_pipe[fd], __ATOMIC_ACQUIRE) != 0;
 }
+/* Completes an OVERLAPPED that finished synchronously (signals its event); set by the kernel
+   object glue when it is compiled in. */
+static void (*g_rt_ov_complete_hook)(void *ov) = NULL;
+/* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes. */
+static char *g_fd_delete_path[4096];
+static pthread_mutex_t g_fd_delete_mu = PTHREAD_MUTEX_INITIALIZER;
+static void rt_set_delete_on_close(int fd, const char *host_path) {
+    if (fd < 0 || fd >= 4096) return;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    free(g_fd_delete_path[fd]);
+    g_fd_delete_path[fd] = host_path ? strdup(host_path) : NULL;
+    pthread_mutex_unlock(&g_fd_delete_mu);
+}
+static char *rt_take_delete_on_close(int fd) {
+    if (fd < 0 || fd >= 4096) return NULL;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    char *p = g_fd_delete_path[fd];
+    g_fd_delete_path[fd] = NULL;
+    pthread_mutex_unlock(&g_fd_delete_mu);
+    return p;
+}
 /* Opens the client end of "\\.\pipe\name"; set by the process glue when it is compiled in. */
 static uint64_t (*g_rt_pipe_open_hook)(const char *path, uint32_t access) = NULL;
 
@@ -952,7 +980,22 @@ static const char *rt_device_path(const char *path) {
     return NULL;
 }
 
-static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+/* ENOENT means ERROR_FILE_NOT_FOUND when the folder exists, ERROR_PATH_NOT_FOUND when not. */
+static uint32_t rt_enoent_error(const char *host_path) {
+    char parent[2048];
+    snprintf(parent, sizeof(parent), "%s", host_path);
+    char *slash = strrchr(parent, '/');
+    if (!slash) return 2;
+    if (slash == parent) slash[1] = '\0'; else *slash = '\0';
+    struct stat st;
+    return (stat(parent, &st) == 0 && S_ISDIR(st.st_mode)) ? 2u : 3u;
+}
+
+/* fattr is CreateFile's dwFlagsAndAttributes: FILE_FLAG_BACKUP_SEMANTICS (0x02000000) is needed
+   to open a directory, FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) opens a symbolic link itself,
+   FILE_FLAG_DELETE_ON_CLOSE (0x04000000) deletes the file with its last handle, and
+   FILE_ATTRIBUTE_READONLY (1) creates a read-only file. */
+static uint64_t rt_win_create_file_ex(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition, uint32_t fattr) {
     if (!path) { g_last_error = 87; return RT_INVALID_HANDLE; }
     if (rt_is_path_sep(path[0]) && rt_is_path_sep(path[1]) && path[2] == '.' && rt_is_path_sep(path[3])
         && strncasecmp(path + 4, "pipe", 4) == 0 && rt_is_path_sep(path[8])) {
@@ -1008,28 +1051,49 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
     }
 
     int fd;
-    if (disposition == 2 || disposition == 4) {
+    mode_t create_mode = (fattr & 1u) ? 0444 : 0644;
+    struct stat link_st;
+    bool open_link = (fattr & 0x00200000u) && lstat(mapped, &link_st) == 0 && S_ISLNK(link_st.st_mode);
+    if (open_link) {
+#ifdef __APPLE__
+        fd = open(mapped, O_SYMLINK | O_RDONLY);
+#else
+        fd = open(mapped, O_PATH | O_NOFOLLOW);
+#endif
+    } else if (disposition == 2 || disposition == 4) {
         /* CREATE_ALWAYS and OPEN_ALWAYS: O_EXCL tells atomically whether this call created the
            file, even when another process creates it at the same time. */
         for (;;) {
-            fd = open(mapped, (flags & ~O_TRUNC) | O_EXCL, 0644);
+            fd = open(mapped, (flags & ~O_TRUNC) | O_EXCL, create_mode);
             if (fd >= 0 || errno != EEXIST) { existed = false; break; }
-            fd = open(mapped, flags & ~O_CREAT, 0644);
+            fd = open(mapped, flags & ~O_CREAT, create_mode);
             if (fd >= 0 || errno != ENOENT) { existed = true; break; }
             /* Deleted between the two calls: try creating it again. */
         }
     } else {
-        fd = open(mapped, flags, 0644);
+        fd = open(mapped, flags, create_mode);
+#ifndef __APPLE__
+        /* No data access asked for (attributes only): an unreadable file still opens. */
+        if (fd < 0 && errno == EACCES && !want_read && !writes && !(flags & O_CREAT)) fd = open(mapped, O_PATH);
+#endif
     }
     if (fd < 0) {
         int saved = errno;
         pthread_mutex_unlock(&g_open_files_mu);
-        g_last_error = rt_errno_to_win32(saved);
+        g_last_error = (saved == ENOENT) ? rt_enoent_error(mapped) : rt_errno_to_win32(saved);
         return RT_INVALID_HANDLE;
     }
 
     struct stat post_st;
-    if (fstat(fd, &post_st) == 0) {
+    bool have_st = fstat(fd, &post_st) == 0;
+    if (have_st && !open_link && S_ISDIR(post_st.st_mode) && !(fattr & 0x02000000u)) {
+        close(fd);
+        pthread_mutex_unlock(&g_open_files_mu);
+        g_last_error = 5; /* a directory needs FILE_FLAG_BACKUP_SEMANTICS */
+        return RT_INVALID_HANDLE;
+    }
+    if (fattr & 0x04000000u) rt_set_delete_on_close(fd, mapped);
+    if (have_st) {
         for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
             if (!g_open_files[i].in_use) {
                 g_open_files[i].in_use = true; g_open_files[i].fd = fd;
@@ -1045,10 +1109,27 @@ static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
 }
 
-static uint64_t rt_win_create_file_w(const uint16_t *wpath, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+/* Runtime callers open directories as well as files. */
+static uint64_t rt_win_create_file_a(const char *path, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+    return rt_win_create_file_ex(path, access, share_mode, disposition, 0x02000000u);
+}
+
+static uint64_t rt_win_create_file_ex_w(const uint16_t *wpath, uint32_t access, uint32_t share_mode, uint32_t disposition, uint32_t fattr) {
     char utf8[2048];
+    if (!wpath) { g_last_error = 87; return RT_INVALID_HANDLE; }
     if (!rt_utf16_to_utf8(wpath, utf8, sizeof(utf8))) { g_last_error = 206; return RT_INVALID_HANDLE; }
-    return rt_win_create_file_a(utf8, access, share_mode, disposition);
+    return rt_win_create_file_ex(utf8, access, share_mode, disposition, fattr);
+}
+
+static uint64_t rt_win_create_file_w(const uint16_t *wpath, uint32_t access, uint32_t share_mode, uint32_t disposition) {
+    return rt_win_create_file_ex_w(wpath, access, share_mode, disposition, 0x02000000u);
+}
+
+/* An OVERLAPPED operation that completed at once: Internal (status) and InternalHigh (bytes). */
+static void rt_ov_done(void *ov, uint64_t status, uint64_t bytes) {
+    memcpy((uint8_t*)ov + 8, &bytes, 8);
+    memcpy(ov, &status, 8);
+    if (g_rt_ov_complete_hook) g_rt_ov_complete_hook(ov);
 }
 
 static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uint32_t *written, void *ov) {
@@ -1065,7 +1146,7 @@ static uint64_t rt_win_write_file(uint64_t h, const void *buf, uint32_t len, uin
         int fl = fcntl(fd, F_GETFL);
         n = (fl >= 0 && (fl & O_APPEND)) ? write(fd, buf, (size_t)len) : pwrite(fd, buf, (size_t)len, off);
         if (n < 0 && errno == ESPIPE) n = write(fd, buf, (size_t)len); /* pipes and sockets have no offset */
-        if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
+        if (n >= 0) rt_ov_done(ov, 0, (uint64_t)n);
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_write(fd, (const char*)buf, (size_t)len) ? (ssize_t)len : -1;
     } else {
@@ -1086,8 +1167,16 @@ static uint64_t rt_win_read_file(uint64_t h, void *buf, uint32_t len, uint32_t *
         memcpy(&off_hi, (const uint8_t*)ov + 20, 4);
         off_t off = (off_t)(((uint64_t)off_hi << 32) | off_lo);
         n = pread(fd, buf, (size_t)len, off);
-        if (n < 0 && errno == ESPIPE) n = read(fd, buf, (size_t)len); /* pipes and sockets have no offset */
-        if (n >= 0) { uint64_t n64 = (uint64_t)n; memcpy((uint8_t*)ov + 8, &n64, 8); }
+        bool seekable = true;
+        if (n < 0 && errno == ESPIPE) { seekable = false; n = read(fd, buf, (size_t)len); } /* pipes and sockets have no offset */
+        if (n == 0 && len > 0 && seekable) {
+            /* A read at or past the end through an OVERLAPPED fails with ERROR_HANDLE_EOF. */
+            rt_ov_done(ov, 0xC0000011ULL, 0); /* STATUS_END_OF_FILE */
+            if (got) *got = 0;
+            g_last_error = 38;
+            return 0;
+        }
+        if (n >= 0) rt_ov_done(ov, 0, (uint64_t)n);
     } else if (rt_fd_is_tty(fd)) {
         n = rt_tty_read_line(fd, (char*)buf, (size_t)len);
     } else {
@@ -1111,6 +1200,8 @@ static uint64_t rt_win_close_handle(uint64_t h) {
     }
     pthread_mutex_unlock(&g_open_files_mu);
     rt_mark_win_pipe(fd, false);
+    char *delete_path = rt_take_delete_on_close(fd);
+    if (delete_path) { unlink(delete_path); free(delete_path); }
     if (rt_close_fd(fd) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     return 1;
 }
@@ -1186,7 +1277,10 @@ static uint64_t rt_win_set_end_of_file(uint64_t h) {
 static uint64_t rt_win_delete_file_a(const char *path) {
     char mapped[2048];
     if (!rt_map_win_path(path, mapped, sizeof(mapped))) return 0;
-    if (unlink(mapped) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    struct stat lst;
+    /* Windows refuses to delete read-only files and directories. */
+    if (lstat(mapped, &lst) == 0 && (S_ISDIR(lst.st_mode) || (S_ISREG(lst.st_mode) && !(lst.st_mode & S_IWUSR)))) { g_last_error = 5; return 0; }
+    if (unlink(mapped) != 0) { g_last_error = (errno == ENOENT) ? rt_enoent_error(mapped) : rt_errno_to_win32(errno); return 0; }
     return 1;
 }
 
@@ -1223,56 +1317,6 @@ static uint64_t rt_win_get_file_type(uint64_t h) {
     if (S_ISCHR(st.st_mode)) return 2;
     if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3; /* FILE_TYPE_PIPE, as Windows reports sockets */
     return 0;
-}
-
-static uint64_t rt_win_get_file_attributes_w(const uint16_t *wpath) {
-    char utf8[2048], mapped[2048];
-    if (!rt_utf16_to_utf8(wpath, utf8, sizeof(utf8))) { g_last_error = 206; return 0xFFFFFFFFULL; }
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return 0xFFFFFFFFULL;
-    struct stat st;
-    if (stat(mapped, &st) != 0) { g_last_error = rt_errno_to_win32(errno); return 0xFFFFFFFFULL; }
-    return S_ISDIR(st.st_mode) ? 0x10ULL : 0x80ULL;
-}
-
-static uint64_t rt_win_get_file_attributes_ex_w(const uint16_t *wpath, void *info) {
-    char utf8[2048], mapped[2048];
-    if (!info || !rt_utf16_to_utf8(wpath, utf8, sizeof(utf8))) return 0;
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return 0;
-    struct stat st;
-    if (stat(mapped, &st) != 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
-    memset(info, 0, 36);
-    uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-    uint64_t mtime = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
-    uint32_t sz_hi = (uint32_t)((uint64_t)st.st_size >> 32);
-    uint32_t sz_lo = (uint32_t)(uint64_t)st.st_size;
-    memcpy((uint8_t*)info + 0, &attrs, 4);
-    memcpy((uint8_t*)info + 4, &mtime, 8);
-    memcpy((uint8_t*)info + 12, &mtime, 8);
-    memcpy((uint8_t*)info + 20, &mtime, 8);
-    memcpy((uint8_t*)info + 28, &sz_hi, 4);
-    memcpy((uint8_t*)info + 32, &sz_lo, 4);
-    return 1;
-}
-
-static uint64_t rt_win_get_file_info_by_handle(uint64_t h, void *info) {
-    int fd = rt_handle_to_fd(h); struct stat st;
-    if (fd < 0 || !info || fstat(fd, &st) != 0) return 0;
-    memset(info, 0, 52);
-    uint32_t attrs = S_ISDIR(st.st_mode) ? 0x10u : 0x80u;
-    uint32_t dev = (uint32_t)st.st_dev;
-    uint32_t sz_hi = (uint32_t)((uint64_t)st.st_size >> 32);
-    uint32_t sz_lo = (uint32_t)(uint64_t)st.st_size;
-    uint32_t nlink = (uint32_t)st.st_nlink;
-    uint32_t ino_hi = (uint32_t)((uint64_t)st.st_ino >> 32);
-    uint32_t ino_lo = (uint32_t)(uint64_t)st.st_ino;
-    memcpy((uint8_t*)info + 0, &attrs, 4);
-    memcpy((uint8_t*)info + 28, &dev, 4);
-    memcpy((uint8_t*)info + 32, &sz_hi, 4);
-    memcpy((uint8_t*)info + 36, &sz_lo, 4);
-    memcpy((uint8_t*)info + 40, &nlink, 4);
-    memcpy((uint8_t*)info + 44, &ino_hi, 4);
-    memcpy((uint8_t*)info + 48, &ino_lo, 4);
-    return 1;
 }
 
 /* Copy a UTF-8 string into a UTF-16 buffer with the Win32 length convention: the length without
@@ -1354,7 +1398,11 @@ static uint64_t rt_win_lock_file_ex(uint64_t h, uint32_t flags, uint32_t len_lo,
     pthread_mutex_unlock(&g_file_locks_mu);
 
     struct flock fl; memset(&fl, 0, sizeof(fl));
-    fl.l_type = excl ? F_WRLCK : F_RDLCK;
+    /* Windows takes exclusive locks through read-only handles too, but a POSIX write lock needs
+       a writable descriptor. A read-only handle takes a read lock: this process's handles still
+       see the exclusive range through g_file_locks, other processes are kept from write locks. */
+    int acc = fcntl(fd, F_GETFL);
+    fl.l_type = (excl && acc >= 0 && (acc & O_ACCMODE) != O_RDONLY) ? F_WRLCK : F_RDLCK;
     rt_set_lock_range(&fl, start, len);
     int rc;
     do rc = fcntl(fd, fail_now ? F_SETLK : F_SETLKW, &fl); while (rc != 0 && errno == EINTR);
@@ -1398,85 +1446,6 @@ static uint64_t rt_win_unlock_file_ex(uint64_t h, uint32_t len_lo, uint32_t len_
     return 1;
 }
 
-typedef struct { DIR *dir; char dir_path[1024]; char pattern[256]; } RtFindHandle;
-
-static bool rt_glob_match(const char *pat, const char *str) {
-    /* Windows wildcard rule: "*.*" matches extensionless files as well. */
-    if (strcmp(pat, "*.*") == 0) return true;
-    while (*pat) {
-        if (*pat == '*') {
-            pat++;
-            if (!*pat) return true;
-            while (*str) { if (rt_glob_match(pat, str)) return true; str++; }
-            return false;
-        } else if (*pat == '?' || tolower((unsigned char)*pat) == tolower((unsigned char)*str)) {
-            if (!*str) return false;
-            pat++; str++;
-        } else return false;
-    }
-    return *str == '\0';
-}
-
-static void rt_fill_find_data_w(const char *dir_path, const char *name, void *data) {
-    memset(data, 0, 592);
-    char full[2048]; snprintf(full, sizeof(full), "%s/%s", dir_path, name);
-    struct stat st;
-    uint32_t attrs = 0x80u;
-    if (stat(full, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) attrs = 0x10u;
-        uint32_t hi = (uint32_t)((uint64_t)st.st_size >> 32);
-        uint32_t lo = (uint32_t)(uint64_t)st.st_size;
-        memcpy((uint8_t*)data + 28, &hi, 4);
-        memcpy((uint8_t*)data + 32, &lo, 4);
-    }
-    memcpy((uint8_t*)data + 0, &attrs, 4);
-    rt_utf8_to_utf16_n(name, -1, (uint16_t*)((uint8_t*)data + 44), 260);
-}
-
-static uint64_t rt_win_find_next_file_w(uint64_t h, void *data) {
-    RtFindHandle *fh = (RtFindHandle*)(uintptr_t)h;
-    if (!fh || !fh->dir) { g_last_error = 6; return 0; }
-    struct dirent *de;
-    while ((de = readdir(fh->dir)) != NULL) {
-        if (rt_glob_match(fh->pattern, de->d_name)) {
-            rt_fill_find_data_w(fh->dir_path, de->d_name, data);
-            return 1;
-        }
-    }
-    g_last_error = 18; /* ERROR_NO_MORE_FILES */
-    return 0;
-}
-
-static uint64_t rt_win_find_first_file_w(const uint16_t *wpat, void *data) {
-    char utf8[2048], mapped[2048];
-    if (!rt_utf16_to_utf8(wpat, utf8, sizeof(utf8))) return RT_INVALID_HANDLE;
-    if (!rt_map_win_path(utf8, mapped, sizeof(mapped))) return RT_INVALID_HANDLE;
-    char *slash = strrchr(mapped, '/');
-    RtFindHandle *fh = (RtFindHandle*)calloc(1, sizeof(RtFindHandle));
-    if (!fh) return RT_INVALID_HANDLE;
-    if (slash) {
-        *slash = '\0';
-        snprintf(fh->dir_path, sizeof(fh->dir_path), "%s", mapped[0] ? mapped : "/");
-        snprintf(fh->pattern, sizeof(fh->pattern), "%s", slash + 1);
-    } else {
-        snprintf(fh->dir_path, sizeof(fh->dir_path), ".");
-        snprintf(fh->pattern, sizeof(fh->pattern), "%s", mapped);
-    }
-    fh->dir = opendir(fh->dir_path);
-    if (!fh->dir) { free(fh); g_last_error = 2; return RT_INVALID_HANDLE; }
-    if (!rt_win_find_next_file_w((uint64_t)(uintptr_t)fh, data)) {
-        closedir(fh->dir); free(fh); g_last_error = 2; return RT_INVALID_HANDLE;
-    }
-    return (uint64_t)(uintptr_t)fh;
-}
-
-static uint64_t rt_win_find_close(uint64_t h) {
-    RtFindHandle *fh = (RtFindHandle*)(uintptr_t)h;
-    if (!fh || h == RT_INVALID_HANDLE) return 0;
-    if (fh->dir) closedir(fh->dir);
-    free(fh);
-    return 1;
-}
 "#;
 
 pub const GLUE_FILE_MAPPING_C: &str = r#"

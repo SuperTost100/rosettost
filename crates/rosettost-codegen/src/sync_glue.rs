@@ -244,6 +244,22 @@ static const char *rt_ko_name_w(const uint16_t *wname, char *buf, size_t cap, bo
     return buf;
 }
 
+/* An OVERLAPPED that completed synchronously signals its event (hEvent at offset 24; its low bit
+   only asks for no completion port notification). */
+static void rt_ko_ov_complete(void *ov) {
+    uint64_t ev = 0;
+    memcpy(&ev, (uint8_t*)ov + 24, 8);
+    ev &= ~1ULL;
+    if (!ev) return;
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_ko_get_locked(ev);
+    if (o && o->type == RT_KO_EVENT) { o->signaled = true; rt_ko_broadcast_locked(); }
+    pthread_mutex_unlock(&g_ko_mu);
+}
+#if defined(RT_HANDLE_FD_OFFSET)
+__attribute__((constructor)) static void rt_kobj_glue_init(void) { g_rt_ov_complete_hook = rt_ko_ov_complete; }
+#endif
+
 /* --- APC queue --- */
 typedef struct { bool used; uint32_t tid; uint64_t fn; uint64_t a[3]; } RtApc;
 #define RT_MAX_APCS 256
