@@ -1,4 +1,4 @@
-use crate::{LiftError, Lifter};
+use crate::{FunctionSink, LiftError, Lifter};
 use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile, RelocationKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -19,7 +19,8 @@ impl Lifter for Arm64Lifter {
         rva_offset: u32,
         _app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    ) -> Result<Vec<LiftedFunction>, LiftError> {
+        sink: &mut FunctionSink<'_>,
+    ) -> Result<(), LiftError> {
         // (function start, weak). Weak starts are only referenced as addresses (DIR64 pointers,
         // ADR/ADRP+ADD) and may be data placed in `.text`; they are lifted only when their bytes
         // decode as plausible code, or when real code later calls them directly.
@@ -232,7 +233,6 @@ impl Lifter for Arm64Lifter {
             .filter_map(|(&rva, d)| Some((rva, classify_nonlocal(rva, &d.insns)?)))
             .collect();
 
-        let mut lifted = Vec::with_capacity(decoded_funcs.len());
         for (&fn_rva, decoded) in &decoded_funcs {
             let ctx = LiftCtx {
                 rva_offset,
@@ -243,9 +243,9 @@ impl Lifter for Arm64Lifter {
                 nonlocal: &nonlocal,
                 resume: resume.get(&fn_rva).unwrap_or(&no_extra),
             };
-            lifted.push(lift_function_arm64(&ctx, fn_rva));
+            sink(lift_function_arm64(&ctx, fn_rva))?;
         }
-        Ok(lifted)
+        Ok(())
     }
 }
 
