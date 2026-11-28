@@ -281,6 +281,30 @@ fn x86_bridge_review_regressions() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A stdcall API reached through a GetProcAddress pointer pops its own arguments, as it would
+/// on Windows, whichever way its adapter works.
+#[test]
+fn x86_apis_from_get_proc_address_keep_the_stack_balanced() {
+    if !common::require_tool("i686-w64-mingw32-gcc") {
+        return;
+    }
+    let dir = scratch("dynamic");
+    let bin = build(
+        "i686-w64-mingw32-gcc",
+        "x86api_dynamic.c",
+        &dir,
+        "dynamic",
+        &[],
+    );
+    assert_output(
+        &run(&bin, &dir, &[]),
+        0,
+        "lstrlenA=4 esp=0 sleep_esp=0\n",
+        "x86 GetProcAddress fixture",
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// div/idiv raise #DE like the x64 lifter (here a trap naming the exception), fences order host
 /// memory, and a segment register operand traps instead of reading EAX.
 #[test]

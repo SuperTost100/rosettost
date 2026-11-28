@@ -823,6 +823,17 @@ fn emit_common_header(module: &TranslatedModule, single_file: bool) -> String {
     out
 }
 
+/// The argument bytes the sentinel of an API `GetProcAddress` returned pops after its x86
+/// adapter: none when the adapter pops them or the API is cdecl, the stdcall size otherwise,
+/// and `None` when that size is unknown.
+fn x86_dynamic_extra_pop(imp: &rosettost_ir::ResolvedImport) -> Option<u32> {
+    let sym = imp.lowering_symbol.as_str();
+    if rosettost_ir::x86_adapter_pops(sym) || rosettost_ir::x86_adapter_is_cdecl(sym) {
+        return Some(0);
+    }
+    rosettost_ir::x86_stdcall_arg_bytes(&imp.symbol)
+}
+
 fn emit_image_c(module: &TranslatedModule, single_file: bool) -> String {
     let mut out = String::with_capacity(module.virtual_image.len() * 2 + 2048);
     if !single_file {
@@ -1348,6 +1359,23 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
                 out,
                 "        case {idx}ULL: rt_arm64_call_api(c, {sym}); return;"
             ),
+            // A call through an IAT slot pops a stdcall import's arguments at the call site
+            // (rt_x86_import_pop finds the slot); a pointer GetProcAddress returned has no
+            // slot, so its sentinel pops them.
+            Architecture::X86 if idx >= module.iat_lowerings.len() && !imp.is_stub => {
+                match x86_dynamic_extra_pop(imp) {
+                    Some(0) => writeln!(out, "        case {idx}u: x86_{sym}(c); return;"),
+                    Some(n) => writeln!(
+                        out,
+                        "        case {idx}u: x86_{sym}(c); c->rsp = (uint32_t)(c->rsp + {n}u); return;"
+                    ),
+                    None => writeln!(
+                        out,
+                        "        case {idx}u: rt_trap(\"x86 stdcall API {} has an unknown argument count\"); return;",
+                        escape_c_str(&imp.symbol)
+                    ),
+                }
+            }
             Architecture::X86 => writeln!(out, "        case {idx}u: x86_{sym}(c); return;"),
         }
         .unwrap();
