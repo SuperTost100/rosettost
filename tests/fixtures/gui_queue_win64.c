@@ -1,7 +1,10 @@
 /* Message queue semantics between threads: SendMessageCallback completions run on the sending
    thread, ReplyMessage releases the sender early, UpdateWindow paints on the window's own
    thread, WM_QUIT passes any message filter, GetQueueStatus word order, windowless timer IDs,
-   a dialog whose control can't be created, and the instance a window was created with.
+   a dialog whose control can't be created, the instance a window was created with, system
+   messages with pointers refused by the asynchronous calls, WaitMessage until a message comes,
+   MsgWaitForMultipleObjects and input PeekMessage already saw, alertable wait-all with no
+   timeout, and waits that block (no busy loop) with a hidden caret or a held scroll thumb.
    Runs headless (ROSETTOST_HEADLESS_GUI=1). */
 #include "glue_common.h"
 
@@ -232,6 +235,47 @@ static void msg_wait_all_apc(void) {
     CloseHandle(ev);
 }
 
+/* The scroll bar's tracking loop: other messages reach their windows while it runs, and a held
+   thumb waits without a busy loop. */
+#define WM_DURING (WM_APP + 20)
+static HWND g_sb_parent, g_sb;
+static volatile LONG g_tracking, g_during_in_track;
+static HANDLE g_during_seen;
+static LRESULT CALLBACK sb_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_DURING) { if (g_tracking) g_during_in_track = 1; SetEvent(g_during_seen); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI sb_driver(void *p) {
+    if (p) { Sleep(100); PostMessageW(g_sb_parent, WM_DURING, 0, 0); WaitForSingleObject(g_during_seen, 1500); }
+    else Sleep(1000);
+    PostMessageW(g_sb, WM_LBUTTONUP, 0, MAKELPARAM(8, 24));
+    return 0;
+}
+static void scroll_tracking(void) {
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = sb_parent_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtQueueSbParent";
+    RegisterClassW(&wc);
+    g_during_seen = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_sb_parent = CreateWindowExW(0, L"RtQueueSbParent", L"", WS_OVERLAPPEDWINDOW, 0, 0, 200, 300, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    g_sb = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 16, 200, g_sb_parent, NULL,
+                           GetModuleHandleW(NULL), NULL);
+    SetScrollRange(g_sb, SB_CTL, 0, 100, FALSE);
+    /* the thumb is the 16 pixels under the up arrow */
+    g_tracking = 1;
+    HANDLE d = CreateThread(NULL, 0, sb_driver, (void *)1, 0, NULL);
+    SendMessageW(g_sb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 24));
+    g_tracking = 0;
+    WaitForSingleObject(d, 5000);
+    check("scroll_track_dispatches_others", g_during_in_track);
+    d = CreateThread(NULL, 0, sb_driver, NULL, 0, NULL);
+    ULONGLONG t0 = thread_cpu();
+    SendMessageW(g_sb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 24));
+    ULONGLONG cpu = thread_cpu() - t0;
+    WaitForSingleObject(d, 5000);
+    check_num("scroll_thumb_hold_blocks", cpu < 2000000, cpu); /* held 1 s, under 200 ms of CPU */
+    DestroyWindow(g_sb_parent);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -285,6 +329,7 @@ void entry(void) {
     queue_status();
     msg_wait_new_input();
     msg_wait_all_apc();
+    scroll_tracking();
     timers();
     dialogs();
     quit_filter();

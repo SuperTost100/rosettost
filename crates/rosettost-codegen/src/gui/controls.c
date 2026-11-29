@@ -297,10 +297,21 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
         uint64_t hdc = rt_wnd_get_dc(hwnd, bar != SB_CTL, NULL, false);
         if (hdc) { rt_sb_draw(hdc, area, vert, s, part == 5 ? 0 : part); rt_wnd_release_dc(hwnd, hdc); }
         uint8_t m[48];
-        bool got = rt_peek_once(q, m, 0, WM_MOUSEMOVE, WM_MBUTTONDBLCLK, RT_PM_REMOVE);
-        if (!got) got = rt_peek_once(q, m, 0, WM_NCMOUSEMOVE, 0x00A9u, RT_PM_REMOVE);
-        if (got) {
+        rt_caret_tick();
+        if (rt_peek_once(q, m, 0, 0, 0, RT_PM_REMOVE)) {
             uint32_t msg; uint64_t lp, mh; memcpy(&mh, m, 8); memcpy(&msg, m + 8, 4); memcpy(&lp, m + 24, 8);
+            if (msg == WM_QUIT) {
+                /* for the outer loop, as a modal loop does */
+                uint64_t code; memcpy(&code, m + 16, 8);
+                pthread_mutex_lock(&g_q_mu); q->quit = true; q->quit_code = (int)code; pthread_mutex_unlock(&g_q_mu);
+                break;
+            }
+            /* Messages other than the mouse's go to their windows, so none stays queued and
+               ends every wait at once. */
+            if (!((msg >= WM_MOUSEMOVE && msg <= WM_MBUTTONDBLCLK) || (msg >= WM_NCMOUSEMOVE && msg <= 0x00A9u))) {
+                rt_dispatch_message(m, true);
+                continue;
+            }
             rt_input_key_update(msg, 0);
             /* positions of mouse messages are client coordinates of the capture window */
             RtWnd *cw = rt_wnd(mh);
@@ -333,7 +344,8 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
             if (still) rt_msg_send(target, smsg, (uint64_t)code, ctl_lp, true);
             next = now + 50000000ULL;
         }
-        rt_queue_wait(q, next, 0, 0, 0);
+        /* a held thumb only moves with the mouse; arrows and the track repeat */
+        rt_queue_wait(q, part == 5 ? UINT64_MAX : next, 0, 0, 0);
     }
     w = rt_wnd(hwnd);
     s = w ? rt_scroll_of(w, bar) : NULL;
