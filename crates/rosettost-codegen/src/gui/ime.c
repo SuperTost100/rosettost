@@ -225,6 +225,37 @@ RT_GUI_API(rt_api_close_theme_data) { GRET(RT_E_HANDLE_HR); }
 RT_GUI_API(rt_api_is_theme_active) { GRET(0); }
 RT_GUI_API(rt_api_is_app_themed) { GRET(0); }
 RT_GUI_API(rt_api_is_composition_active) { GRET(0); }
+/* The dark-mode exports Windows 10 1809 and later have only by ordinal (104, 106, 132, 133, 135,
+   136, 137; 49 is OpenNcThemeData). Windows here run in the light app mode and draw the classic
+   light way, so dark mode is never in use: an app may ask for it (AllowDarkModeForWindow,
+   SetPreferredAppMode remember the request) but ShouldAppsUseDarkMode says no. */
+static int g_preferred_app_mode = 0; /* PreferredAppMode: Default */
+RT_GUI_API(rt_api_should_apps_use_dark_mode) { GRET(0); }
+RT_GUI_API(rt_api_refresh_immersive_color_policy_state) { (void)c; }
+RT_GUI_API(rt_api_get_is_immersive_color_using_high_contrast) { GRET(0); }
+RT_GUI_API(rt_api_flush_menu_themes) { (void)c; }
+RT_GUI_API(rt_api_set_preferred_app_mode) {
+    int old = g_preferred_app_mode;
+    if (GU(0) <= 4u) g_preferred_app_mode = (int)GU(0); /* Default, AllowDark, ForceDark, ForceLight, Max */
+    GRETI(old);
+}
+/* AllowDarkModeForWindow(hwnd, allow): kept on the window for IsDarkModeAllowedForWindow, so it
+   ends with the window. */
+RT_GUI_API(rt_api_allow_dark_mode_for_window) {
+    rt_wnd_lock();
+    RtWnd *w = rt_wnd(GA(0));
+    if (w) w->dark_allowed = GI(1) != 0;
+    rt_wnd_unlock();
+    if (!w) { g_last_error = 1400; GRET(0); return; }
+    GRET(1);
+}
+RT_GUI_API(rt_api_is_dark_mode_allowed_for_window) {
+    rt_wnd_lock();
+    RtWnd *w = rt_wnd(GA(0));
+    bool r = w && w->dark_allowed;
+    rt_wnd_unlock();
+    GRET(r);
+}
 RT_GUI_API(rt_api_get_window_theme) { GRET(0); }
 /* SetWindowTheme turns visual styles on or off for a window; without them, every window
    already draws the classic way. */

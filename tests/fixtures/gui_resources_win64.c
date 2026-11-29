@@ -82,6 +82,55 @@ static COLORREF draw_and_read(HICON h, int cx, int cy, UINT flags, COLORREF bg, 
     return c;
 }
 
+/* The calls Notepad3 makes on the window system: the uxtheme dark-mode exports (by ordinal), its
+   AppUserModelID, the composition attribute for dark title bars, and the property store. */
+HTHEME WINAPI OpenNcThemeData(HWND hwnd, LPCWSTR classes);
+void WINAPI RefreshImmersiveColorPolicyState(void);
+BOOL WINAPI GetIsImmersiveColorUsingHighContrast(int mode);
+BOOL WINAPI ShouldAppsUseDarkMode(void);
+BOOL WINAPI AllowDarkModeForWindow(HWND hwnd, BOOL allow);
+int WINAPI SetPreferredAppMode(int mode);
+void WINAPI FlushMenuThemes(void);
+BOOL WINAPI IsDarkModeAllowedForWindow(HWND hwnd);
+typedef struct { DWORD Attrib; PVOID pvData; SIZE_T cbData; } RtWcaData;
+BOOL WINAPI SetWindowCompositionAttribute(HWND hwnd, RtWcaData *data);
+static void dark_mode_and_shell(void) {
+    HWND h = CreateWindowExW(0, L"STATIC", L"dm", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_inst, NULL);
+    RefreshImmersiveColorPolicyState();
+    FlushMenuThemes();
+    check("dark_mode_off", !ShouldAppsUseDarkMode() && !GetIsImmersiveColorUsingHighContrast(0) && OpenNcThemeData(h, L"ScrollBar") == NULL);
+    check("preferred_app_mode", SetPreferredAppMode(1) == 0 && SetPreferredAppMode(0) == 1);
+    check("allow_dark_mode_for_window", !IsDarkModeAllowedForWindow(h) && AllowDarkModeForWindow(h, TRUE) && IsDarkModeAllowedForWindow(h)
+          && AllowDarkModeForWindow(h, FALSE) && !IsDarkModeAllowedForWindow(h));
+    /* The permission belongs to the window: it ends with it, and any number of windows hold one. */
+    static HWND many[80];
+    BOOL all = TRUE;
+    for (int i = 0; i < 80; i++) {
+        many[i] = CreateWindowExW(0, L"STATIC", L"dm", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_inst, NULL);
+        all = all && many[i] && AllowDarkModeForWindow(many[i], TRUE);
+    }
+    for (int i = 0; i < 80; i++) all = all && IsDarkModeAllowedForWindow(many[i]);
+    for (int i = 0; i < 80; i++) DestroyWindow(many[i]);
+    check("dark_mode_per_window", all && !IsDarkModeAllowedForWindow(many[0]) && !IsDarkModeAllowedForWindow(many[79]));
+    BOOL dark = FALSE;
+    RtWcaData d = { 26, &dark, sizeof dark };
+    check("composition_light_colors", SetWindowCompositionAttribute(h, &d));
+    dark = TRUE;
+    SetLastError(0);
+    check("composition_dark_refused", !SetWindowCompositionAttribute(h, &d) && GetLastError() == ERROR_NOT_SUPPORTED);
+    check("lock_set_foreground", LockSetForegroundWindow(LSFW_LOCK) && LockSetForegroundWindow(LSFW_UNLOCK) && !LockSetForegroundWindow(7));
+    PWSTR id = NULL;
+    check("app_user_model_id_unset", GetCurrentProcessExplicitAppUserModelID(&id) == E_FAIL && id == NULL);
+    check("app_user_model_id", SetCurrentProcessExplicitAppUserModelID(L"Rosettost.Demo") == S_OK
+          && GetCurrentProcessExplicitAppUserModelID(&id) == S_OK && id && wseq(id, L"Rosettost.Demo"));
+    CoTaskMemFree(id);
+    void *store = (void *)1;
+    static const GUID iid_unknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    check("property_store_for_window", SHGetPropertyStoreForWindow(h, &iid_unknown, &store) == E_NOINTERFACE && store == NULL);
+    InitMUILanguage(0x0407);
+    DestroyWindow(h);
+}
+
 static void icons(void) {
     /* LoadIcon: the 32 x 32 image (green: opaque left half, alpha 128 right half), shared */
     HICON a = LoadIconW(g_inst, MAKEINTRESOURCEW(IDI_SIZES));
@@ -542,6 +591,7 @@ void entry(void) {
     icons();
     icon_files();
     bitmaps();
+    dark_mode_and_shell();
     strings();
     dialogs();
     shell();
