@@ -8,6 +8,7 @@
 //   recursion level (on ARM64 the runtime finds a catch funclet's parent frame itself).
 // - Catch blocks three deep in one function: catching in the innermost must not end the two
 //   that enclose it.
+// - A destructor run by the unwind of a throw sees one uncaught exception.
 typedef unsigned long DWORD;
 typedef void *HANDLE;
 #ifdef _M_IX86
@@ -20,6 +21,7 @@ __declspec(dllimport) HANDLE WINAPI GetStdHandle(DWORD n);
 __declspec(dllimport) int WINAPI WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, void *ov);
 __declspec(dllimport) void WINAPI ExitProcess(unsigned code);
 __declspec(dllimport) void **__current_exception(void);
+__declspec(dllimport) int __cdecl __uncaught_exceptions(void);
 }
 extern "C" const void *const type_info_vftable[2] __asm__("??_7type_info@@6B@") = {nullptr, nullptr};
 
@@ -94,6 +96,15 @@ __declspec(noinline) int three_deep_catches() {
     return inside * 100 + after;
 }
 
+static int uncaught_in_unwind = -1;
+struct Probe {
+    ~Probe() { uncaught_in_unwind = __uncaught_exceptions(); }
+};
+__declspec(noinline) void throw_past_probe() {
+    Probe p;
+    throw 9;
+}
+
 extern "C" void entry() {
     long got = 0;
     try {
@@ -118,6 +129,13 @@ extern "C" void entry() {
 
     check(three_deep_catches() == 221 && live == 0,
           "a catch inside two running catch blocks of one function leaves both running");
+
+    try {
+        throw_past_probe();
+    } catch (int) {
+    }
+    check(uncaught_in_unwind == 1 && __uncaught_exceptions() == 0,
+          "a destructor the unwind runs sees one uncaught exception");
 
     recurse(0);
     check(seen == 507, "a catch nested in a recursive catch runs in its own level's frame");

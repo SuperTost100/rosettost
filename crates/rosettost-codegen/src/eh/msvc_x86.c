@@ -166,6 +166,8 @@ typedef struct RtX86Catch {
     RtX86Guard *guard;    /* the guard record linked for it */
 } RtX86Catch;
 static _Thread_local RtX86Catch *g_x86_catches = NULL;
+/* Unwinds running destructors on this thread: std::uncaught_exceptions() during them. */
+static _Thread_local int g_x86_cxx_uncaught = 0;
 
 /* __current_exception and __current_exception_context: a per-thread guest slot pair with the
    EXCEPTION_RECORD and CONTEXT of the running catch block. */
@@ -214,6 +216,7 @@ static void rt_x86_catch_left(CpuState *w, RtX86Guard *g, uint32_t rec) {
 static void rt_x86_unwind_to_state(CpuState *w, uint32_t rn, uint32_t fi, int target) {
     int cur = (int32_t)rd32_x86(rn + 8), max = (int32_t)rd32_x86(fi + 4);
     uint32_t umap = rd32_x86(fi + 8);
+    g_x86_cxx_uncaught++;
     while (cur != -1 && cur > target) {
         if (cur < 0 || cur >= max) {
             fflush(stdout);
@@ -230,6 +233,7 @@ static void rt_x86_unwind_to_state(CpuState *w, uint32_t rn, uint32_t fi, int ta
         }
         cur = next;
     }
+    g_x86_cxx_uncaught--;
     wr32_x86(rn + 8, (uint32_t)cur);
 }
 
