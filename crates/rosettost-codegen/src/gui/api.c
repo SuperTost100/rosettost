@@ -857,7 +857,16 @@ RT_GUI_API(rt_api_get_update_rect) {
         /* erase now, as Windows does for bErase */
         if (w->upd_erase) {
             uint64_t hdc = rt_wnd_get_dc(GA(0), false, &w->upd, false);
-            if (hdc) { if (rt_msg_send(GA(0), WM_ERASEBKGND, hdc, 0, true)) w->upd_erase = false; rt_wnd_release_dc(GA(0), hdc); }
+            if (hdc) {
+                /* Cleared first, so an erase the handler asks for (outside this DC's clip)
+                   stays pending; put back when the handler didn't erase. */
+                w->upd_erase = false;
+                bool erased = rt_msg_send(GA(0), WM_ERASEBKGND, hdc, 0, true) != 0;
+                w = rt_wnd(GA(0));
+                if (w && !erased) w->upd_erase = true;
+                rt_wnd_release_dc(GA(0), hdc);
+                if (!w) { GRET(0); return; }
+            }
         }
     }
     GRET(w->upd.n > 0);

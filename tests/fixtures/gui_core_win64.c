@@ -725,6 +725,36 @@ static void test_default_paint(void) {
     DestroyWindow(h);
 }
 
+/* GetUpdateRect(bErase) sends WM_ERASEBKGND; an erase the handler asks for then (outside the
+   erased area) still comes with the next paint. */
+static int g_erase_reqs;
+static LRESULT CALLBACK erase_again_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) {
+        RECT away = { 60, 40, 70, 50 };
+        if (++g_erase_reqs == 1) InvalidateRect(h, &away, TRUE);
+        return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_erase_requests(void) {
+    WNDCLASSW wc;
+    zero(&wc, sizeof wc);
+    wc.lpfnWndProc = erase_again_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"RtEraseAgain";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, L"RtEraseAgain", L"", WS_POPUP | WS_VISIBLE, 30, 30, 100, 80, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    UpdateWindow(h);
+    RECT r = { 0, 0, 10, 10 }, u;
+    InvalidateRect(h, &r, TRUE);
+    g_erase_reqs = 0;
+    GetUpdateRect(h, &u, TRUE);
+    int first = g_erase_reqs;
+    UpdateWindow(h);
+    check_num("erase_asked_during_erase_kept", first == 1 && g_erase_reqs == 2, (unsigned long long)g_erase_reqs);
+    DestroyWindow(h);
+}
+
 /* Pump messages for `ms` and report whether the pixel at (x, y) ever stopped being white. */
 static int caret_changes_pixel(HWND h, int x, int y, DWORD ms) {
     int changed = 0;
@@ -990,6 +1020,7 @@ void entry(void) {
     test_message_only();
     test_queue();
     test_default_paint();
+    test_erase_requests();
     test_async_select();
     test_caret();
     test_dialog();
