@@ -401,6 +401,122 @@ static HBITMAP make_dib(int w, int h, DWORD **bits) {
     return CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)bits, NULL, 0);
 }
 
+/* How the LCL paints a windowless control (TWinControl.PaintControls): save the DC, move the
+   window origin to the control's position, clip to its size, draw at (0,0), restore. */
+static void test_paint_controls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    DWORD *bits = NULL;
+    HBITMAP dib = make_dib(40, -40, &bits);
+    HGDIOBJ old = SelectObject(dc, dib);
+    RECT all = {0, 0, 40, 40}, r8 = {0, 0, 8, 8};
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255)), red = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(dc, &all, white);
+    int saved = SaveDC(dc);
+    POINT p = {0, 0};
+    GetWindowOrgEx(dc, &p);
+    SetWindowOrgEx(dc, p.x - 10, p.y - 20, NULL);
+    IntersectClipRect(dc, 0, 0, 5, 5);
+    FillRect(dc, &r8, red);
+    RestoreDC(dc, saved);
+    check_num("paint_control_at_its_place", GetPixel(dc, 12, 22) == RGB(255, 0, 0) && GetPixel(dc, 2, 2) == RGB(255, 255, 255), GetPixel(dc, 12, 22));
+    check_num("paint_control_clipped", GetPixel(dc, 16, 22) == RGB(255, 255, 255) && GetPixel(dc, 12, 26) == RGB(255, 255, 255), GetPixel(dc, 16, 22));
+    POINT q = {1, 1};
+    GetWindowOrgEx(dc, &q);
+    check("paint_control_origin_restored", q.x == 0 && q.y == 0);
+    FillRect(dc, &r8, red);
+    check_num("paint_control_clip_restored", GetPixel(dc, 6, 6) == RGB(255, 0, 0), GetPixel(dc, 6, 6));
+    DeleteObject(red);
+    DeleteObject(white);
+    SelectObject(dc, old);
+    DeleteObject(dib);
+    DeleteDC(dc);
+}
+
+#ifdef _WIN64
+/* DrawState: the LCL's TBitBtn draws its caption with DST_PREFIXTEXT, embossed when disabled. */
+static int count_pixels(const DWORD *bits, int n, int below) {
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        int r = (int)((bits[i] >> 16) & 0xFF), g = (int)((bits[i] >> 8) & 0xFF), b = (int)(bits[i] & 0xFF);
+        if (r < below && g < below && b < below) k++;
+    }
+    return k;
+}
+static void test_draw_state(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    DWORD *bits = NULL;
+    HBITMAP dib = make_dib(80, -20, &bits);
+    HGDIOBJ old = SelectObject(dc, dib);
+    RECT all = {0, 0, 80, 20};
+    HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));
+    FillRect(dc, &all, white);
+    SetTextColor(dc, RGB(0, 0, 0));
+    SetBkMode(dc, TRANSPARENT);
+    check("draw_state_text", DrawStateW(dc, NULL, NULL, (LPARAM)L"&OK", 0, 2, 2, 0, 0, DST_PREFIXTEXT));
+    GdiFlush();
+    check_num("draw_state_text_drawn", count_pixels(bits, 80 * 20, 0x40) > 5, (unsigned)count_pixels(bits, 80 * 20, 0x40));
+    check("draw_state_keeps_text_color", GetTextColor(dc) == RGB(0, 0, 0));
+    /* Disabled text is embossed: the 3D highlight one pixel down and right, then the 3D shadow.
+       The checks look at the prefix underline, which every platform draws as a solid line. */
+    HBRUSH dark = CreateSolidBrush(RGB(64, 64, 64));
+    FillRect(dc, &all, dark);
+    check("draw_state_disabled", DrawStateA(dc, NULL, NULL, (LPARAM)"&OK", 0, 2, 2, 0, 0, DST_PREFIXTEXT | DSS_DISABLED));
+    GdiFlush();
+    int lit = 0, shade = 0;
+    for (int yy = 0; yy < 20; yy++)
+        for (int xx = 0; xx < 80; xx++) {
+            COLORREF px = GetPixel(dc, xx, yy);
+            if (px == GetSysColor(COLOR_3DHILIGHT)) lit++;
+            if (px == GetSysColor(COLOR_3DSHADOW)) shade++;
+        }
+    check_num("draw_state_disabled_embossed", lit > 2 && shade > 2, (unsigned)(lit * 1000 + shade));
+    /* Each pass of disabled text is clipped to its cx by cy image, so nothing lands right of
+       x + 1 + cx; here the underline under the last W would. */
+    FillRect(dc, &all, dark);
+    DrawStateW(dc, NULL, NULL, (LPARAM)L"WWW&W", 0, 2, 2, 10, 16, DST_PREFIXTEXT | DSS_DISABLED);
+    GdiFlush();
+    int outside = 0;
+    for (int yy = 0; yy < 20; yy++)
+        for (int xx = 13; xx < 80; xx++)
+            if (GetPixel(dc, xx, yy) != RGB(64, 64, 64)) outside++;
+    check_num("draw_state_disabled_clipped", outside == 0, (unsigned)outside);
+    DeleteObject(dark);
+    check("draw_state_restores_text_color", GetTextColor(dc) == RGB(0, 0, 0) && GetBkMode(dc) == TRANSPARENT);
+    /* DSS_PREFIXONLY draws the mnemonic underline and no glyphs: one row of dark pixels. */
+    FillRect(dc, &all, white);
+    check("draw_state_prefix_only", DrawStateW(dc, NULL, NULL, (LPARAM)L"&OK", 0, 2, 2, 0, 0, DST_PREFIXTEXT | DSS_PREFIXONLY));
+    GdiFlush();
+    int ul_rows = 0, ul_px = 0;
+    for (int yy = 0; yy < 20; yy++) {
+        int row = count_pixels(bits + yy * 80, 80, 0x40);
+        ul_px += row;
+        if (row) ul_rows++;
+    }
+    check_num("draw_state_prefix_only_underline", ul_rows == 1 && ul_px > 1, (unsigned)(ul_rows * 1000 + ul_px));
+    FillRect(dc, &all, white);
+    DWORD *rb = NULL;
+    HBITMAP red = make_dib(4, -4, &rb);
+    for (int i = 0; i < 16; i++) rb[i] = 0x00FF0000u;
+    check("draw_state_bitmap", DrawStateW(dc, NULL, NULL, (LPARAM)red, 0, 40, 5, 0, 0, DST_BITMAP));
+    check_num("draw_state_bitmap_at_its_place", GetPixel(dc, 41, 6) == RGB(255, 0, 0) && GetPixel(dc, 44, 6) == RGB(255, 255, 255),
+              GetPixel(dc, 41, 6));
+    /* A bitmap selected into another DC can't be selected for the blit: DrawState fails and
+       leaves the destination alone. */
+    FillRect(dc, &all, white);
+    HDC other = CreateCompatibleDC(NULL);
+    HGDIOBJ other_old = SelectObject(other, red);
+    check("draw_state_bitmap_busy_fails", !DrawStateW(dc, NULL, NULL, (LPARAM)red, 0, 40, 5, 0, 0, DST_BITMAP));
+    check_num("draw_state_bitmap_busy_untouched", GetPixel(dc, 41, 6) == RGB(255, 255, 255), GetPixel(dc, 41, 6));
+    SelectObject(other, other_old);
+    DeleteDC(other);
+    DeleteObject(red);
+    DeleteObject(white);
+    SelectObject(dc, old);
+    DeleteObject(dib);
+    DeleteDC(dc);
+}
+#endif
+
 static void test_pixels(void) {
     HDC dc = CreateCompatibleDC(NULL);
     DWORD *bits = NULL;
@@ -562,6 +678,22 @@ static void test_default_paint(void) {
     HDC dc = GetDC(h);
     check_num("class_brush_drawn", GetPixel(dc, 5, 5) == RGB(255, 0, 0), GetPixel(dc, 5, 5));
     ReleaseDC(h, dc);
+
+    /* GetRandomRgn(SYSRGN) gives a window DC's visible region in screen coordinates, as on
+       Windows NT: the LCL moves it back by the window's screen position to clip its double
+       buffer, so a region left in client coordinates clipped everything away */
+    HRGN sys = CreateRectRgn(0, 0, 1, 1);
+    HDC sdc = GetDC(h);
+    POINT so = {0, 0};
+    ClientToScreen(h, &so);
+    RECT scr, sbox;
+    GetClientRect(h, &scr);
+    int sgot = GetRandomRgn(sdc, sys, SYSRGN);
+    GetRgnBox(sys, &sbox);
+    check_num("random_rgn_in_screen_coordinates", sgot == 1 && sbox.left == so.x && sbox.top == so.y &&
+              sbox.right == so.x + scr.right && sbox.bottom == so.y + scr.bottom, (unsigned)sbox.left);
+    ReleaseDC(h, sdc);
+    DeleteObject(sys);
 
     /* WM_PRINT draws the window and its children into another DC, as double-buffering apps
        (Notepad++'s tab bar) ask DefWindowProc to */
@@ -863,6 +995,11 @@ void entry(void) {
     test_dialog();
     test_text();
     test_pixels();
+    test_paint_controls();
+#ifdef _WIN64
+    /* x86 has no DrawState adapter yet: lData is a string, an icon or a bitmap by uFlags */
+    test_draw_state();
+#endif
     test_helpers();
     test_console_imports();
     finish("gui_core");

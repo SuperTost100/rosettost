@@ -725,7 +725,7 @@ static int rt_gdi_draw_text(uint64_t hdc, const uint16_t *src, int n, RtRect *rc
             int x = rc->l;
             if (fmt & RT_DT_CENTER) x = rc->l + (width - w) / 2;
             else if (fmt & RT_DT_RIGHT) x = rc->r - w;
-            if (!(fmt & RT_DT_PREFIXONLY) && ln > 0) {
+            if (ln > 0) {
                 /* expand tabs into advances */
                 int32_t *dxs = (int32_t *)rt_gui_xalloc(sizeof(int32_t) * (size_t)ln);
                 int pen = 0;
@@ -736,13 +736,20 @@ static int rt_gdi_draw_text(uint64_t hdc, const uint16_t *src, int n, RtRect *rc
                     dxs[k] = a; pen += a;
                 }
                 for (int k = 0; k < ln; k++) if (ls[k] == '\t') ls[k] = ' ';
-                rt_gdi_unlock();
-                rt_gdi_ext_text_out(hdc, x, y, (fmt & RT_DT_NOCLIP) ? 0 : 4u, (fmt & RT_DT_NOCLIP) ? NULL : &clip, ls, ln, dxs);
-                rt_gdi_lock();
+                /* DT_PREFIXONLY draws only the mnemonic underline. */
+                if (!(fmt & RT_DT_PREFIXONLY)) {
+                    rt_gdi_unlock();
+                    rt_gdi_ext_text_out(hdc, x, y, (fmt & RT_DT_NOCLIP) ? 0 : 4u, (fmt & RT_DT_NOCLIP) ? NULL : &clip, ls, ln, dxs);
+                    rt_gdi_lock();
+                }
                 if (lines[i].ul >= 0 && lines[i].ul < ln) {
                     int ux = x; for (int k = 0; k < lines[i].ul; k++) ux += dxs[k];
-                    RtRect u = rt_rect(rt_dc_lx(dc, ux), rt_dc_ly(dc, y + f->ascent + 1), rt_dc_lx(dc, ux + dxs[lines[i].ul]), rt_dc_ly(dc, y + f->ascent + 2));
-                    rt_fill_px_color(dc, rt_dc_dev_to_px(dc, u), rt_cr_to_px(dc->st.text_color), 13);
+                    RtRect u = rt_rect(ux, y + f->ascent + 1, ux + dxs[lines[i].ul], y + f->ascent + 2);
+                    if (!(fmt & RT_DT_NOCLIP)) u = rt_rect_isect(u, clip);
+                    if (!rt_rect_empty(u)) {
+                        u = rt_rect(rt_dc_lx(dc, u.l), rt_dc_ly(dc, u.t), rt_dc_lx(dc, u.r), rt_dc_ly(dc, u.b));
+                        rt_fill_px_color(dc, rt_dc_dev_to_px(dc, u), rt_cr_to_px(dc->st.text_color), 13);
+                    }
                 }
                 free(dxs);
             }

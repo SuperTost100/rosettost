@@ -11,7 +11,8 @@
 //! - MSVC `__C_specific_handler` scope tables (`__try`/`__except`/`__finally`),
 //! - MSVC C++ `FuncInfo` (`__CxxFrameHandler3`, magic 0x1993052x) and the compressed
 //!   `FuncInfo4` (`__CxxFrameHandler4`),
-//! - GCC's LSDA (`__gxx_personality_seh0`).
+//! - GCC's LSDA (`__gxx_personality_seh0`),
+//! - Free Pascal's scope tables (`__FPC_specific_handler`).
 //!
 //! Catch funclets return their continuation address in rax with a RIP-relative `lea` into the
 //! parent function; the lifter collects those separately (`interior_refs` in x64.rs).
@@ -72,7 +73,8 @@ pub(crate) fn scan(pe: &PeFile, pdata_ranges: &BTreeMap<u32, u32>) -> EhTables {
         let parsed = parse_fh3(pe, data, &mut found)
             || parse_lsda(pe, data, rf.begin_rva, lo, hi, &mut found)
             || parse_scope_table(pe, data, lo, hi, &mut found)
-            || parse_fh4(pe, data, rf.begin_rva, &mut found);
+            || parse_fh4(pe, data, rf.begin_rva, &mut found)
+            || parse_fpc_scopes(pe, data, lo, hi, &mut found);
         if !parsed {
             continue;
         }
@@ -154,6 +156,80 @@ pub(crate) fn parse_scope_table(
             roots.push(handler);
         } else if target == 0 {
             return false;
+        }
+    }
+    out.roots.extend(roots);
+    out.targets.extend(targets);
+    true
+}
+
+/// Free Pascal's scope table (`rtl/win64/seh64.inc`): a count, then `{ Typ, Start, End, Handler }`.
+/// Typ 0 is a `finally` (Handler is the finally procedure), 1 a catch-all `except` (resumes at
+/// End; Handler is the end of the except block), 2 an implicit finally (Handler runs, then the
+/// handler resumes at End) and anything else the RVA of a filter list
+/// `{ count, { ClassRva or -1, HandlerRva }... }` whose handlers are the resume targets.
+pub(crate) fn parse_fpc_scopes(pe: &PeFile, data: u32, lo: u32, hi: u32, out: &mut EhData) -> bool {
+    let Some(count) = read_u32(pe, data) else {
+        return false;
+    };
+    if count == 0 || count > 1024 {
+        return false;
+    }
+    let in_fn = |rva: u32| rva > lo && rva < hi;
+    let mut roots = Vec::new();
+    let mut targets = Vec::new();
+    for i in 0..count {
+        let e = data + 4 + 16 * i;
+        let (Some(typ), Some(start), Some(end), Some(handler)) = (
+            read_u32(pe, e),
+            read_u32(pe, e + 4),
+            read_u32(pe, e + 8),
+            read_u32(pe, e + 12),
+        ) else {
+            return false;
+        };
+        if start < lo || start >= end || !in_fn(end) {
+            return false;
+        }
+        match typ {
+            0 | 2 => {
+                if !is_exec(pe, handler) {
+                    return false;
+                }
+                roots.push(handler);
+                if typ == 2 {
+                    targets.push(end);
+                }
+            }
+            1 => {
+                if handler < end || handler > hi {
+                    return false;
+                }
+                targets.push(end);
+            }
+            filters => {
+                // The list may sit in an executable section (.rdata merged into .text); its
+                // entries are what tells it apart from other handler data.
+                let Some(n) = read_u32(pe, filters) else {
+                    return false;
+                };
+                if n == 0 || n > 256 {
+                    return false;
+                }
+                for k in 0..n {
+                    let (Some(class), Some(h)) = (
+                        read_u32(pe, filters + 4 + 8 * k),
+                        read_u32(pe, filters + 8 + 8 * k),
+                    ) else {
+                        return false;
+                    };
+                    let class_ok = class == u32::MAX || pe.section_containing_rva(class).is_some();
+                    if !class_ok || !in_fn(h) {
+                        return false;
+                    }
+                    targets.push(h);
+                }
+            }
         }
     }
     out.roots.extend(roots);
@@ -542,14 +618,15 @@ pub(crate) const RESUME_FRAME_DECL: &str =
 /// for the NTSTATUS) with the context's Rip at `rip`. The dispatcher either resumes elsewhere
 /// or continues here: at one of `labels` (decoded instructions of this function: the
 /// instruction itself, so it runs again, or the next one), or at another address of a live
-/// frame.
+/// frame. In a resumable module any other address is a jump there (a Go handler continues at
+/// the runtime's `sigresume`).
 pub(crate) fn fault_stmt(
     rip: u32,
     labels: &[u32],
     code: &str,
     nparams: u32,
-    p0: &str,
-    p1: &str,
+    (p0, p1): (&str, &str),
+    resumable: bool,
 ) -> String {
     let mut s = format!(
         "{{ uint64_t _ip = rt_eh_raise_fault(c, {code}, _mod_base + 0x{rip:x}ULL, {nparams}u, {p0}, {p1});"
@@ -559,7 +636,11 @@ pub(crate) fn fault_stmt(
             " if (_ip == _mod_base + 0x{l:x}ULL) goto L_{l:x};"
         ));
     }
-    s.push_str(" rt_eh_continue_at(c, _ip); }");
+    if resumable {
+        s.push_str(" return rt_resumable_continue(c, _ip); }");
+    } else {
+        s.push_str(" rt_eh_continue_at(c, _ip); }");
+    }
     s
 }
 
@@ -627,9 +708,16 @@ mod tests {
     #[test]
     fn fault_continuations_only_jump_to_decoded_labels() {
         // `int 0x2c` reports the next instruction as Rip; without it decoded there is no label.
-        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, "0", "0");
+        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, ("0", "0"), false);
         assert!(!s.contains("goto"), "{s}");
-        let s = fault_stmt(0x1000, &[0x1000, 0x1001], "0x80000003u", 1, "0", "0");
+        let s = fault_stmt(
+            0x1000,
+            &[0x1000, 0x1001],
+            "0x80000003u",
+            1,
+            ("0", "0"),
+            false,
+        );
         assert!(
             s.contains("goto L_1000;") && s.contains("goto L_1001;"),
             "{s}"

@@ -571,6 +571,7 @@ fn security_tokens_descriptors_and_hashes() {
         "-ldbghelp",
         "-lsecur32",
         "-lcrypt32",
+        "-lmpr",
     ];
     let Some(bin) = build_fixture(&tmp, "glue_security_win64", &libs) else {
         return;
@@ -684,5 +685,74 @@ fn ole_bstrs_variants_com_loader_shell_and_char_case() {
     fs::create_dir_all(&work).unwrap();
     let out = Command::new(&bin).current_dir(&work).output().unwrap();
     assert_all_checks_passed(&out, "glue_ole=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Builds an import library for `tests/fixtures/<def>` in `dir` and returns its path.
+fn import_lib_from_def(dir: &Path, def: &str, name: &str) -> Option<String> {
+    if !common::require_tool("x86_64-w64-mingw32-dlltool") {
+        return None;
+    }
+    let implib = dir.join(name);
+    let status = Command::new("x86_64-w64-mingw32-dlltool")
+        .arg("-d")
+        .arg(repo_root().join("tests/fixtures").join(def))
+        .arg("-l")
+        .arg(&implib)
+        .status()
+        .unwrap();
+    assert!(status.success(), "dlltool failed for {def}");
+    Some(implib.to_string_lossy().into_owned())
+}
+
+/// vcomp140.dll, the MSVC OpenMP runtime: teams, worksharing loops, barriers, single,
+/// reductions, critical sections and locks, with a team of four from OMP_NUM_THREADS.
+#[test]
+fn openmp_runtime_runs_teams_of_guest_threads() {
+    let tmp = fresh_dir("vcomp");
+    let Some(implib) = import_lib_from_def(&tmp, "glue_vcomp.def", "libvcomp140.a") else {
+        return;
+    };
+    let Some(bin) = build_fixture(&tmp, "glue_vcomp_win64", &[implib.as_str()]) else {
+        return;
+    };
+    let out = output_within(
+        Command::new(&bin)
+            .current_dir(&tmp)
+            .env("OMP_NUM_THREADS", "4"),
+        120,
+    );
+    assert_all_checks_passed(&out, "glue_vcomp=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// bcrypt AES keys and PBKDF2 against published vectors, the asymmetric calls' failures, and
+/// crypt32's CryptDecodeObjectEx and PFX checks.
+#[test]
+fn bcrypt_keys_pbkdf2_and_crypt32_decoding() {
+    let tmp = fresh_dir("bcrypt_keys");
+    let Some(bin) = build_fixture(&tmp, "glue_bcrypt_keys_win64", &["-lbcrypt", "-lcrypt32"])
+    else {
+        return;
+    };
+    let out = output_within(Command::new(&bin).current_dir(&tmp), 120);
+    assert_all_checks_passed(&out, "glue_bcrypt_keys=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Adapters, unicast addresses, best routes and DNS over the host's network configuration, the
+/// processor topology, the legacy thread pool, the event log and the other ImageMagick and
+/// aria2 extras.
+#[test]
+fn adapters_topology_thread_pool_and_extras() {
+    let tmp = fresh_dir("winmisc");
+    let libs = ["-liphlpapi", "-ldnsapi", "-lws2_32", "-ladvapi32"];
+    let Some(bin) = build_fixture(&tmp, "glue_winmisc_win64", &libs) else {
+        return;
+    };
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let out = output_within(Command::new(&bin).current_dir(&work), 120);
+    assert_all_checks_passed(&out, "glue_winmisc=ok");
     let _ = fs::remove_dir_all(&tmp);
 }

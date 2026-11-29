@@ -45,6 +45,8 @@ pub enum Feature {
     SystemInfo,
     /// The Windows C runtime (msvcrt, UCRT, vcruntime): stdio, startup, strings, printf.
     Crt,
+    /// vcomp140.dll, the MSVC OpenMP runtime: teams of guest threads on pthreads.
+    OpenMp,
 }
 
 impl Feature {
@@ -149,10 +151,17 @@ impl CompatibilityReport {
 pub struct LiftedFunction {
     pub rva: u32,
     pub name: String,
-    /// Statements forming the body of `void fn_<rva>(CpuState *c)`.
+    /// Statements forming the body of `void fn_<rva>(CpuState *c)`, or when `resumable` of
+    /// `uint64_t fn_<rva>(CpuState *c, uint32_t at)`.
     pub body_statements: Vec<String>,
     /// Internal instruction RVAs that may be targeted by branches or local switch tables.
     pub label_rvas: Vec<u32>,
+    /// In a resumable module, the places the function can be entered at besides its start, as
+    /// `(combined RVA, module-local label RVA)`: the return address of every call it makes, and
+    /// other addresses the guest saves and jumps back to (see [`TranslatedModule::resumable`]).
+    pub resume_points: Vec<(u32, u32)>,
+    /// Whether the function was lifted for a resumable module, which every function of one is.
+    pub resumable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -205,6 +214,13 @@ pub struct TranslatedModule {
     pub dynamic_lowerings: Vec<ResolvedImport>,
     pub required_features: BTreeSet<Feature>,
     pub report: CompatibilityReport,
+    /// The lifted code can continue at any return address, not only return to the C frame
+    /// that made the call. Each lifted function returns the guest address execution continues
+    /// at, a call site compares it with its own return address, and a mismatch unwinds the C
+    /// stack to the nearest native caller, which enters the function holding that address there.
+    /// Programs that switch stacks themselves need it (the Go scheduler jumps to saved
+    /// addresses on other goroutine stacks); other programs don't pay for it.
+    pub resumable: bool,
 }
 
 impl TranslatedModule {
@@ -253,9 +269,13 @@ pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
 fn normalize_dll(dll_lower: &str) -> &str {
     if is_crt_dll(dll_lower) {
         "crt"
-    } else if dll_lower == "combase.dll" || dll_lower.starts_with("api-ms-win-core-com-l") {
-        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase.
-        "ole32.dll"
+    } else if dll_lower == "combase.dll"
+        || dll_lower.starts_with("api-ms-win-core-com-l")
+        || dll_lower.starts_with("api-ms-win-core-winrt-")
+    {
+        // combase implements the COM basics ole32 forwards to it (CoTaskMemFree,
+        // CoInitializeEx...) and the WinRT api sets (RoInitialize...).
+        "combase.dll"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
     } else {
@@ -319,6 +339,18 @@ pub fn complete_features(required_features: &mut BTreeSet<Feature>) {
 
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
+    // combase's own entries (the WinRT basics) first, then the ole32 COM basics it implements.
+    // shortcut: combase also finds the ole32 entries it doesn't export (CoInitialize), so a
+    // probe of combase for one succeeds; list combase's own entries if an app relies on that.
+    if dll == "combase.dll" {
+        return lookup_dll_api(dll_lower, dll, symbol)
+            .or_else(|| lookup_dll_api(dll_lower, "ole32.dll", symbol));
+    }
+    lookup_dll_api(dll_lower, dll, symbol)
+}
+
+/// The lowering of `symbol` in `dll`, the folded name of `dll_lower`.
+fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let name = match symbol {
         ImportSymbol::ByName(name) => name.as_str(),
         ImportSymbol::ByOrdinal(ord) => {
