@@ -1,6 +1,11 @@
 //! netapi32 account queries for a stand-alone machine: the current user is the only account,
 //! and the machine is in no domain, so `NetGetDCName` answers `NERR_DCNotFound` as a Windows
 //! workgroup computer does. Emitted after the security glue, which names the user and the host.
+//!
+//! mpr's network connections (`WNet*`): a converted app has no Windows network provider, so
+//! these answer as Windows does with none installed. Opening an enumeration or a connection
+//! fails with `ERROR_NO_NETWORK`, no enumeration handle can exist, and there is no extended
+//! error to report.
 
 pub const GLUE_NETAPI_C: &str = r##"
 /* --- netapi32 --- */
@@ -87,6 +92,12 @@ static uint32_t rt_net_user_get_info(const uint16_t *server, const uint16_t *use
 /// Lowering bodies.
 pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
+        "rt_api_wnet_no_network" => "g_last_error = 1222; c->rax = 1222;",
+        "rt_api_wnet_bad_handle" => "g_last_error = 6; c->rax = 6;",
+        // WNetGetLastErrorW(lpError, lpErrorBuf, nErrorBufSize, lpNameBuf, nNameBufSize).
+        "rt_api_wnet_get_last_error_w" => {
+            "if (c->rcx) wr32(c->rcx, 0); if (c->rdx && (uint32_t)c->r8) wr16(c->rdx, 0); uint32_t _nb = rd32(c->rsp + 0x20); if (c->r9 && _nb) wr16(c->r9, 0); c->rax = 0;"
+        }
         // NetGetDCName(servername, domainname, bufptr): a workgroup machine has no domain
         // controller to name.
         "rt_api_net_get_dc_name" => {
