@@ -415,15 +415,18 @@ pub(crate) fn parse_fh4(pe: &PeFile, data: u32, fn_begin: u32, out: &mut EhData)
         if header & 0x04 != 0 {
             c.fh4_unsigned()?;
         }
-        if header & 0x08 != 0 {
-            c.u32()?;
-        }
+        let unwind_map = if header & 0x08 != 0 { c.u32()? } else { 0 };
         let try_map = if header & 0x10 != 0 { c.u32()? } else { 0 };
         let ip_map = c.u32()?;
         if !is_data(pe, ip_map) {
             return None;
         }
         let mut found = EhData::default();
+        // Unwind actions (destructor funclets, or the destructors themselves): only the frame
+        // handler calls them, through these RVAs.
+        if is_data(pe, unwind_map) {
+            found.roots.extend(fh4_unwind_actions(pe, unwind_map));
+        }
         if try_map == 0 {
             return Some(found);
         }
@@ -494,6 +497,36 @@ pub(crate) fn parse_fh4(pe: &PeFile, data: u32, fn_begin: u32, out: &mut EhData)
         }
         None => false,
     }
+}
+
+/// The actions of the FH4 unwind map at `rva`: entries of `{ next offset << 2 | type }`, then
+/// an action RVA unless the type is 0 (no action), then an object offset for types 1 and 2
+/// (a destructor with the object, or with a pointer to it).
+fn fh4_unwind_actions(pe: &PeFile, rva: u32) -> Vec<u32> {
+    let mut c = Cursor { pe, rva };
+    let mut actions = Vec::new();
+    let Some(n) = c.fh4_unsigned() else {
+        return actions;
+    };
+    for _ in 0..n.min(1 << 16) {
+        let Some(v) = c.fh4_unsigned() else {
+            break;
+        };
+        let kind = v & 3;
+        if kind == 0 {
+            continue;
+        }
+        let Some(action) = c.u32() else {
+            break;
+        };
+        if kind != 3 && c.fh4_unsigned().is_none() {
+            break;
+        }
+        if is_exec(pe, action) {
+            actions.push(action);
+        }
+    }
+    actions
 }
 
 /// The code a C++ `ThrowInfo` at `rva` names: the thrown type's destructor and the copy
@@ -676,6 +709,56 @@ mod tests {
         data.resize(0x200, 0);
         img.extend_from_slice(&data);
         (PeFile::parse(img).expect("test image parses"), 0x1000)
+    }
+
+    /// A PE32+ image with a data section at RVA 0x1000 holding `data` and a code section at
+    /// RVA 0x2000 holding `code`.
+    fn data_and_code(data: &[u8], code: &[u8]) -> PeFile {
+        let (one, _) = cursor_over(data);
+        let mut img = one.raw;
+        let coff = 0x84;
+        img[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        let opt = coff + 20;
+        img[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        let sec = opt + 240 + 40;
+        img[sec..sec + 5].copy_from_slice(b".text");
+        img[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&0x600u32.to_le_bytes());
+        img[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let mut text = code.to_vec();
+        text.resize(0x200, 0xcc);
+        img.extend_from_slice(&text);
+        PeFile::parse(img).expect("test image parses")
+    }
+
+    /// An FH4 unwind action nothing else references is still a root, as in FH3.
+    #[test]
+    fn fh4_unwind_map_actions_are_roots() {
+        let mut data = vec![0u8; 0x100];
+        // Handler data at 0x1000: the FuncInfo4 at 0x1010. Header 0x08: an unwind map, no
+        // try map. Then the unwind map's RVA and the IP map's.
+        data[0..4].copy_from_slice(&0x1010u32.to_le_bytes());
+        data[0x10] = 0x08;
+        data[0x11..0x15].copy_from_slice(&0x1040u32.to_le_bytes());
+        data[0x15..0x19].copy_from_slice(&0x1080u32.to_le_bytes());
+        // Two entries: a destructor with its object (type 1, object offset 0x28) and an RVA
+        // action (type 3).
+        data[0x40] = 2 << 1;
+        data[0x41] = 1 << 1;
+        data[0x42..0x46].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[0x46] = 0x28 << 1;
+        data[0x47] = ((1 << 2) | 3) << 1;
+        data[0x48..0x4c].copy_from_slice(&0x2010u32.to_le_bytes());
+        let pe = data_and_code(&data, &[0xc3]);
+        let mut out = EhData::default();
+        assert!(parse_fh4(&pe, 0x1000, 0x2000, &mut out));
+        assert!(
+            out.roots.contains(&0x2000) && out.roots.contains(&0x2010),
+            "{:x?}",
+            out.roots
+        );
     }
 
     #[test]
