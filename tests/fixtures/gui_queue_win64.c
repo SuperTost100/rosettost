@@ -172,7 +172,7 @@ static void quit_filter(void) {
 }
 
 /* A DLGTEMPLATE with one control of a class that doesn't exist. */
-static WORD g_tmpl[64];
+static WORD g_tmpl[64] __attribute__((aligned(4)));
 static INT_PTR CALLBACK dlg_proc(HWND h, UINT m, WPARAM w, LPARAM l) { (void)h; (void)m; (void)w; (void)l; return FALSE; }
 static const DLGTEMPLATE *bad_dialog(DWORD extra_style) {
     zero(g_tmpl, sizeof g_tmpl);
@@ -234,6 +234,55 @@ static void long_class_names(void) {
     check("class_name_too_long", RegisterClassW(&wc) == 0);
 }
 
+/* A custom control in a dialog template: what its creation messages carry. */
+static WCHAR g_cc_class[16], g_cc_title[16];
+static int g_cc_creates, g_cc_data;
+static LRESULT CALLBACK cc_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCREATE || m == WM_CREATE) {
+        CREATESTRUCTW *cs = (CREATESTRUCTW *)l;
+        g_cc_creates++;
+        if (cs->lpszClass && !IS_INTRESOURCE(cs->lpszClass)) { int i = 0; for (; i < 15 && cs->lpszClass[i]; i++) g_cc_class[i] = cs->lpszClass[i]; g_cc_class[i] = 0; }
+        if (cs->lpszName) { int i = 0; for (; i < 15 && cs->lpszName[i]; i++) g_cc_title[i] = cs->lpszName[i]; g_cc_title[i] = 0; }
+        if (m == WM_CREATE && cs->lpCreateParams) g_cc_data = 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+/* Two controls; the first has 4 bytes of creation data, whose size word (6) counts itself, and
+   the second starts right after them, on a DWORD boundary. */
+static const DLGTEMPLATE *custom_dialog(void) {
+    zero(g_tmpl, sizeof g_tmpl);
+    DLGTEMPLATE *t = (DLGTEMPLATE *)g_tmpl;
+    t->style = WS_POPUP;
+    t->cdit = 2;
+    t->cx = 100; t->cy = 50;
+    WORD *p = (WORD *)(t + 1);
+    *p++ = 0; *p++ = 0; *p++ = 0; /* menu, class, title */
+    p = (WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+    DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+    it->style = WS_CHILD | WS_VISIBLE; it->x = 1; it->y = 1; it->cx = 20; it->cy = 10; it->id = 7;
+    p = (WORD *)(it + 1);
+    for (const WCHAR *c = L"RtCustomCtl"; *c; c++) *p++ = *c;
+    *p++ = 0;
+    for (const WCHAR *c = L"Hi!"; *c; c++) *p++ = *c;
+    *p++ = 0;
+    /* the size word is at byte 74, so the data ends at 80, a DWORD boundary */
+    *p++ = 6; *p++ = 0x1111; *p++ = 0x2222;
+    it = (DLGITEMTEMPLATE *)p;
+    it->style = WS_CHILD | WS_VISIBLE; it->x = 1; it->y = 20; it->cx = 20; it->cy = 10; it->id = 8;
+    p = (WORD *)(it + 1);
+    *p++ = 0xFFFF; *p++ = 0x0082; /* Static */
+    *p++ = 0; /* title */
+    *p++ = 0; /* creation data */
+    return t;
+}
+
+/* DM_SETDEFID when the old default button's BM_SETSTYLE destroys the dialog. */
+static WNDPROC g_btn_proc;
+static LRESULT CALLBACK killer_button(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == BM_SETSTYLE) { DestroyWindow(GetParent(h)); return 0; }
+    return CallWindowProcW(g_btn_proc, h, m, w, l);
+}
+
 static void dialogs(void) {
     SetLastError(0);
     HWND d = CreateDialogIndirectParamW(GetModuleHandleW(NULL), bad_dialog(0), NULL, dlg_proc, 0);
@@ -241,6 +290,23 @@ static void dialogs(void) {
     HWND d2 = CreateDialogIndirectParamW(GetModuleHandleW(NULL), bad_dialog(DS_NOFAILCREATE), NULL, dlg_proc, 0);
     check("dialog_nofailcreate", d2 != NULL);
     if (d2) DestroyWindow(d2);
+
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = cc_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtCustomCtl";
+    RegisterClassW(&wc);
+    HWND d3 = CreateDialogIndirectParamW(GetModuleHandleW(NULL), custom_dialog(), NULL, dlg_proc, 0);
+    check_num("dialog_control_create_names", d3 && g_cc_creates == 2 && wseq(g_cc_class, L"RtCustomCtl") && wseq(g_cc_title, L"Hi!") && g_cc_data, (unsigned long long)g_cc_creates);
+    check("dialog_creation_data_size", d3 && GetDlgItem(d3, 7) && GetDlgItem(d3, 8));
+    if (d3) DestroyWindow(d3);
+
+    HWND d4 = CreateDialogIndirectParamW(GetModuleHandleW(NULL), custom_dialog(), NULL, dlg_proc, 0);
+    HWND def = d4 ? CreateWindowExW(0, L"Button", L"OK", WS_CHILD | BS_DEFPUSHBUTTON, 0, 0, 20, 10, d4, (HMENU)(INT_PTR)9, GetModuleHandleW(NULL), NULL) : NULL;
+    if (def) {
+        SendMessageW(d4, DM_SETDEFID, 9, 0);
+        g_btn_proc = (WNDPROC)SetWindowLongPtrW(def, GWLP_WNDPROC, (LONG_PTR)killer_button);
+        LRESULT r = SendMessageW(d4, DM_SETDEFID, 7, 0);
+        check_num("setdefid_after_dialog_destroyed", !IsWindow(d4) && r == 0, (unsigned long long)r);
+    } else check("setdefid_after_dialog_destroyed", 0);
 }
 
 void entry(void) {
