@@ -5,10 +5,10 @@
 
    SysListView32 shows its items in report view (rows under a child header that holds the
    columns' widths and order) or in list view (columns of items, top to bottom). Item state
-   changes follow Wine's tests of Windows: LVN_ITEMCHANGING before, LVN_ITEMCHANGED after,
-   one pair per item; an item taking the focus takes it from the old one with its own pair
-   in between. Owner-data lists (LVS_OWNERDATA) keep only the count and the selection and
-   focus states; everything else comes from LVN_GETDISPINFO.
+   changes send LVN_ITEMCHANGING before and LVN_ITEMCHANGED after (Microsoft's pages for the
+   two notifications), one pair per item; an item taking the focus takes it from the old one
+   with its own pair in between. Owner-data lists (LVS_OWNERDATA) keep only the count and the
+   selection and focus states; everything else comes from LVN_GETDISPINFO.
 
    Win64 layouts (pointers 8 bytes, NMHDR 24 bytes), checked against MinGW's commctrl.h:
      HDITEM      mask 0, cxy 4, pszText 8, hbm 16, cchTextMax 24, fmt 28, lParam 32,
