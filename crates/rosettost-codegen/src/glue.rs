@@ -1959,7 +1959,9 @@ static uint64_t rt_win_create_file_mapping_ex(uint64_t hfile, uint32_t fl_protec
     char shm[40];
     rt_map_shm_name(name, shm, sizeof(shm));
     bool existed = false;
-    int fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, 0600);
+    /* The owner execute bit marks a section made with a PAGE_EXECUTE_* protection, so a process
+       that opens it by name knows whether FILE_MAP_EXECUTE views are allowed. */
+    int fd = shm_open(shm, O_RDWR | O_CREAT | O_EXCL, rt_protect_is_executable(fl_protect) ? 0700 : 0600);
     if (fd < 0 && errno == EEXIST) { existed = true; fd = shm_open(shm, O_RDWR, 0600); }
     if (fd < 0) { g_last_error = rt_errno_to_win32(errno); return 0; }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -1993,9 +1995,14 @@ static uint64_t rt_win_open_file_mapping(uint32_t access, const char *name) {
     if (fd < 0) { g_last_error = (errno == ENOENT) ? 2u : rt_errno_to_win32(errno); return 0; }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct stat st;
-    size_t size = fstat(fd, &st) == 0 ? (size_t)st.st_size : 0;
+    bool have_st = fstat(fd, &st) == 0;
+    size_t size = have_st ? (size_t)st.st_size : 0;
+    /* shortcut: only the creator's execute right crosses processes (see the owner execute bit in
+       rt_win_create_file_mapping_ex); a read-only section opens as read-write. Store the whole
+       protection in the object if an app relies on a read-only section refusing write views. */
+    uint32_t prot = have_st && (st.st_mode & S_IXUSR) ? 0x40u : 0x04u;
     pthread_mutex_lock(&g_maps_mu);
-    h = rt_map_add_locked(fd, 0x04u, size, name, shm);
+    h = rt_map_add_locked(fd, prot, size, name, shm);
     if (h) g_file_maps[h - RT_HANDLE_MAP_OFFSET].access = access;
     pthread_mutex_unlock(&g_maps_mu);
     if (!h) close(fd);

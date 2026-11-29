@@ -27,6 +27,16 @@ static int child_main(int argc, char **argv) {
         fflush(stdout);
         return 7;
     }
+    if (argc == 3 && strcmp(argv[1], "openexec") == 0) {
+        /* An executable view of a named section another process made: 9 when it maps, 4 when
+           the section refuses it with ERROR_ACCESS_DENIED. */
+        HANDLE h = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_EXECUTE, FALSE, argv[2]);
+        void *view = h ? MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0) : NULL;
+        DWORD err = GetLastError();
+        if (view) UnmapViewOfFile(view);
+        if (h) CloseHandle(h);
+        return view ? 9 : err == ERROR_ACCESS_DENIED ? 4 : 3;
+    }
     printf("child argc=%d", argc);
     for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]);
     printf("\n");
@@ -133,6 +143,25 @@ int main(int argc, char **argv) {
     if (nview) UnmapViewOfFile(nview);
     CloseHandle(opened);
     CloseHandle(named);
+
+    /* 1e. A named section opened by name in another process keeps its creator's protection:
+       FILE_MAP_EXECUTE maps a view of a PAGE_EXECUTE_READWRITE section and not of a
+       PAGE_READWRITE one. */
+    HANDLE xsec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 4096, "rt_self_spawn_exec");
+    HANDLE dsec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rt_self_spawn_data");
+    const char *names[2] = { "rt_self_spawn_exec", "rt_self_spawn_data" };
+    DWORD codes[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        sprintf(cmd, "kid openexec %s", names[k]);
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        started = CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        if (started) { WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &codes[k]); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    }
+    check_int("opened_exec_section_maps_exec_view", codes[0], 9);
+    check_int("opened_data_section_refuses_exec_view", codes[1], 4);
+    CloseHandle(xsec);
+    CloseHandle(dsec);
 
     /* 2. _spawnv: arguments joined with spaces, split again by the child; a process handle. */
     fflush(stdout);
