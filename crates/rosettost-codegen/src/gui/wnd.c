@@ -243,10 +243,14 @@ static void rt_wnd_unlock(void) { pthread_mutex_unlock(&g_wnd_mu); }
 
 static void rt_builtin_classes_init(void); /* controls.c */
 static pthread_once_t g_builtin_once = PTHREAD_ONCE_INIT;
+/* Registers the built-in classes once. The registration takes the window lock, so callers that
+   hold the lock call this before taking it: another thread may be running the registration
+   and waiting for that lock. */
+static void rt_builtin_classes_ready(void) { pthread_once(&g_builtin_once, rt_builtin_classes_init); }
 
 /* Find a class by name (UTF-16) or atom; `hinst` 0 matches any instance. */
 static RtClass *rt_class_find(const uint16_t *name, uint16_t atom, uint64_t hinst) {
-    pthread_once(&g_builtin_once, rt_builtin_classes_init);
+    rt_builtin_classes_ready();
     RtClass *any = NULL;
     for (int i = 0; i < RT_MAX_CLASSES; i++) {
         RtClass *k = &g_classes[i];
@@ -716,6 +720,7 @@ static void rt_wnd_default_client(RtWnd *w, RtRect *cr) {
 static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
                               uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
                               uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
+    rt_builtin_classes_ready();
     rt_wnd_lock();
     rt_wnd_tables_init();
     RtClass *k = rt_class_find(cls_name, cls_atom, hinst);

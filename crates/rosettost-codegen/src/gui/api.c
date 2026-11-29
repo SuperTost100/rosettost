@@ -26,6 +26,7 @@ RT_GUI_API(rt_api_register_class_ex_w) { GRET(rt_register_class_mem(GP(0), true,
 
 static bool rt_unregister_class(uint64_t name, uint64_t hinst, bool wide) {
     uint16_t *w = rt_arg_wstr(name, wide);
+    rt_builtin_classes_ready();
     rt_wnd_lock();
     RtClass *k = rt_class_find(w ? w : (const uint16_t *)u"", w ? 0 : (uint16_t)name, hinst);
     free(w);
