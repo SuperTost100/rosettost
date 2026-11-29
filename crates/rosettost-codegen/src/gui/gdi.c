@@ -1615,7 +1615,7 @@ static int rt_gdi_clip_box(RtDC *dc, RtRect *out) {
 static int rt_gdi_combine_clip(RtDC *dc, const RtRgn *r, int mode) {
     if (!dc->st.has_clip) {
         /* No clip region means the whole device: the bitmap of a memory DC, the client area (or
-           the window, for GetWindowDC) of a window DC, as Wine's create_default_clip_region. */
+           the window, for GetWindowDC) of a window DC. */
         rt_rgn_set_rect(&dc->st.clip, rt_rect(0, 0, dc->dev_w, dc->dev_h));
     }
     switch (mode) {
