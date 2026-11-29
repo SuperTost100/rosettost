@@ -45,6 +45,8 @@ pub enum Feature {
     SystemInfo,
     /// The Windows C runtime (msvcrt, UCRT, vcruntime): stdio, startup, strings, printf.
     Crt,
+    /// vcomp140.dll, the MSVC OpenMP runtime: teams of guest threads on pthreads.
+    OpenMp,
 }
 
 impl Feature {

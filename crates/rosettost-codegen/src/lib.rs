@@ -1,5 +1,6 @@
 mod apis;
 mod arm64_glue;
+mod bcrypt_glue;
 mod build;
 mod comm_glue;
 mod console_ui_glue;
@@ -24,6 +25,8 @@ mod shlwapi_glue;
 mod sync_glue;
 mod sys_glue;
 mod sysinfo_glue;
+mod vcomp_glue;
+mod winmisc_glue;
 mod x64_simd_glue;
 mod x86_bridge;
 mod x86_custom;
