@@ -1472,6 +1472,8 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
         name: format!("fn_{combined:x}"),
         body_statements: body,
         label_rvas,
+        resume_points: Vec::new(),
+        resumable: false,
     }
 }
 

@@ -53,6 +53,10 @@ pub enum LiftError {
         dll = .0.as_ref().map(|d| format!(" ({d} has Go code)")).unwrap_or_default()
     )]
     GoUnsupported(Option<String>),
+    #[error(
+        "resumable translation (ROSETTOST_RESUMABLE=1) is only implemented for x64 programs so far, not {0}"
+    )]
+    ResumableUnsupported(&'static str),
     #[error("standalone DLL conversion requires a main executable (.exe)")]
     DllUnsupported,
     #[error("PE entry point RVA 0x{0:x} is missing or not inside an executable section")]
@@ -84,6 +88,9 @@ pub enum LiftError {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LiftOptions {
     pub allow_stubs: bool,
+    /// Translate the program so its code can continue at any return address (see
+    /// [`TranslatedModule::resumable`]), for programs that switch stacks themselves.
+    pub resumable: bool,
 }
 
 /// Takes each lifted function as soon as it is lifted, in address order. A big program's C
@@ -396,8 +403,14 @@ pub fn lift_pe_to_sink(
         dll_lookup.insert(dll_name.to_ascii_lowercase(), (offset_u32, dll));
     }
 
+    let resumable = options.resumable;
+    if resumable && pe.architecture != Architecture::X64 {
+        return Err(LiftError::ResumableUnsupported(
+            pe.architecture.display_name(),
+        ));
+    }
     let lifter: Box<dyn Lifter> = match pe.architecture {
-        Architecture::X64 => Box::new(x64::X64Lifter),
+        Architecture::X64 => Box::new(x64::X64Lifter { resumable }),
         Architecture::Arm64 => Box::new(arm64::Arm64Lifter),
         Architecture::X86 => Box::new(x86::X86Lifter),
     };
@@ -517,6 +530,7 @@ pub fn lift_pe_to_sink(
         dynamic_lowerings,
         required_features,
         report,
+        resumable,
     })
 }
 

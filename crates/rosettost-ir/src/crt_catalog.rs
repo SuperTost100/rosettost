@@ -907,6 +907,7 @@ static GROUPS: &[Group] = &[
             f!(__acrt_iob_func),
             f!(__p__iob),
             d!(_iob),
+            d!(__pioinfo),
             f!(fopen),
             f!(_wfopen),
             f!(fopen_s),
