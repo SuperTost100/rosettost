@@ -561,7 +561,7 @@ pub(crate) fn fault_stmt(
         ));
     }
     if resumable {
-        s.push_str(" return rt_resumable_jump(c, _ip); }");
+        s.push_str(" return rt_resumable_continue(c, _ip); }");
     } else {
         s.push_str(" rt_eh_continue_at(c, _ip); }");
     }

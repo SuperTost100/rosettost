@@ -49,10 +49,12 @@ In a resumable translation:
 - A call site goes on only when the callee returned the call's own return address. Any other address means the guest went somewhere else, so the caller returns that address too, and the C stack unwinds until a frame expects it.
 - The unwinding ends in `rt_run_guest`, which every native entry into guest code goes through: the entry point, thread start routines, `DllMain` and callbacks from the glue. It looks the address up in a table of function starts and resume points, enters the function that holds it there, and loops until the guest returns to the native caller.
 - The resume points of a function are the return address of every call that pushes one.
-- A jump through a register to a function's start is a tail call. A jump to a resume point (Go's `gogo`) returns the address like a mismatched `ret`. An exception handler that continues at another address (Go's `sigresume`) does the same.
+- A jump through a register to a function's start is a tail call. A jump to a resume point (Go's `gogo`) returns the address like a mismatched `ret`. An exception handler that continues at another address (Go's `sigresume`) does the same, and one that continues at an exception resume point of a live function, such as a catch continuation, continues there as in other translations.
 - A function entered at its start checks the native stack pointer against a floor near the bottom of the thread's native stack. Below it, the function returns its own address instead, which unwinds every C frame to `rt_run_guest`, and that enters the function again on an empty native stack. A guest recursion as deep as its own stack allows therefore never overflows the native one.
 
 The C frames of lifted functions hold no guest state (registers and flags are in `CpuState`, and the guest stack is guest memory), so entering a function again in the middle is the same as continuing in the old frame. The price is a compare and a branch at every call site and at every function entry, and a switch over the resume points in every function, so other programs aren't translated this way: their generated C is the same as before resumable translation existed.
+
+A C runtime `setjmp` still belongs to the C frame that ran it. When that frame unwinds because the guest switched stacks, and the guest later enters the function again and calls `longjmp` on the same buffer, the program stops with `setjmp is not active`.
 
 ## How the generated C is compiled
 

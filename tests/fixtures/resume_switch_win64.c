@@ -5,7 +5,11 @@
      deeper calls (Go's mcall and gogo),
    - a recursion a million calls deep on a 64 MB stack, deeper than the native stack,
    - a vectored exception handler that continues at another function, which jumps back to a
-     saved return address (Go's sigpanic). */
+     saved return address (Go's sigpanic),
+   - a fiber started with its stack pointer at the very end of its stack, so nothing may read
+     above it,
+   - a vectored exception handler that continues at a catch continuation, an address that is
+     neither a function nor a return address. */
 #include <windows.h>
 #include <stdint.h>
 
@@ -48,6 +52,55 @@ __asm__(
     ".globl jump_to\n"
     "jump_to:\n"
     "  mov %rdx, %rax\n  mov (%rcx), %rsp\n  jmp *8(%rcx)\n");
+
+/* start_fresh(top, fn): jumps to fn with the stack pointer at top, the end of a stack with
+   nothing mapped above it, the way a fiber library starts a fiber. fresh_fn puts the caller's
+   stack pointer back and returns to start_fresh's caller. */
+void start_fresh(uint64_t top, void (*fn)(void));
+void fresh_fn(void);
+uint64_t g_fresh_sp, g_fresh_ran;
+__asm__(
+    ".text\n"
+    ".globl start_fresh\n"
+    "start_fresh:\n"
+    "  mov %rsp, g_fresh_sp(%rip)\n  mov %rcx, %rsp\n  jmp *%rdx\n"
+    ".globl fresh_fn\n"
+    "fresh_fn:\n"
+    "  push %rbp\n  movq $1, g_fresh_ran(%rip)\n  pop %rbp\n"
+    "  mov g_fresh_sp(%rip), %rsp\n  ret\n");
+
+/* catch_host() returns 42 from its catch continuation, which `lea` names, as MSVC's catch
+   funclets name theirs: the ud2 faults and on_ud2 continues there. The function has a language
+   handler, which is what makes the address an exception resume point. */
+int catch_host(void);
+uint64_t g_catch_at;
+EXCEPTION_DISPOSITION catch_lang_handler(PEXCEPTION_RECORD r, void *frame, PCONTEXT ctx, void *dc) {
+    (void)r; (void)frame; (void)ctx; (void)dc;
+    return ExceptionContinueSearch;
+}
+__asm__(
+    ".text\n"
+    ".globl catch_host\n"
+    ".def catch_host; .scl 2; .type 32; .endef\n"
+    ".seh_proc catch_host\n"
+    "catch_host:\n"
+    "  push %rbx\n"
+    "  .seh_pushreg %rbx\n"
+    "  sub $32, %rsp\n"
+    "  .seh_stackalloc 32\n"
+    "  .seh_endprologue\n"
+    "  .seh_handler catch_lang_handler, @except\n"
+    "  lea catch_continuation(%rip), %rax\n"
+    "  mov %rax, g_catch_at(%rip)\n"
+    "  mov $7, %ebx\n"
+    "  ud2\n"
+    "  mov $8, %ebx\n"
+    "catch_continuation:\n"
+    "  lea 35(%rbx), %eax\n"
+    "  add $32, %rsp\n"
+    "  pop %rbx\n"
+    "  ret\n"
+    ".seh_endproc\n");
 
 static HANDLE g_out;
 
@@ -154,6 +207,12 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *ep) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
+static LONG CALLBACK on_ud2(EXCEPTION_POINTERS *ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION || !g_catch_at) return EXCEPTION_CONTINUE_SEARCH;
+    ep->ContextRecord->Rip = g_catch_at;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
 
@@ -197,5 +256,19 @@ void entry(void) {
     put_u64(f);
     put("\n");
 
-    ExitProcess(sum == 500500 && r == 5 && g_deep_result == 1000000 && f == 42 ? 0 : 1);
+    /* Two pages reserved and the lower one committed: reading at the top faults. */
+    uint8_t *fresh = (uint8_t *)VirtualAlloc(NULL, 2 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+    if (!fresh || !VirtualAlloc(fresh, 4096, MEM_COMMIT, PAGE_READWRITE)) ExitProcess(91);
+    start_fresh((uint64_t)(uintptr_t)(fresh + 4096), fresh_fn);
+    put("fresh stack ran=");
+    put_u64(g_fresh_ran);
+    put("\n");
+
+    AddVectoredExceptionHandler(1, on_ud2);
+    int caught = catch_host();
+    put("handler continued at a catch continuation with=");
+    put_u64((uint64_t)caught);
+    put("\n");
+
+    ExitProcess(sum == 500500 && r == 5 && g_deep_result == 1000000 && f == 42 && g_fresh_ran == 1 && caught == 42 ? 0 : 1);
 }

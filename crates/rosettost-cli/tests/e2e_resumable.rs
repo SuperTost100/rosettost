@@ -57,7 +57,7 @@ fn stack_switching_code_runs_when_translated_resumable() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert_eq!(
         stdout,
-        "generator sum=500500\nring counts=100,200,300\njumps back=5\nrecursion depth=1000000\nhandler continued with=42\n",
+        "generator sum=500500\nring counts=100,200,300\njumps back=5\nrecursion depth=1000000\nhandler continued with=42\nfresh stack ran=1\nhandler continued at a catch continuation with=42\n",
         "stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );

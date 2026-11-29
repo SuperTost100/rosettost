@@ -901,6 +901,8 @@ const RESUMABLE_H: &str = r#"/* The native stack pointer, which the entry of a l
    address execution continues at: ret_va when the callee returned normally. */
 uint64_t rt_resumable_call(CpuState *c, uint64_t target, uint64_t ret_va);
 uint64_t rt_resumable_jump(CpuState *c, uint64_t target);
+/* An exception handler continues at ip: like a jump, or at an exception resume point. */
+uint64_t rt_resumable_continue(CpuState *c, uint64_t ip);
 /* A lifted function was asked to continue at an address it has no resume point for. */
 __attribute__((noreturn)) uint64_t rt_no_resume_point(CpuState *c, uint32_t at, uint32_t fn_rva);
 "#;

@@ -81,10 +81,19 @@ fn emit_entry_table(out: &mut String, funcs: Functions<'_>) {
     .unwrap();
 }
 
-/// `rt_call_native(c, target, ret_va)`: calls the API lowering or the native GUI entry point
-/// `target` names and returns 1, or returns 0 when `target` is neither. Calling an API pushes
-/// no return address; the exception lowerings get `ret_va` as theirs.
+/// `rt_is_native(target)`: whether `target` names an API lowering or a native GUI entry point.
+/// `rt_call_native(c, target, ret_va)`: calls it and returns 1, or returns 0 when `target` is
+/// neither. Calling an API pushes no return address; the exception lowerings get `ret_va` as
+/// theirs.
 fn emit_native_call(out: &mut String, module: &TranslatedModule) {
+    let gui = module.required_features.contains(&Feature::GuiWindowing);
+    out.push_str("static int rt_is_native(uint64_t target) {\n");
+    out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
+    out.push_str("    if (g_api_sentinel_count > 0 && target >= sent_base && target < sent_base + g_api_sentinel_count) return 1;\n");
+    if gui {
+        out.push_str("    if (rt_gui_native_entry(target)) return 1;\n");
+    }
+    out.push_str("    return 0;\n}\n");
     out.push_str("static int rt_call_native(CpuState *c, uint64_t target, uint64_t ret_va) {\n");
     out.push_str("    (void)ret_va;\n");
     out.push_str("    uint64_t sent_base = (uint64_t)(uintptr_t)g_api_sentinels;\n");
@@ -105,7 +114,7 @@ fn emit_native_call(out: &mut String, module: &TranslatedModule) {
     out.push_str(
         "        default: rt_trap(\"unknown indirect API sentinel\");\n        }\n    }\n",
     );
-    if module.required_features.contains(&Feature::GuiWindowing) {
+    if gui {
         out.push_str("    { RtGuiNativeFn nf = rt_gui_native_entry(target); if (nf) { nf(c); return 1; } }\n");
     }
     out.push_str("    return 0;\n}\n");
@@ -142,16 +151,28 @@ uint64_t rt_resumable_call(CpuState *c, uint64_t target, uint64_t ret_va) {
 
 /* A jump to a function's start is a tail call. A jump to any other entry (the Go scheduler
    resuming a goroutine) returns the address, so the C frames up to one that continues there,
-   or to rt_run_guest, return too. */
+   or to rt_run_guest, return too. Only a jump to an API reads the return address on the stack:
+   a fiber can start with its stack pointer at the end of its stack. */
 uint64_t rt_resumable_jump(CpuState *c, uint64_t target) {
-    uint64_t ra = rd64_raw(c->rsp);
-    c->rsp += 8;
-    if (rt_call_native(c, target, ra)) return ra;
-    c->rsp -= 8;
+    if (rt_is_native(target)) {
+        uint64_t ra = rd64_raw(c->rsp);
+        c->rsp += 8;
+        rt_call_native(c, target, ra);
+        return ra;
+    }
     const RtGuestEntry *e = rt_guest_entry_at(target - g_image_base);
     if (!e) rt_cannot_continue(target, "indirect jump to");
     if (e->at == 0) return e->fn(c, 0u);
     return target;
+}
+
+/* An exception handler continues at ip, with EXCEPTION_CONTINUE_EXECUTION and another Rip. An
+   entry continues like a jump. Any other address continues as it does without resumable
+   translation, in the live function that has it as an exception resume point (a catch
+   continuation, say). */
+uint64_t rt_resumable_continue(CpuState *c, uint64_t ip) {
+    if (!rt_is_native(ip) && !rt_guest_entry_at(ip - g_image_base)) rt_eh_continue_at(c, ip);
+    return rt_resumable_jump(c, ip);
 }
 
 /* Native code may run this far below the deepest lifted frame: the glue, the exception
@@ -195,9 +216,10 @@ static void rt_run_guest(CpuState *c, uint64_t pc, uint64_t stop_va, uint64_t st
             pc = e->fn(c, e->at);
         } else {
             /* A return or a jump to an API: it runs with the return address the guest left. */
+            if (!rt_is_native(pc)) rt_cannot_continue(pc, "the program continued at");
             uint64_t ra = rd64_raw(c->rsp);
             c->rsp += 8;
-            if (!rt_call_native(c, pc, ra)) rt_cannot_continue(pc, "the program continued at");
+            rt_call_native(c, pc, ra);
             pc = ra;
         }
         if (pc == stop_va && c->rsp == stop_sp) break;
