@@ -176,8 +176,12 @@ void entry(void) {
     check("tick_count_not_behind", page >= api0, api0 - page);
     check("tick_count_not_ahead", page <= api1, page - api1);
     check("get_tick_count_low_bits", (u32)(api32 - (u32)page) < 500u, api32 - (u32)page);
-    /* Read a tick apart at most, in either order. */
-    check("tick_count_low_deprecated", (u32)(ksystem_time(0x320) - KU32(0x0) + 1u) <= 2u, KU32(0x0));
+    /* The deprecated field falls between two reads of TickCount around it, however long the
+       process was paused between the reads (32-bit arithmetic, for the wrap). */
+    u32 tick_before = (u32)ksystem_time(0x320);
+    u32 tick_low = KU32(0x0);
+    u32 tick_after = (u32)ksystem_time(0x320);
+    check("tick_count_low_deprecated", (u32)(tick_low - tick_before) <= (u32)(tick_after - tick_before), tick_low);
     /* The page keeps moving: after a 200 ms sleep it has advanced by about that much. */
     Sleep(200);
     u64 later = page_tick_ms();
