@@ -167,6 +167,19 @@ static const uint16_t *rt_pidl_path(const uint8_t *p, char *desk_buf, size_t cap
     }
     return (const uint16_t *)(last + 6);
 }
+/* "This PC" (CSIDL_DRIVES) has no file system path: its item holds the parsing name Windows
+   gives it, and its children are the drive roots GetLogicalDrives reports. */
+static const uint16_t k_this_pc[] = u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+static bool rt_w_is_this_pc(const uint16_t *w) { return w && rt_wcsicmp16(w, k_this_pc) == 0; }
+/* SFGAO_FOLDER | SFGAO_FILESYSANCESTOR | SFGAO_HASSUBFOLDER */
+#define RT_SFGAO_THIS_PC 0xB0000000u
+/* This PC's item for its parsing name; *attrs keeps the requested attributes it has. */
+static uint32_t rt_parse_this_pc(uint64_t *out, uint32_t *attrs) {
+    *out = rt_pidl_from_win(k_this_pc);
+    if (!*out) return RT_E_OUTOFMEMORY_HR;
+    if (attrs) *attrs &= RT_SFGAO_THIS_PC;
+    return RT_S_OK_HR;
+}
 /* The path of a PIDL as a new UTF-16 string, or NULL. */
 static uint16_t *rt_pidl_dup_path(const uint8_t *p) {
     char desk[2048] = "";
@@ -497,16 +510,18 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
     }
     size_t need = wide ? 696 : 360;
     if (sfi && cb < need) { free(wpath); g_last_error = 87; return 0; }
-    char *p8 = rt_gui_w2a(wpath, -1), host[2048];
+    /* This PC is a virtual folder: nothing on disk to look up */
+    bool this_pc = (flags & RT_SHGFI_PIDL) && rt_w_is_this_pc(wpath);
+    char *p8 = rt_gui_w2a(wpath, -1), host[2048] = "";
     free(wpath);
-    bool mapped = rt_map_win_path(p8, host, sizeof(host));
+    bool mapped = !this_pc && rt_map_win_path(p8, host, sizeof(host));
     struct stat st;
     bool use_attrs = (flags & RT_SHGFI_USEFILEATTRIBUTES) != 0;
     bool exists = mapped && !use_attrs && stat(host, &st) == 0;
-    if (!use_attrs && !exists) { free(p8); g_last_error = 2; return 0; }
-    bool dir = use_attrs ? (attrs & 0x10u) != 0 : S_ISDIR(st.st_mode);
+    if (!this_pc && !use_attrs && !exists) { free(p8); g_last_error = 2; return 0; }
+    bool dir = this_pc || (use_attrs ? (attrs & 0x10u) != 0 : S_ISDIR(st.st_mode));
     const char *base = strrchr(p8, '\\');
-    base = (base && base[1]) ? base + 1 : p8;
+    base = this_pc ? "This PC" : (base && base[1]) ? base + 1 : p8;
     if (sfi) {
         if (flags & RT_SHGFI_ICON) {
             int s = (flags & RT_SHGFI_SMALLICON) ? rt_sys_metric(49) : rt_sys_metric(11);
@@ -538,7 +553,8 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
 #endif
             if (!type[0]) {
                 const char *dot = strrchr(base, '.');
-                if (dir) snprintf(type, sizeof(type), "File folder");
+                if (this_pc) snprintf(type, sizeof(type), "System Folder");
+                else if (dir) snprintf(type, sizeof(type), "File folder");
                 else if (dot && dot[1]) {
                     char up[64]; size_t i;
                     for (i = 0; dot[1 + i] && i < sizeof(up) - 1; i++) up[i] = (char)toupper((unsigned char)dot[1 + i]);
@@ -556,6 +572,7 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
             if (dir) a |= 0x20000000u | 0x80000000u; else a |= 0x00400000u;
             if (exists && access(host, W_OK) != 0) a |= 0x00040000u;
             if (base[0] == '.') a |= 0x00080000u;
+            if (this_pc) a = RT_SFGAO_THIS_PC;
             memcpy(sfi + 12, &a, 4);
         }
     }
@@ -621,7 +638,103 @@ static uint32_t rt_sh_open_folder(const uint8_t *pidl, uint32_t n, const uint64_
 #endif
 }
 
+/* ---- icons in files ----
+   ExtractIconEx(file, index, large[], small[], n): the file's icon groups (RT_GROUP_ICON) in
+   resource order, from a module the program loaded or from a PE file on disk mapped for its
+   resources while the call reads them (rt_data_image_load); an .ico file holds one icon. A
+   negative index other than -1 is a resource ID. Windows' own DLLs (shell32.dll and so on)
+   aren't on a Mac, so they have no icons here. */
+/* The module the program loaded that `win` names, or 0. A path with a folder names that file, so
+   a loaded module answers only for its own path; a bare name is looked up as LoadLibrary would. */
+static uint64_t rt_icon_loaded_module(const char *win) {
+    uint64_t h = strcasecmp(win, g_exe_path) == 0 ? g_image_base : rt_find_loaded_module(win), base;
+    if (!h || !rt_module_base(h, &base)) return 0;
+    char own[2048];
+    if (strpbrk(win, "\\/") && !(rt_win_module_file_name_a(base, own, sizeof(own)) && strcasecmp(own, win) == 0)) return 0;
+    return base;
+}
+/* One icon of group `index` (or resource ID -index) at the large or small size, or 0. */
+static uint64_t rt_icon_extract_one(uint64_t mod, int index, bool small) {
+    uint16_t id = 0, name[256];
+    if (index < 0) id = (uint16_t)(-index);
+    else if (!rt_resource_nth(mod, 14, index, &id, name, 256)) return 0;
+    int cx = small ? rt_sys_metric(49) : rt_icon_metric(false, false); /* SM_CXSMICON, SM_CXICON */
+    int cy = small ? rt_sys_metric(50) : rt_icon_metric(false, true);
+    RtIcon *ic = rt_icon_load_group(mod, id ? NULL : name, id, false, cx, cy, true);
+    return ic ? rt_icon_register(ic) : 0;
+}
+/* The icon of an .ico file's contents at the large or small size, or 0. */
+static uint64_t rt_icon_extract_ico(const uint8_t *d, uint32_t n, bool small) {
+    int cx = small ? rt_sys_metric(49) : rt_icon_metric(false, false);
+    int cy = small ? rt_sys_metric(50) : rt_icon_metric(false, true);
+    RtIcon *ic = rt_icon_file_image(d, n, false, cx, cy, true);
+    return ic ? rt_icon_register(ic) : 0;
+}
+/* The count for index -1 with no arrays, else the icons extracted; UINT_MAX, with the error of
+   opening it (ERROR_FILE_NOT_FOUND for a missing file), when the file can't be read. */
+static uint32_t rt_extract_icon_ex(const char *win, int index, uint64_t *large, uint64_t *small, uint32_t n) {
+    uint64_t mod = rt_icon_loaded_module(win);
+    uint8_t *file = NULL;
+    uint32_t fsz = 0;
+    bool ico = false, data = false;
+    if (!mod) {
+        uint16_t *w = rt_gui_a2w(win, -1);
+        uint32_t err = g_last_error;
+        g_last_error = 2; /* ERROR_FILE_NOT_FOUND, also for a path that maps to no host file */
+        file = rt_res_read_file(w, &fsz);
+        free(w);
+        if (!file) return UINT32_MAX;
+        g_last_error = err;
+        RtIconEntry e[1];
+        ico = rt_icon_dir(file, fsz, true, false, e, 1) > 0;
+        if (!ico) { mod = rt_data_image_load(file, fsz); data = mod != 0; free(file); file = NULL; }
+    }
+    uint32_t got = 0;
+    if (index == -1 && !large && !small) got = ico ? 1 : mod ? (uint32_t)rt_resource_nth(mod, 14, -1, NULL, NULL, 0) : 0;
+    else for (uint32_t i = 0; i < n; i++) {
+        int k = index < 0 ? index : index + (int)i;
+        uint64_t l = 0, s = 0;
+        if (ico) {
+            if (k == 0 && large) l = rt_icon_extract_ico(file, fsz, false);
+            if (k == 0 && small) s = rt_icon_extract_ico(file, fsz, true);
+        } else if (mod) {
+            if (large) l = rt_icon_extract_one(mod, k, false);
+            if (small) s = rt_icon_extract_one(mod, k, true);
+        }
+        if (large) large[i] = l;
+        if (small) small[i] = s;
+        if (l || s) got++;
+        if (index < 0) break;
+    }
+    if (data) rt_data_image_free(mod);
+    free(file);
+    return got;
+}
+
 /* ---- the lowerings ---- */
+/* ExtractIconEx(lpszFile, nIconIndex, phiconLarge, phiconSmall, nIcons) */
+RT_GUI_API(rt_api_extract_icon_ex_w) {
+    char *f = GP(0) ? rt_gui_w2a((const uint16_t *)GP(0), -1) : NULL;
+    GRET(f ? rt_extract_icon_ex(f, GI(1), (uint64_t *)GP(2), (uint64_t *)GP(3), GU(4)) : 0);
+    free(f);
+}
+RT_GUI_API(rt_api_extract_icon_ex_a) {
+    GRET(GP(0) ? rt_extract_icon_ex((const char *)GP(0), GI(1), (uint64_t *)GP(2), (uint64_t *)GP(3), GU(4)) : 0);
+}
+/* ExtractIcon(hInst, lpszExeFileName, nIconIndex): the large icon, the count for -1, and NULL
+   when the file has no such icon (or isn't a module, PE file or .ico file, or is missing). */
+static uint64_t rt_extract_icon(const char *f, int index) {
+    if (index == -1) { uint32_t k = rt_extract_icon_ex(f, -1, NULL, NULL, 0); return k == UINT32_MAX ? 0 : k; }
+    uint64_t h = 0;
+    rt_extract_icon_ex(f, index, &h, NULL, 1);
+    return h;
+}
+RT_GUI_API(rt_api_extract_icon_w) {
+    char *f = GP(1) ? rt_gui_w2a((const uint16_t *)GP(1), -1) : NULL;
+    GRET(f ? rt_extract_icon(f, GI(2)) : 0);
+    free(f);
+}
+RT_GUI_API(rt_api_extract_icon_a) { GRET(GP(1) ? rt_extract_icon((const char *)GP(1), GI(2)) : 0); }
 RT_GUI_API(rt_api_sh_get_folder_path_a) { GRET(rt_sh_get_folder_path(GI(1), GP(4), false)); }
 RT_GUI_API(rt_api_sh_get_folder_path_w) { GRET(rt_sh_get_folder_path(GI(1), GP(4), true)); }
 /* SHGetSpecialFolderPath(hwnd, path, csidl, fCreate) */
@@ -653,6 +766,10 @@ RT_GUI_API(rt_api_sh_get_known_folder_path) {
 static uint32_t rt_sh_folder_location(int csidl, uint64_t *out) {
     if (!out) return RT_E_INVALIDARG_HR;
     *out = 0;
+    if ((csidl & 0xFF) == 0x11) { /* CSIDL_DRIVES */
+        *out = rt_pidl_from_win(k_this_pc);
+        return *out ? RT_S_OK_HR : RT_E_OUTOFMEMORY_HR;
+    }
     const RtFolder *f = rt_folder_by_csidl(csidl & 0xFF);
     if (!f) return RT_E_INVALIDARG_HR;
     char win[2048];
@@ -672,6 +789,7 @@ static bool rt_sh_path_from_pidl(const uint8_t *pidl, void *out, bool wide) {
     if (wide) *(uint16_t *)out = 0; else *(char *)out = 0;
     uint16_t *w = rt_pidl_dup_path(pidl);
     if (!w) return false;
+    if (rt_w_is_this_pc(w)) { free(w); return false; } /* a virtual folder */
     bool fits = rt_wcslen16(w) < 260;
     if (fits) { if (wide) rt_gui_copy_w((uint16_t *)out, 260, w); else rt_gui_copy_a((char *)out, 260, w); }
     free(w);
@@ -688,13 +806,19 @@ RT_GUI_API(rt_api_sh_get_malloc) {
     memcpy(GP(0), &obj, 8);
     GRET(RT_S_OK_HR);
 }
-/* SHParseDisplayName(name, bindctx, PIDL *, sfgaoIn, sfgaoOut *): file system paths only. */
+/* SHParseDisplayName(name, bindctx, PIDL *, sfgaoIn, sfgaoOut *): file system paths and This PC. */
 RT_GUI_API(rt_api_sh_parse_display_name) {
     uint64_t *out = GP(2);
     if (out) *out = 0;
     if (GP(4)) { uint32_t z = 0; memcpy(GP(4), &z, 4); }
     const uint16_t *name = GP(0);
     if (!name || !out) { GRET(RT_E_INVALIDARG_HR); return; }
+    if (rt_w_is_this_pc(name)) {
+        uint32_t a = GU(3), hr = rt_parse_this_pc(out, &a);
+        if (!hr && GP(4)) memcpy(GP(4), &a, 4);
+        GRET(hr);
+        return;
+    }
     char *n8 = rt_gui_w2a(name, -1), host[2048];
     bool ok = rt_map_win_path(n8, host, sizeof(host));
     free(n8);

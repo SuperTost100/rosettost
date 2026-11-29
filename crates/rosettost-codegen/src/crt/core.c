@@ -501,12 +501,10 @@ static void rt_crt_env_changed_locked(void) {
 #endif
 }
 
+/* The CRT's copy starts as the environment kernel32 shows the guest, PATH in Windows form. */
 static void rt_crt_init_env(void) {
-    size_t n = 0;
-    if (environ) while (environ[n]) n++;
-    char **env = (char **)calloc(n + 1, sizeof(char *));
+    char **env = rt_env_guest_vector();
     if (!env) return;
-    for (size_t i = 0; i < n; i++) env[i] = strdup(environ[i]);
     g_crt_environ = env;
     g_crt_initenv = env;
     g_crt_wenviron = rt_crt_wide_vector(env);
@@ -641,7 +639,7 @@ static int rt_crt_putenv(const char *assign) {
     }
     rt_crt_env_changed_locked();
     pthread_mutex_unlock(&g_crt_env_mu);
-    if (remove) unsetenv(name); else setenv(name, eq + 1, 1);
+    rt_env_guest_set(name, remove ? NULL : eq + 1); /* PATH reaches the host in host form */
     free(name);
     return 0;
 }

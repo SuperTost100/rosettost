@@ -150,6 +150,7 @@ static void rt_script_start(void); /* script.c */
 /* Set while a thread applies a frame AppKit already has, so the change isn't sent back. */
 static _Thread_local bool g_in_platform_sync = false;
 static void rt_gui_selftest_after_paint(RtWnd *w);
+static void rt_menu_selftest_print(void);
 
 static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind);
 static void rt_input_key(RtWnd *top, NSEvent *ev, bool down, RtGuiView *view);
@@ -900,6 +901,7 @@ static void rt_gui_selftest_after_paint(RtWnd *w) {
                a.origin.x, a.origin.y, a.size.width, a.size.height, w->wr.l, w->wr.t, w->wr.l, w->wr.t, w->wr.r, w->wr.b,
                w->cr.r - w->cr.l, w->cr.b - w->cr.t, placed ? "ok" : "wrong");
         fflush(stdout);
+        rt_menu_selftest_print();
     }
     if (!g_selftest_worker_invalidated || g_selftest_quit) return;
     g_selftest_quit = true;

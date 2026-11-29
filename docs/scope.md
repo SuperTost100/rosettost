@@ -34,9 +34,31 @@ Converted apps see the Mac's own file system, with no sandbox and no private dri
 | `GetUserProfileDirectory` | `$HOME`, as `C:\...` |
 | Named pipes `\\.\pipe\name` | Unix domain sockets in `/tmp/rosettost-pipes-<uid>/` |
 | Named pagefile-backed file mappings | POSIX shared memory objects (`shm_open`), shared with other converted apps |
+| `PATH` and `PATHEXT` | The Mac's `PATH` as a Windows list (`/usr/bin:/bin` is `C:\usr\bin;C:\bin`), and `PATHEXT` is `.COM;.EXE;.BAT;.CMD` when the Mac has none |
 | `CreateProcess` | Native Mac programs found on `PATH` (a native `tool` also answers for `tool.exe`). The program's own `.exe` starts the converted program again, with its inheritable handles and file mappings; other Windows `.exe` files fail with `ERROR_BAD_EXE_FORMAT` |
 
 Mac paths such as `/Users/you/file.txt` work too, because `\` and `/` both separate and a path starting with one is relative to the root of `C:`. Other drive letters and network paths (`\\server\share`) fail with the usual Windows errors.
+
+### PATH and finding programs
+
+Windows programs split `PATH` at `;` and expect Windows folders in it, so every place the guest reads the environment shows it in that form: `GetEnvironmentVariable`, `GetEnvironmentStrings`, `ExpandEnvironmentStrings`, and the C runtime's `getenv`, `_wgetenv`, `_environ` and `_wenviron`. An empty entry becomes `.` and a relative one keeps its place. The process environment itself keeps the Mac form, because native libraries and native children read it. When the guest sets `PATH` (`SetEnvironmentVariable`, `_putenv`), the Mac form of the new list goes into the process environment, and entries that name no Mac folder (another drive, a network share) are left out of it, while the guest reads back exactly what it wrote. A native child started with an environment the guest built (a `CreateProcess` block, `_spawnve`, the C runtime's own copy) gets that environment with `PATH` converted back to the Mac form.
+
+A Windows program becomes a native program without `.exe` when it is translated, so the guest's program searches treat a native executable `tool` as `tool.exe` too: `GetFileAttributes`, `GetFileAttributesEx` and `SearchPath` report `C:\bin\tool.exe` as existing when `/bin/tool` is a native executable file and no `/bin/tool.exe` exists, and `CreateProcess`, `_spawnvp` and `_execvp` start it. This is how a Rust program finds a native program by its bare name, because Rust's `Command` looks for `<folder>\<name>.exe` in each `PATH` folder and then starts that path. `CreateProcess` searches the program's folder, the current directory and then `PATH`, without the Windows and system folders, which hold no programs on a Mac.
+
+### Suspended children and job objects
+
+`posix_spawn` can't start a process suspended, so a child created with `CREATE_SUSPENDED` starts as the converted program itself, which waits on a pipe before any guest code runs. `ResumeThread` on the child's primary thread (or `NtResumeProcess` on its process) writes to the pipe, and the waiting process then becomes the real program with `execve`, keeping its process ID, arguments, environment and handles. `SuspendThread` and `NtSuspendProcess` on a running child send `SIGSTOP`, and the matching resume sends `SIGCONT`. If the parent ends without resuming the child, the child exits with code 1 instead of starting.
+
+Job objects list the child processes assigned to them:
+
+| Call | What it does |
+|---|---|
+| `AssignProcessToJobObject` | Adds a child this program started, or this program itself, after which the children it starts join the job too (unless `CREATE_BREAKAWAY_FROM_JOB` with a breakaway limit) |
+| `QueryInformationJobObject` | Accounting (CPU times from `wait4` for ended members, from `/proc` or `proc_pid_rusage` for running ones), the limits, the process ID list |
+| `SetInformationJobObject` | `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `ACTIVE_PROCESS`, `PRIORITY_CLASS`, the breakaway flags, `DIE_ON_UNHANDLED_EXCEPTION`, an `AFFINITY` of every CPU, and a completion port for the new-process, exit, active-process-zero and process-limit messages. Working set, CPU time, memory and scheduling limits fail with `ERROR_NOT_SUPPORTED`, because macOS can't apply them to another process |
+| `TerminateJobObject`, `CloseHandle` | End the members with `SIGKILL`; the last handle to a kill-on-close job does too, also when this program exits |
+
+A member's own children don't join its job, because the native process tree isn't followed, so ending a job ends only its direct members. A process belongs to one job at a time, as before Windows 8.
 
 ## The C runtime
 
