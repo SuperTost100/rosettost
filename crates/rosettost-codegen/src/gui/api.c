@@ -587,8 +587,20 @@ static bool rt_gui_window_server(void) {
 #define RT_HWINSTA 0x7F000C04u
 #define RT_HDESK 0x7F000C08u /* the desktop "Default" in WinSta0, every thread's */
 RT_GUI_API(rt_api_get_process_window_station) { GRET(RT_HWINSTA); }
+/* GetThreadDesktop(tid) for the calling thread, the main thread or a CreateThread thread that
+   has not ended.
+   shortcut: another thread made outside CreateThread counts only for itself; track those
+   threads when a program asks about one. */
 RT_GUI_API(rt_api_get_thread_desktop) {
-    if (!GU(0)) { g_last_error = 87; GRET(0); return; }
+    uint32_t tid = GU(0);
+    bool live = tid && (tid == (uint32_t)rt_thread_id() || tid == g_main_tid);
+#ifdef RT_MAX_THREADS
+    pthread_mutex_lock(&g_threads_mu);
+    for (size_t i = 0; tid && i < RT_MAX_THREADS && !live; i++)
+        live = g_threads[i].in_use && !g_threads[i].finished && g_threads[i].win_tid == tid;
+    pthread_mutex_unlock(&g_threads_mu);
+#endif
+    if (!live) { g_last_error = 87; GRET(0); return; }
     GRET(RT_HDESK);
 }
 /* GetUserObjectInformation(hObj, nIndex, pvInfo, nLength, lpnLengthNeeded) */

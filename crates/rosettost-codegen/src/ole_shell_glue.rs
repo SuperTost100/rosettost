@@ -271,6 +271,7 @@ static uint32_t rt_sa_destroy(CpuState *c, uint64_t sa) {
 static _Thread_local uint32_t g_com_inits;
 static _Thread_local bool g_com_sta;
 static uint32_t g_com_mta_threads;
+static _Thread_local uint64_t g_msg_filter = 0; /* CoRegisterMessageFilter's, while the STA lasts */
 
 static uint32_t rt_co_initialize_ex(uint32_t flags) {
     bool sta = (flags & 2u) != 0; /* COINIT_APARTMENTTHREADED */
@@ -285,9 +286,14 @@ static uint32_t rt_co_initialize_ex(uint32_t flags) {
     return RT_S_OK;
 }
 
-static void rt_co_uninitialize(void) {
+/* The last CoUninitialize closes the apartment and releases the message filter it holds. */
+static void rt_co_uninitialize(CpuState *c) {
     if (!g_com_inits) return;
-    if (--g_com_inits == 0 && !g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    if (--g_com_inits) return;
+    if (!g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    uint64_t filter = g_msg_filter;
+    g_msg_filter = 0;
+    if (filter) rt_com_call(c, filter, 2);
 }
 
 /* RoInitialize(RO_INIT_SINGLETHREADED 0 or RO_INIT_MULTITHREADED 1) enters a COM apartment. */
@@ -326,10 +332,11 @@ static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cc
 }
 
 /* CoRegisterMessageFilter(new, &old): the calling thread's message filter. The new one is held,
-   and the old one goes to the caller, or is released when it doesn't ask for it. No call ever
-   waits on another apartment here, so the filter is never consulted. */
-static _Thread_local uint64_t g_msg_filter = 0;
+   and the old one goes to the caller, or is released when it doesn't ask for it. Only a thread
+   in a single-threaded apartment has one; elsewhere nothing changes. No call ever waits on
+   another apartment here, so the filter is never consulted. */
 static uint32_t rt_co_register_message_filter(CpuState *c, uint64_t filter, uint64_t old_out) {
+    if (!g_com_inits || !g_com_sta) return 0x80004021u; /* CO_E_NOT_SUPPORTED */
     if (filter) rt_com_call(c, filter, 1);
     uint64_t old = g_msg_filter;
     g_msg_filter = filter;
@@ -686,7 +693,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv at [rsp+0x20]).
         "rt_api_co_initialize" => "c->rax = rt_co_initialize_ex(2u);",
         "rt_api_co_initialize_ex" => "c->rax = rt_co_initialize_ex((uint32_t)c->rdx);",
-        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize();",
+        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize(c);",
         "rt_api_ro_initialize" => "c->rax = rt_ro_initialize((uint32_t)c->rcx);",
         "rt_api_ro_activate_instance" => "c->rax = rt_ro_activate(c->rcx, c->rdx);",
         "rt_api_ro_get_activation_factory" => "c->rax = rt_ro_activate(c->rcx, c->r8);",

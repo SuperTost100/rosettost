@@ -782,14 +782,14 @@ static uint64_t rt_win_temp_file_name(const char *dir, const char *prefix, uint3
 }
 
 /* SetSearchPathMode(flags): BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE (1) or ..._DISABLE_...
-   (0x10000), with BASE_SEARCH_PATH_PERMANENT (0x8000) to lock the choice. Safe search moves the
-   current folder after the system folders, which SearchPath has none of here, so the mode is
-   checked and remembered but changes no lookup. */
+   (0x10000); BASE_SEARCH_PATH_PERMANENT (0x8000) goes only with enable and locks safe search
+   on, after which only disabling it fails. Safe search moves the current folder after the
+   system folders, which SearchPath has none of here, so the mode is checked and remembered but
+   changes no lookup. */
 static int g_search_mode_permanent = 0;
 static uint64_t rt_set_search_path_mode(uint32_t flags) {
-    uint32_t mode = flags & ~0x8000u;
-    if (mode != 0x1u && mode != 0x10000u) { g_last_error = 87; return 0; }
-    if (__atomic_load_n(&g_search_mode_permanent, __ATOMIC_SEQ_CST)) { g_last_error = 5; return 0; }
+    if (flags != 0x1u && flags != 0x8001u && flags != 0x10000u) { g_last_error = 87; return 0; }
+    if (flags == 0x10000u && __atomic_load_n(&g_search_mode_permanent, __ATOMIC_SEQ_CST)) { g_last_error = 5; return 0; }
     if (flags & 0x8000u) __atomic_store_n(&g_search_mode_permanent, 1, __ATOMIC_SEQ_CST);
     return 1;
 }

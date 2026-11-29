@@ -621,6 +621,8 @@ static HWND make_window(const WCHAR *cls, WNDPROC proc, DWORD style, HWND owner,
     return CreateWindowExW(0, cls, L"w", style, x, 100, 300, 200, owner, NULL, GetModuleHandleW(NULL), NULL);
 }
 
+static DWORD WINAPI desktop_worker(LPVOID go) { WaitForSingleObject((HANDLE)go, 5000); return 0; }
+
 /* The thread's desktop, "Default" in WinSta0, as MFC asks for it at startup. */
 static void test_thread_desktop(void) {
     HDESK d = GetThreadDesktop(GetCurrentThreadId());
@@ -630,6 +632,15 @@ static void test_thread_desktop(void) {
                                 GetUserObjectInformationW(d, UOI_TYPE, type, sizeof type, &need) && wseq(type, L"Desktop"));
     SetLastError(0);
     check_num("thread_desktop_bad_thread", GetThreadDesktop(0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    /* a worker has the desktop while it runs, and its ID names no thread once it has ended */
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD tid = 0;
+    HANDLE t = CreateThread(NULL, 0, desktop_worker, go, 0, &tid);
+    check("thread_desktop_worker", t && GetThreadDesktop(tid) == d);
+    SetEvent(go);
+    if (t) { WaitForSingleObject(t, 5000); CloseHandle(t); }
+    CloseHandle(go);
+    check("thread_desktop_ended_thread", GetThreadDesktop(tid) == NULL);
 }
 
 static void test_windows(HWND main) {
@@ -840,7 +851,11 @@ static void test_drag_drop(HWND main) {
     /* SHAutoComplete needs the AutoComplete COM class, which is not registered */
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD, 0, 0, 100, 20, main, NULL, GetModuleHandleW(NULL), NULL);
     check_hr("shautocomplete_no_class", SHAutoComplete(edit, SHACF_FILESYSTEM), REGDB_E_CLASSNOTREG);
+    /* the last OleUninitialize closes the apartment and releases its message filter */
+    TestUnk filter = { { &g_tu_vtbl }, 1 };
+    check_hr("message_filter", CoRegisterMessageFilter((LPMESSAGEFILTER)&filter.u, NULL), S_OK);
     OleUninitialize();
+    check_num("message_filter_released_by_oleuninitialize", filter.refs == 1, (unsigned long)filter.refs);
     check_hr("shautocomplete_without_com", SHAutoComplete(edit, SHACF_FILESYSTEM), CO_E_NOTINITIALIZED);
     DestroyWindow(edit);
 }
