@@ -187,7 +187,7 @@ static const char *rt_ldap_err2string(uint32_t e) {
     /* Server results (RFC 4511). */
     case 0x00: return "Success";
     case 0x01: return "Operations error: the request is out of sequence";
-    case 0x02: return "Protocol error: the server could not parse the request";
+    case 0x02: return "A protocol error occurred";
     case 0x03: return "The time limit for the operation was exceeded";
     case 0x04: return "The size limit for the operation was exceeded";
     case 0x05: return "The compared value does not match";

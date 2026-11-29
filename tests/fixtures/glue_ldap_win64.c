@@ -239,6 +239,9 @@ void entry(void) {
 
     /* Messages and the error mapping. */
     check("err2string_success", seq(ldap_err2string(LDAP_SUCCESS), "Success"));
+    /* RFC 4511 also uses protocolError for a bind with an LDAP version the server doesn't
+       support, so the text names no cause. */
+    check("err2string_protocol", seq(ldap_err2string(LDAP_PROTOCOL_ERROR), "A protocol error occurred"));
     check("err2string_credentials", seq(ldap_err2string(LDAP_INVALID_CREDENTIALS), "The credentials are not valid"));
     check("err2string_server_down", seq(ldap_err2string(LDAP_SERVER_DOWN), "The LDAP server cannot be reached"));
     check("err2string_filter", seq(ldap_err2string(LDAP_FILTER_ERROR), "The search filter is not valid"));
