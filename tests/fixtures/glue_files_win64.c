@@ -284,6 +284,21 @@ void entry(void) {
     check("disk_free", GetDiskFreeSpaceW(L"C:\\", &spc, &bps, &fc, &tc) && bps == 512 && tc > 0);
     char volname[64], fsname[32]; DWORD serial = 0, maxlen = 0, fsflags = 0;
     check("volume_information", GetVolumeInformationA("C:\\", volname, 64, &serial, &maxlen, &fsflags, fsname, 32) && maxlen == 255 && fsname[0]);
+    /* rclone sizes its preallocation with NtQueryVolumeInformationFile, found with GetProcAddress. */
+    typedef LONG (WINAPI *NtQueryVolumeFn)(HANDLE, void *, void *, ULONG, int);
+    NtQueryVolumeFn qv = (NtQueryVolumeFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryVolumeInformationFile");
+    HANDLE vf = CreateFileA("tree\\a.txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    ULONG_PTR qiosb[2] = {0, 0};
+    struct { LONGLONG total, avail; ULONG spc, bps; } fsz = {0, 0, 0, 0};
+    LONG qst = qv ? qv(vf, qiosb, &fsz, sizeof(fsz), 3) : -1;
+    check_num("nt_volume_size", qst == 0 && fsz.bps == 512 && fsz.spc > 0 && fsz.total > 0 && fsz.avail <= fsz.total && qiosb[1] == sizeof(fsz), (DWORD)qst);
+    struct { ULONG attrs; LONG maxlen; ULONG namelen; WCHAR name[32]; } fat = {0, 0, 0, {0}};
+    qst = qv ? qv(vf, qiosb, &fat, sizeof(fat), 5) : -1;
+    check_num("nt_volume_attributes", qst == 0 && fat.maxlen == 255 && fat.namelen > 0 && fat.name[0] == (WCHAR)fsname[0], (DWORD)qst);
+    char qsmall[4];
+    qst = qv ? qv(vf, qiosb, qsmall, sizeof(qsmall), 3) : -1;
+    check_num("nt_volume_short_buffer", qst == (LONG)0xC0000004, (DWORD)qst);
+    CloseHandle(vf);
     check("logical_drives", GetLogicalDrives() == 4);
     check("drive_types", GetDriveTypeA("C:\\") == DRIVE_FIXED && GetDriveTypeA("D:\\") == DRIVE_NO_ROOT_DIR);
     WCHAR vol[64], vol2[64];
