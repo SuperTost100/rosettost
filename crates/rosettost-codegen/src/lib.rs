@@ -1711,6 +1711,8 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
         out.push_str(
             "    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n",
         );
+        // The hooks take the guest address and find its host memory themselves.
+        out.push_str("        rt_foreign_code_check(t32);\n");
     } else {
         out.push_str(
             "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",

@@ -6,7 +6,8 @@
    - with "alloc" VirtualAlloc asks for PAGE_EXECUTE_READWRITE at once, which fails the same way;
    - with "mapping" the code goes into a view of a section mapped with FILE_MAP_EXECUTE, which the
      policy leaves alone, so the call must stop with Rosettost's explanation instead of crashing
-     somewhere else. */
+     somewhere else.
+   The same source also builds as a 32-bit x86 program. */
 #include <windows.h>
 
 static int contains(const char *s, const char *needle) {

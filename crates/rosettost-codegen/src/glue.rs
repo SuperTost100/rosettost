@@ -2115,13 +2115,20 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     return (uint64_t)(uintptr_t)p;
 }
 
-/* A call into a view mapped with FILE_MAP_EXECUTE: code the program wrote while running. */
+/* A call into a view mapped with FILE_MAP_EXECUTE: code the program wrote while running. An x86
+   guest calls a guest address, and the views are recorded by their host address in the arena. */
 static bool rt_report_exec_view(uint64_t addr, char *msg, size_t cap) {
     bool hit = false;
+#ifdef RT_ARCH_X86
+    if (addr >= RT_X86_ARENA_SIZE) return false;
+    uint64_t host = (uint64_t)(uintptr_t)(g_x86_mem + addr);
+#else
+    uint64_t host = addr;
+#endif
     pthread_mutex_lock(&g_maps_mu);
     for (int i = 0; i < 128 && !hit; i++)
-        hit = g_map_views[i].addr && g_map_views[i].exec && addr >= (uint64_t)(uintptr_t)g_map_views[i].addr &&
-              addr < (uint64_t)(uintptr_t)g_map_views[i].addr + g_map_views[i].len;
+        hit = g_map_views[i].addr && g_map_views[i].exec && host >= (uint64_t)(uintptr_t)g_map_views[i].addr &&
+              host < (uint64_t)(uintptr_t)g_map_views[i].addr + g_map_views[i].len;
     pthread_mutex_unlock(&g_maps_mu);
     if (hit) rt_generated_code_msg(addr, msg, cap);
     return hit;
