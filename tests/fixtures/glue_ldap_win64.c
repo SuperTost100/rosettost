@@ -317,9 +317,15 @@ void entry(void) {
     if (res) ldap_msgfree(res);
     check("unbind", ldap_unbind_s(ld) == LDAP_SUCCESS);
 
-    /* Anonymous binds: the SSPI bind with the current user's credentials binds anonymously. */
+    /* The SSPI methods are not available: a Negotiate or NTLM bind with the current user's
+       credentials fails instead of binding anonymously. An explicit anonymous simple bind works. */
     ld = ldap_initW(L"127.0.0.1", port);
-    check_num("bind_negotiate_anonymous", ld && ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NEGOTIATE) == LDAP_SUCCESS, LdapGetLastError());
+    rc = ld ? ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NEGOTIATE) : 0;
+    check_num("bind_negotiate_unsupported", rc == LDAP_AUTH_METHOD_NOT_SUPPORTED && LdapGetLastError() == LDAP_AUTH_METHOD_NOT_SUPPORTED, rc);
+    rc = ld ? ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NTLM) : 0;
+    check_num("bind_ntlm_unsupported", rc == LDAP_AUTH_METHOD_NOT_SUPPORTED && LdapGetLastError() == LDAP_AUTH_METHOD_NOT_SUPPORTED, rc);
+    rc = ld ? ldap_simple_bind_s(ld, NULL, NULL) : 0xFF;
+    check_num("bind_simple_anonymous", rc == LDAP_SUCCESS && LdapGetLastError() == LDAP_SUCCESS, rc);
     check("bind_simple_w", ld && ldap_simple_bind_sW(ld, L"cn=admin,dc=example,dc=org", L"secret") == LDAP_SUCCESS);
     check("bind_sasl_unsupported", ld && ldap_bind_s(ld, NULL, "x", LDAP_AUTH_SASL) == LDAP_AUTH_METHOD_NOT_SUPPORTED);
     /* Asking for SSL on the connected plaintext session must fail: there is no TLS to give. */

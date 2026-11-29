@@ -568,15 +568,15 @@ static uint32_t rt_ldap_simple_bind(RtLdap *ld, const char *dn, const char *pw) 
     return rt_ldap_result(ld, e);
 }
 
-/* ldap_bind_s: LDAP_AUTH_SIMPLE binds with `cred` as the password. shortcut: the SSPI methods
-   (Negotiate, NTLM, Digest) have no Mac equivalent here, so a bind with the logged-on user's
-   credentials (dn and cred NULL) binds anonymously and one with explicit credentials fails
-   with LDAP_AUTH_METHOD_NOT_SUPPORTED; add SASL GSS-SPNEGO through GSS.framework when an app
-   needs Kerberos binds. */
+/* ldap_bind_s: LDAP_AUTH_SIMPLE binds with `cred` as the password. shortcut: the SASL and SSPI
+   methods (Negotiate, NTLM, Digest) have no implementation here, so they fail with
+   LDAP_AUTH_METHOD_NOT_SUPPORTED, also with the logged-on user's credentials (dn and cred
+   NULL): binding anonymously instead would report an authentication that did not happen. An
+   app that wants an anonymous session binds with ldap_simple_bind_s(ld, NULL, NULL). Add SASL
+   GSS-SPNEGO through GSS.framework when an app needs Kerberos binds. */
 static uint32_t rt_ldap_bind(RtLdap *ld, const char *dn, const char *cred, uint32_t method) {
     if (!rt_ldap_valid(ld)) return rt_ldap_result(NULL, 0x59);
     if (method == 0x80u) return rt_ldap_simple_bind(ld, dn, cred);
-    if (method == 0x486u && !dn && !cred) return rt_ldap_simple_bind(ld, NULL, NULL);
     if (method == 0x83u || (method & 0x86u) == 0x86u) return rt_ldap_result(ld, 0x07); /* SASL, SSPI */
     return rt_ldap_result(ld, 0x59);
 }
