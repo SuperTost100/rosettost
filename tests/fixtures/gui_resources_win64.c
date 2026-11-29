@@ -102,6 +102,16 @@ static void dark_mode_and_shell(void) {
     check("preferred_app_mode", SetPreferredAppMode(1) == 0 && SetPreferredAppMode(0) == 1);
     check("allow_dark_mode_for_window", !IsDarkModeAllowedForWindow(h) && AllowDarkModeForWindow(h, TRUE) && IsDarkModeAllowedForWindow(h)
           && AllowDarkModeForWindow(h, FALSE) && !IsDarkModeAllowedForWindow(h));
+    /* The permission belongs to the window: it ends with it, and any number of windows hold one. */
+    static HWND many[80];
+    BOOL all = TRUE;
+    for (int i = 0; i < 80; i++) {
+        many[i] = CreateWindowExW(0, L"STATIC", L"dm", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_inst, NULL);
+        all = all && many[i] && AllowDarkModeForWindow(many[i], TRUE);
+    }
+    for (int i = 0; i < 80; i++) all = all && IsDarkModeAllowedForWindow(many[i]);
+    for (int i = 0; i < 80; i++) DestroyWindow(many[i]);
+    check("dark_mode_per_window", all && !IsDarkModeAllowedForWindow(many[0]) && !IsDarkModeAllowedForWindow(many[79]));
     BOOL dark = FALSE;
     RtWcaData d = { 26, &dark, sizeof dark };
     check("composition_light_colors", SetWindowCompositionAttribute(h, &d));

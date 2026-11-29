@@ -1124,9 +1124,14 @@ static void rt_win_raise_fail_fast(const uint8_t *record) {
    silicon the efficiency cores get EfficiencyClass 0 and the performance cores 1, as Windows
    ranks hybrid cores. shortcut: no RelationCache records (an app asking only for caches gets
    none); describe the caches from hw.l1dcachesize and friends when an app sizes buffers by them. */
-static void rt_cpu_counts(int *logical, int *physical, int *perf) {
+/* The processors of group 0, the only group: at most 64, as many as a Windows group holds.
+   GetActiveProcessorCount reports the same number. */
+static int rt_group_cpus(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    *logical = n > 0 ? (int)(n > 64 ? 64 : n) : 1;
+    return n > 0 ? (int)(n > 64 ? 64 : n) : 1;
+}
+static void rt_cpu_counts(int *logical, int *physical, int *perf) {
+    *logical = rt_group_cpus();
     *physical = *logical; *perf = 0;
 #ifdef __APPLE__
     int v = 0; size_t sz = sizeof(v);
@@ -1532,12 +1537,14 @@ static const struct { const char *name; uint32_t lcid; } g_locale_names[] = {
     { "pt-BR", 0x0416 }, { "pt-PT", 0x0816 }, { "ro-RO", 0x0418 }, { "ru-RU", 0x0419 }, { "sk-SK", 0x041B },
     { "sl-SI", 0x0424 }, { "sr-Latn-RS", 0x241A }, { "sv-SE", 0x041D }, { "th-TH", 0x041E }, { "tr-TR", 0x041F },
     { "uk-UA", 0x0422 }, { "vi-VN", 0x042A }, { "zh-CN", 0x0804 }, { "zh-TW", 0x0404 }, { "zh-HK", 0x0C04 },
+    { "", 0x007F }, /* LOCALE_NAME_INVARIANT, LOCALE_INVARIANT */
 };
 #define RT_NLOCALE_NAMES (sizeof(g_locale_names) / sizeof(g_locale_names[0]))
-/* The table index of a locale name (a NULL or empty name, LOCALE_NAME_USER_DEFAULT, is en-US), or -1. */
+/* The table index of a locale name (NULL, LOCALE_NAME_USER_DEFAULT, is en-US; the empty name is
+   the invariant locale), or -1. */
 static int rt_locale_name_index(const uint16_t *wname) {
     char n[86];
-    if (!wname || !wname[0]) return 0;
+    if (!wname) return 0;
     if (!rt_utf16_to_utf8(wname, n, sizeof(n))) return -1;
     for (char *p = n; *p; p++) if (*p == '_') *p = '-';
     for (size_t i = 0; i < RT_NLOCALE_NAMES; i++) if (strcasecmp(n, g_locale_names[i].name) == 0) return (int)i;
@@ -1571,6 +1578,29 @@ static int32_t rt_resolve_locale_name(const uint16_t *wname, uint16_t *buf, int3
     }
     if (i < 0) { g_last_error = 87; return 0; }
     return rt_locale_put(g_locale_names[i].name, buf, cap);
+}
+
+/* SetProcessPreferredUILanguages(dwFlags, pwszLanguagesBuffer, pulNumLanguages): the list is
+   names (MUI_LANGUAGE_NAME 8) or hex IDs (MUI_LANGUAGE_ID 4), double-NUL-terminated, and
+   *pulNumLanguages takes how many of its languages are known, at most five; a NULL list clears
+   it and counts 0. shortcut: the list isn't kept, since resources load in en-US either way; keep
+   it for GetProcessPreferredUILanguages when an app reads it back. */
+static uint64_t rt_set_process_ui_languages(uint32_t flags, const uint16_t *list, uint32_t *num) {
+    if ((flags & ~0xCu) || (flags & 0x4u && flags & 0x8u)) { g_last_error = 87; return 0; }
+    uint32_t taken = 0;
+    for (const uint16_t *p = list; p && *p && taken < 5; p += rt_wlen(p) + 1) {
+        if (!(flags & 0x4u)) { taken += rt_locale_name_index(p) >= 0; continue; }
+        uint32_t id = 0;
+        size_t k = 0;
+        for (; p[k]; k++) {
+            uint32_t d = p[k] >= '0' && p[k] <= '9' ? p[k] - '0' : (p[k] | 0x20u) >= 'a' && (p[k] | 0x20u) <= 'f' ? (p[k] | 0x20u) - 'a' + 10 : 16;
+            if (d > 15 || k >= 4) break;
+            id = id * 16 + d;
+        }
+        taken += !p[k] && id && rt_locale_lcid_index(id) >= 0;
+    }
+    if (num) *num = taken;
+    return 1;
 }
 
 /* GetUserPreferredUILanguages(dwFlags, pulNumLanguages, pwszLanguagesBuffer, pcchLanguagesBuffer):
@@ -1969,7 +1999,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_get_large_page_minimum" => "c->rax = 0; /* no large pages */",
         "rt_api_get_active_processor_count" => {
-            "uint32_t _g = (uint32_t)(uint16_t)c->rcx; long _n = sysconf(_SC_NPROCESSORS_ONLN); if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)(_n > 0 ? _n : 1);"
+            "uint32_t _g = (uint32_t)(uint16_t)c->rcx; if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)rt_group_cpus();"
         }
         "rt_api_get_active_processor_group_count" => "c->rax = 1;",
         "rt_api_get_computer_name_a" => {
@@ -2260,7 +2290,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         // SetProcessPreferredUILanguages(dwFlags, pwszLanguagesBuffer, pulNumLanguages)
         "rt_api_set_process_preferred_ui_languages" => {
-            "if ((uint32_t)c->rcx & ~0xCu) { g_last_error = 87; c->rax = 0; return; } if (c->r8) wr32(c->r8, 0); c->rax = 1;"
+            "c->rax = rt_set_process_ui_languages((uint32_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8);"
         }
         // LocaleNameToLCID(lpName, dwFlags), LCIDToLocaleName(Locale, lpName, cchName, dwFlags),
         // IsValidLocaleName(lpLocaleName), ResolveLocaleName(lpNameToResolve, lpLocaleName, cchLocaleName)

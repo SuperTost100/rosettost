@@ -486,17 +486,29 @@ static void pathcch_checks(void) {
     check("alloc_canon_long_refused", PathAllocCanonicalize(g_long, 0, &out) == E_RANGE_HR && out == NULL);
 }
 
-/* The shlwapi calls Notepad3 imports. StrCmpICA comes in by ordinal (157). */
+/* The shlwapi calls Notepad3 imports. StrCmpICA and StrCmpICW come in by ordinal (157, 158). */
 int WINAPI StrCmpICA(LPCSTR a, LPCSTR b);
+/* UrlCreateFromPathW, then PathCreateFromUrlW back: both must give the expected text. */
+static int url_round_trip(const WCHAR *path, const WCHAR *want) {
+    static WCHAR url[512], back[512];
+    DWORD n = 512, m = 512;
+    return UrlCreateFromPathW(path, url, &n, 0) == S_OK && wseq(url, want) && n == (DWORD)lstrlenW(want)
+        && PathCreateFromUrlW(url, back, &m, 0) == S_OK && wseq(back, path);
+}
 static void notepad3_checks(void) {
     int v = 7;
     check("str_to_int_ex", StrToIntExW(L"  -42x", STIF_DEFAULT, &v) && v == -42);
     check("str_to_int_ex_hex", StrToIntExW(L"0x1F", STIF_SUPPORT_HEX, &v) && v == 31 && StrToIntExA("0x1F", STIF_DEFAULT, &v) && v == 0);
+    /* The sign counts only for decimal digits. */
+    check("str_to_int_ex_hex_sign", StrToIntExW(L"-0x1", STIF_SUPPORT_HEX, &v) && v == 1 && StrToIntExA(" -0x10", STIF_SUPPORT_HEX, &v) && v == 16
+          && StrToIntExW(L"-0x1", STIF_DEFAULT, &v) && v == 0);
     check("str_to_int_ex_none", !StrToIntExW(L"abc", STIF_DEFAULT, &v) && v == 0 && StrToIntW(L"12abc") == 12);
     check("str_spn", StrSpnW(L"abcxyz", L"cba") == 3 && StrCSpnA("hello,world", ",") == 5 && StrCSpnW(L"abc", L"z") == 3);
     check("str_cmp_logical", StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file9") > 0
           && StrCmpLogicalW(L"a", L"A") == 0 && StrCmpLogicalW(L"x01", L"x1") >= 0);
     check("str_cmp_ica", StrCmpICA("Hello", "hELLO") == 0 && StrCmpICA("abc", "abd") < 0);
+    check("str_cmp_icw_accents", StrCmpICW(L"\u00C9t\u00C9 \u0416", L"\u00E9t\u00E9 \u0436") == 0 && StrCmpICW(L"Hello", L"hELLO") == 0
+          && StrCmpICW(L"\u00E9a", L"\u00E9b") < 0);
     PWSTR dup = NULL;
     check("sh_str_dup", SHStrDupW(L"dup", &dup) == S_OK && dup && dup[0] == 'd' && dup[3] == 0);
     CoTaskMemFree(dup);
@@ -506,6 +518,29 @@ static void notepad3_checks(void) {
     check("url_from_path", UrlCreateFromPathW(L"C:\\a b\\c.txt", url, &n, 0) == S_OK && wseq(url, L"file:///C:/a%20b/c.txt") && n == 22);
     n = 4;
     check("url_from_path_small", UrlCreateFromPathW(L"C:\\a b\\c.txt", url, &n, 0) == E_POINTER && n == 23);
+    /* "file:" alone for a relative path, "file:///" for a drive or the root of the current
+       drive, "file://" for UNC; each comes back to the same path. */
+    check("url_from_path_relative", url_round_trip(L"notes.txt", L"file:notes.txt") && url_round_trip(L"dir\\a b.txt", L"file:dir/a%20b.txt"));
+    check("url_from_path_rooted", url_round_trip(L"\\notes.txt", L"file:///notes.txt") && url_round_trip(L"C:\\x\\100%.txt", L"file:///C:/x/100%25.txt"));
+    check("url_from_path_unc", url_round_trip(L"\\\\host\\share\\f.txt", L"file://host/share/f.txt"));
+    /* Characters above U+00FF stay as they are; U+0080 to U+00FF are escaped as one byte. A long
+       run of CJK characters used to overrun the scratch buffer. */
+    static WCHAR cjk[300], cjk_url[320];
+    lstrcpyW(cjk, L"C:\\");
+    lstrcpyW(cjk_url, L"file:///C:/");
+    for (int i = 0; i < 200; i++) { cjk[3 + i] = 0x65E5; cjk_url[11 + i] = 0x65E5; }
+    lstrcpyW(cjk + 203, L"\\caf\u00E9 b.txt");
+    lstrcpyW(cjk_url + 211, L"/caf%E9%20b.txt");
+    check("url_from_path_cjk", url_round_trip(cjk, cjk_url));
+    /* A URL comes back as it is, in its own character width. */
+    n = 128;
+    check("url_from_path_already_url", UrlCreateFromPathW(L"http://x/\u0100y", url, &n, 0) == S_FALSE && wseq(url, L"http://x/\u0100y") && n == 11);
+    n = 4;
+    check("url_from_path_already_url_small", UrlCreateFromPathW(L"http://x/\u0100y", url, &n, 0) == E_POINTER && n == 12);
+    static char aurl[64];
+    n = 64;
+    check("url_from_path_a", UrlCreateFromPathA("C:\\a b", aurl, &n, 0) == S_OK && seq(aurl, "file:///C:/a%20b") && n == 16
+          && (n = 64, UrlCreateFromPathA("x\\y", aurl, &n, 0) == S_OK) && seq(aurl, "file:x/y"));
     check("url_is", UrlIsW(L"file:///C:/x", URLIS_FILEURL) && UrlIsW(L"mailto:a@b.c", URLIS_OPAQUE) && !UrlIsW(L"http://x/", URLIS_OPAQUE)
           && UrlIsW(L"http://x/?q=1", URLIS_HASQUERY) && UrlIsW(L"http://x/", URLIS_URL) && !UrlIsW(L"not a url", URLIS_URL));
     static WCHAR sz[32];

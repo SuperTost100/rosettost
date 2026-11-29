@@ -361,6 +361,7 @@ typedef struct RtWnd {
 #endif
     uint32_t ui_state;      /* UISF_HIDEFOCUS 1, UISF_HIDEACCEL 2 */
     uint64_t capture_tag;
+    bool dark_allowed;      /* AllowDarkModeForWindow */
 } RtWnd;
 
 #define RT_HWND_BASE 0x01000000ULL

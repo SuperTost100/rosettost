@@ -167,6 +167,13 @@ static uint32_t rt_propvariant_clear(CpuState *c, uint64_t v) {
         uint64_t elems = RT_OLE_RDP(val + RT_OLE_PTRSZ);
         size_t es = (base == RT_VT_BSTR || base == 30 || base == 31 || base == RT_VT_UNKNOWN || base == RT_VT_DISPATCH) ? RT_OLE_PTRSZ : 0;
         for (uint32_t i = 0; es && elems && i < n; i++) rt_propvariant_free_elem(c, base, elems + (uint64_t)i * es);
+        /* VT_VARIANT: each element is a PROPVARIANT of its own; VT_CF: CLIPDATA { ULONG cbSize;
+           LONG ulClipFmt; BYTE *pClipData } held by value. */
+        for (uint32_t i = 0; base == 12 && elems && i < n; i++) rt_propvariant_clear(c, elems + (uint64_t)i * size);
+        for (uint32_t i = 0; base == 71 && elems && i < n; i++) {
+            uint64_t p = RT_OLE_RDP(elems + (uint64_t)i * (8u + RT_OLE_PTRSZ) + 8u);
+            if (p) RT_OLE_FREE(p);
+        }
         if (elems) RT_OLE_FREE(elems);
     } else switch (base) {
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 10: case 11: case 14:

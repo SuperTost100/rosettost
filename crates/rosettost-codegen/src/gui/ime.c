@@ -230,8 +230,6 @@ RT_GUI_API(rt_api_is_composition_active) { GRET(0); }
    light way, so dark mode is never in use: an app may ask for it (AllowDarkModeForWindow,
    SetPreferredAppMode remember the request) but ShouldAppsUseDarkMode says no. */
 static int g_preferred_app_mode = 0; /* PreferredAppMode: Default */
-#define RT_MAX_DARK_WINDOWS 64
-static uint64_t g_dark_allowed[RT_MAX_DARK_WINDOWS];
 RT_GUI_API(rt_api_should_apps_use_dark_mode) { GRET(0); }
 RT_GUI_API(rt_api_refresh_immersive_color_policy_state) { (void)c; }
 RT_GUI_API(rt_api_get_is_immersive_color_using_high_contrast) { GRET(0); }
@@ -241,26 +239,20 @@ RT_GUI_API(rt_api_set_preferred_app_mode) {
     if (GU(0) <= 4u) g_preferred_app_mode = (int)GU(0); /* Default, AllowDark, ForceDark, ForceLight, Max */
     GRETI(old);
 }
-/* AllowDarkModeForWindow(hwnd, allow): remembered per window for IsDarkModeAllowedForWindow. */
+/* AllowDarkModeForWindow(hwnd, allow): kept on the window for IsDarkModeAllowedForWindow, so it
+   ends with the window. */
 RT_GUI_API(rt_api_allow_dark_mode_for_window) {
-    uint64_t h = GA(0);
-    if (!rt_wnd(h)) { g_last_error = 1400; GRET(0); return; }
-    int free_slot = -1, at = -1;
     rt_wnd_lock();
-    for (int i = 0; i < RT_MAX_DARK_WINDOWS; i++) {
-        if (g_dark_allowed[i] == h) at = i;
-        else if (free_slot < 0 && (!g_dark_allowed[i] || !rt_wnd(g_dark_allowed[i]))) free_slot = i;
-    }
-    if (GI(1) && at < 0 && free_slot >= 0) g_dark_allowed[free_slot] = h;
-    if (!GI(1) && at >= 0) g_dark_allowed[at] = 0;
+    RtWnd *w = rt_wnd(GA(0));
+    if (w) w->dark_allowed = GI(1) != 0;
     rt_wnd_unlock();
+    if (!w) { g_last_error = 1400; GRET(0); return; }
     GRET(1);
 }
 RT_GUI_API(rt_api_is_dark_mode_allowed_for_window) {
-    uint64_t h = GA(0);
-    bool r = false;
     rt_wnd_lock();
-    for (int i = 0; i < RT_MAX_DARK_WINDOWS && !r; i++) r = h && g_dark_allowed[i] == h;
+    RtWnd *w = rt_wnd(GA(0));
+    bool r = w && w->dark_allowed;
     rt_wnd_unlock();
     GRET(r);
 }

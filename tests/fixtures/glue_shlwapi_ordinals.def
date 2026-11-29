@@ -2,3 +2,4 @@
 LIBRARY shlwapi.dll
 EXPORTS
 StrCmpICA @157 NONAME
+StrCmpICW @158 NONAME

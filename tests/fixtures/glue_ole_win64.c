@@ -226,6 +226,23 @@ static void propvariant_checks(void) {
     pv.calpwstr.pElems[0] = (LPWSTR)CoTaskMemAlloc(4);
     pv.calpwstr.pElems[1] = (LPWSTR)CoTaskMemAlloc(4);
     check("propvariant_clear_vector", PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && pv.calpwstr.pElems == NULL);
+    /* A vector of PROPVARIANTs clears each one: the object inside is released. */
+    g_refs = 1;
+    PROPVARIANT *items = (PROPVARIANT *)CoTaskMemAlloc(2 * sizeof(PROPVARIANT));
+    zero(items, 2 * sizeof(PROPVARIANT));
+    items[0].vt = VT_UNKNOWN; items[0].punkVal = &g_obj;
+    items[1].vt = VT_BSTR; items[1].bstrVal = SysAllocString(L"x");
+    pv.vt = VT_VECTOR | VT_VARIANT;
+    pv.capropvar.cElems = 2;
+    pv.capropvar.pElems = items;
+    check("propvariant_clear_variant_vector", PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && g_refs == 0);
+    /* A vector of clipboard data frees each block of data with the vector. */
+    CLIPDATA *clips = (CLIPDATA *)CoTaskMemAlloc(sizeof(CLIPDATA));
+    clips[0].cbSize = 8; clips[0].ulClipFmt = -1; clips[0].pClipData = (BYTE *)CoTaskMemAlloc(4);
+    pv.vt = VT_VECTOR | VT_CF;
+    pv.caclipdata.cElems = 1;
+    pv.caclipdata.pElems = clips;
+    check("propvariant_clear_cf_vector", PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && pv.caclipdata.pElems == NULL);
     pv.vt = VT_I4; pv.lVal = 5;
     check("propvariant_clear_scalar", PropVariantClear(&pv) == S_OK && pv.vt == VT_EMPTY && pv.lVal == 0 && PropVariantClear(NULL) == S_OK);
     pv.vt = 0x7FFF;

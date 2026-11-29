@@ -984,7 +984,7 @@ sys_table! {
     "shlwapi": "StrCSpnW" => FileIo, "rt_api_str_cspn_w", "prefix length";
     "shlwapi": "StrCmpLogicalW" => FileIo, "rt_api_str_cmp_logical_w", "numbers by value, as Explorer sorts";
     "shlwapi": "StrCmpICA" => FileIo, "rt_api_str_cmp_ic_a", "ASCII case folding";
-    "shlwapi": "StrCmpICW" => FileIo, "rt_api_str_cmp_ic_w", "ASCII case folding";
+    "shlwapi": "StrCmpICW" => FileIo, "rt_api_str_cmp_ic_w", "simple case folding";
     "shlwapi": "SHStrDupA" => FileIo, "rt_api_sh_str_dup_a", "CoTaskMemAlloc'd UTF-16 copy";
     "shlwapi": "SHStrDupW" => FileIo, "rt_api_sh_str_dup_w", "CoTaskMemAlloc'd UTF-16 copy";
     "shlwapi": "UrlCreateFromPathA" => FileIo, "rt_api_url_create_from_path_a", "file:/// URLs";

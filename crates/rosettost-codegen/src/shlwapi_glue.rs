@@ -1244,7 +1244,8 @@ static uint32_t rt_pcc_append_ex(uint16_t *path, size_t size, const uint16_t *mo
 
 /* --- StrToIntEx, StrSpn, StrCSpn, StrCmpLogicalW, StrCmpIC --- */
 /* StrToIntEx(pszString, dwFlags, piRet): leading spaces, a sign, then decimal digits, or with
-   STIF_SUPPORT_HEX (1) "0x" and hex digits. FALSE (and 0) when no digit follows. */
+   STIF_SUPPORT_HEX (1) "0x" and hex digits, where the sign is ignored. FALSE (and 0) when no
+   digit follows. */
 static uint64_t rt_shl_str_to_int_ex(const void *s, uint32_t flags, int32_t *out, bool w) {
     if (out) *out = 0;
     if (!s || !out) return 0;
@@ -1254,7 +1255,8 @@ static uint64_t rt_shl_str_to_int_ex(const void *s, uint32_t flags, int32_t *out
     if (RT_CU(s, i) == '-' || RT_CU(s, i) == '+') { neg = RT_CU(s, i) == '-'; i++; }
     uint32_t v = 0;
     bool any = false;
-    if ((flags & 1u) && RT_CU(s, i) == '0' && (RT_CU(s, i + 1) == 'x' || RT_CU(s, i + 1) == 'X')) {
+    bool hex = (flags & 1u) && RT_CU(s, i) == '0' && (RT_CU(s, i + 1) == 'x' || RT_CU(s, i + 1) == 'X');
+    if (hex) {
         for (i += 2;; i++) {
             uint32_t c = RT_CU(s, i), d;
             if (c >= '0' && c <= '9') d = c - '0';
@@ -1267,7 +1269,7 @@ static uint64_t rt_shl_str_to_int_ex(const void *s, uint32_t flags, int32_t *out
         for (; RT_CU(s, i) >= '0' && RT_CU(s, i) <= '9'; i++) { v = v * 10u + (RT_CU(s, i) - '0'); any = true; }
     }
     if (!any) return 0;
-    *out = (int32_t)(neg ? 0u - v : v);
+    *out = (int32_t)(neg && !hex ? 0u - v : v); /* the sign is ignored for hexadecimal */
     return 1;
 }
 /* StrSpn / StrCSpn: the length of the prefix made of (or free of) the characters in `set`. */
@@ -1307,15 +1309,14 @@ static int32_t rt_shl_cmp_logical(const uint16_t *a, const uint16_t *b) {
     }
     return *a ? 1 : *b ? -1 : 0;
 }
-/* StrCmpICA/W: ASCII letters fold, nothing else; no locale. */
+/* StrCmpICA/W: an ordinal comparison without case, folded by rt_shl_lower (ASCII letters for
+   StrCmpICA, also Latin-1, Latin Extended-A, Greek and Cyrillic for StrCmpICW); no locale. */
 static int32_t rt_shl_cmp_ic(const void *a, const void *b, bool w) {
     static const uint16_t empty = 0;
     if (!a) a = &empty;
     if (!b) b = &empty;
     for (size_t i = 0;; i++) {
-        uint32_t ca = RT_CU(a, i), cb = RT_CU(b, i);
-        if (ca >= 'A' && ca <= 'Z') ca += 32u;
-        if (cb >= 'A' && cb <= 'Z') cb += 32u;
+        uint32_t ca = rt_shl_lower(RT_CU(a, i), w), cb = rt_shl_lower(RT_CU(b, i), w);
         if (ca != cb) return ca < cb ? -1 : 1;
         if (!ca) return 0;
     }
@@ -1345,44 +1346,51 @@ static uint32_t rt_shl_sh_str_dup(const void *s, uint64_t *out, bool w) {
     *out = (uint64_t)(uintptr_t)d;
     return 0;
 }
-/* UrlCreateFromPath(pszPath, pszUrl, pcchUrl, dwFlags): "C:\a b\c" becomes "file:///C:/a%20b/c",
-   a UNC path "\\host\share" becomes "file://host/share". A path that already is a URL comes back
-   as it is, with S_FALSE. *pcchUrl takes the length without the NUL, or the size needed with
-   E_POINTER when the buffer is too small. */
+/* UrlCreateFromPath(pszPath, pszUrl, pcchUrl, dwFlags), built as Wine builds it: "file:", then
+   "///" before a drive letter, then the path, all through UrlEscape with URL_ESCAPE_PERCENT. So
+   "C:\a b\c" becomes "file:///C:/a%20b/c", "\a" becomes "file:///a", the relative "a\b" becomes
+   "file:a/b" and "\\host\share" becomes "file://host/share". Characters above U+00FF stay as
+   they are. A path that already is a URL comes back as it is, with S_FALSE. *pcchUrl takes the
+   length without the NUL, or the size needed with E_POINTER when the buffer is too small. The
+   ANSI form escapes the UTF-16 text and converts the URL back to UTF-8. */
 static uint32_t rt_shl_url_from_path(const void *path, void *url, uint32_t *cch, bool w) {
     if (!path || !url || !cch) return RT_E_INVALIDARG;
     size_t n = rt_shl_len(path, w);
     size_t colon = 0;
     while (colon < n && RT_CU(path, colon) != ':' && RT_CU(path, colon) != '\\' && RT_CU(path, colon) != '/') colon++;
-    char *out = (char*)malloc(n * 3 + 16);
-    if (!out) return RT_E_OUTOFMEMORY;
-    size_t o = 0;
-    uint32_t hr = 0;
     if (colon >= 2 && colon < n && RT_CU(path, colon) == ':') { /* already a URL (scheme:) */
-        for (size_t i = 0; i < n; i++) out[o++] = (char)RT_CU(path, i);
-        hr = 1;
-    } else {
-        size_t i = 0;
-        if (RT_CU(path, 0) == '\\' && RT_CU(path, 1) == '\\') { memcpy(out, "file://", 7); o = 7; i = 2; }
-        else { memcpy(out, "file:///", 8); o = 8; }
-        for (; i < n; i++) {
-            uint32_t c = RT_CU(path, i);
-            if (c == '\\') c = '/';
-            if (c == ' ' || c == '%' || c == '#' || c >= 0x80u || c < 0x20u) {
-                if (c >= 0x80u && w) { /* UTF-8, each byte escaped */
-                    uint16_t one[2] = { (uint16_t)c, 0 };
-                    char u8[8];
-                    rt_utf16_to_utf8(one, u8, sizeof(u8));
-                    for (char *q = u8; *q; q++) o += (size_t)sprintf(out + o, "%%%02X", (unsigned char)*q);
-                } else o += (size_t)sprintf(out + o, "%%%02X", c & 0xFFu);
-            } else out[o++] = (char)c;
-        }
+        if (*cch <= n) { *cch = (uint32_t)n + 1; return RT_E_POINTER; }
+        memcpy(url, path, (n + 1) * (w ? 2u : 1u));
+        *cch = (uint32_t)n;
+        return 1;
     }
-    out[o] = 0;
-    if (*cch <= o) { *cch = (uint32_t)o + 1; free(out); return RT_E_POINTER; }
-    for (size_t k = 0; k <= o; k++) RT_SETCU(url, k, (uint8_t)out[k]);
-    *cch = (uint32_t)o;
-    free(out);
+    size_t wn = w ? n : rt_utf8_to_utf16_n((const char*)path, (int)n, NULL, 0);
+    uint16_t *src = (uint16_t*)malloc((wn + 9) * 2);
+    if (!src) return RT_E_OUTOFMEMORY;
+    static const char file[] = "file:///";
+    uint32_t c0 = rt_shl_lower(RT_CU(path, 0), false);
+    size_t o = (c0 - 'a' < 26u && RT_CU(path, 1) == ':') ? 8 : 5;
+    for (size_t k = 0; k < o; k++) src[k] = (uint16_t)file[k];
+    if (w) memcpy(src + o, path, n * 2);
+    else rt_utf8_to_utf16_n((const char*)path, (int)n, src + o, wn);
+    src[o + wn] = 0;
+    uint32_t hr;
+    if (w) hr = rt_shl_url_escape(src, (uint16_t*)url, cch, 0x1000u); /* URL_ESCAPE_PERCENT */
+    else {
+        uint32_t cap = (uint32_t)((o + wn) * 9 + 4); /* what UrlEscape can write, at most 9 units per unit */
+        uint16_t *esc = (uint16_t*)malloc((size_t)cap * 2);
+        char *u8 = (char*)malloc((size_t)cap * 3 + 1);
+        size_t len = 0;
+        hr = (esc && u8) ? rt_shl_url_escape(src, esc, &cap, 0x1000u) : RT_E_OUTOFMEMORY;
+        if (!(hr & 0x80000000u)) {
+            rt_utf16_to_utf8_n(esc, -1, u8, (size_t)cap * 3 + 1, &len);
+            if (*cch <= len) { *cch = (uint32_t)len + 1; hr = RT_E_POINTER; }
+            else { memcpy(url, u8, len + 1); *cch = (uint32_t)len; }
+        }
+        free(esc);
+        free(u8);
+    }
+    free(src);
     return hr;
 }
 /* UrlIs(pszUrl, UrlIs): URLIS_URL 0 (has a scheme), URLIS_OPAQUE 1 (a scheme without "//", such

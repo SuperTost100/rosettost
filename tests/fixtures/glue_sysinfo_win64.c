@@ -24,11 +24,20 @@ static void locale_names_and_processors(void) {
     check("lcid_to_locale_name", LCIDToLocaleName(0x040C, nm, LOCALE_NAME_MAX_LENGTH, 0) == 6 && wseq(nm, L"fr-FR"));
     check("is_valid_locale_name", IsValidLocaleName(L"en-US") && IsValidLocaleName(L"ja-JP") && !IsValidLocaleName(L"xx-YY"));
     check("resolve_locale_name", ResolveLocaleName(L"de", nm, LOCALE_NAME_MAX_LENGTH) == 6 && wseq(nm, L"de-DE"));
+    /* L"" is LOCALE_NAME_INVARIANT (LCID 0x7F); NULL is the user default. */
+    check("locale_invariant", LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT && LocaleNameToLCID(NULL, 0) == 0x0409
+          && LCIDToLocaleName(LOCALE_INVARIANT, nm, LOCALE_NAME_MAX_LENGTH, 0) == 1 && nm[0] == 0 && IsValidLocaleName(L""));
     ULONG num = 0, cch = 0;
     check("preferred_ui_languages_size", GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num, NULL, &cch) && num == 1 && cch == 7);
     static WCHAR langs[16];
     cch = 16;
     check("preferred_ui_languages", GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num, langs, &cch) && wseq(langs, L"en-US") && langs[6] == 0);
+    /* The count says how many languages of the list were taken; NULL clears the list. */
+    ULONG set_n = 9;
+    check("set_process_ui_languages", SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, L"en-US\0", &set_n) && set_n == 1
+          && (set_n = 9, SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, L"de-DE\0xx-YY\0en-US\0", &set_n)) && set_n == 2
+          && (set_n = 9, SetProcessPreferredUILanguages(MUI_LANGUAGE_ID, L"0409\0", &set_n)) && set_n == 1
+          && (set_n = 9, SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, NULL, &set_n)) && set_n == 0);
     check("set_thread_ui_language", SetThreadUILanguage(0) == 0x0409 && SetThreadUILanguage(0x0407) == 0x0407);
     DWORD len = 0;
     SetLastError(0);
