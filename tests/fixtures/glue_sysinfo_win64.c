@@ -226,18 +226,27 @@ void entry(void) {
     /* Windows' pages are 4 KiB and regions start on 64 KiB boundaries, whatever the host's page
        size (16 KiB on Apple Silicon). */
     check_num("page_size_4k", psz == 4096 && msi.dwAllocationGranularity == 65536, psz);
+    /* Each query result is captured before check_num, so a failure prints what the call
+       returned. */
     MEMORY_BASIC_INFORMATION pmb;
+    memset(&pmb, 0, sizeof(pmb));
     char *one = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    check_num("one_page_region", one && ((ULONG_PTR)one & 0xFFFF) == 0 && VirtualQuery(one, &pmb, sizeof(pmb)) && pmb.RegionSize == 4096 &&
-              pmb.State == MEM_COMMIT, (unsigned long long)pmb.RegionSize);
-    check_num("past_one_page_is_free", one && VirtualQuery(one + 4096, &pmb, sizeof(pmb)) && pmb.State == MEM_FREE, pmb.State);
+    BOOL got = one && VirtualQuery(one, &pmb, sizeof(pmb));
+    check_num("one_page_region", got && ((ULONG_PTR)one & 0xFFFF) == 0 && pmb.RegionSize == 4096 && pmb.State == MEM_COMMIT,
+              (unsigned long long)pmb.RegionSize);
+    memset(&pmb, 0, sizeof(pmb));
+    got = one && VirtualQuery(one + 4096, &pmb, sizeof(pmb));
+    check_num("past_one_page_is_free", got && pmb.State == MEM_FREE, pmb.State);
     DWORD pold = 0;
     SetLastError(0);
-    check_num("protect_past_region_fails", one && !VirtualProtect(one + 4096, 4096, PAGE_READONLY, &pold) && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
+    BOOL pdone = one && VirtualProtect(one + 4096, 4096, PAGE_READONLY, &pold);
+    DWORD perr = GetLastError();
+    check_num("protect_past_region_fails", one && !pdone && perr == ERROR_INVALID_ADDRESS, perr);
     check("one_page_release", one && VirtualFree(one, 0, MEM_RELEASE));
     char *three = (char *)VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_NOACCESS);
-    check_num("three_page_reservation", three && VirtualQuery(three, &pmb, sizeof(pmb)) && pmb.RegionSize == 3 * 4096 && pmb.State == MEM_RESERVE,
-              (unsigned long long)pmb.RegionSize);
+    memset(&pmb, 0, sizeof(pmb));
+    got = three && VirtualQuery(three, &pmb, sizeof(pmb));
+    check_num("three_page_reservation", got && pmb.RegionSize == 3 * 4096 && pmb.State == MEM_RESERVE, (unsigned long long)pmb.RegionSize);
     check("three_page_release", three && VirtualFree(three, 0, MEM_RELEASE));
     char *vr = (char *)VirtualAlloc(NULL, 16 * psz, MEM_RESERVE, PAGE_NOACCESS);
     MEMORY_BASIC_INFORMATION mbi;
