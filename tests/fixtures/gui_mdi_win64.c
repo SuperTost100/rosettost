@@ -3,7 +3,9 @@
    WS_EX_MDICHILD, the activation messages in Windows' order, WM_MDIGETACTIVE and its maximized
    flag, WM_MDINEXT, maximize and restore, the frame title while a child is maximized, the
    window menu, DefFrameProc's WM_COMMAND and WM_SIZE, TranslateMDISysAccel, WM_MDIDESTROY and
-   tiling; and the desktop window's DC, which MFC reads before it creates its frame. Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
+   tiling. Also two things MFC's MDI frames rely on: the desktop window's DC, and a child that
+   joins its parent's child list only after WM_NCCREATE. Runs headless (ROSETTOST_HEADLESS_GUI=1),
+   built for x86-64 and for 32-bit x86. */
 #include "glue_common.h"
 
 #define FIRST_CHILD 50000
@@ -28,15 +30,24 @@ static void check_log(const char *name, const char *want) {
     if (!ok) { put("  got  "); put(g_log); put("\n  want "); put(want); put("\n"); }
 }
 
+/* Whether `h` is in its parent's list of children yet. */
+static int listed(HWND h) {
+    for (HWND c = GetWindow(GetParent(h), GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) if (c == h) return 1;
+    return 0;
+}
+static int g_listed_nccreate = -1, g_listed_create = -1;
+
 static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_NCCREATE: {
+        g_listed_nccreate = listed(h);
         /* lpCreateParams is an MDICREATESTRUCT whose lParam is the creation parameter */
         MDICREATESTRUCTW *mcs = (MDICREATESTRUCTW *)((CREATESTRUCTW *)l)->lpCreateParams;
         SetWindowLongPtrW(h, GWLP_USERDATA, mcs ? mcs->lParam : '?');
         break;
     }
     case WM_CREATE: {
+        g_listed_create = listed(h);
         MDICREATESTRUCTW *mcs = (MDICREATESTRUCTW *)((CREATESTRUCTW *)l)->lpCreateParams;
         g_create_param = mcs ? mcs->lParam : -1;
         break;
@@ -150,6 +161,8 @@ void entry(void) {
     HWND a = (HWND)SendMessageW(g_client, WM_MDICREATE, 0, (LPARAM)&mcs);
     check("mdicreate", a != NULL);
     check("mdicreate_param", g_create_param == 'A');
+    /* a child joins its parent's child list after WM_NCCREATE, before WM_CREATE */
+    check("child_listed_after_nccreate", g_listed_nccreate == 0 && g_listed_create == 1);
     check("child_id_first", GetWindowLongPtrW(a, GWLP_ID) == FIRST_CHILD);
     check("child_exstyle_mdichild", (GetWindowLongW(a, GWL_EXSTYLE) & WS_EX_MDICHILD) != 0);
     check("child_visible_overlapped", (GetWindowLongW(a, GWL_STYLE) & (WS_VISIBLE | WS_CHILD | WS_CAPTION | WS_THICKFRAME)) == (WS_VISIBLE | WS_CHILD | WS_CAPTION | WS_THICKFRAME));

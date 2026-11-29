@@ -799,9 +799,12 @@ static uint64_t rt_wnd_create_one(uint32_t exstyle, const uint16_t *cls_name, ui
     if (cy < 0) cy = 0;
     w->wr = rt_rect(x, y, x + cx, y + cy);
     rt_wnd_default_client(w, &w->cr);
-    /* A new top-level window goes on top; a new child at the bottom, so siblings stay in
-       creation order, which is the tab order of a dialog. */
-    if (!msg_only) rt_wnd_link(w, (style & WS_CHILD) ? -2 : -1); /* message-only windows aren't in the z-order */
+    /* A new top-level window goes on top. A new child goes at the bottom, so siblings stay in
+       creation order, which is the tab order of a dialog, and only once WM_NCCREATE succeeded,
+       as on Windows: until then its parent's child list doesn't show it (MFC's frames lay out
+       their children from WM_SIZE, which a splitter's WM_NCCREATE causes). Message-only
+       windows aren't in the z-order. */
+    if (!msg_only && !(style & WS_CHILD)) rt_wnd_link(w, -1);
     uint64_t hwnd = w->hwnd;
     rt_wnd_unlock();
 
@@ -842,6 +845,12 @@ static uint64_t rt_wnd_create_one(uint32_t exstyle, const uint16_t *cls_name, ui
         rt_wnd_unlock();
         g_last_error = 1400;
         return 0;
+    }
+    if (!msg_only && (style & WS_CHILD)) {
+        rt_wnd_lock();
+        w = rt_wnd(hwnd);
+        if (w && !w->destroying) rt_wnd_link(w, -2);
+        rt_wnd_unlock();
     }
     w = rt_wnd(hwnd);
     rt_wnd_ncalc(w);
