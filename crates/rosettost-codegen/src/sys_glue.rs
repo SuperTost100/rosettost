@@ -4,9 +4,9 @@
 //! `registry_glue`) and finds their lowering bodies.
 
 use crate::{
-    comm_glue, console_ui_glue, files_glue, idn_glue, iphlp_rpc_glue, ldap_glue, net_glue,
-    netapi_glue, ole_shell_glue, process_glue, registry_glue, security_glue, shlwapi_glue,
-    sync_glue, sysinfo_glue,
+    bcrypt_glue, comm_glue, console_ui_glue, files_glue, idn_glue, iphlp_rpc_glue, ldap_glue,
+    net_glue, netapi_glue, ole_shell_glue, process_glue, registry_glue, security_glue,
+    shlwapi_glue, sync_glue, sysinfo_glue, vcomp_glue, winmisc_glue,
 };
 use rosettost_ir::Feature;
 use std::collections::BTreeSet;
@@ -39,6 +39,7 @@ pub fn emit_before_threading(out: &mut String, f: &BTreeSet<Feature>) {
 pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
     if f.contains(&Feature::Threading) {
         out.push_str(sync_glue::GLUE_THREADPOOL_C);
+        out.push_str(winmisc_glue::GLUE_WINMISC_THREADPOOL_C);
     }
     if f.contains(&Feature::FileIo) {
         out.push_str(files_glue::GLUE_FILES_C);
@@ -58,6 +59,7 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         }
         out.push_str(ole_shell_glue::GLUE_OLE_C);
         out.push_str(console_ui_glue::GLUE_CONSOLE_SYS_C);
+        out.push_str(winmisc_glue::GLUE_WINMISC_SYSINFO_C);
     }
     if f.contains(&Feature::Locale) {
         out.push_str(idn_glue::GLUE_IDN_C);
@@ -71,20 +73,29 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         out.push_str(net_glue::GLUE_NET_C);
         out.push_str(ldap_glue::GLUE_LDAP_C);
         out.push_str(iphlp_rpc_glue::GLUE_IPHLP_C);
+        out.push_str(iphlp_rpc_glue::GLUE_IPHLP_ADDR_C);
+        out.push_str(winmisc_glue::GLUE_WINMISC_DNS_C);
     }
     if f.contains(&Feature::Security) {
         if f.contains(&Feature::DynamicLoader) {
             out.push_str("#define RT_HAVE_API_NAMES 1\n");
         }
         out.push_str(security_glue::GLUE_SECURITY_C);
+        out.push_str(bcrypt_glue::GLUE_AES_C);
+        out.push_str(bcrypt_glue::GLUE_BCRYPT_KEYS_C);
         out.push_str(netapi_glue::GLUE_NETAPI_C);
         out.push_str(iphlp_rpc_glue::GLUE_RPC_UUID_C);
+        out.push_str(winmisc_glue::GLUE_WINMISC_EVENTLOG_C);
+    }
+    if f.contains(&Feature::OpenMp) {
+        out.push_str(vcomp_glue::GLUE_VCOMP_C);
     }
     if f.contains(&Feature::Registry) {
         if needs_kobj(f) {
             out.push_str("#define RT_REG_NOTIFY_EVENTS 1\n");
         }
         out.push_str(registry_glue::GLUE_REGISTRY_NOTIFY_C);
+        out.push_str(winmisc_glue::GLUE_WINMISC_REGISTRY_C);
     }
 }
 
@@ -105,6 +116,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         .or_else(|| netapi_glue::api_body(sym))
         .or_else(|| iphlp_rpc_glue::api_body(sym))
         .or_else(|| idn_glue::api_body(sym))
+        .or_else(|| vcomp_glue::api_body(sym))
+        .or_else(|| winmisc_glue::api_body(sym))
+        .or_else(|| bcrypt_glue::api_body(sym))
 }
 
 #[cfg(test)]
@@ -166,6 +180,7 @@ mod tests {
             Feature::Sockets,
             Feature::Security,
             Feature::SystemInfo,
+            Feature::OpenMp,
         ]
         .into_iter()
         .chain(crt.then_some(Feature::Crt))
@@ -184,11 +199,14 @@ mod tests {
                 name: "fn_1000".to_string(),
                 body_statements: vec!["return;".to_string()],
                 label_rvas: Vec::new(),
+                resume_points: Vec::new(),
+                resumable: false,
             }],
             iat_lowerings,
             iat_patches: Default::default(),
             dynamic_lowerings: Vec::new(),
             required_features: features.clone(),
+            resumable: false,
             report: CompatibilityReport {
                 architecture: arch,
                 architecture_supported: true,

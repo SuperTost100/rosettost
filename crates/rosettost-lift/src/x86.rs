@@ -450,6 +450,8 @@ fn lift_function_x86(
         name: format!("fn_{combined:x}"),
         body_statements: body,
         label_rvas,
+        resume_points: Vec::new(),
+        resumable: false,
     })
 }
 
