@@ -301,6 +301,92 @@ static uint64_t rt_win_dos_to_ft(uint16_t date, uint16_t timev, uint64_t *ft) {
     return rt_win_systime_to_ft(st, ft);
 }
 
+/* --- Activation contexts ---
+   What a context selects on Windows is side-by-side assemblies, chiefly common controls 6, which
+   every program gets here anyway. So contexts are handles with no content: CreateActCtxW gives one
+   for a manifest that exists, QueryActCtxW describes the active one or a module's
+   (ActivationContextBasicInformation), and ActivateActCtx/DeactivateActCtx keep a per-thread
+   stack of cookies. No assembly redirects a DLL, window class or COM server, so
+   FindActCtxSectionString finds nothing, as in a context without such entries. The SDK's
+   ISOLATION_AWARE_ENABLED wrappers, which MFC apps such as WinMerge use, need the first three.
+   shortcut: QueryActCtxW answers only ActivationContextBasicInformation; the detailed classes
+   need a manifest reader.
+   shortcut: a new thread starts with an empty stack, where Windows may start it in the context
+   its creator had active; nothing here looks up the active context, so only GetCurrentActCtx
+   in the new thread tells. Carry it in CreateThread when contexts redirect something. */
+#define RT_ACTCTX_MODULE 0x7FAC0000u /* the context of the program's own manifest */
+static uint32_t g_actctx_next = 1;
+static _Thread_local uint64_t g_actctx_handles[64], g_actctx_cookies[64];
+static _Thread_local int g_actctx_depth = 0;
+static uint64_t g_actctx_cookie_seq = 0; /* process-wide, so no two threads share a cookie */
+static bool rt_resource_find_s(uint64_t hmod, uint64_t type, const char *type_s, uint64_t name, const char *name_s, uint16_t lang, uint8_t **data, uint32_t *size, const uint8_t **entry_out);
+static bool rt_module_base(uint64_t hmod, uint64_t *base);
+static uint64_t rt_create_act_ctx(const uint8_t *ac) {
+    uint32_t cb = 0, flags = 0;
+    if (ac) { memcpy(&cb, ac, 4); memcpy(&flags, ac + 4, 4); }
+    if (!ac || cb < 16) { g_last_error = 87; return ~0ULL; }
+    uint64_t src = 0;
+    memcpy(&src, ac + 8, 8);
+    bool from_module = (flags & 0x80u) != 0; /* ACTCTX_FLAG_HMODULE_VALID: a manifest resource */
+    if (from_module && (flags & 0x8u)) {     /* ACTCTX_FLAG_RESOURCE_NAME_VALID: that RT_MANIFEST */
+        if (cb < 56) { g_last_error = 87; return ~0ULL; }
+        uint64_t name = 0, hmod = 0;
+        memcpy(&name, ac + 32, 8);
+        memcpy(&hmod, ac + 48, 8);
+        char name8[512];
+        if (name >= 0x10000 && !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)name, name8, sizeof(name8))) { g_last_error = 87; return ~0ULL; }
+        uint8_t *data;
+        uint32_t size;
+        if (!rt_resource_find_s(hmod, 24, NULL, name, name >= 0x10000 ? name8 : NULL, 0, &data, &size, NULL)) return ~0ULL;
+    } else if (!from_module) {
+        char path[2048], host[2048];
+        struct stat st;
+        if (!src || !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)src, path, sizeof(path))) { g_last_error = 87; return ~0ULL; }
+        if (!rt_map_win_path(path, host, sizeof(host)) || stat(host, &st) != 0) { g_last_error = 2; return ~0ULL; }
+    }
+    return RT_ACTCTX_MODULE + __atomic_fetch_add(&g_actctx_next, 1u, __ATOMIC_SEQ_CST);
+}
+static uint64_t rt_query_act_ctx(uint32_t flags, uint64_t h, uint32_t info_class, uint8_t *buf, uint64_t cb, uint64_t needed) {
+    if (info_class != 1) { g_last_error = 87; return 0; } /* ActivationContextBasicInformation */
+    uint64_t base;
+    if (flags & 0x4u) h = g_actctx_depth ? g_actctx_handles[g_actctx_depth - 1] : 0; /* USE_ACTIVE_ACTCTX */
+    else if (flags & 0x18u) { /* IS_HMODULE, IS_ADDRESS: the context of the image it names */
+        bool in_image = (flags & 0x8u) ? h && rt_module_base(h, &base) : h >= g_image_base && h < g_image_base + g_pe_image_size;
+        if (!in_image) { g_last_error = 126; return 0; } /* ERROR_MOD_NOT_FOUND */
+        h = RT_ACTCTX_MODULE;
+    }
+    if (needed) wr64(needed, 16);
+    if (!buf || cb < 16) { g_last_error = 122; return 0; } /* ERROR_INSUFFICIENT_BUFFER */
+    memset(buf, 0, 16);
+    memcpy(buf, &h, 8);
+    return 1;
+}
+static uint64_t rt_activate_act_ctx(uint64_t h, uint64_t cookie_out) {
+    if (!cookie_out) { g_last_error = 87; return 0; }
+    if (g_actctx_depth == 64) { g_last_error = 8; return 0; }
+    uint64_t cookie = __atomic_add_fetch(&g_actctx_cookie_seq, 1u, __ATOMIC_SEQ_CST);
+    g_actctx_handles[g_actctx_depth] = h;
+    g_actctx_cookies[g_actctx_depth++] = cookie;
+    wr64(cookie_out, cookie);
+    return 1;
+}
+/* DeactivateActCtx(flags, cookie) pops the top frame. A lower one ends with the frames above it
+   only with DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION (1), which in turn refuses the top.
+   shortcut: where Windows raises STATUS_SXS_EARLY_DEACTIVATION or ..._INVALID_DEACTIVATION, this
+   returns FALSE with the matching error and leaves the stack alone; raise them when a caller
+   relies on the exception. */
+static uint64_t rt_deactivate_act_ctx(uint32_t flags, uint64_t cookie) {
+    if (flags & ~1u) { g_last_error = 87; return 0; }
+    int i = g_actctx_depth - 1;
+    while (i >= 0 && g_actctx_cookies[i] != cookie) i--;
+    if (i < 0) { g_last_error = 14085; return 0; } /* ERROR_SXS_INVALID_DEACTIVATION */
+    bool top = i == g_actctx_depth - 1;
+    if (top && (flags & 1u)) { g_last_error = 87; return 0; }
+    if (!top && !(flags & 1u)) { g_last_error = 14084; return 0; } /* ERROR_SXS_EARLY_DEACTIVATION */
+    g_actctx_depth = i;
+    return 1;
+}
+
 static void rt_win_get_local_time(uint16_t st[8]) {
     if (!st) return;
     struct timeval tv; gettimeofday(&tv, NULL);
@@ -2052,6 +2138,21 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_active_processor_group_count" => "c->rax = 1;",
         "rt_api_get_computer_name_a" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_create_act_ctx_w" => {
+            "c->rax = rt_create_act_ctx((const uint8_t*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_query_act_ctx_w" => {
+            "c->rax = rt_query_act_ctx((uint32_t)c->rcx, c->rdx, (uint32_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), rd64(c->rsp + 0x28), rd64(c->rsp + 0x30));"
+        }
+        "rt_api_activate_act_ctx" => "c->rax = rt_activate_act_ctx(c->rcx, c->rdx);",
+        "rt_api_deactivate_act_ctx" => "c->rax = rt_deactivate_act_ctx((uint32_t)c->rcx, c->rdx);",
+        "rt_api_get_current_act_ctx" => {
+            "if (!c->rcx) { g_last_error = 87; c->rax = 0; } else { wr64(c->rcx, g_actctx_depth ? g_actctx_handles[g_actctx_depth - 1] : 0); c->rax = 1; }"
+        }
+        "rt_api_release_act_ctx" => "(void)c;",
+        "rt_api_find_act_ctx_section_string_w" => {
+            "g_last_error = 14007; c->rax = 0; /* ERROR_SXS_KEY_NOT_FOUND */"
         }
         "rt_api_get_computer_name_w" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, true);"

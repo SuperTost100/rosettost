@@ -271,6 +271,7 @@ static uint32_t rt_sa_destroy(CpuState *c, uint64_t sa) {
 static _Thread_local uint32_t g_com_inits;
 static _Thread_local bool g_com_sta;
 static uint32_t g_com_mta_threads;
+static _Thread_local uint64_t g_msg_filter = 0; /* CoRegisterMessageFilter's, while the STA lasts */
 
 static uint32_t rt_co_initialize_ex(uint32_t flags) {
     bool sta = (flags & 2u) != 0; /* COINIT_APARTMENTTHREADED */
@@ -285,9 +286,14 @@ static uint32_t rt_co_initialize_ex(uint32_t flags) {
     return RT_S_OK;
 }
 
-static void rt_co_uninitialize(void) {
+/* The last CoUninitialize closes the apartment and releases the message filter it holds. */
+static void rt_co_uninitialize(CpuState *c) {
     if (!g_com_inits) return;
-    if (--g_com_inits == 0 && !g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    if (--g_com_inits) return;
+    if (!g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    uint64_t filter = g_msg_filter;
+    g_msg_filter = 0;
+    if (filter) rt_com_call(c, filter, 2);
 }
 
 /* RoInitialize(RO_INIT_SINGLETHREADED 0 or RO_INIT_MULTITHREADED 1) enters a COM apartment. */
@@ -323,6 +329,20 @@ static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cc
     snprintf(s, sizeof(s), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
     for (int i = 0; i < 39; i++) out[i] = (uint16_t)(unsigned char)s[i];
     return 39;
+}
+
+/* CoRegisterMessageFilter(new, &old): the calling thread's message filter. The new one is held,
+   and the old one goes to the caller, or is released when it doesn't ask for it. Only a thread
+   in a single-threaded apartment has one; elsewhere nothing changes. No call ever waits on
+   another apartment here, so the filter is never consulted. */
+static uint32_t rt_co_register_message_filter(CpuState *c, uint64_t filter, uint64_t old_out) {
+    if (!g_com_inits || !g_com_sta) return 0x80004021u; /* CO_E_NOT_SUPPORTED */
+    if (filter) rt_com_call(c, filter, 1);
+    uint64_t old = g_msg_filter;
+    g_msg_filter = filter;
+    if (old_out) RT_OLE_WRP(old_out, old);
+    else if (old) rt_com_call(c, old, 2);
+    return RT_S_OK;
 }
 
 /* CoCreateGuid: a random (version 4, RFC 4122 variant) GUID from the system's random source. */
@@ -626,6 +646,17 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
         // BSTRs. SysAllocString(psz), SysAllocStringLen(str, cch), SysAllocStringByteLen(psz, cb).
         // No COM object sets error information, so there is never any to return.
+        // shortcut: there is no type library reader, so every type library fails to load as one
+        // that isn't there would; MFC and ATL apps check the result.
+        "rt_api_load_type_lib" => {
+            "if (!c->rdx) c->rax = RT_OLE_E_INVALIDARG; else { RT_OLE_WRP(c->rdx, 0); c->rax = 0x80029C4Au; } /* TYPE_E_CANTLOADLIBRARY */"
+        }
+        "rt_api_load_type_lib_ex" => {
+            "if (!c->r8) c->rax = RT_OLE_E_INVALIDARG; else { RT_OLE_WRP(c->r8, 0); c->rax = 0x80029C4Au; }"
+        }
+        "rt_api_co_register_message_filter" => {
+            "c->rax = rt_co_register_message_filter(c, c->rcx, c->rdx);"
+        }
         "rt_api_get_error_info" => {
             "uint64_t *_pp = (uint64_t*)(uintptr_t)c->rdx; if ((uint32_t)c->rcx != 0 || !_pp) c->rax = 0x80070057u; /* E_INVALIDARG */ else { *_pp = 0; c->rax = 1; /* S_FALSE */ }"
         }
@@ -662,7 +693,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv at [rsp+0x20]).
         "rt_api_co_initialize" => "c->rax = rt_co_initialize_ex(2u);",
         "rt_api_co_initialize_ex" => "c->rax = rt_co_initialize_ex((uint32_t)c->rdx);",
-        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize();",
+        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize(c);",
         "rt_api_ro_initialize" => "c->rax = rt_ro_initialize((uint32_t)c->rcx);",
         "rt_api_ro_activate_instance" => "c->rax = rt_ro_activate(c->rcx, c->rdx);",
         "rt_api_ro_get_activation_factory" => "c->rax = rt_ro_activate(c->rcx, c->r8);",
