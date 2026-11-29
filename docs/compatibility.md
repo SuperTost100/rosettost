@@ -49,6 +49,19 @@ rosettost run $DLLS $E/perl.exe -- $E/exiftool.pl photo.png
 
 ImageMagick imports five GDI+ calls (`GdipLoadImageFromFile` and others) and urlmon's `URLDownloadToFileA`, which belong to the GUI lowerings and aren't there yet. `--allow-stubs` links them as stubs, and `magick` doesn't call them to read, resize and write PNG files.
 
+### Go programs
+
+| App                     | Architectures | What was checked                                                                                         |
+| ----------------------- | ------------- | -------------------------------------------------------------------------------------------------------- |
+| GitHub CLI (gh) 2.106.0 | x64           | `--version`, `help`, `config set` and `config list`, `alias set` and `alias list`, and `auth status`     |
+| restic 0.20.0           | x64           | `init`, `backup`, `snapshots` and `check` with a repository in a local folder, and `restore` (see below) |
+| Hugo 0.170.1            | x64           | `new site`, `new theme` and `new content`, then `build` renders the Markdown post                        |
+| rclone 1.76.0           | x64           | `version`, and `copy`, `ls` and `check` between local folders                                            |
+
+`restic restore` writes every file back with the same contents, then exits with status 1, because it also sets the Windows security descriptor it saved for each file and `SetNamedSecurityInfoW` fails with `ERROR_NOT_SUPPORTED`: Rosettost doesn't map Windows ACLs onto POSIX permissions.
+
+Go programs are translated resumable and get a few environment defaults, which [scope.md](scope.md#go-programs) describes together with what doesn't work yet: HTTPS, and Go programs for ARM64 and x86. On a busy 6-core Linux machine with three clang jobs, translating one of them took 4 to 10 minutes with `ROSETTOST_OPT_LEVEL=0`, and restic took 16 minutes at the default `-O1`.
+
 ### GUI apps
 
 | App               | Architectures   | What was checked                                                                                               |

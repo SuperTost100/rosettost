@@ -1426,6 +1426,7 @@ static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const ui
 static void rt_fd_set_async(int fd);
 static bool rt_pipe_cancel_io(int fd, const uint8_t *ov, uint64_t tid);
 static bool rt_async_read_closer(uint64_t h);
+static void rt_pipe_install_cancel_hook(void);
 
 /* --- Anonymous pipes through the NT calls, as Rust's std makes them: NtOpenFile opens the pipe
    file system (\??\PIPE\), NtCreateNamedPipeFile under it with no name creates an unnamed pipe,
@@ -1433,28 +1434,6 @@ static bool rt_async_read_closer(uint64_t h);
 static const char g_pipefs_tag = 0;
 static int g_anon_pipe_peer[4096]; /* the unopened other end of an unnamed pipe, plus 1 */
 static pthread_mutex_t g_anon_pipe_mu = PTHREAD_MUTEX_INITIALIZER;
-
-/* OBJECT_ATTRIBUTES: Length, RootDirectory at 8, ObjectName (UNICODE_STRING*) at 16, Attributes
-   at 24. The name is converted to UTF-8 in `name` (empty when there is none). */
-static bool rt_nt_object_attrs(const uint8_t *oa, uint64_t *root, char *name, size_t cap, uint32_t *attrs) {
-    if (!oa) return false;
-    uint64_t us = 0; uint32_t a = 0;
-    memcpy(root, oa + 8, 8); memcpy(&us, oa + 16, 8); memcpy(&a, oa + 24, 4);
-    *attrs = a;
-    name[0] = 0;
-    if (!us) return true;
-    uint16_t len = 0; uint64_t buf = 0;
-    memcpy(&len, (const void*)(uintptr_t)us, 2); memcpy(&buf, (const uint8_t*)(uintptr_t)us + 8, 8);
-    size_t n = len / 2u;
-    if (n == 0) return true;
-    if (!buf) return false;
-    uint16_t *w = (uint16_t*)malloc((n + 1) * 2);
-    if (!w) return false;
-    memcpy(w, (const void*)(uintptr_t)buf, n * 2); w[n] = 0;
-    bool ok = rt_utf16_to_utf8(w, name, cap);
-    free(w);
-    return ok;
-}
 
 /* Closing an unnamed pipe whose other end was never opened closes that end too. */
 static bool rt_anon_pipe_closer(uint64_t h) {
@@ -1476,15 +1455,8 @@ static bool rt_is_pipefs_handle(uint64_t h) {
     return yes;
 }
 
-static void rt_nt_iosb(uint8_t *iosb, uint32_t status, uint64_t info) {
-    if (!iosb) return;
-    uint64_t st = status;
-    memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8);
-}
-
-/* NtOpenFile. shortcut: only the pipe file system and the other end of an unnamed pipe open here;
-   other names fail with STATUS_NOT_SUPPORTED until an app needs NtOpenFile on files. */
-static uint32_t rt_nt_open_file(uint64_t *out, const uint8_t *oa, uint8_t *iosb) {
+/* NtOpenFile: the pipe file system, the other end of an unnamed pipe, and files. */
+static uint32_t rt_nt_open_file(uint64_t *out, uint32_t access, const uint8_t *oa, uint8_t *iosb, uint32_t share, uint32_t options) {
     if (!out || !oa) return 0xC000000Du; /* STATUS_INVALID_PARAMETER */
     uint64_t root = 0; uint32_t attrs = 0; char name[1024];
     if (!rt_nt_object_attrs(oa, &root, name, sizeof(name), &attrs)) return 0xC0000033u; /* OBJECT_NAME_INVALID */
@@ -1512,7 +1484,8 @@ static uint32_t rt_nt_open_file(uint64_t *out, const uint8_t *oa, uint8_t *iosb)
         rt_nt_iosb(iosb, 0, 1);
         return 0;
     }
-    return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+    if (root && rt_is_pipefs_handle(root)) return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+    return rt_nt_create_file(out, access, oa, iosb, 0, share, 1u /* FILE_OPEN */, options);
 }
 
 /* NtCreateNamedPipeFile under the pipe file system with no name: an unnamed byte pipe, readable
@@ -1672,7 +1645,7 @@ static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, u
     g_pipe_inst[fd].conn_pending = false;
     g_pipe_inst[fd].conn_cancel = false;
     rt_mark_win_pipe(fd, true);
-    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+    rt_pipe_install_cancel_hook();
     pthread_mutex_unlock(&g_pipe_mu);
     g_last_error = 0;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
@@ -1866,11 +1839,22 @@ static bool rt_async_read_start(int fd, void *buf, uint32_t len, void *ov) {
 }
 
 /* CancelIo(Ex): a pending connect or a pending read. */
+/* The cancel hook that was installed before the pipes' (the sockets'), which CancelIoEx on a
+   handle that isn't a pipe still needs. */
+static bool (*g_pipe_prev_cancel_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
 static bool rt_pipe_cancel_io(int fd, const uint8_t *ov, uint64_t tid) {
     bool a = rt_pipe_cancel_connect(fd, ov, tid);
     bool b = rt_async_read_cancel(fd, ov, tid);
-    return a || b;
+    bool prev = g_pipe_prev_cancel_hook && g_pipe_prev_cancel_hook(fd, ov, tid);
+    return a || b || prev;
 }
+static pthread_once_t g_pipe_cancel_once = PTHREAD_ONCE_INIT;
+static void rt_pipe_install_cancel_hook_once(void) {
+    g_pipe_prev_cancel_hook = g_rt_cancel_io_hook;
+    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+}
+/* Installs rt_pipe_cancel_io in front of the hook already there, once. */
+static void rt_pipe_install_cancel_hook(void) { pthread_once(&g_pipe_cancel_once, rt_pipe_install_cancel_hook_once); }
 
 /* Closing a handle cancels its pending read first (typed closers run before the close). */
 static bool rt_async_read_closer(uint64_t h) {
@@ -1882,13 +1866,18 @@ static bool rt_async_read_closer(uint64_t h) {
     return false;
 }
 
+static bool rt_fd_is_async(int fd) {
+    return fd >= 0 && fd < 4096 && __atomic_load_n(&g_fd_async[fd], __ATOMIC_ACQUIRE);
+}
+
 /* Marks `fd` as opened for overlapped I/O and installs the hooks. */
 static void rt_fd_set_async(int fd) {
 #ifndef RT_ARCH_X86
     if (fd < 0 || fd >= 4096) return;
     rt_register_typed_closer(rt_async_read_closer);
     g_rt_async_read_hook = rt_async_read_start;
-    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+    g_rt_fd_async_hook = rt_fd_is_async;
+    rt_pipe_install_cancel_hook();
     __atomic_store_n(&g_fd_async[fd], 1, __ATOMIC_RELEASE);
 #else
     (void)fd;
@@ -2328,7 +2317,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_create_pipe_ex((uint64_t*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8);"
         }
         "rt_api_nt_open_file" => {
-            "c->rax = rt_nt_open_file((uint64_t*)(uintptr_t)c->rcx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9);"
+            "c->rax = rt_nt_open_file((uint64_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28));"
         }
         "rt_api_nt_create_named_pipe_file" => {
             "c->rax = rt_nt_create_named_pipe_file((uint64_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x30));"

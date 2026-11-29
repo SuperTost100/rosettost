@@ -50,6 +50,11 @@ fn table() -> &'static HashMap<(&'static str, &'static str), Entry> {
     })
 }
 
+/// The export names of this catalog.
+pub(crate) fn entry_names() -> impl Iterator<Item = &'static str> {
+    table().keys().map(|&(_, name)| name)
+}
+
 /// The catalog entry for `dll!name` (`dll` lowercase with its `.dll` suffix).
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
     let e = table().get(&(dll, name))?;

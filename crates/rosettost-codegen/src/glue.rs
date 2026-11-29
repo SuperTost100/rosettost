@@ -328,8 +328,17 @@ uint64_t g_image_base = 0;
 /* An image without relocations that couldn't load at its preferred base: the range it was
    linked for (see rt_map_at_preferred_base). */
 uint64_t g_image_moved_from = 0, g_image_moved_size = 0;
+/* The x64 TEB is 0x1838 bytes; TlsSlots is at 0x1480 and TlsExpansionSlots at 0x1780. */
+static _Thread_local uint8_t g_teb_buf[0x1838] __attribute__((aligned(16)));
+typedef uint32_t __attribute__((may_alias)) rt_teb_u32;
+typedef uint64_t __attribute__((may_alias)) rt_teb_u64;
+#ifdef RT_ARCH_X86
 static _Thread_local uint32_t g_last_error = 0;
-static _Thread_local uint8_t g_teb_buf[4096];
+#else
+/* GetLastError's value is TEB.LastErrorValue, which code also reads directly (the Go runtime
+   reads gs:[0x30] + 0x68 after each system call). */
+#define g_last_error (*(rt_teb_u32 *)(void *)(g_teb_buf + 0x68))
+#endif
 static uint8_t g_peb_buf[1024];
 static uint8_t g_proc_params_buf[1024];
 /* TEB.ThreadLocalStoragePointer for images without a TLS directory: one zeroed block. */
@@ -388,7 +397,59 @@ static void rt_win_sleep(uint32_t ms) {
     while (nanosleep(&req, &rem) == -1 && errno == EINTR) req = rem;
 }
 
+/* TlsAlloc indices 0..63 live in TEB.TlsSlots and the next 1024 in the array TEB.TlsExpansionSlots
+   points to, as on Windows, so code that reads gs:[0x1480 + 8 * index] directly (the Go runtime
+   keeps its g there) agrees with TlsGetValue. TlsFree clears the index in every thread, so it
+   starts at zero everywhere when TlsAlloc hands it out again; this list of the threads' TEBs is
+   for that.
+   shortcut: a thread started while 1024 others are alive isn't listed, so TlsFree leaves its
+   value there; make the list grow if a program runs that many threads. */
+#define RT_TLS_SLOTS 64u
+#define RT_TLS_EXPANSION 1024u
+#define RT_TLS_THREADS 1024
+static _Thread_local uint64_t g_tls_expansion[RT_TLS_EXPANSION];
+static _Thread_local bool g_tls_listed = false;
+static uint8_t *g_tls_tebs[RT_TLS_THREADS];
+static uint64_t *g_tls_expansions[RT_TLS_THREADS];
+static pthread_mutex_t g_tls_tebs_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t g_tls_exit_key;
+static pthread_once_t g_tls_exit_once = PTHREAD_ONCE_INIT;
+static void rt_tls_thread_gone(void *teb) {
+    pthread_mutex_lock(&g_tls_tebs_mu);
+    for (int i = 0; i < RT_TLS_THREADS; i++)
+        if (g_tls_tebs[i] == teb) { g_tls_tebs[i] = NULL; g_tls_expansions[i] = NULL; break; }
+    pthread_mutex_unlock(&g_tls_tebs_mu);
+}
+static void rt_tls_exit_key_init(void) { pthread_key_create(&g_tls_exit_key, rt_tls_thread_gone); }
+static void rt_tls_list_thread(void) {
+    g_tls_listed = true;
+    uint64_t exp = (uint64_t)(uintptr_t)g_tls_expansion;
+    memcpy(g_teb_buf + 0x1780, &exp, 8);
+    pthread_once(&g_tls_exit_once, rt_tls_exit_key_init);
+    pthread_mutex_lock(&g_tls_tebs_mu);
+    for (int i = 0; i < RT_TLS_THREADS; i++)
+        if (!g_tls_tebs[i]) { g_tls_tebs[i] = g_teb_buf; g_tls_expansions[i] = g_tls_expansion; break; }
+    pthread_mutex_unlock(&g_tls_tebs_mu);
+    pthread_setspecific(g_tls_exit_key, g_teb_buf);
+}
+/* The value of TLS index idx in this thread. */
+__attribute__((unused)) static rt_teb_u64 *rt_tls_cell(uint32_t idx) {
+    if (__builtin_expect(!g_tls_listed, 0)) rt_tls_list_thread();
+    return idx < RT_TLS_SLOTS ? (rt_teb_u64 *)(void *)(g_teb_buf + 0x1480 + 8u * idx) : &g_tls_expansion[idx - RT_TLS_SLOTS];
+}
+/* TlsFree: clear index idx in every thread. */
+__attribute__((unused)) static void rt_tls_clear_everywhere(uint32_t idx) {
+    pthread_mutex_lock(&g_tls_tebs_mu);
+    for (int i = 0; i < RT_TLS_THREADS; i++) {
+        if (!g_tls_tebs[i]) continue;
+        if (idx < RT_TLS_SLOTS) memset(g_tls_tebs[i] + 0x1480 + 8u * idx, 0, 8);
+        else g_tls_expansions[i][idx - RT_TLS_SLOTS] = 0;
+    }
+    pthread_mutex_unlock(&g_tls_tebs_mu);
+}
+
 uint64_t rt_teb_base(void) {
+    if (__builtin_expect(!g_tls_listed, 0)) rt_tls_list_thread();
     uint64_t self = (uint64_t)(uintptr_t)g_teb_buf;
     uint64_t peb = (uint64_t)(uintptr_t)g_peb_buf;
     uint64_t params = (uint64_t)(uintptr_t)g_proc_params_buf;
@@ -957,6 +1018,8 @@ static void rt_fd_iocp_forget(int fd) {
 /* Starts an overlapped read that can't complete yet on a handle opened for overlapped I/O, and
    returns true when it did (the caller reports ERROR_IO_PENDING). Set by the pipe glue. */
 static bool (*g_rt_async_read_hook)(int fd, void *buf, uint32_t len, void *ov) = NULL;
+/* Whether `fd` was opened for overlapped I/O. Set by the pipe glue. */
+__attribute__((unused)) static bool (*g_rt_fd_async_hook)(int fd) = NULL;
 /* Cancels pending I/O that a family keeps on its own threads (overlapped ConnectNamedPipe): on
    descriptor `fd`, only the request using `ov` when it is set, only requests issued by thread
    `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
@@ -1179,7 +1242,7 @@ static bool rt_tty_write(int fd, const char *buf, size_t len) {
 
 /* Dispatch CloseHandle for non-fd typed handles (file mappings and threads). */
 typedef bool (*RtTypedCloser)(uint64_t h);
-#define RT_MAX_TYPED_CLOSERS 8
+#define RT_MAX_TYPED_CLOSERS 16
 static RtTypedCloser g_typed_closers[RT_MAX_TYPED_CLOSERS];
 static int g_typed_closer_count = 0;
 static pthread_mutex_t g_typed_closers_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1621,12 +1684,15 @@ static uint64_t rt_win_flush_file_buffers(uint64_t h) {
     return 1;
 }
 
+/* GetFileType. A directory and a symbolic link opened itself (FILE_FLAG_OPEN_REPARSE_POINT)
+   are on disk too. FILE_TYPE_UNKNOWN for a valid handle sets NO_ERROR, as on Windows. */
 static uint64_t rt_win_get_file_type(uint64_t h) {
     int fd = rt_handle_to_fd(h); struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0) return 0;
-    if (S_ISREG(st.st_mode)) return 1;
+    if (fd < 0 || fstat(fd, &st) != 0) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode) || S_ISBLK(st.st_mode)) return 1;
     if (S_ISCHR(st.st_mode)) return 2;
     if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return 3; /* FILE_TYPE_PIPE, as Windows reports sockets */
+    g_last_error = 0;
     return 0;
 }
 
@@ -3239,19 +3305,17 @@ static uint64_t rt_win_flush_slist(void *head) {
 "#;
 
 pub const GLUE_THREADING_C: &str = r#"
-#define RT_MAX_TLS 128
+#define RT_MAX_TLS (RT_TLS_SLOTS + RT_TLS_EXPANSION)
 #define RT_HANDLE_THREAD_OFFSET 0x300000ULL
 #define RT_MAX_THREADS 256
 
 static bool g_tls_used[RT_MAX_TLS];
-static pthread_key_t g_tls_keys[RT_MAX_TLS];
 static pthread_mutex_t g_tls_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static uint64_t rt_win_tls_alloc(void) {
     pthread_mutex_lock(&g_tls_mu);
     for (uint32_t i = 0; i < RT_MAX_TLS; i++) {
         if (!g_tls_used[i]) {
-            if (pthread_key_create(&g_tls_keys[i], NULL) != 0) break;
             g_tls_used[i] = true;
             pthread_mutex_unlock(&g_tls_mu);
             return i;
@@ -3264,18 +3328,19 @@ static uint64_t rt_win_tls_free(uint32_t idx) {
     if (idx >= RT_MAX_TLS) return 0;
     pthread_mutex_lock(&g_tls_mu);
     if (!g_tls_used[idx]) { pthread_mutex_unlock(&g_tls_mu); return 0; }
-    pthread_key_delete(g_tls_keys[idx]);
+    rt_tls_clear_everywhere(idx);
     g_tls_used[idx] = false;
     pthread_mutex_unlock(&g_tls_mu);
     return 1;
 }
 static uint64_t rt_win_tls_get(uint32_t idx) {
     if (idx >= RT_MAX_TLS || !g_tls_used[idx]) return 0;
-    return (uint64_t)(uintptr_t)pthread_getspecific(g_tls_keys[idx]);
+    return *rt_tls_cell(idx);
 }
 static uint64_t rt_win_tls_set(uint32_t idx, uint64_t val) {
     if (idx >= RT_MAX_TLS || !g_tls_used[idx]) return 0;
-    return (pthread_setspecific(g_tls_keys[idx], (void*)(uintptr_t)val) == 0) ? 1ULL : 0ULL;
+    *rt_tls_cell(idx) = val;
+    return 1;
 }
 
 typedef struct {

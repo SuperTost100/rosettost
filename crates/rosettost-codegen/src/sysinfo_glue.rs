@@ -1233,6 +1233,19 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     return st;
 }
 
+/* NtQueryInformationFile. Only FileModeInformation (16): FILE_SYNCHRONOUS_IO_NONALERT for a
+   handle opened without FILE_FLAG_OVERLAPPED. Other classes fail with STATUS_INVALID_INFO_CLASS. */
+static uint32_t rt_nt_query_information_file(uint64_t h, uint8_t *iosb, uint8_t *buf, uint32_t len, uint32_t cls) {
+    if (cls != 16u) return 0xC0000003u;
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) return 0xC0000008u; /* STATUS_INVALID_HANDLE */
+    if (!buf || len < 4) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    uint32_t mode = g_rt_fd_async_hook && g_rt_fd_async_hook(fd) ? 0u : 0x20u;
+    memcpy(buf, &mode, 4);
+    if (iosb) { uint64_t st = 0, info = 4; memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8); }
+    return 0;
+}
+
 static uint32_t g_wer_flags = 0, g_priority_boost_off = 0;
 
 /* GetSystemTimes: the time all CPUs spent idle, in the kernel (which on Windows includes the
@@ -1966,6 +1979,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_get_version_ex((uint8_t*)(uintptr_t)c->rcx, true);"
         }
         "rt_api_rtl_get_current_peb" => "rt_teb_base(); c->rax = (uint64_t)(uintptr_t)g_peb_buf;",
+        // The build number has the high nibble 0xF of a free (release) build.
+        "rt_api_rtl_get_nt_version_numbers" => {
+            "if (c->rcx) wr32(c->rcx, RT_WIN_MAJOR); if (c->rdx) wr32(c->rdx, RT_WIN_MINOR); if (c->r8) wr32(c->r8, 0xF0000000u | RT_WIN_BUILD);"
+        }
         "rt_api_rtl_get_version" => {
             "uint8_t *_i = (uint8_t*)(uintptr_t)c->rcx; uint32_t _sz = _i ? rd32(c->rcx) : 0; if (!_i) c->rax = 0xC000000Du; else { uint32_t _keep = _sz; if (_sz != 276u && _sz != 284u) { _sz = 276u; } memcpy(_i, &_sz, 4); rt_win_get_version_ex(_i, true); memcpy(_i, &_keep, 4); c->rax = 0; }"
         }
@@ -2245,6 +2262,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_nt_rw(c->rcx, c->rdx, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (void*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (const int64_t*)(uintptr_t)rd64(c->rsp + 0x38), true);"
         }
         "rt_api_rtl_nt_status_to_dos_error" => "c->rax = rt_nt_status_to_dos((uint32_t)c->rcx);",
+        "rt_api_nt_query_information_file" => {
+            "c->rax = rt_nt_query_information_file(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         // --- Code pages and locale ---
         "rt_api_mb_to_wc" => {
             "c->rax = rt_win_mb_to_wc_cp((uint32_t)c->rcx, (uint32_t)c->rdx, (const char*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"

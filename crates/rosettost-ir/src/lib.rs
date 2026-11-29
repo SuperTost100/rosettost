@@ -109,11 +109,18 @@ pub struct CompatibilityReport {
     pub packer: Option<String>,
     /// The companion DLL that is packed, when it isn't the main executable.
     pub packed_module: Option<String>,
-    /// Go code in the main executable or a companion DLL, whose runtime switches stacks in a
-    /// way translated code can't follow yet.
+    /// Go code in the main executable or a companion DLL. Its runtime switches goroutine
+    /// stacks by jumping to saved addresses, so the program is translated as resumable
+    /// (`TranslatedModule::resumable`), which only the x64 lifter does so far.
     pub is_go: bool,
     /// The companion DLL with Go code, when it isn't the main executable.
     pub go_module: Option<String>,
+    /// A module with Go code but no Go function table (`runtime.pclntab`, which Go 1.18 and
+    /// later write). Without it the translator doesn't know where the runtime continues, so
+    /// the program is refused.
+    pub go_without_table: bool,
+    /// That module, when it isn't the main executable.
+    pub go_without_table_module: Option<String>,
     pub relocs_stripped: bool,
     /// A module without relocations can't be placed at its preferred base. A main executable
     /// without relocations is supported: an x64 one is mapped at its preferred base when the
@@ -138,7 +145,8 @@ impl CompatibilityReport {
         self.architecture_supported
             && !self.is_dotnet
             && self.packer.is_none()
-            && !self.is_go
+            && !(self.is_go && self.architecture != Architecture::X64)
+            && !self.go_without_table
             && !self.is_dll
             && self.entry_point_executable
             && !self.relocs_stripped_unsupported
@@ -695,7 +703,7 @@ fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<A
             "normalized C:\\ path UTF-16",
             "rt_api_get_full_path_name_w"
         ),
-        ("kernel32.dll", "GetTempPathW") => glue!(
+        ("kernel32.dll", "GetTempPathW" | "GetTempPath2W") => glue!(
             "kernel32!GetTempPathW",
             Feature::FileIo,
             "host $TMPDIR as C:\\..., UTF-16",
@@ -1342,6 +1350,9 @@ pub fn audit_pe_graph(
     let (is_go, go_module) = modules()
         .find(|(_, m)| m.is_go)
         .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
+    let (go_without_table, go_without_table_module) = modules()
+        .find(|(_, m)| m.is_go && m.go_funcs.is_empty())
+        .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
@@ -1369,6 +1380,8 @@ pub fn audit_pe_graph(
         packed_module,
         is_go,
         go_module,
+        go_without_table,
+        go_without_table_module,
         relocs_stripped: any_relocs_stripped,
         relocs_stripped_unsupported,
         has_tls: any_tls,
@@ -1448,6 +1461,25 @@ fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
         ImportSymbol::ByName(sym_part.to_string())
     };
     Some((dll_lower, sym))
+}
+
+// `CORE_API_NAMES`: the names the `match` in `lookup_api` lowers, listed by build.rs.
+include!(concat!(env!("OUT_DIR"), "/core_api_names.rs"));
+
+/// Every API name some catalog lowers, without the DLL (some names are in several DLLs). The
+/// C runtime is left out.
+pub fn api_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = CORE_API_NAMES
+        .iter()
+        .filter(|(dll, _)| *dll != "crt")
+        .map(|&(_, name)| name)
+        .chain(sys_catalog::all_entries().into_iter().map(|(_, name)| name))
+        .chain(seh_catalog::entry_names())
+        .chain(gui_catalog::entry_names())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// The lowering for an import in a guest of architecture `arch`. x86 guests get the x86
@@ -1578,6 +1610,40 @@ mod tests {
         let strlen = ImportSymbol::ByName("strlen".into());
         assert!(lookup_api("msvcr_helper.dll", &strlen).is_none());
         assert!(lookup_api("msvcr100.dll", &strlen).is_some());
+    }
+
+    #[test]
+    fn the_names_build_rs_lists_are_the_ones_lookup_api_lowers() {
+        // build.rs reads the patterns of the match; each must resolve, and the list must be
+        // complete enough to include the arms on several lines and with alternatives.
+        assert!(CORE_API_NAMES.len() > 150, "{}", CORE_API_NAMES.len());
+        for &(dll, name) in CORE_API_NAMES {
+            assert!(
+                lookup_api(dll, &ImportSymbol::ByName(name.to_string())).is_some(),
+                "{dll}!{name}"
+            );
+        }
+        for name in [
+            "CreateFileW",
+            "DecodePointer",
+            "GetTempPath2W",
+            "__C_specific_handler",
+        ] {
+            assert!(
+                CORE_API_NAMES.iter().any(|&(_, n)| n == name),
+                "{name} is missing"
+            );
+        }
+        let all = api_names();
+        for name in [
+            "RtlGetVersion",
+            "WSAStartup",
+            "socket",
+            "MessageBoxW",
+            "RaiseException",
+        ] {
+            assert!(all.contains(&name), "{name} is missing");
+        }
     }
 
     #[test]
