@@ -2,3 +2,4 @@ LIBRARY msvcrt.dll
 EXPORTS
 _setjmp3
 longjmp
+__uncaught_exceptions

@@ -160,9 +160,7 @@ impl Lifter for X86Lifter {
         let mut iat_thunks: BTreeMap<u32, &ResolvedImport> = BTreeMap::new();
         for (&fn_rva, (insns, _)) in &decoded_funcs {
             if let Some(first) = insns.get(&fn_rva)
-                && first.mnemonic() == Mnemonic::Jmp
-                && first.op0_kind() == OpKind::Memory
-                && let Some(iat_rva) = abs_mem_rva(pe, first)
+                && let Some(iat_rva) = jmp_through_slot(pe, first)
                 && let Some(resolved) = iat_lowerings.get(&iat_rva)
             {
                 iat_thunks.insert(fn_rva, resolved);
@@ -208,6 +206,17 @@ fn va_to_rva(pe: &PeFile, va: u32) -> Option<u32> {
 fn abs_mem_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
     if instr.memory_base() == Register::None && instr.memory_index() == Register::None {
         va_to_rva(pe, instr.memory_displacement32())
+    } else {
+        None
+    }
+}
+
+/// The memory operand's RVA when `first` is a near `jmp [x]`: the function is an IAT thunk
+/// when `x` is an IAT slot. A far `jmp fword [x]` is no thunk: its lifted body reports the
+/// unsupported instruction.
+fn jmp_through_slot(pe: &PeFile, first: &Instruction) -> Option<u32> {
+    if first.is_jmp_near_indirect() && first.op0_kind() == OpKind::Memory {
+        abs_mem_rva(pe, first)
     } else {
         None
     }
@@ -429,6 +438,20 @@ fn lift_function_x86(
             iat_thunks,
             &mut body,
         )?;
+        // Code decoded from an exception resume point can overlap other instructions: then
+        // the next label in the C body is not where execution continues.
+        let next_rva = rva.saturating_add(instr.len() as u32);
+        let falls_through = matches!(
+            instr.flow_control(),
+            FlowControl::Next
+                | FlowControl::Call
+                | FlowControl::IndirectCall
+                | FlowControl::ConditionalBranch
+        );
+        let next_label = insns.range(rva.saturating_add(1)..).next().map(|(r, _)| *r);
+        if falls_through && insns.contains_key(&next_rva) && next_label != Some(next_rva) {
+            body.push(format!("goto L_{next_rva:x};"));
+        }
     }
     let has_setjmp = body.iter().any(|s| s.contains("rt_sj_prepare("));
     if has_setjmp {
@@ -1868,6 +1891,52 @@ mod tests {
         let pe = pe32_with_code(&[0xcc, 0xcc, 0xcc, 0x55, 0xc3]);
         let (insns, _, _) = decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &BTreeSet::new());
         assert_eq!(insns.keys().copied().collect::<Vec<_>>(), [0x1000]);
+    }
+
+    /// Only a near `jmp [x]` makes a function an IAT thunk that call sites lower inline.
+    #[test]
+    fn far_indirect_jump_is_no_iat_thunk() {
+        // jmp dword [0x401100], then jmp fword [0x401100].
+        let pe = pe32_with_code(&[
+            0xff, 0x25, 0x00, 0x11, 0x40, 0x00, 0xff, 0x2d, 0x00, 0x11, 0x40, 0x00,
+        ]);
+        let (insns, _, _) = decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(jmp_through_slot(&pe, &insns[&0x1000]), Some(0x1100));
+        let (insns, _, _) = decode_function_x86(&pe, 0x1006, &BTreeSet::new(), &BTreeSet::new());
+        assert!(insns[&0x1006].is_jmp_far_indirect());
+        assert_eq!(jmp_through_slot(&pe, &insns[&0x1006]), None);
+    }
+
+    /// A resume entry inside an instruction decodes a second stream; the normal path still
+    /// continues at the instruction after the one it is in.
+    #[test]
+    fn overlapping_resume_entry_keeps_the_normal_successor() {
+        // 0x1000: mov eax, 0x90909040; 0x1005: ret. From 0x1001: inc eax; nop; nop; nop.
+        let pe = pe32_with_code(&[0xb8, 0x40, 0x90, 0x90, 0x90, 0xc3]);
+        let resume = BTreeSet::from([0x1001]);
+        let (insns, switch_targets, _) =
+            decode_function_x86(&pe, 0x1000, &BTreeSet::new(), &resume);
+        assert!(insns.contains_key(&0x1001) && insns.contains_key(&0x1005));
+        let f = lift_function_x86(
+            &pe,
+            &BTreeSet::new(),
+            0,
+            0x1000,
+            &insns,
+            &switch_targets,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &resume,
+        )
+        .unwrap();
+        let body = f.body_statements.join("\n");
+        let mov = body.find("L_1000: ;").unwrap();
+        let next = body[mov..].find("L_1001: ;").unwrap() + mov;
+        assert!(
+            body[mov..next].contains("goto L_1005;"),
+            "the mov must not fall into the resume stream:\n{body}"
+        );
     }
 
     #[test]
