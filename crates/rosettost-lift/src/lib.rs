@@ -143,16 +143,20 @@ pub fn discover_companion_dlls(
         main_pe,
         main_pe.architecture,
         search_dirs,
+        &BTreeMap::new(),
         &mut visited,
         &mut ordered,
     )?;
     Ok(ordered)
 }
 
+/// `named` maps the lowercase file names of the DLLs named on the command line to their paths:
+/// an import of one of them takes that file, not one of the same name in `search_dirs`.
 fn collect_dll_deps(
     pe: &PeFile,
     expected_arch: Architecture,
     search_dirs: &[PathBuf],
+    named: &BTreeMap<String, PathBuf>,
     visited: &mut BTreeSet<String>,
     ordered: &mut Vec<(String, PeFile)>,
 ) -> Result<(), LiftError> {
@@ -179,8 +183,11 @@ fn collect_dll_deps(
             } else {
                 Some(ImportSymbol::ByName(fwd_sym_part.to_string()))
             };
-            if fwd_sym.is_some_and(|s| lookup_api(&fwd_dll, &s).is_none())
-                && seen_local.insert(fwd_dll.clone())
+            // The same pair of lookups as for imports: an x86-only CRT export needs no DLL.
+            if fwd_sym.is_some_and(|s| {
+                lookup_api_for_arch(expected_arch, &fwd_dll, &s).is_none()
+                    && lookup_api(&fwd_dll, &s).is_none()
+            }) && seen_local.insert(fwd_dll.clone())
             {
                 candidate_dlls.push((fwd_dll.clone(), fwd_dll));
             }
@@ -191,7 +198,11 @@ fn collect_dll_deps(
         if !visited.insert(dll_lower.clone()) {
             continue;
         }
-        let Some(path) = find_file_case_insensitive(search_dirs, &dll_lower) else {
+        let Some(path) = named
+            .get(&dll_lower)
+            .cloned()
+            .or_else(|| find_file_case_insensitive(search_dirs, &dll_lower))
+        else {
             continue;
         };
         let bytes = fs::read(&path).map_err(|source| LiftError::DllIo {
@@ -206,7 +217,7 @@ fn collect_dll_deps(
                 expected: expected_arch.display_name(),
             });
         }
-        collect_dll_deps(&dll_pe, expected_arch, search_dirs, visited, ordered)?;
+        collect_dll_deps(&dll_pe, expected_arch, search_dirs, named, visited, ordered)?;
         ordered.push((dll_lower, dll_pe));
     }
     Ok(())
@@ -215,7 +226,8 @@ fn collect_dll_deps(
 /// Adds DLLs the program loads by name at run time (`LoadLibrary` of a plugin or a Python
 /// extension module), after their own companion DLLs, to the list `discover_companion_dlls`
 /// returned. Every module is linked in at conversion time, so such a DLL has to be named up
-/// front. A DLL already in the list is skipped.
+/// front. A DLL already in the list is skipped, and an import of a named DLL takes the named
+/// file even when a searched folder has another file of that name.
 pub fn add_runtime_dlls(
     main_pe: &PeFile,
     main_exe_name: Option<&str>,
@@ -229,19 +241,26 @@ pub fn add_runtime_dlls(
     }
     // Every named DLL's folder is searched for the imports of each, so one that imports
     // another named later is linked after it, whatever the order on the command line.
+    // A bare file name is in the current directory.
     let mut dirs = search_dirs.to_vec();
     for path in extra {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-            && !dirs.iter().any(|d| d == parent)
-        {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if !dirs.iter().any(|d| d == parent) {
             dirs.push(parent.to_path_buf());
         }
     }
-    for path in extra {
-        let name = path
-            .file_name()
+    let file_name = |path: &PathBuf| {
+        path.file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    let named: BTreeMap<String, PathBuf> =
+        extra.iter().map(|p| (file_name(p), p.clone())).collect();
+    for path in extra {
+        let name = file_name(path);
         if !visited.insert(name.clone()) {
             continue;
         }
@@ -257,7 +276,14 @@ pub fn add_runtime_dlls(
                 expected: main_pe.architecture.display_name(),
             });
         }
-        collect_dll_deps(&dll_pe, main_pe.architecture, &dirs, &mut visited, dlls)?;
+        collect_dll_deps(
+            &dll_pe,
+            main_pe.architecture,
+            &dirs,
+            &named,
+            &mut visited,
+            dlls,
+        )?;
         dlls.push((name, dll_pe));
     }
     Ok(())
@@ -942,4 +968,85 @@ fn sanitize_ident(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_pe::{ExportEntry, ImportEntry};
+
+    fn x86_image() -> PeFile {
+        let mut pe = x64::insn_runs::tests::image_with_code(&[0xc3]);
+        pe.architecture = Architecture::X86;
+        pe.imports.clear();
+        pe
+    }
+
+    /// The audit and the resolver agree on a catalog API that x86 guests can't call yet
+    /// (msvcrt's __C_specific_handler) when a companion DLL exports it: it is unsupported.
+    #[test]
+    fn audit_matches_the_resolver_for_lowerings_x86_cannot_call() {
+        let sym = ImportSymbol::ByName("__C_specific_handler".into());
+        assert!(lookup_api("msvcr71.dll", &sym).is_some());
+        assert!(lookup_api_for_arch(Architecture::X86, "msvcr71.dll", &sym).is_none());
+        let mut dll = x86_image();
+        dll.is_dll = true;
+        dll.exports = vec![ExportEntry {
+            name: Some("__C_specific_handler".into()),
+            ordinal: 1,
+            rva: 0x1000,
+            forwarder: None,
+        }];
+        let mut main = x86_image();
+        main.imports = vec![ImportEntry {
+            dll_name: "msvcr71.dll".into(),
+            dll_lower: "msvcr71.dll".into(),
+            symbol: sym.clone(),
+            iat_rva: 0x1100,
+            delay_load: false,
+        }];
+        let dlls = vec![("msvcr71.dll".to_string(), dll)];
+        let report = rosettost_ir::audit_pe_graph(Some("main.exe"), &main, &dlls);
+        assert_eq!(
+            report.unsupported_imports.len(),
+            1,
+            "{:?}",
+            report.unsupported_imports
+        );
+        let lookup = BTreeMap::from([("msvcr71.dll".to_string(), (0x10000u32, &dlls[0].1))]);
+        assert!(
+            resolve_target_recursive(
+                Architecture::X86,
+                "msvcr71.dll",
+                "msvcr71.dll",
+                &sym,
+                &lookup,
+                0
+            )
+            .is_none()
+        );
+    }
+
+    /// An x86 DLL forwarding to an x86-only CRT export (`MSVCRT._ftol`) needs no msvcrt.dll,
+    /// so an msvcrt.dll of another architecture in the search folder doesn't matter.
+    #[test]
+    fn forwarders_use_the_architecture_aware_lookup() {
+        let dir = std::env::temp_dir().join(format!("rosettost_fwd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let x64_dll = x64::insn_runs::tests::image_with_code(&[0xc3]);
+        fs::write(dir.join("msvcrt.dll"), &x64_dll.raw).unwrap();
+        let mut x86 = x64::insn_runs::tests::image_with_code(&[0xc3]);
+        x86.architecture = Architecture::X86;
+        x86.imports.clear();
+        x86.exports = vec![ExportEntry {
+            name: Some("ftol".into()),
+            ordinal: 1,
+            rva: 0,
+            forwarder: Some("MSVCRT._ftol".into()),
+        }];
+        let found = discover_companion_dlls(&x86, None, std::slice::from_ref(&dir));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(found.as_deref(), Ok([])), "{:?}", found.err());
+    }
 }

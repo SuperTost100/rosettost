@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod bitops;
 pub(crate) mod eh;
 pub(crate) mod guest;
-mod insn_runs;
+pub(crate) mod insn_runs;
 pub(crate) mod simd;
 pub(crate) mod x87;
 
@@ -327,8 +327,9 @@ fn rip_relative_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
 struct DiscoveredFunction {
     insns: InsnRuns,
     local_switch_targets: BTreeSet<u32>,
-    /// The memory operand's RVA when the function starts with `jmp [rip + x]`: an IAT thunk
-    /// when `x` is an IAT slot.
+    /// The memory operand's RVA when the function starts with a near `jmp [rip + x]`: an IAT
+    /// thunk when `x` is an IAT slot. A far `jmp fword [rip + x]` is no thunk: its lifted body
+    /// reports the unsupported instruction.
     jmp_through: Option<u32>,
 }
 
@@ -341,7 +342,7 @@ impl DiscoveredFunction {
     ) -> Self {
         let jmp_through = insns
             .get(&fn_rva)
-            .filter(|first| first.mnemonic() == Mnemonic::Jmp && first.op0_kind() == OpKind::Memory)
+            .filter(|first| first.is_jmp_near_indirect() && first.op0_kind() == OpKind::Memory)
             .and_then(|first| rip_relative_rva(pe, first));
         DiscoveredFunction {
             insns: InsnRuns::new(insns),
@@ -3783,6 +3784,26 @@ fn write_reg(reg: Register, val: &str, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a near `jmp [rip + x]` makes a function an IAT thunk that call sites lower inline.
+    #[test]
+    fn far_indirect_jump_is_no_iat_thunk() {
+        // 0x1000: jmp qword [rip + 0xfa]; 0x1010: rex.w jmp fword [rip + 0xe9]. Both read 0x1100.
+        let mut code = vec![0xff, 0x25, 0xfa, 0x00, 0x00, 0x00];
+        code.resize(0x10, 0xcc);
+        code.extend_from_slice(&[0x48, 0xff, 0x2d, 0xe9, 0x00, 0x00, 0x00]);
+        let pe = insn_runs::tests::image_with_code(&code);
+        let first = |rva| BTreeMap::from([(rva, insn_runs::decode_at(&pe, rva).unwrap())]);
+        let near = DiscoveredFunction::new(&pe, 0x1000, &first(0x1000), BTreeSet::new());
+        assert_eq!(near.jmp_through, Some(0x1100));
+        assert!(
+            insn_runs::decode_at(&pe, 0x1010)
+                .unwrap()
+                .is_jmp_far_indirect()
+        );
+        let far = DiscoveredFunction::new(&pe, 0x1010, &first(0x1010), BTreeSet::new());
+        assert_eq!(far.jmp_through, None);
+    }
 
     /// The jump table reader skips a candidate for a jump when its leading entries say no
     /// reading can find a table there. That must never skip a table `recover_jump_table`
