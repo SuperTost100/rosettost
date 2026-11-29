@@ -340,6 +340,8 @@ enum {
     RT_XL_RAW,     /* `size` bytes laid out the same on both sides */
     RT_XL_PTR,     /* memory laid out the same, of a size the message doesn't give */
     RT_XL_NCCALC,  /* NCCALCSIZE_PARAMS and the WINDOWPOS it points to */
+    RT_XL_ARRAY,   /* `size` structures with descriptor `desc`, one after the other */
+    RT_XL_ITEMRECT, /* TVM_GETITEMRECT: a HTREEITEM in, the RECT over it out */
 };
 typedef struct { uint8_t kind, dir; uint8_t unicode; uint32_t size; const char *desc; } RtX86MsgLay;
 static RtX86MsgLay rt_x86_lay(uint8_t kind, uint8_t dir, uint32_t size, const char *desc) {
@@ -507,7 +509,7 @@ static RtX86MsgLay rt_x86_msg_layout(uint64_t hwnd, uint32_t msg, uint64_t wp, b
             case 0x1132u: l = RT_XLS("hh(" RT_X86_D_TVITEMEX_W ")", RT_X86_IN); break;
             case 0x110Cu: case 0x110Du: l = RT_XLS(RT_X86_D_TVITEMEX_A, RT_X86_INOUT); break; /* TVM_GET/SETITEMA */
             case 0x113Eu: case 0x113Fu: l = RT_XLS(RT_X86_D_TVITEMEX_W, RT_X86_INOUT); break;
-            case 0x1104u: l = RT_XLS("hd2", RT_X86_INOUT); break; /* TVM_GETITEMRECT: *(HTREEITEM *) in, RECT out */
+            case 0x1104u: l = rt_x86_lay(RT_XL_ITEMRECT, RT_X86_INOUT, 16, NULL); break; /* TVM_GETITEMRECT */
             case 0x1111u: l = RT_XLS("dddh", RT_X86_INOUT); break; /* TVM_HITTEST: TVHITTESTINFO */
             case 0x1115u: l = RT_XLS("hcl", RT_X86_IN); break; /* TVM_SORTCHILDRENCB: TVSORTCB */
             case 0x1117u: case 0x1140u: l = RT_XLP; break; /* TVM_GETISEARCHSTRING */
@@ -544,8 +546,9 @@ static RtX86MsgLay rt_x86_msg_layout(uint64_t hwnd, uint32_t msg, uint64_t wp, b
             break;
         case RT_XC_TOOLBAR:
             switch (msg) {
-            case WM_USER + 20: case WM_USER + 21: case WM_USER + 67: case WM_USER + 68: /* TB_ADDBUTTONSA, INSERTBUTTONA, ADDBUTTONSW, INSERTBUTTONW */
-                l = RT_XLS("(ddbbzl)", RT_X86_IN); break; /* the first button; see TB_ADDBUTTONS below */
+            case WM_USER + 20: case WM_USER + 68: /* TB_ADDBUTTONSA/W: wParam TBBUTTONs */
+                l = rt_x86_lay(RT_XL_ARRAY, RT_X86_IN, (uint32_t)wp, "ddbbzl"); break;
+            case WM_USER + 21: case WM_USER + 67: l = RT_XLS("ddbbzl", RT_X86_IN); break; /* TB_INSERTBUTTONA/W: one TBBUTTON */
             case WM_USER + 23: l = RT_XLS("ddbbzl", RT_X86_OUT); break; /* TB_GETBUTTON */
             case WM_USER + 19: l = RT_XLS("mz", RT_X86_IN); break; /* TB_ADDBITMAP: TBADDBITMAP */
             case WM_USER + 29: case WM_USER + 51: case WM_USER + 99: l = RT_XLR(16, RT_X86_OUT); break; /* TB_GETITEMRECT, GETRECT, GETITEMDROPDOWNRECT */
@@ -601,6 +604,7 @@ typedef struct {
     RtX86MsgLay lay[2];
     const char *desc[2];
     uint8_t buf[2][2 * RT_X86_MSG_BUF];  /* native copy, then the converted input */
+    uint8_t *heap[2];      /* an array too large for buf, freed by rt_x86_msg_in_done */
 } RtX86Msg;
 
 static void rt_x86_msg_in_one(RtX86Msg *m, int i) {
@@ -608,9 +612,32 @@ static void rt_x86_msg_in_one(RtX86Msg *m, int i) {
     RtX86MsgLay *l = &m->lay[i];
     m->n[i] = i ? (uint64_t)(int64_t)(int32_t)v : (uint64_t)v;
     m->desc[i] = NULL;
+    m->heap[i] = NULL;
     if (l->kind == RT_XL_VAL || v < RT_X86_NULL_GUARD || v >= RT_X86_ARENA_SIZE) return;
     uint8_t *nb = m->buf[i];
     switch (l->kind) {
+    case RT_XL_ARRAY: {
+        /* each guest record to a native one, at the native stride */
+        RtX86Lay L = rt_x86_desc_layout(l->desc);
+        uint8_t *g = (uint8_t *)(uintptr_t)rt_x86_buf(v, (uint64_t)L.gsize * l->size); /* all inside the arena */
+        uint64_t total = (uint64_t)L.nsize * l->size;
+        if (total > RT_X86_MSG_BUF) nb = m->heap[i] = (uint8_t *)rt_gui_xalloc((size_t)total);
+        else memset(nb, 0, (size_t)total);
+        for (uint32_t k = 0; k < l->size; k++)
+            rt_x86_cv_struct(l->desc, RT_X86_G2N, g + (size_t)k * L.gsize, nb + (size_t)k * L.nsize, NULL, l->unicode, false);
+        m->n[i] = (uint64_t)(uintptr_t)nb;
+        return;
+    }
+    case RT_XL_ITEMRECT: {
+        /* the guest's 4-byte handle widened to the native one; the native RECT is laid out
+           like the guest's */
+        memset(nb, 0, 16);
+        uint64_t item = (uint64_t)(int64_t)(int32_t)rd32_x86(v);
+        memcpy(nb, &item, 8);
+        memcpy(nb + RT_X86_MSG_BUF, nb, 16);
+        m->n[i] = (uint64_t)(uintptr_t)nb;
+        return;
+    }
     case RT_XL_STRUCT: {
         const char *d = l->desc;
         if (m->msg == WM_NOTIFY && i == 1) {
@@ -656,14 +683,23 @@ static void rt_x86_msg_in(RtX86Msg *m, uint32_t hwnd, uint32_t msg, uint32_t wp,
     m->lay[1] = rt_x86_msg_layout(h, msg, wp, true, false);
     rt_x86_msg_in_one(m, 0);
     rt_x86_msg_in_one(m, 1);
+    /* TB_BUTTONSTRUCTSIZE: the guest's 20-byte TBBUTTON arrives as the native 32-byte one */
+    if (msg == WM_USER + 30 && wp == 20 && rt_x86_ctl_of(h) == RT_XC_TOOLBAR) m->n[0] = 32;
 }
 /* After the glue handled the message: what it wrote goes back into the guest's structures. */
 static void rt_x86_msg_in_done(RtX86Msg *m) {
     for (int i = 0; i < 2; i++) {
         RtX86MsgLay *l = &m->lay[i];
         uint8_t *nb = m->buf[i];
+        free(m->heap[i]);
+        m->heap[i] = NULL;
         if (!(l->dir & RT_X86_OUT)) continue;
         uint32_t v = m->g[i];
+        if (l->kind == RT_XL_ITEMRECT && m->n[i] == (uint64_t)(uintptr_t)nb) {
+            /* the RECT, unless the receiver wrote nothing */
+            if (memcmp(nb, nb + RT_X86_MSG_BUF, 16) != 0) memcpy(rt_x86_ptr(v, 16), nb, 16);
+            continue;
+        }
         if (l->kind == RT_XL_STRUCT && m->desc[i]) {
             RtX86Lay L = rt_x86_desc_layout(m->desc[i]);
             rt_x86_cv_struct(m->desc[i], RT_X86_N2G, (uint8_t *)rt_x86_ptr(v, L.gsize), nb, nb + RT_X86_MSG_BUF, l->unicode, false);
@@ -693,6 +729,17 @@ static void rt_x86_msg_out_one(RtX86Out *o, uint32_t msg, bool is_lp) {
     RtX86MsgLay *l = &o->lay;
     if (l->kind == RT_XL_VAL || v == 0 || (v >> 16) == 0) return;
     switch (l->kind) {
+    case RT_XL_ARRAY: {
+        if (!rt_x86_is_host_ptr(v) && !rt_x86_in_arena(v)) return;
+        RtX86Lay L = rt_x86_desc_layout(l->desc);
+        uint8_t *g = (uint8_t *)rt_x86_scr_alloc((size_t)L.gsize * l->size);
+        for (uint32_t k = 0; k < l->size; k++)
+            rt_x86_cv_struct(l->desc, RT_X86_N2G, g + (size_t)k * L.gsize, (uint8_t *)(uintptr_t)v + (size_t)k * L.nsize, NULL, l->unicode, true);
+        o->gsize = L.gsize * l->size;
+        o->gcopy = g;
+        o->g = rt_x86_va_of(g);
+        return;
+    }
     case RT_XL_STRUCT: case RT_XL_NCCALC: {
         /* a guest-sized value (a message the guest posted) is not the glue's structure */
         if (!rt_x86_is_host_ptr(v) && !rt_x86_in_arena(v)) return;
@@ -733,7 +780,7 @@ static void rt_x86_msg_out_one(RtX86Out *o, uint32_t msg, bool is_lp) {
     size_t n = 0;
     switch (l->kind) {
     case RT_XL_STR: n = rt_x86_strbytes((const void *)(uintptr_t)v, l->unicode ? 2u : 1u); break;
-    case RT_XL_RAW: n = l->size; break;
+    case RT_XL_RAW: case RT_XL_ITEMRECT: n = l->size; break; /* ITEMRECT: the handle's low half is the guest's */
     case RT_XL_BUF: n = 0; break;
     default: rt_x86_warn_host_ptr("message", msg); o->g = 0; return;
     }
@@ -752,7 +799,7 @@ static void rt_x86_msg_out_back(RtX86Out *o) {
         memcpy(n, o->gcopy, 48);
         uint64_t np; memcpy(&np, n + 48, 8);
         if (np) rt_x86_cv_struct(RT_X86_D_WINDOWPOS, RT_X86_G2N, o->gcopy + 52, (uint8_t *)(uintptr_t)np, o->gorig + 52, false, false);
-    } else if (o->lay.kind == RT_XL_RAW) {
+    } else if (o->lay.kind == RT_XL_RAW || o->lay.kind == RT_XL_ITEMRECT) {
         memcpy(n, o->gcopy, o->gsize);
     }
 }

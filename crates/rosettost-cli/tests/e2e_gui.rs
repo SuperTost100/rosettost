@@ -130,7 +130,7 @@ fn windows_dialogs_text_and_pixels_behave_like_win32() {
     let Some(bin) = build_fixture(
         &tmp,
         "gui_core_win64",
-        &["-lws2_32", "-lshell32", "-lole32"],
+        &["-lws2_32", "-lshell32", "-lole32", "-lcomctl32"],
     ) else {
         return;
     };
@@ -147,7 +147,7 @@ fn x86_windows_dialogs_text_and_pixels_behave_like_win32() {
         "i686",
         &tmp,
         "gui_core_win64",
-        &["-lws2_32", "-lshell32", "-lole32", "-lmsvcrt"],
+        &["-lws2_32", "-lshell32", "-lole32", "-lcomctl32", "-lmsvcrt"],
     ) else {
         return;
     };

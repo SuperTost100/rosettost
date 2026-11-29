@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include "glue_common.h"
 #include <shlobj.h>
+#include <commctrl.h>
 
 #define IDD_FORM 100
 #define IDC_NAME 101
@@ -755,6 +756,51 @@ static void test_erase_requests(void) {
     DestroyWindow(h);
 }
 
+/* Toolbar buttons and tree-view item rectangles, which cross the x86 adapters as arrays and as
+   a handle in a RECT. */
+static void test_common_controls(void) {
+    InitCommonControls();
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND parent = CreateWindowExW(0, L"RtEraseAgain", L"", WS_POPUP, 0, 0, 300, 200, NULL, NULL, hi, NULL);
+    HWND tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 300, 30, parent, (HMENU)1, hi, NULL);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    TBBUTTON b[20];
+    zero(b, sizeof b);
+    for (int i = 0; i < 20; i++) {
+        b[i].iBitmap = I_IMAGENONE; b[i].idCommand = 100 + i; b[i].fsState = TBSTATE_ENABLED;
+        b[i].fsStyle = BTNS_BUTTON; b[i].dwData = 0x5000 + i; b[i].iString = -1;
+    }
+    SendMessageW(tb, TB_ADDBUTTONSW, 20, (LPARAM)b);
+    TBBUTTON one = b[0];
+    one.idCommand = 99; one.dwData = 0x4999;
+    SendMessageW(tb, TB_INSERTBUTTONW, 1, (LPARAM)&one);
+    int bad = -1;
+    for (int i = 0; i < 21 && bad < 0; i++) {
+        TBBUTTON got;
+        zero(&got, sizeof got);
+        SendMessageW(tb, TB_GETBUTTON, i, (LPARAM)&got);
+        int want = i == 1 ? 99 : 100 + (i ? i - 1 : 0);
+        if (got.idCommand != want || got.dwData != (DWORD_PTR)(i == 1 ? 0x4999 : 0x5000 + (i ? i - 1 : 0))) bad = i;
+    }
+    check_num("toolbar_buttons_cross", SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 21 && bad < 0, (unsigned long long)bad);
+
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 0, 40, 150, 100, parent, (HMENU)2, hi, NULL);
+    TVINSERTSTRUCTW is;
+    zero(&is, sizeof is);
+    is.hParent = TVI_ROOT; is.hInsertAfter = TVI_LAST; is.item.mask = TVIF_TEXT;
+    is.item.pszText = (WCHAR *)L"one";
+    SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&is);
+    is.item.pszText = (WCHAR *)L"two";
+    HTREEITEM second = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&is);
+    RECT r = { 0x7777, 0x7777, 0x7777, 0x7777 };
+    *(HTREEITEM *)&r = second;
+    LRESULT ok = SendMessageW(tv, TVM_GETITEMRECT, FALSE, (LPARAM)&r);
+    int ih = (int)SendMessageW(tv, TVM_GETITEMHEIGHT, 0, 0);
+    check_num("tree_item_rect", ok && ih > 0 && r.left == 0 && r.top == ih && r.bottom == 2 * ih && r.right > 0 && r.right < 0x7777,
+              (unsigned long long)r.bottom);
+    DestroyWindow(parent);
+}
+
 /* Pump messages for `ms` and report whether the pixel at (x, y) ever stopped being white. */
 static int caret_changes_pixel(HWND h, int x, int y, DWORD ms) {
     int changed = 0;
@@ -1021,6 +1067,7 @@ void entry(void) {
     test_queue();
     test_default_paint();
     test_erase_requests();
+    test_common_controls();
     test_async_select();
     test_caret();
     test_dialog();
