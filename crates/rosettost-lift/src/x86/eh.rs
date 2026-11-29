@@ -214,7 +214,22 @@ struct Cfi<'a> {
     image_base: u32,
 }
 
-impl Cfi<'_> {
+impl<'a> Cfi<'a> {
+    /// A cursor at the same position that reads nothing at or past `end`.
+    fn bounded(&self, end: usize) -> Cfi<'a> {
+        Cfi {
+            data: &self.data[..end.min(self.data.len())],
+            pos: self.pos,
+            rva: self.rva,
+            image_base: self.image_base,
+        }
+    }
+    /// Reads an augmentation length; returns where the augmentation data ends, if that is
+    /// inside the bytes this cursor may read.
+    fn augmentation_end(&mut self) -> Option<usize> {
+        let n = usize::try_from(self.uleb()?).ok()?;
+        self.pos.checked_add(n).filter(|&e| e <= self.data.len())
+    }
     fn u8(&mut self) -> Option<u8> {
         let b = *self.data.get(self.pos)?;
         self.pos += 1;
@@ -358,12 +373,14 @@ fn scan_cfi(pe: &PeFile, c: &mut Cfi, pads: &mut Vec<FdePads>) {
             break;
         }
         let Some(id) = c.u32() else { break };
+        // The record's fields are read from its own bytes only.
+        let mut r = c.bounded(next);
         if id == 0 {
-            if let Some(cie) = parse_cie(c) {
+            if let Some(cie) = parse_cie(&mut r) {
                 cies.insert(rec, cie);
             }
         } else if let Some(&(fde_enc, lsda_enc, z)) = cies.get(&(body.wrapping_sub(id as usize)))
-            && let Some((begin, len, lsda)) = parse_fde(c, fde_enc, lsda_enc, z)
+            && let Some((begin, len, lsda)) = parse_fde(&mut r, fde_enc, lsda_enc, z)
             && let Some(lsda) = lsda
         {
             // GCC moves landing pads into the function's .cold part, which can lie before or
@@ -394,16 +411,16 @@ fn parse_cie(c: &mut Cfi) -> Option<(u8, u8, bool)> {
     let (mut fde_enc, mut lsda_enc) = (0u8, 0xffu8);
     let z = aug.first() == Some(&b'z');
     if z {
-        let n = c.uleb()? as usize;
-        let end = c.pos + n;
+        let end = c.augmentation_end()?;
+        let mut a = c.bounded(end);
         for &ch in &aug[1..] {
             match ch {
                 b'P' => {
-                    let enc = c.u8()?;
-                    c.value(enc)?;
+                    let enc = a.u8()?;
+                    a.value(enc)?;
                 }
-                b'L' => lsda_enc = c.u8()?,
-                b'R' => fde_enc = c.u8()?,
+                b'L' => lsda_enc = a.u8()?,
+                b'R' => fde_enc = a.u8()?,
                 b'S' | b'B' => {}
                 _ => break,
             }
@@ -419,10 +436,9 @@ fn parse_fde(c: &mut Cfi, fde_enc: u8, lsda_enc: u8, z: bool) -> Option<(u32, u3
     let len = c.value(fde_enc)?;
     let mut lsda = None;
     if z {
-        let n = c.uleb()? as usize;
-        let end = c.pos + n;
-        if lsda_enc != 0xff && n > 0 {
-            lsda = c.pointer(lsda_enc);
+        let end = c.augmentation_end()?;
+        if lsda_enc != 0xff && end > c.pos {
+            lsda = c.bounded(end).pointer(lsda_enc);
         }
         c.pos = end;
     }
@@ -478,6 +494,53 @@ mod tests {
             "{s}"
         );
         assert!(!fault_stmt(0x1000, &[], "0xC0000094u", 0).contains("goto"));
+    }
+
+    fn cfi(data: &[u8]) -> Cfi<'_> {
+        Cfi {
+            data,
+            pos: 0,
+            rva: 0x3000,
+            image_base: 0x40_0000,
+        }
+    }
+
+    /// A ULEB128 augmentation length of u64::MAX.
+    const HUGE: [u8; 10] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+
+    /// CIE bodies after the id: version 1, augmentation, code and data alignment, return
+    /// register, then the augmentation length and data.
+    #[test]
+    fn cie_augmentation_stays_inside_its_record() {
+        let head = [1, b'z', b'R', 0, 1, 0x7c, 8];
+        // A length near 2^64 must not overflow the cursor.
+        let huge = [&head[..], &HUGE].concat();
+        assert_eq!(parse_cie(&mut cfi(&huge)), None);
+        // Zero augmentation bytes: the byte after them is not the FDE pointer encoding.
+        let empty = [&head[..], &[0, 0x1b]].concat();
+        assert_eq!(parse_cie(&mut cfi(&empty)), None);
+        let ok = [&head[..], &[1, 0x1b]].concat();
+        assert_eq!(parse_cie(&mut cfi(&ok)), Some((0x1b, 0xff, true)));
+    }
+
+    /// An FDE's LSDA pointer comes from its own augmentation bytes.
+    #[test]
+    fn fde_lsda_stays_inside_its_augmentation() {
+        // begin and length (absolute, 4 bytes each), then the augmentation.
+        let head = [0x00, 0x10, 0x40, 0x00, 0x20, 0, 0, 0];
+        // 2 augmentation bytes, then bytes a 4-byte LSDA pointer would run into.
+        let short = [&head[..], &[2, 0x00, 0x20, 0x40, 0x00, 0x00, 0x00]].concat();
+        assert_eq!(
+            parse_fde(&mut cfi(&short), 0x00, 0x00, true),
+            Some((0x1000, 0x20, None))
+        );
+        let huge = [&head[..], &HUGE].concat();
+        assert_eq!(parse_fde(&mut cfi(&huge), 0x00, 0x00, true), None);
+        let ok = [&head[..], &[4, 0x00, 0x20, 0x40, 0x00]].concat();
+        assert_eq!(
+            parse_fde(&mut cfi(&ok), 0x00, 0x00, true),
+            Some((0x1000, 0x20, Some(0x2000)))
+        );
     }
 
     #[test]
