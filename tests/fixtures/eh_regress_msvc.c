@@ -17,6 +17,7 @@ IMP void *AddVectoredExceptionHandler(unsigned long first, Handler h);
 IMP unsigned long RemoveVectoredExceptionHandler(void *h);
 IMP void *RtlLookupFunctionEntry(U64 pc, U64 *base, void *history);
 IMP void *RtlVirtualUnwind(unsigned type, U64 base, U64 pc, void *fe, void *ctx, void **data, U64 *frame, void *ptrs);
+IMP void RtlCaptureContext(void *ctx);
 
 static void put(const char *s) {
     DWORD n = 0, w;
@@ -75,6 +76,18 @@ void entry(void) {
     check(fe && ctx[0xf8 / 8] == 11 && ctx[0x98 / 8] == (U64)(fake_stack + 1) && ctx[0x90 / 8] == 777,
           "RtlVirtualUnwind at an epilog's tail jump only pops the return address");
 
+    /* RtlCaptureContext writes ContextFlags through the XMM save area (0x30 to 0x300), not the
+       home area, the debug registers or the AVX part. Free Pascal captures into a buffer that
+       ends before the AVX part, and writing all 0x4D0 bytes overwrote its return address. */
+    static volatile unsigned char cbuf[0x4D0];
+    for (int i = 0; i < (int)sizeof cbuf; i++) cbuf[i] = 0xA5;
+    RtlCaptureContext((void *)cbuf);
+    int untouched = 1;
+    for (int i = 0; i < 0x30; i++) untouched &= cbuf[i] == 0xA5;
+    for (int i = 0x48; i < 0x78; i++) untouched &= cbuf[i] == 0xA5;
+    for (int i = 0x300; i < 0x4D0; i++) untouched &= cbuf[i] == 0xA5;
+    DWORD cflags = (DWORD)cbuf[0x30] | (DWORD)cbuf[0x31] << 8 | (DWORD)cbuf[0x32] << 16 | (DWORD)cbuf[0x33] << 24;
+    check(untouched && cflags == 0x10000F && cbuf[0x38] == 0x33, "RtlCaptureContext writes only the part of a CONTEXT Windows writes");
     put(failures ? "eh_regress=FAIL\n" : "eh_regress=ok\n");
     ExitProcess(failures);
 }

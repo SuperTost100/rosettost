@@ -335,13 +335,15 @@ sys_table! {
     "kernel32": "InitializeProcThreadAttributeList" => Process, "rt_api_init_proc_thread_attr_list", "attribute list for CreateProcess";
     "kernel32": "UpdateProcThreadAttribute" => Process, "rt_api_update_proc_thread_attr", "attribute list for CreateProcess";
     "kernel32": "DeleteProcThreadAttributeList" => Process, "rt_api_noop_void", "attribute list owns no resources";
-    "kernel32": "CreateJobObjectA" => Process, "rt_api_create_job_object", "ERROR_NOT_SUPPORTED (no job objects)";
-    "kernel32": "CreateJobObjectW" => Process, "rt_api_create_job_object", "ERROR_NOT_SUPPORTED (no job objects)";
-    "kernel32": "AssignProcessToJobObject" => Process, "rt_api_job_object_op", "ERROR_INVALID_HANDLE (no job objects)";
-    "kernel32": "SetInformationJobObject" => Process, "rt_api_job_object_op", "ERROR_INVALID_HANDLE (no job objects)";
-    "kernel32": "QueryInformationJobObject" => Process, "rt_api_job_object_op", "ERROR_INVALID_HANDLE (no job objects)";
-    "kernel32": "TerminateJobObject" => Process, "rt_api_job_object_op", "ERROR_INVALID_HANDLE (no job objects)";
-    "kernel32": "IsProcessInJob" => Process, "rt_api_is_process_in_job", "never in a job";
+    "kernel32": "CreateJobObjectA" => Process, "rt_api_create_job_object_a", "job object: a list of child processes";
+    "kernel32": "CreateJobObjectW" => Process, "rt_api_create_job_object_w", "job object: a list of child processes";
+    "kernel32": "AssignProcessToJobObject" => Process, "rt_api_assign_process_to_job_object", "child (or this process) joins the job";
+    "kernel32": "SetInformationJobObject" => Process, "rt_api_set_information_job_object", "kill on close, process count, priority; completion port";
+    "kernel32": "QueryInformationJobObject" => Process, "rt_api_query_information_job_object", "accounting from wait4 rusage, limits, process IDs";
+    "kernel32": "TerminateJobObject" => Process, "rt_api_terminate_job_object", "SIGKILL to each member";
+    "kernel32": "IsProcessInJob" => Process, "rt_api_is_process_in_job", "job membership";
+    "ntdll": "NtSuspendProcess" => Process, "rt_api_nt_suspend_process", "SIGSTOP a child";
+    "ntdll": "NtResumeProcess" => Process, "rt_api_nt_resume_process", "start a CREATE_SUSPENDED child, or SIGCONT";
     "kernel32": "CreateToolhelp32Snapshot" => Process, "rt_api_create_toolhelp_snapshot", "libproc / /proc process list";
     "kernel32": "Process32First" => Process, "rt_api_process32_first", "snapshot iteration";
     "kernel32": "Process32Next" => Process, "rt_api_process32_next", "snapshot iteration";
@@ -471,6 +473,7 @@ sys_table! {
     "kernel32": "GetVersionExW" => SystemInfo, "rt_api_get_version_ex_w", "Windows 10 22H2 (10.0.19045)";
     "ntdll": "RtlGetCurrentPeb" => SystemInfo, "rt_api_rtl_get_current_peb", "the process environment block (TEB+0x60)";
     "ntdll": "RtlGetVersion" => SystemInfo, "rt_api_rtl_get_version", "Windows 10 22H2 (10.0.19045)";
+    "ntdll": "NtQuerySystemInformation" | "ZwQuerySystemInformation" => SystemInfo, "rt_api_nt_query_system_information", "SystemBasicInformation; other classes report STATUS_INVALID_INFO_CLASS";
     "kernel32": "VerifyVersionInfoA" => SystemInfo, "rt_api_verify_version_info_a", "compare with 10.0.19045";
     "kernel32": "VerifyVersionInfoW" => SystemInfo, "rt_api_verify_version_info_w", "compare with 10.0.19045";
     "kernel32": "VerSetConditionMask" => SystemInfo, "rt_api_ver_set_condition_mask", "condition mask bit packing";
@@ -764,6 +767,11 @@ sys_table! {
     "advapi32": "GetUserNameW" => Security, "rt_api_get_user_name_w", "getpwuid login name";
     "advapi32": "LookupAccountSidA" => Security, "rt_api_lookup_account_sid_a", "user and well-known names";
     "advapi32": "LookupAccountSidW" => Security, "rt_api_lookup_account_sid_w", "user and well-known names";
+    "advapi32": "LookupAccountNameA" => Security, "rt_api_lookup_account_name_a", "user and well-known names";
+    "advapi32": "LookupAccountNameW" => Security, "rt_api_lookup_account_name_w", "user and well-known names";
+    "advapi32": "LsaOpenPolicy" => Security, "rt_api_lsa_open_policy", "standard-user access: view and lookups";
+    "advapi32": "LsaAddAccountRights" => Security, "rt_api_lsa_add_account_rights", "STATUS_ACCESS_DENIED: no administrator rights";
+    "advapi32": "LsaClose" => Security, "rt_api_lsa_close", "close the policy handle";
     "advapi32": "AllocateAndInitializeSid" => Security, "rt_api_allocate_and_initialize_sid", "SID layout";
     "advapi32": "FreeSid" => Security, "rt_api_free_sid", "free";
     "advapi32": "EqualSid" => Security, "rt_api_equal_sid", "SID compare";
@@ -1050,6 +1058,10 @@ sys_table! {
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
+    "combase": "RoInitialize" => SystemInfo, "rt_api_ro_initialize", "the COM apartment count";
+    "combase": "RoUninitialize" => SystemInfo, "rt_api_ro_uninitialize", "the COM apartment count";
+    "combase": "RoActivateInstance" => SystemInfo, "rt_api_ro_activate_instance", "REGDB_E_CLASSNOTREG, no runtime classes";
+    "combase": "RoGetActivationFactory" => SystemInfo, "rt_api_ro_get_activation_factory", "REGDB_E_CLASSNOTREG, no runtime classes";
     "ole32": "CoCreateInstance" => SystemInfo, "rt_api_co_create_instance", "REGDB_E_CLASSNOTREG: no COM servers";
     "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
@@ -1134,6 +1146,9 @@ sys_table! {
     "netapi32": "NetGetDCName" => Security, "rt_api_net_get_dc_name", "NERR_DCNotFound: no domain";
     "netapi32": "NetUserGetInfo" => Security, "rt_api_net_user_get_info", "the current user from getpwuid";
     "netapi32": "NetApiBufferFree" => Security, "rt_api_net_api_buffer_free", "free the result block";
+    "mpr": "WNetOpenEnumA" | "WNetOpenEnumW" | "WNetAddConnection2A" | "WNetAddConnection2W" | "WNetAddConnection3W" | "WNetCancelConnection2W" | "WNetGetConnectionA" | "WNetGetConnectionW" | "WNetGetUniversalNameW" | "WNetGetResourceParentW" | "WNetGetResourceInformationW" | "WNetGetProviderNameW" | "WNetConnectionDialog1A" | "WNetConnectionDialog1W" | "WNetDisconnectDialog" | "WNetGetUserW" => Security, "rt_api_wnet_no_network", "ERROR_NO_NETWORK: no Windows network provider";
+    "mpr": "WNetEnumResourceA" | "WNetEnumResourceW" | "WNetCloseEnum" => Security, "rt_api_wnet_bad_handle", "ERROR_INVALID_HANDLE: no enumeration opens";
+    "mpr": "WNetGetLastErrorW" => Security, "rt_api_wnet_get_last_error_w", "no extended error";
     "kernel32": "DisableThreadLibraryCalls" => Direct, "rt_api_disable_thread_library_calls", "no DLL_THREAD_* for that DllMain";
     "iphlpapi": "GetIfTable2" => Sockets, "rt_api_get_if_table2", "if_nameindex + getifaddrs as MIB_IF_ROW2";
     "iphlpapi": "GetIfTable2Ex" => Sockets, "rt_api_get_if_table2_ex", "if_nameindex + getifaddrs as MIB_IF_ROW2";
@@ -1270,11 +1285,20 @@ mod tests {
     }
 
     #[test]
-    fn combase_and_the_com_api_set_fold_into_ole32() {
+    fn combase_and_the_com_api_set_find_the_ole32_com_basics() {
         for dll in ["combase.dll", "api-ms-win-core-com-l1-1-0.dll"] {
             let spec = lookup_api(dll, &ImportSymbol::ByName("CoTaskMemFree".into()))
                 .unwrap_or_else(|| panic!("{dll}"));
             assert_eq!(spec.lowering_symbol, "rt_api_co_task_mem_free");
+            // and the COM basics the GUI catalog lowers
+            for (name, sym) in [
+                ("CoGetMalloc", "rt_api_co_get_malloc"),
+                ("CoSetProxyBlanket", "rt_api_co_set_proxy_blanket"),
+            ] {
+                let spec = lookup_api(dll, &ImportSymbol::ByName(name.into()))
+                    .unwrap_or_else(|| panic!("{dll}!{name}"));
+                assert_eq!(spec.lowering_symbol, sym);
+            }
         }
         // The other core API sets still fold into kernel32.
         assert!(

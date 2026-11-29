@@ -192,6 +192,8 @@ pub struct TranslatedModule {
     pub virtual_image: Vec<u8>,
     pub relocations: Vec<Relocation>,
     pub loaded_modules: Vec<LoadedModule>,
+    /// Every lifted function, in address order. Empty when the lifter handed them to a sink
+    /// instead (`rosettost_lift::lift_pe_to_sink`), as the CLI does.
     pub functions: Vec<LiftedFunction>,
     /// Maps each combined PE IAT slot RVA to its resolved native API lowering (or stub).
     pub iat_lowerings: BTreeMap<u32, ResolvedImport>,
@@ -251,9 +253,13 @@ pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
 fn normalize_dll(dll_lower: &str) -> &str {
     if is_crt_dll(dll_lower) {
         "crt"
-    } else if dll_lower == "combase.dll" || dll_lower.starts_with("api-ms-win-core-com-l") {
-        // ole32 forwards its COM basics (CoTaskMemFree, CoInitializeEx...) to combase.
-        "ole32.dll"
+    } else if dll_lower == "combase.dll"
+        || dll_lower.starts_with("api-ms-win-core-com-l")
+        || dll_lower.starts_with("api-ms-win-core-winrt-")
+    {
+        // combase implements the COM basics ole32 forwards to it (CoTaskMemFree,
+        // CoInitializeEx...) and the WinRT api sets (RoInitialize...).
+        "combase.dll"
     } else if dll_lower.starts_with("api-ms-win-core-") || dll_lower == "kernelbase.dll" {
         "kernel32.dll"
     } else {
@@ -317,6 +323,18 @@ pub fn complete_features(required_features: &mut BTreeSet<Feature>) {
 
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
+    // combase's own entries (the WinRT basics) first, then the ole32 COM basics it implements.
+    // shortcut: combase also finds the ole32 entries it doesn't export (CoInitialize), so a
+    // probe of combase for one succeeds; list combase's own entries if an app relies on that.
+    if dll == "combase.dll" {
+        return lookup_dll_api(dll_lower, dll, symbol)
+            .or_else(|| lookup_dll_api(dll_lower, "ole32.dll", symbol));
+    }
+    lookup_dll_api(dll_lower, dll, symbol)
+}
+
+/// The lowering of `symbol` in `dll`, the folded name of `dll_lower`.
+fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let name = match symbol {
         ImportSymbol::ByName(name) => name.as_str(),
         ImportSymbol::ByOrdinal(ord) => {

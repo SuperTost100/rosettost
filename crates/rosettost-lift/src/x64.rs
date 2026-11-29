@@ -1,7 +1,5 @@
-use crate::{LiftError, Lifter};
-use iced_x86::{
-    ConditionCode, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
-};
+use crate::{FunctionSink, LiftError, Lifter};
+use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use rosettost_ir::{LiftedFunction, ResolvedImport};
 use rosettost_pe::{Architecture, PeFile};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -9,10 +7,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod bitops;
 pub(crate) mod eh;
 pub(crate) mod guest;
+mod insn_runs;
 pub(crate) mod simd;
 pub(crate) mod x87;
 
 use guest::{Guest, X64Guest};
+use insn_runs::{InsnRuns, decode_at};
 
 pub struct X64Lifter;
 
@@ -27,7 +27,8 @@ impl Lifter for X64Lifter {
         rva_offset: u32,
         _app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    ) -> Result<Vec<LiftedFunction>, LiftError> {
+        sink: &mut FunctionSink<'_>,
+    ) -> Result<(), LiftError> {
         // Merge chained x64 .pdata fragments (UNW_FLAG_CHAININFO = 0x4) into their root function.
         let mut pdata_ranges: BTreeMap<u32, u32> = BTreeMap::new();
         let mut root_pdata_starts: Vec<u32> = Vec::new();
@@ -126,11 +127,10 @@ impl Lifter for X64Lifter {
             }
         }
 
-        // First pass: discover all reachable functions and their decoded instructions + local
-        // switch targets. A weak candidate rejected here is still lifted if real code later
-        // calls it directly, because rejection does not mark it as known.
-        let mut decoded_funcs: BTreeMap<u32, (BTreeMap<u32, Instruction>, BTreeSet<u32>)> =
-            BTreeMap::new();
+        // First pass: discover all reachable functions, their instructions and local switch
+        // targets. A weak candidate rejected here is still lifted if real code later calls it
+        // directly, because rejection does not mark it as known.
+        let mut decoded_funcs: BTreeMap<u32, DiscoveredFunction> = BTreeMap::new();
         let mut rejected_weak: BTreeSet<u32> = BTreeSet::new();
         // Addresses exceptions resume at, per function: from the unwind data, and the catch
         // continuations funclets load with `lea` (collected while decoding).
@@ -170,11 +170,16 @@ impl Lifter for X64Lifter {
                         }
                     }
                 }
-                decoded_funcs.insert(fn_rva, (d.insns, d.local_switch_targets));
+                decoded_funcs.insert(
+                    fn_rva,
+                    DiscoveredFunction::new(pe, fn_rva, &d.insns, d.local_switch_targets),
+                );
             }
             // A `lea` into the body of a function with a language handler is a catch
             // continuation (or a `_local_unwind` target): decode that function again with it.
             let mut redo: BTreeSet<u32> = BTreeSet::new();
+            // The refs are sorted, so the ones into one function come together.
+            let mut body: Option<(u32, BTreeMap<u32, Instruction>)> = None;
             for &r in &interior_refs {
                 let Some((lo, _)) = eh::pdata_root(&pdata_ranges, r) else {
                     continue;
@@ -184,9 +189,13 @@ impl Lifter for X64Lifter {
                 {
                     continue;
                 }
-                let Some((insns, _)) = decoded_funcs.get(&lo) else {
+                let Some(func) = decoded_funcs.get(&lo) else {
                     continue;
                 };
+                if body.as_ref().is_none_or(|(rva, _)| *rva != lo) {
+                    body = Some((lo, func.insns.decode(pe)));
+                }
+                let insns = body.as_ref().map(|(_, insns)| insns).unwrap();
                 if !eh::starts_plausible_code(pe, r, insns) {
                     continue;
                 }
@@ -206,35 +215,31 @@ impl Lifter for X64Lifter {
         // Identify direct IAT thunk functions (`jmp qword ptr [rip + iat_rva]`) so direct calls
         // to them can be lowered cleanly inline at the call site.
         let mut iat_thunks: BTreeMap<u32, &ResolvedImport> = BTreeMap::new();
-        for (&fn_rva, (insns, _)) in &decoded_funcs {
-            if let Some(first) = insns.get(&fn_rva)
-                && first.mnemonic() == Mnemonic::Jmp
-                && first.op0_kind() == OpKind::Memory
-                && let Some(iat_rva) = rip_relative_rva(pe, first)
+        for (&fn_rva, func) in &decoded_funcs {
+            if let Some(iat_rva) = func.jmp_through
                 && let Some(resolved) = iat_lowerings.get(&iat_rva)
             {
                 iat_thunks.insert(fn_rva, resolved);
             }
         }
 
-        // Second pass: lift every discovered function into C statements.
-        let mut lifted = Vec::with_capacity(decoded_funcs.len());
-        for (fn_rva, (insns, local_switch_targets)) in &decoded_funcs {
-            let func = lift_function(
+        // Second pass: lift every discovered function into C statements, one at a time.
+        for (&fn_rva, func) in &decoded_funcs {
+            let insns = func.insns.decode(pe);
+            sink(lift_function(
                 pe,
                 rva_offset,
-                *fn_rva,
-                insns,
-                local_switch_targets,
+                fn_rva,
+                &insns,
+                &func.local_switch_targets,
                 &known_funcs,
                 iat_lowerings,
                 &iat_thunks,
-                resume.get(fn_rva).unwrap_or(&no_roots),
-            )?;
-            lifted.push(func);
+                resume.get(&fn_rva).unwrap_or(&no_roots),
+            )?)?;
         }
 
-        Ok(lifted)
+        Ok(())
     }
 }
 
@@ -285,6 +290,34 @@ fn rip_relative_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
         va_to_rva(pe, instr.ip_rel_memory_address())
     } else {
         None
+    }
+}
+
+/// What the first pass keeps of a function until it is lifted.
+struct DiscoveredFunction {
+    insns: InsnRuns,
+    local_switch_targets: BTreeSet<u32>,
+    /// The memory operand's RVA when the function starts with `jmp [rip + x]`: an IAT thunk
+    /// when `x` is an IAT slot.
+    jmp_through: Option<u32>,
+}
+
+impl DiscoveredFunction {
+    fn new(
+        pe: &PeFile,
+        fn_rva: u32,
+        insns: &BTreeMap<u32, Instruction>,
+        local_switch_targets: BTreeSet<u32>,
+    ) -> Self {
+        let jmp_through = insns
+            .get(&fn_rva)
+            .filter(|first| first.mnemonic() == Mnemonic::Jmp && first.op0_kind() == OpKind::Memory)
+            .and_then(|first| rip_relative_rva(pe, first));
+        DiscoveredFunction {
+            insns: InsnRuns::new(insns),
+            local_switch_targets,
+            jmp_through,
+        }
     }
 }
 
@@ -512,28 +545,9 @@ fn decode_function_pass(
                 {
                     break;
                 }
-                let Some(sec) = pe.section_containing_rva(cur_rva) else {
+                let Some(instr) = decode_at(pe, cur_rva) else {
                     break;
                 };
-                if !sec.executable {
-                    break;
-                }
-                let Some(off) = pe.rva_to_offset(cur_rva) else {
-                    break;
-                };
-                let sec_end_off = (sec.raw_offset as usize)
-                    .saturating_add(sec.raw_size as usize)
-                    .min(pe.raw.len());
-                if off >= sec_end_off {
-                    break;
-                }
-                let slice = &pe.raw[off..sec_end_off];
-                let rip = pe.image_base.saturating_add(u64::from(cur_rva));
-                let mut decoder = Decoder::with_ip(64, slice, rip, DecoderOptions::NONE);
-                if !decoder.can_decode() {
-                    break;
-                }
-                let instr = decoder.decode();
                 if instr.is_invalid() || instr.len() == 0 {
                     implausible = true;
                     break;
@@ -669,6 +683,32 @@ fn decode_function_pass(
             .chain(&hints.stops)
             .copied()
             .collect();
+        // A function without unwind data in a big gap (GHC code) has thousands of candidates
+        // and of jumps, and reading every candidate for every jump took minutes. A reading
+        // that finds no table for a jump is skipped exactly: a table needs one entry inside
+        // the jump's window when the bounds check says it has one entry, and two otherwise.
+        // So the candidates are indexed by where their readings' first entry lands, and by
+        // the higher of their first two entries when both are past the window's start (the
+        // same for every jump of this pass).
+        let mut leading: BTreeMap<u32, [[Option<u32>; 2]; 3]> = BTreeMap::new();
+        let mut by_first_entry: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut by_second_entry: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (pos, &c) in table_candidates.iter().enumerate() {
+            let entries = *leading.entry(c).or_insert_with(|| {
+                let stop_at = candidates.range(c.saturating_add(1)..).next().copied();
+                leading_code_entries(pe, c, stop_at)
+            });
+            for [first, second] in entries {
+                if let Some(t) = first {
+                    by_first_entry.entry(t).or_default().push(pos);
+                    if let Some(u) = second
+                        && t.min(u) >= table_lo
+                    {
+                        by_second_entry.entry(t.max(u)).or_default().push(pos);
+                    }
+                }
+            }
+        }
         for jmp_rva in std::mem::take(&mut pending_jumps) {
             // The bounds check gives the entry count when it sits right before the jump. The
             // register feeding the jump gives the table. Without either, every table candidate
@@ -704,11 +744,31 @@ fn decode_function_pass(
                 .filter(|(_, t)| !t.is_empty());
             let mut tables: Vec<(u32, Vec<u32>)> = match exact {
                 Some(t) => vec![t],
-                None => table_candidates
-                    .iter()
-                    .rev()
-                    .map(|&c| (c, read(c, false)))
-                    .collect(),
+                None => {
+                    // The candidates in reverse order, without those that read nothing here.
+                    let index = if count == Some(1) {
+                        &by_first_entry
+                    } else {
+                        &by_second_entry
+                    };
+                    let mut maybe: Vec<usize> = if jlo < jhi {
+                        index
+                            .range(jlo..jhi)
+                            .flat_map(|(_, p)| p.iter().copied())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    maybe.sort_unstable_by(|a, b| b.cmp(a));
+                    maybe.dedup();
+                    maybe
+                        .into_iter()
+                        .map(|pos| {
+                            let c = table_candidates[pos];
+                            (c, read(c, false))
+                        })
+                        .collect()
+                }
             };
             if let Some(n) = count
                 && tables.iter().any(|(_, t)| t.len() == n)
@@ -1141,8 +1201,49 @@ fn jump_table_encoding(
     }
 }
 
-/// Turns the bytes of one switch table entry into the RVA it jumps to.
-type EntryDecoder<'a> = dyn Fn(&[u8]) -> Option<u32> + 'a;
+/// Entry widths of the table encodings `recover_jump_table` reads, by encoding index.
+const ENTRY_WIDTHS: [usize; 3] = [4, 4, 8];
+
+/// The RVA one entry `b` of the switch table at `table_rva` jumps to, in `encoding`.
+fn decode_entry(pe: &PeFile, table_rva: u32, encoding: usize, b: &[u8]) -> Option<u32> {
+    match encoding {
+        // MSVC 32-bit RVA table (`image_base + entry_u32`).
+        0 => Some(u32::from_le_bytes(b.try_into().unwrap())),
+        // GCC/MinGW/Clang table-relative signed 32-bit offsets (`table_rva + entry_i32`).
+        1 => {
+            let rel = i32::from_le_bytes(b.try_into().unwrap());
+            (i64::from(table_rva) + i64::from(rel)).try_into().ok()
+        }
+        // Absolute 64-bit VA table (`entry_u64 - image_base`).
+        _ => va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap())),
+    }
+}
+
+/// The first two entries of each encoding's reading of the table at `table_rva`, as far as
+/// they point at code, as `recover_jump_table` reads it with the next table at `stop_at`.
+fn leading_code_entries(
+    pe: &PeFile,
+    table_rva: u32,
+    stop_at: Option<u32>,
+) -> [[Option<u32>; 2]; 3] {
+    let Some(off) = pe.rva_to_offset(table_rva) else {
+        return [[None; 2]; 3];
+    };
+    let max_bytes = stop_at.map_or(usize::MAX, |s| s.saturating_sub(table_rva) as usize);
+    std::array::from_fn(|i| {
+        let width = ENTRY_WIDTHS[i];
+        let entry = |n: usize| {
+            let pos = off + n * width;
+            if pos + width > pe.raw.len() || (n + 1) * width > max_bytes {
+                return None;
+            }
+            decode_entry(pe, table_rva, i, &pe.raw[pos..pos + width])
+                .filter(|&t| is_exec_rva(pe, t))
+        };
+        let first = entry(0);
+        [first, first.and_then(|_| entry(1))]
+    })
+}
 
 /// Reads the switch table at `table_rva`. Entries are read until one does not point into the
 /// function, until `count` entries when the bounds check gave the size, and never into the
@@ -1167,41 +1268,28 @@ fn recover_jump_table(
     let in_fn = |rva: u32| rva >= fn_rva && rva < fn_end && is_exec_rva(pe, rva);
     let max = count.unwrap_or(1024).min(4096);
     let max_bytes = stop_at.map_or(usize::MAX, |s| s.saturating_sub(table_rva) as usize);
-    let read =
-        |width: usize, decode: &dyn Fn(&[u8]) -> Option<u32>, accept: &dyn Fn(u32) -> bool| {
-            let mut out = Vec::new();
-            let mut pos = off;
-            while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
-                match decode(&pe.raw[pos..pos + width]).filter(|&t| accept(t)) {
-                    Some(t) => out.push(t),
-                    None => break,
-                }
-                pos += width;
+    let read = |encoding: usize, accept: &dyn Fn(u32) -> bool| {
+        let width = ENTRY_WIDTHS[encoding];
+        let mut out = Vec::new();
+        let mut pos = off;
+        while pos + width <= pe.raw.len() && out.len() < max && pos - off + width <= max_bytes {
+            match decode_entry(pe, table_rva, encoding, &pe.raw[pos..pos + width])
+                .filter(|&t| accept(t))
+            {
+                Some(t) => out.push(t),
+                None => break,
             }
-            out
-        };
-    let decoders: [(usize, &EntryDecoder<'_>); 3] = [
-        // MSVC 32-bit RVA table (`image_base + entry_u32`).
-        (4, &|b| Some(u32::from_le_bytes(b.try_into().unwrap()))),
-        // GCC/MinGW/Clang table-relative signed 32-bit offsets (`table_rva + entry_i32`).
-        (4, &|b| {
-            let rel = i32::from_le_bytes(b.try_into().unwrap());
-            (i64::from(table_rva) + i64::from(rel)).try_into().ok()
-        }),
-        // Absolute 64-bit VA table (`entry_u64 - image_base`).
-        (8, &|b| {
-            va_to_rva(pe, u64::from_le_bytes(b.try_into().unwrap()))
-        }),
-    ];
+            pos += width;
+        }
+        out
+    };
     // With the encoding known from the dispatch, only that reading counts: a table-relative
     // offset can also look like an RVA of code.
     let wanted = |i: usize| encoding.is_none_or(|e| e == i);
-    let modes: Vec<Vec<u32>> = decoders
-        .iter()
-        .enumerate()
-        .map(|(i, (w, d))| {
+    let modes: Vec<Vec<u32>> = (0..ENTRY_WIDTHS.len())
+        .map(|i| {
             if wanted(i) {
-                read(*w, *d, &in_fn)
+                read(i, &in_fn)
             } else {
                 Vec::new()
             }
@@ -1213,11 +1301,9 @@ fn recover_jump_table(
         }
         let any_code = |rva: u32| is_exec_rva(pe, rva);
         if known_base
-            && let Some(split) = decoders
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| wanted(*i))
-                .map(|(_, (w, d))| read(*w, *d, &any_code))
+            && let Some(split) = (0..ENTRY_WIDTHS.len())
+                .filter(|&i| wanted(i))
+                .map(|i| read(i, &any_code))
                 .find(|m| m.len() == n && m.iter().any(|&t| in_fn(t)))
         {
             return split;
@@ -1231,8 +1317,7 @@ fn recover_jump_table(
         // Only with the encoding the dispatch uses, so an ambiguous table keeps the strict
         // reading.
         let any_code = |rva: u32| is_exec_rva(pe, rva);
-        let (w, d) = decoders[e];
-        let split = read(w, d, &any_code);
+        let split = read(e, &any_code);
         if split.len() >= 2 && split.len() > modes[e].len() && split.iter().any(|&t| in_fn(t)) {
             return split;
         }
@@ -1418,6 +1503,22 @@ fn lift_instruction(
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
 
+    // `mov r/m, sreg` reads a segment selector. In a 64-bit Windows process these are fixed:
+    // CS 0x33, FS 0x53 (the 32-bit TEB selector), and SS, DS, ES and GS 0x2B. The Free Pascal
+    // runtime reads SS at startup (Double Commander).
+    if m == Mnemonic::Mov
+        && instr.op_count() == 2
+        && instr.op1_kind() == OpKind::Register
+        && instr.op1_register().is_segment_register()
+    {
+        let sel = match instr.op1_register() {
+            Register::CS => 0x33u32,
+            Register::FS => 0x53,
+            _ => 0x2B,
+        };
+        write_op(pe, instr, 0, &format!("0x{sel:x}ULL"), out);
+        return Ok(());
+    }
     // Only GPRs, XMM/YMM registers and (for the modelled x87 subset) ST(i) have state in
     // CpuState. Anything else (MMX, AVX-512 zmm and mask registers, segment and control
     // registers) must not silently alias rax.
@@ -3514,5 +3615,62 @@ fn write_reg(reg: Register, val: &str, out: &mut Vec<String>) {
         RegSlice::High8 => out.push(format!(
             "c->{field} = (c->{field} & ~0xFF00ULL) | (((uint64_t)(uint8_t)({val})) << 8);"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The jump table reader skips a candidate for a jump when its leading entries say no
+    /// reading can find a table there. That must never skip a table `recover_jump_table`
+    /// would find.
+    #[test]
+    fn skipped_table_candidates_read_no_table() {
+        // Words that are code RVAs (an MSVC table), small offsets (a table-relative one, from
+        // the candidate's own address) and garbage, mixed.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut code = Vec::new();
+        for _ in 0..0x80 {
+            let r = next();
+            let word = match r % 4 {
+                0 => 0x1000 + (r >> 8) as u32 % 0x200,
+                1 => ((r >> 8) as u32 % 0x100).wrapping_sub(0x80),
+                2 => (r >> 8) as u32,
+                _ => 0x1100 + (r >> 8) as u32 % 0x20,
+            };
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        let pe = insn_runs::tests::image_with_code(&code);
+        let mut found = 0;
+        for c in (0x1000..0x1200).step_by(2) {
+            let stop_at = (next() % 3 == 0).then(|| c + 4 + (next() % 0x40) as u32);
+            let entries = leading_code_entries(&pe, c, stop_at);
+            for _ in 0..8 {
+                let jlo = 0x1000 + (next() % 0x180) as u32;
+                let jhi = jlo + 1 + (next() % 0x100) as u32;
+                let count = [None, Some(1), Some(2), Some(3), Some(5)][(next() % 5) as usize];
+                let table = recover_jump_table(&pe, c, jlo, jhi, count, stop_at, false, None);
+                let in_window = |t: Option<u32>| t.is_some_and(|t| t >= jlo && t < jhi);
+                let may_read = entries.iter().any(|[first, second]| {
+                    in_window(*first) && (count == Some(1) || in_window(*second))
+                });
+                assert!(
+                    table.is_empty() || may_read,
+                    "candidate 0x{c:x} window 0x{jlo:x}-0x{jhi:x} count {count:?} read {table:x?}"
+                );
+                found += usize::from(!table.is_empty());
+            }
+        }
+        assert!(
+            found > 20,
+            "the data should hold tables to find, found {found}"
+        );
     }
 }

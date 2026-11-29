@@ -512,6 +512,76 @@ static void windowed(void) {
     DestroyWindow(hwnd);
 }
 
+/* ExtractIconEx: the program's own icon groups, and copies of the program on disk read without
+   loading them. The test puts next to the program: icons_copy.exe and icons_copy_0.exe to
+   icons_copy_19.exe (copies), other\math_helper.dll (a copy under the name of the DLL the
+   program loads), and icons_bad_dir.exe and icons_bad_data.exe (copies whose resource directory
+   and icon group data point far outside the file). */
+int __declspec(dllimport) helper_add(int a, int b);
+static int icon_width(HICON h) {
+    ICONINFO ii; BITMAP bm;
+    if (!h || !GetIconInfo(h, &ii)) return -1;
+    HBITMAP b = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+    int w = GetObjectW(b, sizeof bm, &bm) ? bm.bmWidth : -1;
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    DeleteObject(ii.hbmMask);
+    return w;
+}
+static void icon_files(void) {
+    WCHAR self[MAX_PATH], copy[MAX_PATH], path[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    check_num("extract_icon_count", ExtractIconExW(self, -1, NULL, NULL, 0) == 3, ExtractIconExW(self, -1, NULL, NULL, 0));
+    HICON big = NULL, small = NULL;
+    check("extract_icon_pair", ExtractIconExW(self, 0, &big, &small, 1) == 1
+          && icon_width(big) == GetSystemMetrics(SM_CXICON) && icon_width(small) == GetSystemMetrics(SM_CXSMICON));
+    DestroyIcon(big); DestroyIcon(small);
+    big = NULL;
+    check("extract_icon_by_id", ExtractIconExW(self, -102, &big, NULL, 1) == 1 && big);
+    DestroyIcon(big);
+    copy[0] = 0; wcat(copy, g_dir); wcat(copy, L"icons_copy.exe");
+    check("extract_icon_from_file_count", ExtractIconExW(copy, -1, NULL, NULL, 0) == 3);
+    HICON h = ExtractIconW(g_inst, copy, 1); /* not the PNG icon, which Linux builds can't decode */
+    check("extract_icon_from_file", h && icon_width(h) == GetSystemMetrics(SM_CXICON) && (UINT_PTR)ExtractIconW(g_inst, copy, (UINT)-1) == 3);
+    DestroyIcon(h);
+    /* damaged resource tables are refused, not followed */
+    path[0] = 0; wcat(path, g_dir); wcat(path, L"icons_bad_dir.exe");
+    big = NULL;
+    check("extract_icon_bad_dir", ExtractIconExW(path, -1, NULL, NULL, 0) == 0 && ExtractIconExW(path, 0, &big, NULL, 1) == 0 && !big);
+    path[0] = 0; wcat(path, g_dir); wcat(path, L"icons_bad_data.exe");
+    check("extract_icon_bad_data", ExtractIconExW(path, 0, &big, NULL, 1) == 0 && !big && ExtractIconW(g_inst, path, 0) == NULL);
+    /* each file read is released afterwards, so any number of files can be read */
+    int all = 1;
+    for (int i = 0; i < 20; i++) {
+        WCHAR num[4] = { (WCHAR)('0' + i / 10), (WCHAR)('0' + i % 10), 0 };
+        path[0] = 0; wcat(path, g_dir); wcat(path, L"icons_copy_"); wcat(path, i < 10 ? num + 1 : num); wcat(path, L".exe");
+        if (ExtractIconExW(path, -1, NULL, NULL, 0) != 3) all = 0;
+    }
+    check("extract_icon_many_files", all);
+    /* a path with a folder names that file, even when a loaded DLL has its name */
+    path[0] = 0; wcat(path, g_dir); wcat(path, L"other\\math_helper.dll");
+    check_num("extract_icon_named_path", helper_add(1, 2) == 3 && ExtractIconExW(path, -1, NULL, NULL, 0) == 3
+              && ExtractIconExW(L"math_helper.dll", -1, NULL, NULL, 0) == 0, ExtractIconExW(path, -1, NULL, NULL, 0));
+    /* a standalone .ico file holds one icon */
+    path[0] = 0; wcat(path, g_dir); wcat(path, L"sizes_file.ico");
+    big = small = NULL;
+    check_num("extract_icon_ico_count", ExtractIconExW(path, -1, NULL, NULL, 0) == 1, ExtractIconExW(path, -1, NULL, NULL, 0));
+    check("extract_icon_ico", ExtractIconExW(path, 0, &big, &small, 1) == 1
+          && icon_width(big) == GetSystemMetrics(SM_CXICON) && icon_width(small) == GetSystemMetrics(SM_CXSMICON));
+    DestroyIcon(big); DestroyIcon(small);
+    h = ExtractIconW(g_inst, path, 0);
+    check("extract_icon_ico_one", h && icon_width(h) == GetSystemMetrics(SM_CXICON) && ExtractIconW(g_inst, path, 1) == NULL);
+    DestroyIcon(h);
+    /* a missing file: UINT_MAX and ERROR_FILE_NOT_FOUND, unlike a file with no icons */
+    SetLastError(0);
+    UINT r = ExtractIconExW(L"C:\\no\\such\\file.exe", 0, &big, NULL, 1);
+    check_num("extract_icon_missing_file", r == UINT_MAX && GetLastError() == ERROR_FILE_NOT_FOUND, r);
+    SetLastError(0);
+    check("extract_icon_missing_count", ExtractIconExW(L"C:\\no\\such\\file.exe", -1, NULL, NULL, 0) == UINT_MAX
+          && GetLastError() == ERROR_FILE_NOT_FOUND
+          && ExtractIconW(g_inst, L"C:\\no\\such\\file.exe", 0) == NULL
+          && ExtractIconW(g_inst, L"C:\\no\\such\\file.exe", (UINT)-1) == NULL);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_inst = GetModuleHandleW(NULL);
@@ -519,6 +589,7 @@ void entry(void) {
     while (n && g_dir[n - 1] != '\\') n--;
     g_dir[n] = 0;
     icons();
+    icon_files();
     bitmaps();
     dark_mode_and_shell();
     strings();

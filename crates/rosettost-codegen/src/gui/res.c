@@ -854,6 +854,22 @@ static uint8_t *rt_res_read_file(const uint16_t *wpath, uint32_t *size) {
     return buf;
 }
 
+/* The image of an .ico or .cur file's contents `d` that fits cx x cy best (0: the system size),
+   scaled to exactly that size with `fit`; NULL with ERROR_INVALID_DATA when there is none. */
+static RtIcon *rt_icon_file_image(const uint8_t *d, uint32_t n, bool cursor, int cx, int cy, bool fit) {
+    RtIconEntry e[64];
+    int k = rt_icon_dir(d, n, true, cursor, e, 64);
+    if (k <= 0) { g_last_error = 13; return NULL; }
+    int want_w = cx ? cx : rt_icon_metric(cursor, false), want_h = cy ? cy : rt_icon_metric(cursor, true);
+    int i = rt_icon_pick(e, k, want_w, want_h);
+    RtIcon *ic = (e[i].id < n && e[i].bytes <= n - e[i].id) ? rt_icon_decode(d + e[i].id, e[i].bytes, false) : NULL;
+    if (!ic) { g_last_error = 13; return NULL; }
+    ic->cursor = cursor;
+    if (cursor) { ic->hx = e[i].hx; ic->hy = e[i].hy; }
+    if (fit && (ic->w != want_w || ic->h != want_h)) { RtIcon *s = rt_icon_scaled(ic, want_w, want_h); rt_icon_free(ic); ic = s; }
+    return ic;
+}
+
 /* LoadImage from a .bmp, .ico or .cur file. */
 static uint64_t rt_load_image_file(const uint16_t *wpath, uint32_t type, int cx, int cy, uint32_t flags) {
     uint32_t n = 0;
@@ -869,23 +885,8 @@ static uint64_t rt_load_image_file(const uint16_t *wpath, uint32_t type, int cx,
             r = rt_bitmap_from_dib(d + 14, d + off, n - off, flags);
         }
     } else {
-        bool cursor = type == 2;
-        RtIconEntry e[64];
-        int k = rt_icon_dir(d, n, true, cursor, e, 64);
-        if (k <= 0) g_last_error = 13;
-        else {
-            int want_w = cx ? cx : rt_icon_metric(cursor, false), want_h = cy ? cy : rt_icon_metric(cursor, true);
-            int i = rt_icon_pick(e, k, want_w, want_h);
-            RtIcon *ic = (e[i].id < n && e[i].bytes <= n - e[i].id) ? rt_icon_decode(d + e[i].id, e[i].bytes, false) : NULL;
-            if (!ic) g_last_error = 13;
-            else {
-                ic->cursor = cursor;
-                if (cursor) { ic->hx = e[i].hx; ic->hy = e[i].hy; }
-                bool fit = cx || cy || (flags & RT_LR_DEFAULTSIZE);
-                if (fit && (ic->w != want_w || ic->h != want_h)) { RtIcon *s = rt_icon_scaled(ic, want_w, want_h); rt_icon_free(ic); ic = s; }
-                r = rt_icon_register(ic);
-            }
-        }
+        RtIcon *ic = rt_icon_file_image(d, n, type == 2, cx, cy, cx || cy || (flags & RT_LR_DEFAULTSIZE));
+        if (ic) r = rt_icon_register(ic);
     }
     free(d);
     return r;

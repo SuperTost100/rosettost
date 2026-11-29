@@ -22,6 +22,7 @@ pub const GLUE_PROCESS_C: &str = r#"
 #ifdef __APPLE__
 #include <libproc.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #endif
 
 /* Windows has no SIGPIPE: writes to a closed pipe or socket fail with an error instead. Children
@@ -45,8 +46,18 @@ typedef struct {
     bool terminated;     /* TerminateProcess chose the exit code */
     bool new_group;      /* started with CREATE_NEW_PROCESS_GROUP: its pid is a group ID */
     uint32_t term_code;
+    int resume_fd;       /* CREATE_SUSPENDED: write end of the pipe its start waits on, or -1 */
+    uint32_t suspend_count; /* of the primary thread: CREATE_SUSPENDED and SuspendThread add one */
+    RtKObj *job;         /* the job object it belongs to while it runs (holding a reference) */
+    uint64_t job_id;     /* the ID of the job it was in, which stays after it ended */
     char image[1024];    /* host path of the program */
 } RtProcExt;
+static void rt_job_member_exited_locked(RtKObj *proc, RtProcExt *x, bool abnormal);
+static uint32_t rt_job_check_new_child(uint32_t flags);
+static void rt_job_adopt_locked(RtKObj *proc, uint32_t flags);
+/* Serializes making the CREATE_SUSPENDED pipe close-on-exec (pipe2 does it atomically on Linux;
+   macOS needs pipe and fcntl) against starting children that inherit handles. */
+static pthread_rwlock_t g_proc_fd_lock = PTHREAD_RWLOCK_INITIALIZER;
 
 /* --- Command line to argv, with the rules of the Microsoft C runtime --- */
 static char **rt_win_cmdline_to_argv(const char *cmd, int *argc_out) {
@@ -225,8 +236,13 @@ static void *rt_child_reaper(void *p) {
     int pid = o->pid;
     int status = 0;
     struct rusage ru; memset(&ru, 0, sizeof(ru));
-    while (wait4(pid, &status, 0, &ru) < 0 && errno == EINTR) {}
+    /* Wait for the exit without reaping, then reap under the lock: until the process is marked
+       ended, its PID can't be reused, so TerminateProcess and job termination never signal an
+       unrelated process that got the same PID. */
+    siginfo_t si;
+    while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
     pthread_mutex_lock(&g_ko_mu);
+    while (wait4(pid, &status, 0, &ru) < 0 && errno == EINTR) {}
     RtProcExt *x = (RtProcExt*)o->ext;
     uint32_t code;
     if (x && x->terminated) code = x->term_code;
@@ -238,8 +254,10 @@ static void *rt_child_reaper(void *p) {
         x->exit_ft = rt_now_ft();
         x->user_100ns = rt_tv_to_100ns(ru.ru_utime);
         x->kernel_100ns = rt_tv_to_100ns(ru.ru_stime);
+        if (x->resume_fd >= 0) { close(x->resume_fd); x->resume_fd = -1; }
     }
     o->signaled = true;
+    if (x && x->job) rt_job_member_exited_locked(o, x, WIFSIGNALED(status) && !x->terminated);
     rt_ko_broadcast_locked();
     rt_ko_unref_locked(o); /* the reaper's reference */
     pthread_mutex_unlock(&g_ko_mu);
@@ -299,7 +317,18 @@ static char **rt_child_envp(char **envp, bool self, char **extra, int nextra) {
    inherited; give them a shared backing if a program passes one to a child. */
 static int rt_proc_spawn(pid_t *pid, const char *prog, char **argv, char **envp, const int fds[3],
                          const char *host_cwd, uint32_t flags, bool inherit, bool self,
-                         const uint64_t *only, int nonly) {
+                         const uint64_t *only, int nonly, int suspend_fd) {
+    /* A child created suspended starts as this program, which waits on `suspend_fd` before it
+       becomes `prog` (see rt_suspended_start). */
+    char native[2048], suspend_env[2200] = "";
+    /* The pipe's number in the child: 3 when nothing else is inherited (the descriptors above it
+       are closed), else its own number, which no inherited descriptor has (it is close-on-exec). */
+    int suspend_child_fd = inherit ? suspend_fd : 3;
+    if (suspend_fd >= 0) {
+        if (!rt_native_self_exe(native, sizeof(native))) return ENOENT;
+        snprintf(suspend_env, sizeof(suspend_env), "ROSETTOST_SUSPENDED_EXEC=%d:%s", suspend_child_fd, prog);
+        prog = native;
+    }
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t at;
     posix_spawn_file_actions_init(&fa);
@@ -344,37 +373,87 @@ static int rt_proc_spawn(pid_t *pid, const char *prog, char **argv, char **envp,
             if (keep_tmp[i] >= 0) posix_spawn_file_actions_adddup2(&fa, keep_tmp[i], keep[i]);
         }
     }
+    int suspend_tmp = suspend_fd >= 0 ? fcntl(suspend_fd, F_DUPFD_CLOEXEC, 10) : -1;
+    if (suspend_tmp >= 0) posix_spawn_file_actions_adddup2(&fa, suspend_tmp, suspend_child_fd);
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
-    if (!inherit) posix_spawn_file_actions_addclosefrom_np(&fa, 3);
+    if (!inherit) posix_spawn_file_actions_addclosefrom_np(&fa, suspend_tmp >= 0 ? 4 : 3);
 #endif
     if (host_cwd) posix_spawn_file_actions_addchdir_np(&fa, host_cwd);
-    char *extra[1] = { map_env };
-    char **child_env = rt_child_envp(envp, self, extra, map_env[0] ? 1 : 0);
-    int rc = child_env ? posix_spawn(pid, prog, &fa, &at, argv, child_env) : ENOMEM;
+    /* A guest environment (a CreateProcess block, the C runtime's copy) has PATH in Windows
+       form; the native child gets it back in host form. */
+    char **host_env = envp ? rt_env_host_vector(envp) : NULL;
+    char *extra[2];
+    int nextra = 0;
+    if (map_env[0]) extra[nextra++] = map_env;
+    if (suspend_env[0]) extra[nextra++] = suspend_env;
+    char **child_env = (envp && !host_env) ? NULL : rt_child_envp(host_env, self, extra, nextra);
+    if (inherit) pthread_rwlock_rdlock(&g_proc_fd_lock);
+    int rc = (suspend_fd >= 0 && suspend_tmp < 0) ? errno : child_env ? posix_spawn(pid, prog, &fa, &at, argv, child_env) : ENOMEM;
+    if (inherit) pthread_rwlock_unlock(&g_proc_fd_lock);
     free(child_env);
+    rt_free_env_vector(host_env);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     for (int i = 0; i < 3; i++) if (tmp[i] != fds[i]) close(tmp[i]);
     for (int i = 0; i < nkeep; i++) if (keep_tmp[i] >= 0) close(keep_tmp[i]);
+    if (suspend_tmp >= 0) close(suspend_tmp);
     return rc;
+}
+
+/* The start of a child created suspended. CREATE_SUSPENDED has no posix_spawn equivalent, so
+   such a child starts as this program with ROSETTOST_SUSPENDED_EXEC="<fd>:<program>": main calls
+   this first, before any guest code, and it blocks reading the pipe at <fd> until ResumeThread
+   (or NtResumeProcess) writes a byte, then execs the program with the arguments and environment
+   it was started with. The process ID stays the same through the exec, so the handles the
+   parent holds keep naming it. When the parent closes the pipe without resuming (it ended), the
+   child exits with code 1 instead of starting. */
+static void rt_suspended_start(char **argv) {
+    const char *v = getenv("ROSETTOST_SUSPENDED_EXEC");
+    if (!v) return;
+    char *end = NULL;
+    long fd = strtol(v, &end, 10);
+    if (!end || *end != ':' || fd < 0) return;
+    char prog[2048];
+    snprintf(prog, sizeof(prog), "%s", end + 1);
+    unsetenv("ROSETTOST_SUSPENDED_EXEC");
+    char b = 0;
+    ssize_t r;
+    while ((r = read((int)fd, &b, 1)) < 0 && errno == EINTR) {}
+    close((int)fd);
+    if (r != 1) _exit(1);
+    /* The glue's constructors ignored SIGPIPE; the program starts with the defaults a spawned
+       child gets. */
+    signal(SIGPIPE, SIG_DFL);
+    sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, NULL);
+    execve(prog, argv, environ);
+    fprintf(stderr, "[rosettost] could not start %s after CREATE_SUSPENDED: %s\n", prog, strerror(errno));
+    _exit(127);
 }
 
 /* A process object (and, with ht_out, a primary thread handle naming it) for the child `pid`,
    with a thread that reaps it. 0 when the handle table is full; the child is killed then. */
-static uint64_t rt_proc_track(pid_t pid, const char *prog, uint32_t flags, uint64_t *ht_out) {
+/* `join_job`: the child joins this process's job (unless `flags` let it break away), before its
+   exit can be seen, so a short-lived child is counted too. */
+static uint64_t rt_proc_track(pid_t pid, const char *prog, uint32_t flags, uint64_t *ht_out, int resume_fd, bool join_job) {
     RtProcExt *x = (RtProcExt*)calloc(1, sizeof(RtProcExt));
-    if (!x) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); g_last_error = 8; return 0; }
+    if (!x) { kill(pid, SIGKILL); waitpid(pid, NULL, 0); if (resume_fd >= 0) close(resume_fd); g_last_error = 8; return 0; }
     x->creation_ft = rt_now_ft();
     x->new_group = (flags & 0x200u) != 0;
+    x->resume_fd = resume_fd;
+    x->suspend_count = resume_fd >= 0 ? 1u : 0u;
     snprintf(x->image, sizeof(x->image), "%s", prog);
     RtKObj *o = NULL;
     uint64_t hp = rt_ko_create(RT_KO_PROCESS, NULL, &o, NULL);
-    if (!hp) { free(x); kill(pid, SIGKILL); waitpid(pid, NULL, 0); return 0; }
+    if (!hp) { free(x); kill(pid, SIGKILL); waitpid(pid, NULL, 0); if (resume_fd >= 0) close(resume_fd); return 0; }
     pthread_mutex_lock(&g_ko_mu);
     o->pid = (int)pid;
     o->ext = x; o->ext_free = rt_proc_ext_free;
-    if (ht_out) *ht_out = rt_ko_add_handle_locked(o); /* the primary thread handle names the same object */
+    if (ht_out) {
+        *ht_out = rt_ko_add_handle_locked(o); /* the primary thread handle names the same object */
+        if (*ht_out) g_khandle_kind[RT_KH_SLOT(*ht_out)] = RT_KH_KIND_PRIMARY_THREAD;
+    }
     o->refs++;                                         /* the reaper's reference */
+    if (join_job) rt_job_adopt_locked(o, flags);
     pthread_mutex_unlock(&g_ko_mu);
     pthread_t rt;
     if (pthread_create(&rt, NULL, rt_child_reaper, o) == 0) pthread_detach(rt);
@@ -426,12 +505,14 @@ static int rt_proc_exec_crt(const char *path, char **argv, char **envp, bool sea
 #endif
     for (int i = 0; i < nmap; i++) rt_fd_set_inherit(maps[i], true);
     char *extra[1] = { map_env };
-    char **child_env = rt_child_envp(envp, self, extra, map_env[0] ? 1 : 0);
+    char **host_env = envp ? rt_env_host_vector(envp) : NULL;
+    char **child_env = (envp && !host_env) ? NULL : rt_child_envp(host_env, self, extra, map_env[0] ? 1 : 0);
     fflush(NULL);
     if (child_env) execve(prog, child_argv, child_env);
     err = child_env ? errno : ENOMEM;
     for (int i = 0; i < nmap; i++) rt_fd_set_inherit(maps[i], false);
     free(child_env);
+    rt_free_env_vector(host_env);
     rt_free_argv(child_argv);
     return err;
 }
@@ -441,12 +522,15 @@ static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bo
     bool self = false;
     char **child_argv = rt_crt_child_args(path, argv, search, prog, sizeof(prog), &self, err);
     if (!child_argv) return 0;
+    /* A child of a process in a job joins the job, as with CreateProcess. */
+    uint32_t job_err = rt_job_check_new_child(0u);
+    if (job_err) { rt_free_argv(child_argv); *err = job_err == 1816u ? EAGAIN : EACCES; return 0; }
     const int fds[3] = { 0, 1, 2 };
     pid_t pid = -1;
-    int rc = rt_proc_spawn(&pid, prog, child_argv, envp, fds, NULL, 0u, true, self, NULL, 0);
+    int rc = rt_proc_spawn(&pid, prog, child_argv, envp, fds, NULL, 0u, true, self, NULL, 0, -1);
     rt_free_argv(child_argv);
     if (rc != 0) { *err = rc; return 0; }
-    uint64_t hp = rt_proc_track(pid, prog, 0u, NULL);
+    uint64_t hp = rt_proc_track(pid, prog, 0u, NULL, -1, true);
     if (!hp) *err = EAGAIN;
     return hp;
 }
@@ -456,7 +540,8 @@ static uint64_t rt_proc_spawn_crt(const char *path, char **argv, char **envp, bo
 static uint64_t rt_win_create_process(const char *app, const char *cmdline, bool inherit, uint32_t flags, const void *env,
                                       const char *cwd, const uint8_t *si, uint8_t *pi) {
     if (!app && !cmdline) { g_last_error = 87; return 0; }
-    if (flags & 4u) { g_last_error = 50; return 0; } /* CREATE_SUSPENDED: a native child cannot start suspended here */
+    uint32_t job_err = rt_job_check_new_child(flags);
+    if (job_err) { g_last_error = job_err; return 0; }
     int argc = 0;
     char **argv;
     if (cmdline) argv = rt_win_cmdline_to_argv(cmdline, &argc);
@@ -514,15 +599,30 @@ static uint64_t rt_win_create_process(const char *app, const char *cmdline, bool
 
     char native[2048];
     bool self = rt_native_self_exe(native, sizeof(native)) && strcmp(native, prog) == 0;
+    /* CREATE_SUSPENDED: the child waits on a pipe until its primary thread is resumed. Both
+       ends are close-on-exec, so no other child inherits them. */
+    int susp[2] = { -1, -1 };
+    if (flags & 4u) {
+#ifdef __linux__
+        int prc = pipe2(susp, O_CLOEXEC);
+#else
+        pthread_rwlock_wrlock(&g_proc_fd_lock);
+        int prc = pipe(susp);
+        if (prc == 0) { fcntl(susp[0], F_SETFD, FD_CLOEXEC); fcntl(susp[1], F_SETFD, FD_CLOEXEC); }
+        pthread_rwlock_unlock(&g_proc_fd_lock);
+#endif
+        if (prc != 0) { rt_free_argv(argv); if (envp) rt_free_argv(envp); g_last_error = rt_errno_to_win32(errno); return 0; }
+    }
     pid_t pid = -1;
-    int rc = rt_proc_spawn(&pid, prog, argv, envp, fds, cwd ? host_cwd : NULL, flags, inherit, self, only, nonly);
+    int rc = rt_proc_spawn(&pid, prog, argv, envp, fds, cwd ? host_cwd : NULL, flags, inherit, self, only, nonly, susp[0]);
     for (int i = 0; i < 3; i++) if (opened[i] >= 0) close(opened[i]);
     rt_free_argv(argv);
     if (envp) rt_free_argv(envp);
-    if (rc != 0) { g_last_error = (rc == ENOENT) ? 2u : (rc == ENOEXEC) ? 193u : rt_errno_to_win32(rc); return 0; }
+    if (susp[0] >= 0) close(susp[0]);
+    if (rc != 0) { if (susp[1] >= 0) close(susp[1]); g_last_error = (rc == ENOENT) ? 2u : (rc == ENOEXEC) ? 193u : rt_errno_to_win32(rc); return 0; }
 
     uint64_t ht = 0;
-    uint64_t hp = rt_proc_track(pid, prog, flags, &ht);
+    uint64_t hp = rt_proc_track(pid, prog, flags, &ht, susp[1], true);
     if (!hp) return 0;
     if (pi) {
         uint32_t upid = (uint32_t)pid;
@@ -791,6 +891,514 @@ static uint64_t rt_win_generate_ctrl_event(uint32_t ev, uint32_t group) {
     }
     pthread_mutex_unlock(&g_ko_mu);
     return 1;
+}
+
+/* --- Suspended children: the primary thread's suspend count --- */
+/* SuspendThread (suspend) or ResumeThread on the primary thread handle of a child, which names
+   the process object. Returns the previous suspend count, -1 on failure (g_last_error set), or
+   -2 when `h` is not a child's primary thread. The first resume of a child created suspended
+   lets it start (rt_suspended_start); later ones send SIGCONT after a SIGSTOP. */
+static int64_t rt_proc_suspend_resume_any(uint64_t h, bool suspend, bool thread_handle) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *o = rt_proc_get_locked(h);
+    if (o && thread_handle && g_khandle_kind[RT_KH_SLOT(h)] != RT_KH_KIND_PRIMARY_THREAD) o = NULL; /* a process handle */
+    RtProcExt *x = o ? (RtProcExt*)o->ext : NULL;
+    if (!o || o->pid == (int)getpid()) { pthread_mutex_unlock(&g_ko_mu); return -2; }
+    if (o->signaled) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 5; return -1; } /* ended */
+    if (!x) { /* OpenProcess of a process we didn't start: no count to keep */
+        int rc = kill(o->pid, suspend ? SIGSTOP : SIGCONT);
+        pthread_mutex_unlock(&g_ko_mu);
+        if (rc != 0) { g_last_error = errno == EPERM ? 5u : 6u; return -1; }
+        return 0;
+    }
+    int64_t prev = x->suspend_count;
+    if (suspend) {
+        if (x->suspend_count >= 127u) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 156; return -1; } /* ERROR_SIGNAL_REFUSED: MAXIMUM_SUSPEND_COUNT */
+        if (x->suspend_count == 0 && x->resume_fd < 0 && kill(o->pid, SIGSTOP) != 0) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 5; return -1; }
+        x->suspend_count++;
+    } else if (x->suspend_count > 0 && --x->suspend_count == 0) {
+        if (x->resume_fd >= 0) {
+            char go = 1;
+            ssize_t w;
+            while ((w = write(x->resume_fd, &go, 1)) < 0 && errno == EINTR) {}
+            close(x->resume_fd);
+            x->resume_fd = -1;
+        } else {
+            kill(o->pid, SIGCONT);
+        }
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+    return prev;
+}
+
+static int64_t rt_proc_suspend_resume(uint64_t h, bool suspend) { return rt_proc_suspend_resume_any(h, suspend, true); }
+
+/* NtSuspendProcess / NtResumeProcess: every thread's count goes up or down by one, which for a
+   native child is its primary thread's. This process can't suspend itself here. */
+static uint32_t rt_nt_suspend_resume_process(uint64_t h, bool suspend) {
+    if (rt_is_self_process(h)) return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
+    if (!(rt_ko_handle_access(h) & 0x800u)) return 0xC0000022u; /* PROCESS_SUSPEND_RESUME not granted */
+    int64_t r = rt_proc_suspend_resume_any(h, suspend, false);
+    if (r == -2) return 0xC0000008u; /* STATUS_INVALID_HANDLE */
+    if (r < 0) return g_last_error == 5 ? 0xC000010Au : 0xC0000008u; /* STATUS_PROCESS_IS_TERMINATING */
+    return 0;
+}
+
+/* --- Job objects ---
+   A job lists the child processes assigned to it, keeps their accounting, honors the limits that
+   have a POSIX equivalent and posts its notifications to an associated completion port. Each
+   member holds a reference to its job and the job one to each member, so neither goes away
+   while the other needs it. This process can join a job too (AssignProcessToJobObject with
+   GetCurrentProcess, as build tools do so that their children end with them): then the children
+   it starts afterwards join that job, as on Windows.
+   shortcut: a member's own children don't join the job, because a native process's children
+   can't be followed from here; TerminateJobObject and JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE end only
+   the processes assigned to the job and the children this process started into it. Follow the
+   process tree (a process group per job) if an app depends on that. */
+typedef struct {
+    uint32_t limit_flags, active_limit, priority_class;
+    RtKObj *port;           /* JobObjectAssociateCompletionPortInformation, with a reference */
+    uint64_t key;
+    RtKObj **procs;         /* assigned children, each with a reference */
+    size_t n, cap;
+    bool has_self;          /* this process is in the job */
+    uint32_t total, limit_kills;
+    uint64_t self_user_100ns, self_kernel_100ns;
+    uint64_t ended_user_100ns, ended_kernel_100ns; /* of the members that ended and left the list */
+    uint64_t id;
+} RtJob;
+static uint64_t g_job_next_id = 1;
+
+#define RT_JOB_MSG_ACTIVE_PROCESS_ZERO 4u
+#define RT_JOB_MSG_ACTIVE_PROCESS_LIMIT 3u
+#define RT_JOB_MSG_NEW_PROCESS 6u
+#define RT_JOB_MSG_EXIT_PROCESS 7u
+#define RT_JOB_MSG_ABNORMAL_EXIT_PROCESS 8u
+#define RT_JOB_LIMIT_ACTIVE_PROCESS 0x8u
+#define RT_JOB_LIMIT_AFFINITY 0x10u
+#define RT_JOB_LIMIT_PRIORITY_CLASS 0x20u
+#define RT_JOB_LIMIT_PRESERVE_JOB_TIME 0x40u
+#define RT_JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION 0x400u
+#define RT_JOB_LIMIT_BREAKAWAY_OK 0x800u
+#define RT_JOB_LIMIT_SILENT_BREAKAWAY_OK 0x1000u
+#define RT_JOB_LIMIT_KILL_ON_JOB_CLOSE 0x2000u
+/* The limits that can be honored: the others (working set, CPU time, memory, scheduling class,
+   CPU subsets) have no way to be applied to another process on macOS. */
+#define RT_JOB_LIMITS_HONORED (RT_JOB_LIMIT_ACTIVE_PROCESS | RT_JOB_LIMIT_AFFINITY | RT_JOB_LIMIT_PRIORITY_CLASS \
+    | RT_JOB_LIMIT_PRESERVE_JOB_TIME | RT_JOB_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | RT_JOB_LIMIT_BREAKAWAY_OK \
+    | RT_JOB_LIMIT_SILENT_BREAKAWAY_OK | RT_JOB_LIMIT_KILL_ON_JOB_CLOSE)
+#ifdef RT_ARCH_X86
+#define RT_JOB_PTR 4u
+#else
+#define RT_JOB_PTR 8u
+#endif
+
+static void rt_job_free(void *p) { /* with g_ko_mu held, from rt_ko_unref_locked */
+    RtJob *j = (RtJob*)p;
+    for (size_t i = 0; i < j->n; i++) rt_ko_unref_locked(j->procs[i]);
+    if (j->port) rt_ko_unref_locked(j->port);
+    free(j->procs);
+    free(j);
+}
+
+static RtJob *rt_job_get_locked(uint64_t h, RtKObj **obj) {
+    RtKObj *o = rt_ko_get_locked(h);
+    if (!o || o->type != RT_KO_JOB) return NULL;
+    if (obj) *obj = o;
+    return (RtJob*)o->ext;
+}
+
+static uint32_t rt_job_active_locked(RtJob *j) {
+    uint32_t n = j->has_self ? 1u : 0u;
+    for (size_t i = 0; i < j->n; i++) if (!j->procs[i]->signaled) n++;
+    return n;
+}
+
+static void rt_job_post_locked(RtJob *j, uint32_t msg, uint64_t pid) {
+    if (j->port && j->port->type == RT_KO_IOCP) rt_iocp_push_locked(j->port, j->key, pid, 0, msg);
+}
+
+static void rt_job_member_exited_locked(RtKObj *proc, RtProcExt *x, bool abnormal) {
+    RtKObj *jo = x->job;
+    RtJob *j = (RtJob*)jo->ext;
+    x->job = NULL;
+    /* The ended member's times stay in the job's totals, and the job lets go of it, so a job
+       that runs many commands doesn't keep every one of them. */
+    j->ended_user_100ns += x->user_100ns;
+    j->ended_kernel_100ns += x->kernel_100ns;
+    for (size_t i = 0; i < j->n; i++) {
+        if (j->procs[i] == proc) { j->procs[i] = j->procs[--j->n]; rt_ko_unref_locked(proc); break; }
+    }
+    rt_job_post_locked(j, abnormal ? RT_JOB_MSG_ABNORMAL_EXIT_PROCESS : RT_JOB_MSG_EXIT_PROCESS, (uint64_t)(uint32_t)proc->pid);
+    if (rt_job_active_locked(j) == 0) rt_job_post_locked(j, RT_JOB_MSG_ACTIVE_PROCESS_ZERO, 0);
+    rt_ko_unref_locked(jo); /* the member's reference */
+}
+
+/* CPU times of a running child, in 100 ns units. */
+static void rt_proc_live_times(int pid, uint64_t *user, uint64_t *kern) {
+    *user = 0; *kern = 0;
+#ifdef __APPLE__
+    struct rusage_info_v0 ri;
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)&ri) == 0) {
+        /* rusage_info times are in Mach absolute time units */
+        mach_timebase_info_data_t timebase; mach_timebase_info(&timebase);
+        *user = ri.ri_user_time * timebase.numer / timebase.denom / 100u;
+        *kern = ri.ri_system_time * timebase.numer / timebase.denom / 100u;
+    }
+#else
+    char path[64], buf[1024];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')'); /* the command name may hold spaces */
+    unsigned long long ut = 0, st = 0;
+    if (!p || sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &ut, &st) != 2) return;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (hz <= 0) hz = 100;
+    *user = ut * 10000000ULL / (uint64_t)hz;
+    *kern = st * 10000000ULL / (uint64_t)hz;
+#endif
+}
+
+static void rt_job_terminate_locked(RtJob *j, uint32_t code) {
+    for (size_t i = 0; i < j->n; i++) {
+        RtKObj *o = j->procs[i];
+        RtProcExt *x = (RtProcExt*)o->ext;
+        if (o->signaled || o->pid <= 0) continue;
+        if (x && !x->terminated) { x->terminated = true; x->term_code = code; }
+        kill(o->pid, SIGKILL);
+    }
+}
+
+/* The last handle to a job closed: with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE its processes end,
+   this one too when it is a member (returns true then). */
+static bool rt_job_closed(RtKObj *o) {
+    RtJob *j = (RtJob*)o->ext;
+    if (!j || !(j->limit_flags & RT_JOB_LIMIT_KILL_ON_JOB_CLOSE)) return false;
+    rt_job_terminate_locked(j, 0);
+    return j->has_self;
+}
+
+/* This process is ending, which closes its handles: the kill-on-close jobs end their processes. */
+/* Runs from ExitProcess and the other paths that skip atexit (rt_run_exit_hook) and, through
+   atexit, when main returns or exit() is called. */
+static void rt_job_process_exit(void) {
+    /* This also runs on a fatal signal, maybe in a thread that holds the lock: wait for it a
+       little, and leave the jobs alone rather than walk them while another thread changes them.
+       shortcut: then their members keep running; give the jobs a lock-free member list if a
+       crash with the lock held has to end them too. */
+    bool locked = false;
+    for (int i = 0; i < 100 && !locked; i++) {
+        locked = pthread_mutex_trylock(&g_ko_mu) == 0;
+        if (!locked) usleep(1000);
+    }
+    if (!locked) return;
+    for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
+        if (g_kobjs[i].type == RT_KO_JOB && g_kobjs[i].ext) rt_job_closed(&g_kobjs[i]);
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+}
+
+static uint64_t rt_win_create_job_object(const char *name) {
+    RtJob *j = (RtJob*)calloc(1, sizeof(RtJob));
+    if (!j) { g_last_error = 8; return 0; }
+    RtKObj *o = NULL;
+    bool existed = false;
+    uint64_t h = rt_ko_create(RT_KO_JOB, name, &o, &existed);
+    if (!h || existed) { free(j); return h; }
+    pthread_mutex_lock(&g_ko_mu);
+    j->id = g_job_next_id++;
+    o->ext = j; o->ext_free = rt_job_free;
+    pthread_mutex_unlock(&g_ko_mu);
+    g_last_error = 0;
+    return h;
+}
+
+/* Adds child process object `p` to job `jo` (both locked). Returns 0 or the Win32 error. */
+static uint32_t rt_job_add_locked(RtKObj *jo, RtKObj *p) {
+    RtJob *j = (RtJob*)jo->ext;
+    RtProcExt *x = (RtProcExt*)p->ext;
+    if (!x) return 5; /* a process this one didn't start can't be followed */
+    if (x->job == jo) return 0;
+    if (x->job) return 5; /* shortcut: no nested jobs; a process belongs to one job */
+    if (p->signaled) return 5;
+    if ((j->limit_flags & RT_JOB_LIMIT_ACTIVE_PROCESS) && rt_job_active_locked(j) >= j->active_limit) {
+        x->terminated = true; x->term_code = 1816;
+        kill(p->pid, SIGKILL);
+        j->limit_kills++;
+        rt_job_post_locked(j, RT_JOB_MSG_ACTIVE_PROCESS_LIMIT, 0);
+        return 1816; /* ERROR_NOT_ENOUGH_QUOTA: the process is ended, as on Windows */
+    }
+    if (j->n == j->cap) {
+        size_t cap = j->cap ? j->cap * 2 : 8;
+        RtKObj **np = (RtKObj**)realloc(j->procs, cap * sizeof(RtKObj*));
+        if (!np) return 8;
+        j->procs = np; j->cap = cap;
+    }
+    if ((j->limit_flags & RT_JOB_LIMIT_PRIORITY_CLASS) && setpriority(PRIO_PROCESS, (id_t)p->pid, rt_class_to_nice(j->priority_class)) != 0)
+        return 1314; /* ERROR_PRIVILEGE_NOT_HELD: the job's priority can't be applied */
+    j->procs[j->n++] = p;
+    p->refs++;
+    x->job = jo;
+    x->job_id = j->id;
+    jo->refs++;
+    j->total++;
+    rt_job_post_locked(j, RT_JOB_MSG_NEW_PROCESS, (uint64_t)(uint32_t)p->pid);
+    return 0;
+}
+
+static uint64_t rt_win_assign_process_to_job(uint64_t hjob, uint64_t hproc) {
+    bool self_proc = rt_is_self_process(hproc);
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *jo = NULL;
+    RtJob *j = rt_job_get_locked(hjob, &jo);
+    if (!j) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    uint32_t err = 0;
+    if (self_proc) {
+        bool elsewhere = false;
+        for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
+            RtJob *o = (g_kobjs[i].type == RT_KO_JOB) ? (RtJob*)g_kobjs[i].ext : NULL;
+            if (o && o != j && o->has_self) elsewhere = true;
+        }
+        if (elsewhere) err = 5;
+        else if (!j->has_self) {
+            if ((j->limit_flags & RT_JOB_LIMIT_ACTIVE_PROCESS) && rt_job_active_locked(j) >= j->active_limit) err = 1816;
+            else {
+                struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+                j->self_user_100ns = rt_tv_to_100ns(ru.ru_utime); /* the job counts the time from here on */
+                j->self_kernel_100ns = rt_tv_to_100ns(ru.ru_stime);
+                j->has_self = true; j->total++;
+                jo->refs++; /* this process's membership */
+                rt_job_post_locked(j, RT_JOB_MSG_NEW_PROCESS, (uint64_t)(uint32_t)getpid());
+            }
+        }
+    } else {
+        RtKObj *p = rt_proc_get_locked(hproc);
+        err = p ? rt_job_add_locked(jo, p) : 6;
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+    if (err) { g_last_error = err; return 0; }
+    return 1;
+}
+
+/* The job this process belongs to (locked), or NULL. */
+static RtKObj *rt_job_of_self_locked(void) {
+    for (size_t i = 0; i < RT_MAX_KOBJS; i++) {
+        if (g_kobjs[i].type == RT_KO_JOB && g_kobjs[i].ext && ((RtJob*)g_kobjs[i].ext)->has_self) return &g_kobjs[i];
+    }
+    return NULL;
+}
+
+static bool rt_job_child_breaks_away(uint32_t lf, uint32_t flags) {
+    return (lf & RT_JOB_LIMIT_SILENT_BREAKAWAY_OK) || ((flags & 0x01000000u) && (lf & RT_JOB_LIMIT_BREAKAWAY_OK));
+}
+
+/* Before a child of this process starts: CREATE_BREAKAWAY_FROM_JOB needs a breakaway limit, and
+   a child that will join a job whose active process limit is reached isn't started at all
+   (ERROR_NOT_ENOUGH_QUOTA). */
+static uint32_t rt_job_check_new_child(uint32_t flags) {
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *jo = rt_job_of_self_locked();
+    RtJob *j = jo ? (RtJob*)jo->ext : NULL;
+    uint32_t err = 0;
+    if (j && (flags & 0x01000000u) && !(j->limit_flags & (RT_JOB_LIMIT_BREAKAWAY_OK | RT_JOB_LIMIT_SILENT_BREAKAWAY_OK))) err = 5;
+    else if (j && !rt_job_child_breaks_away(j->limit_flags, flags) && (j->limit_flags & RT_JOB_LIMIT_ACTIVE_PROCESS)
+             && rt_job_active_locked(j) >= j->active_limit) err = 1816;
+    pthread_mutex_unlock(&g_ko_mu);
+    return err;
+}
+
+/* A child this process started joins this process's job, unless it broke away (locked). */
+static void rt_job_adopt_locked(RtKObj *p, uint32_t flags) {
+    RtKObj *jo = rt_job_of_self_locked();
+    if (jo && !rt_job_child_breaks_away(((RtJob*)jo->ext)->limit_flags, flags)) rt_job_add_locked(jo, p);
+}
+
+static uint64_t rt_win_terminate_job(uint64_t hjob, uint32_t code) {
+    if (!(rt_ko_handle_access(hjob) & 0x8u)) { g_last_error = 5; return 0; } /* JOB_OBJECT_TERMINATE */
+    pthread_mutex_lock(&g_ko_mu);
+    RtJob *j = rt_job_get_locked(hjob, NULL);
+    if (!j) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    rt_job_terminate_locked(j, code);
+    bool self = j->has_self;
+    pthread_mutex_unlock(&g_ko_mu);
+    if (self) { rt_run_exit_hook(); _exit((int)code); } /* this process is a member too */
+    return 1;
+}
+
+static uint64_t rt_win_is_process_in_job(uint64_t hproc, uint64_t hjob, uint32_t *result) {
+    if (!result) { g_last_error = 87; return 0; }
+    bool self_proc = rt_is_self_process(hproc);
+    pthread_mutex_lock(&g_ko_mu);
+    RtKObj *want = NULL;
+    if (hjob && !rt_job_get_locked(hjob, &want)) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    RtKObj *in = NULL;
+    if (self_proc) in = rt_job_of_self_locked();
+    else {
+        RtKObj *p = rt_proc_get_locked(hproc);
+        if (!p) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+        /* A process stays in its job after it ended, as on Windows. */
+        RtProcExt *x = (RtProcExt*)p->ext;
+        uint64_t id = x ? x->job_id : 0;
+        *result = want ? (id != 0 && id == ((RtJob*)want->ext)->id) : (id != 0);
+        pthread_mutex_unlock(&g_ko_mu);
+        return 1;
+    }
+    *result = want ? (in == want) : (in != NULL);
+    pthread_mutex_unlock(&g_ko_mu);
+    return 1;
+}
+
+static void rt_put_u32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
+static void rt_put_u64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, 8); }
+static void rt_put_uptr(uint8_t *b, size_t off, uint64_t v) {
+    if (RT_JOB_PTR == 4u) rt_put_u32(b, off, (uint32_t)v); else rt_put_u64(b, off, v);
+}
+static uint64_t rt_get_uptr(const uint8_t *b, size_t off) {
+    if (RT_JOB_PTR == 4u) { uint32_t v; memcpy(&v, b + off, 4); return v; }
+    uint64_t v; memcpy(&v, b + off, 8); return v;
+}
+
+/* JOBOBJECT_BASIC_LIMIT_INFORMATION: its size and field offsets depend on the pointer size. */
+#define RT_JBL_SIZE (RT_JOB_PTR == 4u ? 48u : 64u)
+#define RT_JBL_FLAGS 16u
+#define RT_JBL_MINWS (RT_JOB_PTR == 4u ? 20u : 24u)
+#define RT_JBL_MAXWS (RT_JOB_PTR == 4u ? 24u : 32u)
+#define RT_JBL_ACTIVE (RT_JOB_PTR == 4u ? 28u : 40u)
+#define RT_JBL_AFFINITY (RT_JOB_PTR == 4u ? 32u : 48u)
+#define RT_JBL_PRIORITY (RT_JOB_PTR == 4u ? 36u : 56u)
+#define RT_JBL_SCHED (RT_JOB_PTR == 4u ? 40u : 60u)
+/* JOBOBJECT_EXTENDED_LIMIT_INFORMATION: the basic limits, IO_COUNTERS and four SIZE_T limits. */
+#define RT_JEL_SIZE (RT_JBL_SIZE + 48u + 4u * RT_JOB_PTR)
+
+static uint64_t rt_win_query_job(uint64_t hjob, uint32_t cls, uint8_t *info, uint32_t len, uint32_t *ret_len) {
+    if (!(rt_ko_handle_access(hjob) & 0x4u)) { g_last_error = 5; return 0; } /* JOB_OBJECT_QUERY */
+    pthread_mutex_lock(&g_ko_mu);
+    RtJob *j = NULL;
+    if (hjob == 0) { RtKObj *jo = rt_job_of_self_locked(); j = jo ? (RtJob*)jo->ext : NULL; }
+    else j = rt_job_get_locked(hjob, NULL);
+    if (!j) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    uint32_t need = 0, err = 0;
+    switch (cls) {
+    case 1: need = 48; break;                       /* JobObjectBasicAccountingInformation */
+    case 2: need = RT_JBL_SIZE; break;              /* JobObjectBasicLimitInformation */
+    case 3: need = 8 + RT_JOB_PTR; break;           /* JobObjectBasicProcessIdList, at least one entry */
+    case 8: need = 96; break;                       /* JobObjectBasicAndIoAccountingInformation */
+    case 9: need = RT_JEL_SIZE; break;              /* JobObjectExtendedLimitInformation */
+    case 7: need = 2 * RT_JOB_PTR; break;           /* JobObjectAssociateCompletionPortInformation */
+    default: err = 87;
+    }
+    if (!err && (!info || len < need)) err = 24; /* ERROR_BAD_LENGTH */
+    if (cls == 7 && !err) err = 87; /* write-only class */
+    if (err) { pthread_mutex_unlock(&g_ko_mu); g_last_error = err; return 0; }
+    memset(info, 0, cls == 3 ? 8 : need);
+    if (cls == 1 || cls == 8) {
+        uint64_t user = j->ended_user_100ns, kern = j->ended_kernel_100ns;
+        for (size_t i = 0; i < j->n; i++) {
+            RtKObj *o = j->procs[i];
+            RtProcExt *x = (RtProcExt*)o->ext;
+            if (!x) continue;
+            if (o->signaled) { user += x->user_100ns; kern += x->kernel_100ns; }
+            else { uint64_t u, k; rt_proc_live_times(o->pid, &u, &k); user += u; kern += k; }
+        }
+        if (j->has_self) {
+            struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+            uint64_t u = rt_tv_to_100ns(ru.ru_utime), k = rt_tv_to_100ns(ru.ru_stime);
+            user += u > j->self_user_100ns ? u - j->self_user_100ns : 0;
+            kern += k > j->self_kernel_100ns ? k - j->self_kernel_100ns : 0;
+        }
+        rt_put_u64(info, 0, user);                        /* TotalUserTime */
+        rt_put_u64(info, 8, kern);                        /* TotalKernelTime */
+        rt_put_u64(info, 16, user);                       /* ThisPeriodTotalUserTime */
+        rt_put_u64(info, 24, kern);                       /* ThisPeriodTotalKernelTime */
+        rt_put_u32(info, 36, j->total);                   /* TotalProcesses (page faults stay 0) */
+        rt_put_u32(info, 40, rt_job_active_locked(j));    /* ActiveProcesses */
+        rt_put_u32(info, 44, j->limit_kills);             /* TotalTerminatedProcesses */
+    } else if (cls == 2 || cls == 9) {
+        rt_put_u32(info, RT_JBL_FLAGS, j->limit_flags);
+        rt_put_u32(info, RT_JBL_ACTIVE, j->active_limit);
+        if (j->limit_flags & RT_JOB_LIMIT_AFFINITY) rt_put_uptr(info, RT_JBL_AFFINITY, rt_full_affinity());
+        rt_put_u32(info, RT_JBL_PRIORITY, j->priority_class);
+        rt_put_u32(info, RT_JBL_SCHED, 5); /* the default scheduling class */
+    } else if (cls == 3) {
+        uint32_t n = (uint32_t)j->n + (j->has_self ? 1u : 0u), fit = (len - 8) / RT_JOB_PTR, put = 0;
+        rt_put_u32(info, 0, n);
+        if (j->has_self && put < fit) { rt_put_uptr(info, 8 + RT_JOB_PTR * put, (uint64_t)(uint32_t)getpid()); put++; }
+        for (size_t i = 0; i < j->n && put < fit; i++) { rt_put_uptr(info, 8 + RT_JOB_PTR * put, (uint64_t)(uint32_t)j->procs[i]->pid); put++; }
+        rt_put_u32(info, 4, put);
+        need = 8 + RT_JOB_PTR * put;
+        if (put < n) err = 234; /* ERROR_MORE_DATA */
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+    if (ret_len) *ret_len = need;
+    if (err) { g_last_error = err; return 0; }
+    return 1;
+}
+
+/* SetInformationJobObject. Limits that can't be applied fail with ERROR_NOT_SUPPORTED instead of
+   being accepted and ignored, so a program that depends on one learns that it isn't there. */
+static uint64_t rt_win_set_job(uint64_t hjob, uint32_t cls, const uint8_t *info, uint32_t len) {
+    if (!(rt_ko_handle_access(hjob) & 0x10u)) { g_last_error = 5; return 0; } /* JOB_OBJECT_SET_ATTRIBUTES */
+    uint32_t need = cls == 2 ? RT_JBL_SIZE : cls == 9 ? RT_JEL_SIZE : cls == 7 ? 2 * RT_JOB_PTR : 0;
+    if (!need) { g_last_error = (cls == 4 || cls == 6 || cls == 11 || cls == 15 || cls == 16 || cls == 17) ? 50 : 87; return 0; }
+    if (!info || len < need) { g_last_error = 24; return 0; }
+    pthread_mutex_lock(&g_ko_mu);
+    RtJob *j = rt_job_get_locked(hjob, NULL);
+    if (!j) { pthread_mutex_unlock(&g_ko_mu); g_last_error = 6; return 0; }
+    uint32_t err = 0;
+    if (cls == 7) {
+        uint64_t port = rt_get_uptr(info, RT_JOB_PTR);
+#ifdef RT_ARCH_X86
+        port = (uint64_t)(int64_t)(int32_t)(uint32_t)port; /* handles sign-extend */
+#endif
+        RtKObj *po = rt_iocp_get_locked(port);
+        if (!po) err = 6;
+        else if (j->port) err = 87; /* already associated */
+        else {
+            j->port = po; po->refs++; j->key = rt_get_uptr(info, 0);
+            /* The members the job already has are reported to the new port, as on Windows. */
+            if (j->has_self) rt_job_post_locked(j, RT_JOB_MSG_NEW_PROCESS, (uint64_t)(uint32_t)getpid());
+            for (size_t i = 0; i < j->n; i++) if (!j->procs[i]->signaled) rt_job_post_locked(j, RT_JOB_MSG_NEW_PROCESS, (uint64_t)(uint32_t)j->procs[i]->pid);
+        }
+    } else {
+        /* The extended form only adds memory limits, whose flags are refused like the others. */
+        uint32_t flags = 0, active = 0, prio = 0;
+        memcpy(&flags, info + RT_JBL_FLAGS, 4);
+        memcpy(&active, info + RT_JBL_ACTIVE, 4);
+        memcpy(&prio, info + RT_JBL_PRIORITY, 4);
+        uint64_t aff = rt_get_uptr(info, RT_JBL_AFFINITY);
+        if (flags & ~RT_JOB_LIMITS_HONORED) err = 50;
+        else if ((flags & RT_JOB_LIMIT_AFFINITY) && aff != rt_full_affinity()) err = 50; /* no CPU pinning on macOS */
+        else if ((flags & RT_JOB_LIMIT_PRIORITY_CLASS) && rt_class_to_nice(prio) == 100) err = 87;
+        /* A priority above this process's own needs privileges the host checks per process. */
+        else if ((flags & RT_JOB_LIMIT_PRIORITY_CLASS) && rt_class_to_nice(prio) < getpriority(PRIO_PROCESS, 0) && geteuid() != 0) err = 1314;
+        else {
+            if (flags & RT_JOB_LIMIT_PRIORITY_CLASS) {
+                int nv = rt_class_to_nice(prio);
+                for (size_t i = 0; i < j->n && !err; i++)
+                    if (!j->procs[i]->signaled && setpriority(PRIO_PROCESS, (id_t)j->procs[i]->pid, nv) != 0) err = 1314;
+            }
+            if (!err) {
+                j->limit_flags = flags;
+                j->active_limit = (flags & RT_JOB_LIMIT_ACTIVE_PROCESS) ? active : 0;
+                j->priority_class = (flags & RT_JOB_LIMIT_PRIORITY_CLASS) ? prio : 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_ko_mu);
+    if (err) { g_last_error = err; return 0; }
+    return 1;
+}
+
+__attribute__((constructor)) static void rt_job_glue_init(void) {
+    g_rt_job_closed_hook = rt_job_closed;
+    g_rt_job_exit_hook = rt_job_process_exit;
+    g_rt_proc_thread_hook = rt_proc_suspend_resume;
+    atexit(rt_job_process_exit); /* main returning and exit() close the handles too */
 }
 
 /* --- Anonymous pipes: socket pairs, marked as Windows pipes --- */
@@ -1756,11 +2364,27 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_update_proc_thread_attr" => {
             "c->rax = rt_win_update_attr_list((uint8_t*)(uintptr_t)c->rcx, c->r8, c->r9, rd64(c->rsp + 0x20));"
         }
-        "rt_api_create_job_object" => "g_last_error = 50; c->rax = 0;",
-        "rt_api_job_object_op" => "g_last_error = 6; c->rax = 0;",
-        "rt_api_is_process_in_job" => {
-            "if (!c->r8) { g_last_error = 87; c->rax = 0; } else { wr32(c->r8, 0); c->rax = 1; }"
+        "rt_api_create_job_object_a" => {
+            "c->rax = rt_win_create_job_object((const char*)(uintptr_t)c->rdx);"
         }
+        "rt_api_create_job_object_w" => {
+            "char _n[1024]; if (c->rdx && !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rdx, _n, sizeof(_n))) { g_last_error = 206; c->rax = 0; } else c->rax = rt_win_create_job_object(c->rdx ? _n : NULL);"
+        }
+        "rt_api_assign_process_to_job_object" => {
+            "c->rax = rt_win_assign_process_to_job(c->rcx, c->rdx);"
+        }
+        "rt_api_terminate_job_object" => "c->rax = rt_win_terminate_job(c->rcx, (uint32_t)c->rdx);",
+        "rt_api_query_information_job_object" => {
+            "c->rax = rt_win_query_job(c->rcx, (uint32_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_set_information_job_object" => {
+            "c->rax = rt_win_set_job(c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9);"
+        }
+        "rt_api_is_process_in_job" => {
+            "c->rax = rt_win_is_process_in_job(c->rcx, c->rdx, (uint32_t*)(uintptr_t)c->r8);"
+        }
+        "rt_api_nt_suspend_process" => "c->rax = rt_nt_suspend_resume_process(c->rcx, true);",
+        "rt_api_nt_resume_process" => "c->rax = rt_nt_suspend_resume_process(c->rcx, false);",
         "rt_api_create_toolhelp_snapshot" => {
             "c->rax = rt_win_toolhelp_snapshot((uint32_t)c->rcx, (uint32_t)c->rdx);"
         }

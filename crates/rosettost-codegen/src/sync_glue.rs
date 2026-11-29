@@ -77,7 +77,7 @@ static uint64_t rt_guest_call4(CpuState *c, uint64_t fn, uint64_t a0, uint64_t a
 #define RT_PSEUDO_PROCESS (~0ULL)
 #define RT_PSEUDO_THREAD ((uint64_t)-2LL)
 enum { RT_KO_FREE = 0, RT_KO_EVENT, RT_KO_MUTEX, RT_KO_SEMAPHORE, RT_KO_TIMER, RT_KO_PROCESS,
-       RT_KO_THREAD_REF, RT_KO_TOKEN, RT_KO_OTHER, RT_KO_IOCP };
+       RT_KO_THREAD_REF, RT_KO_TOKEN, RT_KO_OTHER, RT_KO_IOCP, RT_KO_JOB };
 
 typedef struct {
     uint8_t type;
@@ -110,6 +110,10 @@ static RtKObj g_kobjs[RT_MAX_KOBJS];
 static int32_t g_khandle_obj[RT_MAX_KHANDLES]; /* object index + 1, 0 when free */
 static uint8_t g_khandle_flags[RT_MAX_KHANDLES];
 static uint32_t g_khandle_access[RT_MAX_KHANDLES]; /* granted rights; handles start with all of them */
+/* What a handle to a shared object stands for: a child's process and primary thread handles
+   name the same process object, but only the thread handle can be resumed. */
+#define RT_KH_KIND_PRIMARY_THREAD 1u
+static uint8_t g_khandle_kind[RT_MAX_KHANDLES];
 static pthread_mutex_t g_ko_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ko_cv = PTHREAD_COND_INITIALIZER;
 static uint32_t g_ko_armed_timers = 0;
@@ -140,6 +144,7 @@ static uint64_t rt_ko_add_handle_locked(RtKObj *o) {
         if (g_khandle_obj[i] == 0) {
             g_khandle_obj[i] = (int32_t)(o - g_kobjs) + 1;
             g_khandle_flags[i] = 0;
+            g_khandle_kind[i] = 0;
             g_khandle_access[i] = 0x1FFFFFu;
             o->refs++;
             return RT_HANDLE_KOBJ_OFFSET + 4ULL * i;
@@ -240,6 +245,14 @@ static uint64_t rt_ko_open(uint8_t type, const char *name) {
     return h;
 }
 
+/* Called (with g_ko_mu held) when the last handle to a job object closes; set by the process
+   glue, which applies JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Returns true when this process is a
+   member of the job and has to end too. */
+static bool (*g_rt_job_closed_hook)(RtKObj *o) = NULL;
+/* SuspendThread / ResumeThread on the primary thread handle of a child process (which names the
+   process object); set by the process glue. Returns -2 for other handles. */
+static int64_t (*g_rt_proc_thread_hook)(uint64_t h, bool suspend) = NULL;
+
 static bool rt_ko_close(uint64_t h) {
     if (!RT_KH_IN_RANGE(h)) return false;
     pthread_mutex_lock(&g_ko_mu);
@@ -247,7 +260,14 @@ static bool rt_ko_close(uint64_t h) {
     int32_t o = g_khandle_obj[i];
     if (o <= 0) { pthread_mutex_unlock(&g_ko_mu); return false; }
     g_khandle_obj[i] = 0;
+    bool end_self = false;
+    if (g_kobjs[o - 1].type == RT_KO_JOB && g_rt_job_closed_hook) {
+        bool more = false;
+        for (size_t k = 0; k < RT_MAX_KHANDLES && !more; k++) more = g_khandle_obj[k] == o;
+        if (!more) end_self = g_rt_job_closed_hook(&g_kobjs[o - 1]);
+    }
     rt_ko_unref_locked(&g_kobjs[o - 1]);
+    if (end_self) { pthread_mutex_unlock(&g_ko_mu); rt_run_exit_hook(); _exit(0); } /* a kill-on-close job ends its members, this process too */
     pthread_mutex_unlock(&g_ko_mu);
     return true;
 }
@@ -758,7 +778,7 @@ static uint64_t rt_win_duplicate_handle_any(uint64_t src_proc, uint64_t src, uin
         pthread_mutex_lock(&g_ko_mu);
         RtKObj *o = rt_ko_get_locked(src);
         if (o) out = rt_ko_add_handle_locked(o);
-        if (out) g_khandle_access[RT_KH_SLOT(out)] = g_khandle_access[RT_KH_SLOT(src)]; /* same access */
+        if (out) { g_khandle_access[RT_KH_SLOT(out)] = g_khandle_access[RT_KH_SLOT(src)]; g_khandle_kind[RT_KH_SLOT(out)] = g_khandle_kind[RT_KH_SLOT(src)]; } /* same access and kind */
         pthread_mutex_unlock(&g_ko_mu);
         if (!o) {
 #ifdef RT_HAVE_THREADS
@@ -1447,7 +1467,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "if (!rt_is_self_process(c->rcx)) { g_last_error = 5; c->rax = 0; } else { c->rax = rt_win_create_thread_ex(c->r9, rd64(c->rsp + 0x20), 0, 0, (uint32_t)rd64(c->rsp + 0x28), NULL, NULL, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30)); }"
         }
         "rt_api_resume_thread" => {
-            "int64_t _p = (c->rcx == RT_PSEUDO_THREAD) ? 0 : rt_thread_resume(c->rcx); if (_p < 0) { g_last_error = 6; c->rax = 0xFFFFFFFFu; } else c->rax = (uint64_t)_p;"
+            "int64_t _p = -2; if (g_rt_proc_thread_hook) _p = g_rt_proc_thread_hook(c->rcx, false); if (_p == -2) { _p = (c->rcx == RT_PSEUDO_THREAD) ? 0 : rt_thread_resume(c->rcx); if (_p < 0) g_last_error = 6; } c->rax = _p < 0 ? 0xFFFFFFFFu : (uint64_t)_p;"
         }
         "rt_api_get_exit_code_thread" => {
             "uint32_t _code = 0; int _st = (c->rcx == RT_PSEUDO_THREAD) ? 0 : rt_thread_handle_state(c->rcx, &_code, NULL); if (_st < 0 && rt_handle_thread_id(c->rcx)) _st = 0; if (_st < 0 || !c->rdx) { g_last_error = 6; c->rax = 0; } else { wr32(c->rdx, _st == 1 ? _code : 259u); c->rax = 1; }"
@@ -1469,7 +1489,11 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_terminate_thread" | "rt_api_get_thread_context" | "rt_api_set_thread_context" => {
             "g_last_error = 50; c->rax = 0;"
         }
-        "rt_api_suspend_thread" => "g_last_error = 50; c->rax = 0xFFFFFFFFu;",
+        // Only a child's primary thread can be suspended; threads of this process can't be
+        // stopped at an arbitrary point.
+        "rt_api_suspend_thread" => {
+            "int64_t _p = g_rt_proc_thread_hook ? g_rt_proc_thread_hook(c->rcx, true) : -2; if (_p == -2) { g_last_error = 50; _p = -1; } c->rax = _p < 0 ? 0xFFFFFFFFu : (uint64_t)_p;"
+        }
         "rt_api_create_threadpool_work" => "c->rax = rt_win_create_tp_work(c->rcx, c->rdx, false);",
         "rt_api_submit_threadpool_work" => "rt_win_submit_tp_work(c->rcx);",
         "rt_api_try_submit_threadpool_callback" => {

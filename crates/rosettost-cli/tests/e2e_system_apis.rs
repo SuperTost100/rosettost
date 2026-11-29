@@ -133,6 +133,66 @@ fn child_processes_pipes_and_named_pipes() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// The guest sees PATH as a Windows list and finds native programs under their .exe names, as
+/// Rust's Command searches for them; children start suspended until ResumeThread or
+/// NtResumeProcess (hyperfine), and job objects count, limit and end their processes.
+#[test]
+fn path_search_suspended_children_and_job_objects() {
+    let tmp = fresh_dir("jobs");
+    let Some(bin) = build_fixture(&tmp, "glue_jobs_win64", &[]) else {
+        return;
+    };
+    let out = output_within(
+        Command::new(&bin)
+            .current_dir(&tmp)
+            .env("PATH", "/usr/bin:/bin:tools:"),
+        120,
+    );
+    assert_all_checks_passed(&out, "glue_jobs=ok");
+    // The fixture joined a kill-on-close job and left a child in it: ending the fixture closed
+    // the job's last handle, which ends the child.
+    assert_job_child_ended(&out);
+
+    // The same when the program returns from its entry point instead of calling ExitProcess.
+    let out = output_within(Command::new(&bin).arg("mode-return").current_dir(&tmp), 60);
+    assert!(out.status.success(), "mode-return exit {:?}", out.status);
+    assert_job_child_ended(&out);
+
+    // Closing the last handle to its own kill-on-close job ends the program itself.
+    let out = output_within(Command::new(&bin).arg("mode-close").current_dir(&tmp), 60);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("closing") && !stdout.contains("survived") && out.status.code() == Some(0),
+        "mode-close: exit {:?}, output {stdout}",
+        out.status
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The child whose pid the job fixture printed (`jobs_self_child=`) ends within two seconds.
+fn assert_job_child_ended(out: &Output) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let pid = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("jobs_self_child="))
+        .expect("the fixture prints its child's pid")
+        .trim()
+        .to_string();
+    let gone = (0..40).any(|_| {
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout);
+        let ended = stat.trim().is_empty() || stat.trim().starts_with('Z');
+        if !ended {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        ended
+    });
+    assert!(gone, "the kill-on-close job left child {pid} running");
+}
+
 /// ninja reads its subprocess pipes through a completion port, and Rust's std makes its pipes
 /// with NtCreateNamedPipeFile and NtOpenFile.
 #[test]
@@ -511,6 +571,7 @@ fn security_tokens_descriptors_and_hashes() {
         "-ldbghelp",
         "-lsecur32",
         "-lcrypt32",
+        "-lmpr",
     ];
     let Some(bin) = build_fixture(&tmp, "glue_security_win64", &libs) else {
         return;

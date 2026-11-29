@@ -251,6 +251,20 @@ void entry(void) {
     check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
     CloseHandle(f);
 
+    /* NtQuerySystemInformation: SystemBasicInformation matches GetSystemInfo, a short buffer
+       gets STATUS_INFO_LENGTH_MISMATCH and the needed size, and a class it doesn't answer gets
+       STATUS_INVALID_INFO_CLASS rather than success with nothing written. */
+    SYSTEM_INFO nsi; GetSystemInfo(&nsi);
+    unsigned char sbi[0x40]; ULONG sbi_len = 0;
+    for (int i = 0; i < 0x40; i++) sbi[i] = 0xCC;
+    s = NtQuerySystemInformation((SYSTEM_INFORMATION_CLASS)0, sbi, sizeof(sbi), &sbi_len);
+    check_num("nt_query_basic", s == 0 && sbi_len == 0x40 && *(ULONG *)(sbi + 8) == nsi.dwPageSize && *(ULONG *)(sbi + 0x18) == nsi.dwAllocationGranularity && sbi[0x38] == (unsigned char)nsi.dwNumberOfProcessors && *(ULONG_PTR *)(sbi + 0x30) == nsi.dwActiveProcessorMask && *(ULONG *)(sbi + 0xC) != 0, (ULONG)s);
+    sbi_len = 0;
+    s = NtQuerySystemInformation((SYSTEM_INFORMATION_CLASS)0, sbi, 8, &sbi_len);
+    check_num("nt_query_basic_short", (ULONG)s == 0xC0000004u && sbi_len == 0x40, (ULONG)s);
+    s = NtQuerySystemInformation((SYSTEM_INFORMATION_CLASS)0x40, sbi, sizeof(sbi), &sbi_len);
+    check_num("nt_query_unknown_class", (ULONG)s == 0xC0000003u, (ULONG)s);
+
     /* Virtual memory with real protections. */
     SYSTEM_INFO msi; GetSystemInfo(&msi);
     DWORD psz = msi.dwPageSize;

@@ -173,6 +173,8 @@ user32 DrawFocusRect rt_api_draw_focus_rect
 user32 DrawEdge rt_api_draw_edge
 user32 DrawTextA rt_api_draw_text_a
 user32 DrawTextW rt_api_draw_text_w
+user32 DrawStateW rt_api_draw_state_w
+user32 DrawStateA rt_api_draw_state_a
 user32 DrawTextExA rt_api_draw_text_ex_a
 user32 DrawTextExW rt_api_draw_text_ex_w
 user32 SetRect rt_api_set_rect
@@ -654,6 +656,10 @@ comdlg32 PrintDlgExA rt_api_print_dlg_ex
 comdlg32 PrintDlgExW rt_api_print_dlg_ex
 comdlg32 PageSetupDlgA rt_api_page_setup_dlg
 comdlg32 PageSetupDlgW rt_api_page_setup_dlg
+shell32 ExtractIconA rt_api_extract_icon_a
+shell32 ExtractIconW rt_api_extract_icon_w
+shell32 ExtractIconExA rt_api_extract_icon_ex_a
+shell32 ExtractIconExW rt_api_extract_icon_ex_w
 shell32 SHGetFolderPathA rt_api_sh_get_folder_path_a
 shell32 SHGetFolderPathW rt_api_sh_get_folder_path_w
 shell32 SetCurrentProcessExplicitAppUserModelID rt_api_set_current_process_explicit_app_user_model_id

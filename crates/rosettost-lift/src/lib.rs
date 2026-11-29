@@ -4,11 +4,11 @@ pub mod x64;
 pub mod x86;
 
 use rosettost_ir::{
-    Feature, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule, audit_pe_graph,
-    lookup_api, lookup_api_for_arch,
+    Feature, LiftedFunction, LoadedModule, ModuleExport, ResolvedImport, TranslatedModule,
+    audit_pe_graph, lookup_api, lookup_api_for_arch,
 };
 use rosettost_pe::{Architecture, ImportSymbol, PeError, PeFile, RelocationKind};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -77,6 +77,8 @@ pub enum LiftError {
     UnsupportedImports(usize),
     #[error("failed to lift function at RVA 0x{rva:x}: {reason}")]
     LiftFailed { rva: u32, reason: String },
+    #[error("writing the lifted code: {0}")]
+    Output(#[source] std::io::Error),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -84,15 +86,21 @@ pub struct LiftOptions {
     pub allow_stubs: bool,
 }
 
+/// Takes each lifted function as soon as it is lifted, in address order. A big program's C
+/// takes gigabytes, so the caller writes it out or scans it instead of keeping it.
+pub type FunctionSink<'a> = dyn FnMut(LiftedFunction) -> Result<(), LiftError> + 'a;
+
 pub trait Lifter {
     fn architecture(&self) -> Architecture;
+    /// Lifts the functions of `pe` and hands each one to `sink`.
     fn lift(
         &self,
         pe: &PeFile,
         rva_offset: u32,
         app_name: &str,
         iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    ) -> Result<Vec<rosettost_ir::LiftedFunction>, LiftError>;
+        sink: &mut FunctionSink<'_>,
+    ) -> Result<(), LiftError>;
 }
 
 /// Recursively discovers companion DLLs imported by `main_pe` (and transitively by its DLLs
@@ -279,12 +287,39 @@ pub fn lift_pe(
     lift_pe_with_dlls(pe, None, &[], app_name, options)
 }
 
+/// Lifts `pe` and its companion DLLs into a module that holds every lifted function.
 pub fn lift_pe_with_dlls(
     pe: &PeFile,
     main_exe_name: Option<&str>,
     companion_dlls: &[(String, PeFile)],
     app_name: &str,
     options: LiftOptions,
+) -> Result<TranslatedModule, LiftError> {
+    let mut functions = Vec::new();
+    let mut module = lift_pe_to_sink(
+        pe,
+        main_exe_name,
+        companion_dlls,
+        app_name,
+        options,
+        &mut |f| {
+            functions.push(f);
+            Ok(())
+        },
+    )?;
+    module.functions = functions;
+    Ok(module)
+}
+
+/// [`lift_pe_with_dlls`] that hands the lifted functions to `sink` one at a time, in address
+/// order, and returns the module without them (`functions` is empty).
+pub fn lift_pe_to_sink(
+    pe: &PeFile,
+    main_exe_name: Option<&str>,
+    companion_dlls: &[(String, PeFile)],
+    app_name: &str,
+    options: LiftOptions,
+    sink: &mut FunctionSink<'_>,
 ) -> Result<TranslatedModule, LiftError> {
     let main_name_lower = main_exe_name
         .map(|s| s.to_ascii_lowercase())
@@ -361,7 +396,6 @@ pub fn lift_pe_with_dlls(
         Architecture::X86 => Box::new(x86::X86Lifter),
     };
 
-    let mut all_functions = Vec::new();
     let mut combined_iat_lowerings: BTreeMap<u32, ResolvedImport> = BTreeMap::new();
     let mut combined_iat_patches: BTreeMap<u32, u32> = BTreeMap::new();
     let mut required_features = report.required_features.clone();
@@ -376,11 +410,16 @@ pub fn lift_pe_with_dlls(
         &mut stub_counter,
         &mut required_features,
     );
-    let main_funcs = lifter.lift(pe, 0, app_name, &main_local_iats)?;
     // An x64 image without relocations gets the relocations it needs to move (fixed_base.rs).
-    let move_plan = (pe.architecture == Architecture::X64 && pe.relocs_stripped)
-        .then(|| fixed_base::plan(pe, &combined_image, &main_funcs));
-    all_functions.extend(main_funcs);
+    let mut planner = (pe.architecture == Architecture::X64 && pe.relocs_stripped)
+        .then(|| fixed_base::MovePlanner::new(combined_image.len()));
+    lifter.lift(pe, 0, app_name, &main_local_iats, &mut |f| {
+        if let Some(planner) = planner.as_mut() {
+            planner.add(pe, &f);
+        }
+        sink(f)
+    })?;
+    let move_plan = planner.map(|p| p.finish(pe, &combined_image));
     for (local_rva, resolved) in main_local_iats {
         combined_iat_lowerings.insert(local_rva, resolved);
     }
@@ -416,8 +455,7 @@ pub fn lift_pe_with_dlls(
             &mut stub_counter,
             &mut required_features,
         );
-        let dll_funcs = lifter.lift(dll, rva_offset, dll_name, &dll_local_iats)?;
-        all_functions.extend(dll_funcs);
+        lifter.lift(dll, rva_offset, dll_name, &dll_local_iats, sink)?;
         for (local_rva, resolved) in dll_local_iats {
             combined_iat_lowerings.insert(rva_offset.saturating_add(local_rva), resolved);
         }
@@ -467,7 +505,7 @@ pub fn lift_pe_with_dlls(
         virtual_image: combined_image,
         relocations: pe.relocations.clone(),
         loaded_modules,
-        functions: all_functions,
+        functions: Vec::new(),
         iat_lowerings: combined_iat_lowerings,
         iat_patches: combined_iat_patches,
         dynamic_lowerings,
@@ -710,6 +748,9 @@ const DYNAMIC_DLLS: &[&str] = &[
     "dwmapi.dll",
     "msimg32.dll",
     "bcryptprimitives.dll",
+    // combase's WinRT basics: Free Pascal's LCL loads the api set to ask about dark mode
+    "combase.dll",
+    "api-ms-win-core-winrt-l1-1-0.dll",
 ];
 
 /// Lowered system APIs that `GetProcAddress` can return although nothing imports them.
@@ -741,12 +782,17 @@ fn discover_dynamic_lowerings(
         .copied()
         .filter(|d| *d == "kernel32.dll" || image_names(image, d.trim_end_matches(".dll")))
         .collect();
-    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    // Each name once: a GHC program's image holds millions of identifiers, many of them
+    // repeated, and keeping a pair for each name and DLL took over a gigabyte.
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut found = Vec::new();
     for name in nul_terminated_identifiers(image) {
+        if !seen.insert(name) {
+            continue;
+        }
         let sym = ImportSymbol::ByName(name.to_string());
         for &dll in &dlls {
-            if imported.contains(&(dll.to_string(), name)) || !seen.insert((dll, name)) {
+            if imported.contains(&(dll.to_string(), name)) {
                 continue;
             }
             let Some(spec) = lookup_api_for_arch(arch, dll, &sym) else {

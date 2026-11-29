@@ -267,6 +267,44 @@ fn unsupported_import_blocks_by_default_and_works_with_allow_stubs() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// `convert --emit-only` stages the lifted C next to the output, so a temporary folder that is
+/// small, full or missing doesn't matter, and nothing of it is left in the output folder.
+#[test]
+fn emit_only_stages_the_lifted_code_on_the_output_filesystem() {
+    let tmp = std::env::temp_dir().join(format!("rosettost_e2e_stage_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let exe = tmp.join("hello_win64.exe");
+    let src = repo_root().join("tests/fixtures/hello_win64.c");
+    if !compile_win64_fixture(&src, &exe, &[]) {
+        return;
+    }
+
+    let app = tmp.join("Hello.app");
+    let emit = Command::new(rosettost_bin())
+        .args(["convert", "--emit-only"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&app)
+        .env("TMPDIR", tmp.join("missing"))
+        .output()
+        .unwrap();
+    assert!(
+        emit.status.success(),
+        "emit-only failed without a temporary folder: {}",
+        String::from_utf8_lossy(&emit.stderr)
+    );
+    let c = fs::read_to_string(app.join("Contents/RosettostSource/translated.c")).unwrap();
+    assert!(c.contains("void fn_"), "no lifted functions in the C");
+    let mut left: Vec<String> = fs::read_dir(&tmp)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["Hello.app", "hello_win64.exe"]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn review_regression_suite_and_xml_plist_escaping() {
     let tmp = std::env::temp_dir().join(format!("rosettost_e2e_reg_{}", std::process::id()));
