@@ -321,6 +321,18 @@ pub fn complete_features(required_features: &mut BTreeSet<Feature>) {
 
 pub fn lookup_api(dll_lower: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let dll = normalize_dll(dll_lower);
+    // combase's own entries (the WinRT basics) first, then the ole32 COM basics it implements.
+    // shortcut: combase also finds the ole32 entries it doesn't export (CoInitialize), so a
+    // probe of combase for one succeeds; list combase's own entries if an app relies on that.
+    if dll == "combase.dll" {
+        return lookup_dll_api(dll_lower, dll, symbol)
+            .or_else(|| lookup_dll_api(dll_lower, "ole32.dll", symbol));
+    }
+    lookup_dll_api(dll_lower, dll, symbol)
+}
+
+/// The lowering of `symbol` in `dll`, the folded name of `dll_lower`.
+fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<ApiSpec> {
     let name = match symbol {
         ImportSymbol::ByName(name) => name.as_str(),
         ImportSymbol::ByOrdinal(ord) => {

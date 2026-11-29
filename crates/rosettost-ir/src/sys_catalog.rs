@@ -60,13 +60,7 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
     } else {
         dll
     };
-    // shortcut: combase also finds the ole32 entries it doesn't export (CoInitialize), so a
-    // probe of combase for one succeeds; list combase's own entries if an app relies on that.
-    lookup_table(dll, name).or_else(|| {
-        (dll == "combase.dll")
-            .then(|| lookup_table("ole32.dll", name))
-            .flatten()
-    })
+    lookup_table(dll, name)
 }
 
 /// Features whose glue needs the glue of other features.
@@ -1250,6 +1244,15 @@ mod tests {
             let spec = lookup_api(dll, &ImportSymbol::ByName("CoTaskMemFree".into()))
                 .unwrap_or_else(|| panic!("{dll}"));
             assert_eq!(spec.lowering_symbol, "rt_api_co_task_mem_free");
+            // and the COM basics the GUI catalog lowers
+            for (name, sym) in [
+                ("CoGetMalloc", "rt_api_co_get_malloc"),
+                ("CoSetProxyBlanket", "rt_api_co_set_proxy_blanket"),
+            ] {
+                let spec = lookup_api(dll, &ImportSymbol::ByName(name.into()))
+                    .unwrap_or_else(|| panic!("{dll}!{name}"));
+                assert_eq!(spec.lowering_symbol, sym);
+            }
         }
         // The other core API sets still fold into kernel32.
         assert!(
