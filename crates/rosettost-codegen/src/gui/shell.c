@@ -766,6 +766,11 @@ RT_GUI_API(rt_api_sh_get_known_folder_path) {
 static uint32_t rt_sh_folder_location(int csidl, uint64_t *out) {
     if (!out) return RT_E_INVALIDARG_HR;
     *out = 0;
+    if ((csidl & 0xFF) == 0) { /* CSIDL_DESKTOP: the namespace root, the empty item ID list */
+        uint8_t *root = (uint8_t *)(uintptr_t)rt_win_heap_alloc(8, 2);
+        *out = (uint64_t)(uintptr_t)root;
+        return root ? RT_S_OK_HR : RT_E_OUTOFMEMORY_HR;
+    }
     if ((csidl & 0xFF) == 0x11) { /* CSIDL_DRIVES */
         *out = rt_pidl_from_win(k_this_pc);
         return *out ? RT_S_OK_HR : RT_E_OUTOFMEMORY_HR;
