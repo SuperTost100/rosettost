@@ -646,8 +646,16 @@ static void rt_platform_make_key(RtWnd *w) {
 
 /* ---- cursors ---- */
 static NSCursor *rt_res_ns_cursor(uint64_t h); /* res.c: cursors loaded from resources and files */
+static bool g_cursor_set_hidden = false; /* SetCursor(NULL) hid the cursor; ShowCursor counts apart */
 static void rt_platform_set_cursor(uint64_t hcur) {
     if (rt_gui_headless() || ![NSThread isMainThread]) return;
+    /* [NSCursor hide] and unhide nest, and [NSCursor set] doesn't undo a hide: SetCursor hides
+       once for any number of NULL cursors and unhides when it sets a cursor again. */
+    if (hcur == 0) {
+        if (!g_cursor_set_hidden) { [NSCursor hide]; g_cursor_set_hidden = true; }
+        return;
+    }
+    if (g_cursor_set_hidden) { [NSCursor unhide]; g_cursor_set_hidden = false; }
     uint32_t id = (uint32_t)(hcur & 0xFFFFu);
     NSCursor *c = [NSCursor arrowCursor];
     if ((hcur & 0xFF000000ULL) == 0x05000000ULL) {
@@ -665,9 +673,6 @@ static void rt_platform_set_cursor(uint64_t hcur) {
     } else if ((hcur & 0xFF000000ULL) == 0x07000000ULL) {
         NSCursor *rc = rt_res_ns_cursor(hcur);
         if (rc) c = rc;
-    } else if (hcur == 0) {
-        [NSCursor hide];
-        return;
     }
     [c set];
 }
