@@ -3,7 +3,7 @@
    WS_EX_MDICHILD, the activation messages in Windows' order, WM_MDIGETACTIVE and its maximized
    flag, WM_MDINEXT, maximize and restore, the frame title while a child is maximized, the
    window menu, DefFrameProc's WM_COMMAND and WM_SIZE, TranslateMDISysAccel, WM_MDIDESTROY and
-   tiling. Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
+   tiling; and the desktop window's DC, which MFC reads before it creates its frame. Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
 #include "glue_common.h"
 
 #define FIRST_CHILD 50000
@@ -98,6 +98,15 @@ static BOOL key(UINT msg, WPARAM vk) {
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     HINSTANCE inst = GetModuleHandleW(NULL);
+
+    /* MFC measures fonts on the desktop window's DC before it creates its frame */
+    HDC sdc = GetDC(GetDesktopWindow());
+    check("desktop_dc", sdc != NULL && GetDeviceCaps(sdc, LOGPIXELSY) == 96);
+    if (sdc) ReleaseDC(GetDesktopWindow(), sdc);
+    sdc = GetWindowDC(GetDesktopWindow());
+    check("desktop_window_dc", sdc != NULL);
+    if (sdc) ReleaseDC(GetDesktopWindow(), sdc);
+
     WNDCLASSW wc;
     zero(&wc, sizeof wc);
     wc.lpfnWndProc = frame_proc; wc.hInstance = inst; wc.lpszClassName = L"RtMdiFrame";

@@ -163,6 +163,7 @@
     ("rt_api_get_user_object_information_a", "h,i,b3,u,p4>u"),
     ("rt_api_get_user_object_information_w", "h,i,b3,u,p4>u"),
     ("rt_api_get_window", "h,i>h"),
+    ("rt_api_get_window_dc", "h>h"),
     ("rt_api_get_window_long_a", "h,i>i"),
     ("rt_api_get_window_long_w", "h,i>i"),
     ("rt_api_get_window_org_ex", "h,p8>u"),
