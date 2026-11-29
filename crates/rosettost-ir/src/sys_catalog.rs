@@ -465,6 +465,7 @@ sys_table! {
     "kernel32": "GetVersionExW" => SystemInfo, "rt_api_get_version_ex_w", "Windows 10 22H2 (10.0.19045)";
     "ntdll": "RtlGetCurrentPeb" => SystemInfo, "rt_api_rtl_get_current_peb", "the process environment block (TEB+0x60)";
     "ntdll": "RtlGetVersion" => SystemInfo, "rt_api_rtl_get_version", "Windows 10 22H2 (10.0.19045)";
+    "ntdll": "NtQuerySystemInformation" | "ZwQuerySystemInformation" => SystemInfo, "rt_api_nt_query_system_information", "SystemBasicInformation; other classes report STATUS_INVALID_INFO_CLASS";
     "kernel32": "VerifyVersionInfoA" => SystemInfo, "rt_api_verify_version_info_a", "compare with 10.0.19045";
     "kernel32": "VerifyVersionInfoW" => SystemInfo, "rt_api_verify_version_info_w", "compare with 10.0.19045";
     "kernel32": "VerSetConditionMask" => SystemInfo, "rt_api_ver_set_condition_mask", "condition mask bit packing";
@@ -1021,6 +1022,10 @@ sys_table! {
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
+    "combase": "RoInitialize" => SystemInfo, "rt_api_ro_initialize", "the COM apartment count";
+    "combase": "RoUninitialize" => SystemInfo, "rt_api_ro_uninitialize", "the COM apartment count";
+    "combase": "RoActivateInstance" => SystemInfo, "rt_api_ro_activate_instance", "REGDB_E_CLASSNOTREG, no runtime classes";
+    "combase": "RoGetActivationFactory" => SystemInfo, "rt_api_ro_get_activation_factory", "REGDB_E_CLASSNOTREG, no runtime classes";
     "ole32": "CoCreateInstance" => SystemInfo, "rt_api_co_create_instance", "REGDB_E_CLASSNOTREG: no COM servers";
     "ole32": "CoTaskMemAlloc" => SystemInfo, "rt_api_co_task_mem_alloc", "heap block";
     "ole32": "CoTaskMemRealloc" => SystemInfo, "rt_api_co_task_mem_realloc", "heap block";
@@ -1244,11 +1249,20 @@ mod tests {
     }
 
     #[test]
-    fn combase_and_the_com_api_set_fold_into_ole32() {
+    fn combase_and_the_com_api_set_find_the_ole32_com_basics() {
         for dll in ["combase.dll", "api-ms-win-core-com-l1-1-0.dll"] {
             let spec = lookup_api(dll, &ImportSymbol::ByName("CoTaskMemFree".into()))
                 .unwrap_or_else(|| panic!("{dll}"));
             assert_eq!(spec.lowering_symbol, "rt_api_co_task_mem_free");
+            // and the COM basics the GUI catalog lowers
+            for (name, sym) in [
+                ("CoGetMalloc", "rt_api_co_get_malloc"),
+                ("CoSetProxyBlanket", "rt_api_co_set_proxy_blanket"),
+            ] {
+                let spec = lookup_api(dll, &ImportSymbol::ByName(name.into()))
+                    .unwrap_or_else(|| panic!("{dll}!{name}"));
+                assert_eq!(spec.lowering_symbol, sym);
+            }
         }
         // The other core API sets still fold into kernel32.
         assert!(

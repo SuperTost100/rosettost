@@ -986,7 +986,8 @@ fn x86_dynamic_extra_pop(imp: &rosettost_ir::ResolvedImport) -> Option<u32> {
 fn is_kernel32_family(dll_lower: &str) -> bool {
     dll_lower == "kernel32.dll"
         || dll_lower == "kernelbase.dll"
-        || dll_lower.starts_with("api-ms-win-core-")
+        || (dll_lower.starts_with("api-ms-win-core-")
+            && !dll_lower.starts_with("api-ms-win-core-winrt-"))
 }
 
 /// The system DLLs, other than kernel32, whose lowered APIs the program reaches, sorted: their
