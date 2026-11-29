@@ -1,7 +1,6 @@
 //! Programs Rosettost can't translate ahead of time must fail with an explanation, not crash:
-//! code generated at run time (JIT compilers) and packed executables. Go programs are
-//! recognized by their build information, which the same tests check. Each fixture in
-//! `tests/fixtures/limit_*.c` is cross-compiled with MinGW.
+//! code generated at run time (JIT compilers), packed executables, and Go code without a Go
+//! function table. Each fixture in `tests/fixtures/limit_*.c` is cross-compiled with MinGW.
 
 mod common;
 
@@ -153,14 +152,17 @@ fn a_packer_section_name_alone_only_warns() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A packed companion DLL blocks the program too, and the message names the DLL. A Go DLL is
-/// translated with the program.
+/// A packed companion DLL, or one with Go code but no Go function table, blocks the program
+/// too, and the message names the DLL.
 #[test]
-fn packed_dlls_are_named_and_go_dlls_translated() {
+fn packed_and_tableless_go_dlls_are_named() {
     let tmp = fresh_dir("dlls");
     for (define, want) in [
-        ("-DPACKED_DLL", Some("limitlib.dll is packed with UPX")),
-        ("-DGO_DLL", None),
+        ("-DPACKED_DLL", "limitlib.dll is packed with UPX"),
+        (
+            "-DGO_DLL",
+            "Go 1.18 or later is needed (limitlib.dll has Go code)",
+        ),
     ] {
         let Some(_) = build(
             &tmp,
@@ -179,27 +181,16 @@ fn packed_dlls_are_named_and_go_dlls_translated() {
             return;
         };
         let report = text(&rosettost(&["inspect"], &exe, None));
-        let bin = tmp.join("host");
-        let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
+        assert!(
+            report.trim_end().ends_with("Status: BLOCKED"),
+            "{define}: {report}"
+        );
+        let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&tmp.join("host")));
         let msg = text(&conv);
-        if let Some(want) = want {
-            assert!(
-                report.trim_end().ends_with("Status: BLOCKED"),
-                "{define}: {report}"
-            );
-            assert!(
-                !conv.status.success() && msg.contains(want),
-                "{define}: {msg}"
-            );
-        } else {
-            // A Go DLL makes the whole program resumable; limit_value() returns 3.
-            assert!(
-                report.contains("go_runtime") && report.trim_end().ends_with("Status: READY"),
-                "{define}: {report}"
-            );
-            assert!(conv.status.success(), "{define}: {msg}");
-            assert_eq!(Command::new(&bin).status().unwrap().code(), Some(3));
-        }
+        assert!(
+            !conv.status.success() && msg.contains(want),
+            "{define}: {msg}"
+        );
     }
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -210,17 +201,21 @@ fn go_programs_are_recognized_by_their_build_information() {
     let Some(exe) = build_exe(&tmp, "limit_go_marker_win64") else {
         return;
     };
-    // An x64 Go program is translated resumable and runs.
+    // The record alone, without a Go function table, is refused with the reason. Real Go
+    // programs, which have both, run (e2e_go).
     let report = text(&rosettost(&["inspect"], &exe, None));
     assert!(
-        report.contains("go_runtime") && report.trim_end().ends_with("Status: READY"),
+        report.contains("go_runtime")
+            && report.contains("go_no_function_table")
+            && report.trim_end().ends_with("Status: BLOCKED"),
         "{report}"
     );
-    let bin = tmp.join("go");
-    let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
-    assert!(conv.status.success(), "{}", text(&conv));
-    // ExitProcess(go_buildinfo[1]), the space after the marker's 0xff.
-    assert_eq!(Command::new(&bin).status().unwrap().code(), Some(32));
+    let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&tmp.join("go")));
+    let msg = text(&conv);
+    assert!(
+        !conv.status.success() && msg.contains("Go 1.18 or later is needed: no Go function table"),
+        "{msg}"
+    );
 
     // The marker bytes outside the program's sections (appended to the file) are no record.
     let Some(plain) = build_exe(&tmp, "limit_adata_win64") else {

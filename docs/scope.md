@@ -169,7 +169,7 @@ A Go program gets these defaults in its environment, unless the user set the var
 
 | Variable | Default | Why |
 | --- | --- | --- |
-| `GODEBUG` | `asyncpreemptoff=1` | The runtime preempts a goroutine that runs too long by suspending its thread and changing its registers, and `SuspendThread` fails here with `ERROR_NOT_SUPPORTED`. Goroutines are still preempted at function calls, so only a loop without calls keeps its thread until it ends. |
+| `GODEBUG` | `asyncpreemptoff=1` | The runtime preempts a goroutine that runs too long by suspending its thread and changing its registers, and `SuspendThread` fails here with `ERROR_NOT_SUPPORTED`. Goroutines are still preempted at function calls. A loop without calls keeps its thread until it ends, and because the garbage collector's stop-the-world phases wait for it, every other goroutine waits too. |
 | `PATHEXT` | `;` | os/exec on Windows only starts a file whose extension `PATHEXT` lists, and Mac programs have none. With an empty list, `exec.Command("/bin/echo")` starts `/bin/echo`, and `exec.Command("echo")` finds it on the `PATH`. |
 | `USERPROFILE` | `$HOME`, as `C:\...` | `os.UserHomeDir` reads it. |
 | `APPDATA` and `LOCALAPPDATA` | `$HOME/Library/Application Support`, as `C:\...` | `os.UserConfigDir` and `os.UserCacheDir` read them, and programs that keep settings or a cache stop without them (restic with `%LocalAppData% is not defined`). It is the folder `SHGetFolderPath` gives for both. |
@@ -179,6 +179,7 @@ Go reaches most Windows APIs through `LoadLibrary` and `GetProcAddress`, with na
 These parts don't work yet:
 
 - ARM64 and x86 Go programs are refused, because only the x64 lifter generates resumable code.
+- Go programs built with Go before 1.18 are refused, because the translator reads the function table (`runtime.pclntab`) that Go 1.18 and later write to find where the runtime continues.
 - HTTPS: `crypto/x509` verifies certificates with the Windows chain engine (`CertGetCertificateChain`), which Rosettost doesn't have, so the program panics with `Failed to find CertGetCertificateChain procedure in crypt32.dll` when it first verifies a certificate.
 - A nil pointer dereference ends the program as an unhandled access violation instead of a Go panic, because a host `SIGSEGV` has no precise guest instruction (see [Exceptions](#exceptions)). An integer divided by zero panics as on Windows.
 - `AcceptEx` that also reads the first data and `ConnectEx` that also sends some fail with `WSAEOPNOTSUPP`. Go uses neither.

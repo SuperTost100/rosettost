@@ -254,13 +254,14 @@ static uint64_t rt_sd_field(const uint8_t *sd, int which) { /* 0 owner, 1 group,
     uint64_t p = 0; memcpy(&p, sd + 8 + 8 * which, 8); return p;
 }
 
-/* GetSecurityDescriptorLength, as RtlLengthSecurityDescriptor computes it: the 20-byte
-   self-relative header plus the owner, the group and the ACLs the descriptor has, each rounded
-   up to 4 bytes, in either form. It reads only the descriptor, which may be a copy the program
-   made (Go's x/sys/windows copies the one GetNamedSecurityInfo returns). */
+/* GetSecurityDescriptorLength, as RtlLengthSecurityDescriptor computes it: the header (20 bytes
+   self-relative, sizeof(SECURITY_DESCRIPTOR), which is 40, absolute) plus the owner, the group
+   and the ACLs the descriptor has, each rounded up to 4 bytes. It reads only the descriptor,
+   which may be a copy the program made (Go's x/sys/windows copies the one GetNamedSecurityInfo
+   returns). */
 static uint32_t rt_sd_length(const uint8_t *sd) {
     uint16_t ctl = 0; memcpy(&ctl, sd + 2, 2);
-    uint32_t len = 20;
+    uint32_t len = (ctl & 0x8000u) ? 20u : 40u; /* SE_SELF_RELATIVE */
     for (int which = 0; which < 4; which++) {
         if (which == 2 && !(ctl & 0x10u)) continue; /* SE_SACL_PRESENT */
         if (which == 3 && !(ctl & 0x4u)) continue;  /* SE_DACL_PRESENT */

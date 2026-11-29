@@ -2236,6 +2236,8 @@ mod tests {
                 packed_module: None,
                 is_go: false,
                 go_module: None,
+                go_without_table: false,
+                go_without_table_module: None,
                 relocs_stripped: false,
                 relocs_stripped_unsupported: false,
                 has_tls: false,

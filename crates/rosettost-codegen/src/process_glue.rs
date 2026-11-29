@@ -1426,6 +1426,7 @@ static uint64_t rt_win_create_pipe_ex(uint64_t *r_out, uint64_t *w_out, const ui
 static void rt_fd_set_async(int fd);
 static bool rt_pipe_cancel_io(int fd, const uint8_t *ov, uint64_t tid);
 static bool rt_async_read_closer(uint64_t h);
+static void rt_pipe_install_cancel_hook(void);
 
 /* --- Anonymous pipes through the NT calls, as Rust's std makes them: NtOpenFile opens the pipe
    file system (\??\PIPE\), NtCreateNamedPipeFile under it with no name creates an unnamed pipe,
@@ -1644,7 +1645,7 @@ static uint64_t rt_win_create_named_pipe(const char *name, uint32_t open_mode, u
     g_pipe_inst[fd].conn_pending = false;
     g_pipe_inst[fd].conn_cancel = false;
     rt_mark_win_pipe(fd, true);
-    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+    rt_pipe_install_cancel_hook();
     pthread_mutex_unlock(&g_pipe_mu);
     g_last_error = 0;
     return RT_HANDLE_FD_OFFSET + (uint64_t)fd;
@@ -1838,11 +1839,22 @@ static bool rt_async_read_start(int fd, void *buf, uint32_t len, void *ov) {
 }
 
 /* CancelIo(Ex): a pending connect or a pending read. */
+/* The cancel hook that was installed before the pipes' (the sockets'), which CancelIoEx on a
+   handle that isn't a pipe still needs. */
+static bool (*g_pipe_prev_cancel_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
 static bool rt_pipe_cancel_io(int fd, const uint8_t *ov, uint64_t tid) {
     bool a = rt_pipe_cancel_connect(fd, ov, tid);
     bool b = rt_async_read_cancel(fd, ov, tid);
-    return a || b;
+    bool prev = g_pipe_prev_cancel_hook && g_pipe_prev_cancel_hook(fd, ov, tid);
+    return a || b || prev;
 }
+static pthread_once_t g_pipe_cancel_once = PTHREAD_ONCE_INIT;
+static void rt_pipe_install_cancel_hook_once(void) {
+    g_pipe_prev_cancel_hook = g_rt_cancel_io_hook;
+    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+}
+/* Installs rt_pipe_cancel_io in front of the hook already there, once. */
+static void rt_pipe_install_cancel_hook(void) { pthread_once(&g_pipe_cancel_once, rt_pipe_install_cancel_hook_once); }
 
 /* Closing a handle cancels its pending read first (typed closers run before the close). */
 static bool rt_async_read_closer(uint64_t h) {
@@ -1865,7 +1877,7 @@ static void rt_fd_set_async(int fd) {
     rt_register_typed_closer(rt_async_read_closer);
     g_rt_async_read_hook = rt_async_read_start;
     g_rt_fd_async_hook = rt_fd_is_async;
-    g_rt_cancel_io_hook = rt_pipe_cancel_io;
+    rt_pipe_install_cancel_hook();
     __atomic_store_n(&g_fd_async[fd], 1, __ATOMIC_RELEASE);
 #else
     (void)fd;

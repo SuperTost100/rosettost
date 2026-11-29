@@ -310,6 +310,8 @@ void entry(void) {
     BOOL present = FALSE, defaulted = TRUE; PACL dacl = (PACL)1;
     check("security_descriptor", InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) && SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE)
           && GetSecurityDescriptorDacl(&sd, &present, &dacl, &defaulted) && present && dacl == NULL && !defaulted);
+    /* An absolute descriptor's length starts at its own size, a self-relative one's at 20. */
+    check_num("sd_length_absolute", GetSecurityDescriptorLength(&sd) == sizeof(SECURITY_DESCRIPTOR), GetSecurityDescriptorLength(&sd));
     PSECURITY_DESCRIPTOR psd = NULL; ULONG sdlen = 0;
     check("sddl", ConvertStringSecurityDescriptorToSecurityDescriptorW(L"O:BAD:P(A;OICI;GA;;;WD)(A;;0x1200a9;;;BU)", SDDL_REVISION_1, &psd, &sdlen) && sdlen > 20);
     PSID owner = NULL; BOOL od = TRUE;

@@ -115,6 +115,12 @@ pub struct CompatibilityReport {
     pub is_go: bool,
     /// The companion DLL with Go code, when it isn't the main executable.
     pub go_module: Option<String>,
+    /// A module with Go code but no Go function table (`runtime.pclntab`, which Go 1.18 and
+    /// later write). Without it the translator doesn't know where the runtime continues, so
+    /// the program is refused.
+    pub go_without_table: bool,
+    /// That module, when it isn't the main executable.
+    pub go_without_table_module: Option<String>,
     pub relocs_stripped: bool,
     /// A module without relocations can't be placed at its preferred base. A main executable
     /// without relocations is supported: an x64 one is mapped at its preferred base when the
@@ -140,6 +146,7 @@ impl CompatibilityReport {
             && !self.is_dotnet
             && self.packer.is_none()
             && !(self.is_go && self.architecture != Architecture::X64)
+            && !self.go_without_table
             && !self.is_dll
             && self.entry_point_executable
             && !self.relocs_stripped_unsupported
@@ -1311,6 +1318,9 @@ pub fn audit_pe_graph(
     let (is_go, go_module) = modules()
         .find(|(_, m)| m.is_go)
         .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
+    let (go_without_table, go_without_table_module) = modules()
+        .find(|(_, m)| m.is_go && m.go_funcs.is_empty())
+        .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
@@ -1338,6 +1348,8 @@ pub fn audit_pe_graph(
         packed_module,
         is_go,
         go_module,
+        go_without_table,
+        go_without_table_module,
         relocs_stripped: any_relocs_stripped,
         relocs_stripped_unsupported,
         has_tls: any_tls,

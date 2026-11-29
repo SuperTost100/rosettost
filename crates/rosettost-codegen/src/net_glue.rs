@@ -742,7 +742,7 @@ typedef struct RtSockOp {
     uint32_t *flags_out;
     int accept_fd;          /* AcceptEx: the socket that becomes the connection */
     uint8_t *abuf;          /* AcceptEx: where the two addresses go */
-    uint32_t alocal;
+    uint32_t alocal, aremote; /* AcceptEx: the sizes of the local and the remote address blocks */
 } RtSockOp;
 static RtSockOp *g_sock_ops = NULL;
 static pthread_mutex_t g_sock_ops_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -829,11 +829,22 @@ static int rt_sock_op_try(RtSockOp *op, uint32_t *status, uint32_t *bytes) {
         if (poll(&pf, 1, 0) <= 0) return 0;
         struct sockaddr_storage peer; socklen_t pl = sizeof(peer);
         int nfd;
+        /* The poller holds g_sock_ops_mu, so the accept must not wait: the connection poll saw
+           can be gone (reset, or taken by another thread). The listener is non-blocking for it. */
+        int lfl = fcntl(op->fd, F_GETFL);
+        bool toggle = lfl >= 0 && !(lfl & O_NONBLOCK);
+        if (toggle) fcntl(op->fd, F_SETFL, lfl | O_NONBLOCK);
         do nfd = accept(op->fd, (struct sockaddr*)&peer, &pl); while (nfd < 0 && errno == EINTR);
-        if (nfd < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; *status = rt_sock_errno_status(errno); return 1; }
-        /* The connection takes the place of the socket the caller made for it. */
+        int aerr = errno;
+        if (toggle) fcntl(op->fd, F_SETFL, lfl);
+        if (nfd < 0) { if (aerr == EAGAIN || aerr == EWOULDBLOCK || aerr == ECONNABORTED) return 0; *status = rt_sock_errno_status(aerr); return 1; }
+        /* The connection takes the place of the socket the caller made for it, which keeps its
+           blocking mode (BSD gives an accepted socket the listener's O_NONBLOCK). */
+        int afl = fcntl(op->accept_fd, F_GETFL);
         if (dup2(nfd, op->accept_fd) < 0) { *status = rt_sock_errno_status(errno); close(nfd); return 1; }
         close(nfd);
+        int nfl = fcntl(op->accept_fd, F_GETFL);
+        if (afl >= 0 && nfl >= 0) fcntl(op->accept_fd, F_SETFL, (nfl & ~O_NONBLOCK) | (afl & O_NONBLOCK));
         fcntl(op->accept_fd, F_SETFD, FD_CLOEXEC);
 #ifdef SO_NOSIGPIPE
         int one = 1; setsockopt(op->accept_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -842,7 +853,7 @@ static int rt_sock_op_try(RtSockOp *op, uint32_t *status, uint32_t *bytes) {
         getsockname(op->accept_fd, (struct sockaddr*)&me, &ml);
         /* Each address block is {int32 length, the Windows sockaddr}, which
            GetAcceptExSockaddrs reads back. */
-        int32_t ll = (int32_t)op->alocal - 4, rl = (int32_t)op->alocal - 4;
+        int32_t ll = (int32_t)op->alocal - 4, rl = (int32_t)op->aremote - 4;
         if (!rt_sa_to_win((struct sockaddr*)&me, op->abuf + 4, &ll)) ll = 0;
         if (!rt_sa_to_win((struct sockaddr*)&peer, op->abuf + op->alocal + 4, &rl)) rl = 0;
         memcpy(op->abuf, &ll, 4);
@@ -1005,7 +1016,7 @@ static uint32_t rt_wsa_accept_ex(uint64_t ls, uint64_t as, uint8_t *buf, uint32_
     if (recv_len) { g_last_error = 10045; return 0; }
     RtSockOp *op = rt_sock_op_new(RT_SOP_ACCEPT, lfd, ov);
     if (!op) return 0;
-    op->accept_fd = afd; op->abuf = buf; op->alocal = local_len < remote_len ? local_len : remote_len;
+    op->accept_fd = afd; op->abuf = buf + recv_len; op->alocal = local_len; op->aremote = remote_len;
     if (bytes) *bytes = 0;
     return rt_sock_op_start(op, bytes) == 0 ? 1u : 0u;
 }

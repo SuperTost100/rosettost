@@ -403,6 +403,13 @@ impl PeFile {
         } else {
             Vec::new()
         };
+        if is_go && go_funcs.is_empty() {
+            warnings.push(PackerWarning {
+                kind: "go_no_function_table".to_string(),
+                detail: "no Go function table (runtime.pclntab) was found, which Go 1.18 and later write: the translator needs it to know where the Go runtime continues, so this program can't be translated"
+                    .to_string(),
+            });
+        }
         if is_go {
             warnings.push(PackerWarning {
                 kind: "go_runtime".to_string(),

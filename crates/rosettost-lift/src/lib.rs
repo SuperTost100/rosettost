@@ -58,6 +58,14 @@ pub enum LiftError {
         dll: Option<String>,
     },
     #[error(
+        "Go 1.18 or later is needed{dll}: no Go function table (runtime.pclntab) was found, and the translator needs it to know where the Go runtime continues",
+        dll = dll.as_ref().map(|d| format!(" ({d} has Go code)")).unwrap_or_default()
+    )]
+    GoWithoutTable {
+        /// The companion DLL with Go code, when it isn't the executable.
+        dll: Option<String>,
+    },
+    #[error(
         "resumable translation (ROSETTOST_RESUMABLE=1) is only implemented for x64 programs so far, not {0}"
     )]
     ResumableUnsupported(&'static str),
@@ -353,6 +361,11 @@ pub fn lift_pe_to_sink(
         return Err(LiftError::GoUnsupported {
             arch: pe.architecture.display_name(),
             dll: report.go_module.clone(),
+        });
+    }
+    if report.go_without_table {
+        return Err(LiftError::GoWithoutTable {
+            dll: report.go_without_table_module.clone(),
         });
     }
     if report.is_dll {
