@@ -628,7 +628,7 @@ pub(crate) fn resume_prologue(combined_fn_rva: u32, targets: &[u32]) -> Vec<Stri
     let mut v = vec![
         "rt_eh_frame_push(&_ehf, c, _mod_base);".to_string(),
         "if (__builtin_expect(_setjmp(_ehf.jb) != 0, 0)) {".to_string(),
-        "switch (_ehf.resume - _mod_base) {".to_string(),
+        "switch (rt_eh_resume_pc - _mod_base) {".to_string(),
     ];
     for t in targets {
         v.push(format!("case 0x{t:x}ULL: goto L_{t:x};"));
@@ -640,8 +640,9 @@ pub(crate) fn resume_prologue(combined_fn_rva: u32, targets: &[u32]) -> Vec<Stri
     v
 }
 
-/// Gives the resume record and the setjmp record of one function the same frame identity.
-pub(crate) const PAIR_WITH_SETJMP: &str = "{ const void *_lo = (const void *)&_ehf < (const void *)&_sjf ? (const void *)&_ehf : (const void *)&_sjf; _ehf.low = _lo; _sjf.low = _lo; }";
+/// Gives the resume record and the setjmp record of one function the same frame identity. The
+/// two records are distinct objects, so their addresses are compared as integers.
+pub(crate) const PAIR_WITH_SETJMP: &str = "{ uintptr_t _e = (uintptr_t)&_ehf, _s = (uintptr_t)&_sjf; const void *_lo = (const void *)(_e < _s ? _e : _s); _ehf.low = _lo; _sjf.low = _lo; }";
 
 /// The declaration of the jump point record; it must come before any label.
 pub(crate) const RESUME_FRAME_DECL: &str =
@@ -781,6 +782,18 @@ mod tests {
         assert_eq!(c.fh4_unsigned(), Some(20_000_000));
         assert_eq!(c.fh4_unsigned(), Some(0xdead_beef));
         assert_eq!(c.rva, rva + enc.len() as u32);
+    }
+
+    /// After the longjmp, the jump point reads the resume address from the thread: the frame
+    /// record is a non-volatile automatic object, so a field changed after `_setjmp` has no
+    /// defined value there.
+    #[test]
+    fn resume_prologue_reads_the_resume_address_from_the_thread() {
+        let v = resume_prologue(0x2000, &[0x2010]).join("\n");
+        assert!(
+            v.contains("switch (rt_eh_resume_pc - _mod_base)") && !v.contains(".resume"),
+            "{v}"
+        );
     }
 
     #[test]

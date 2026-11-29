@@ -177,13 +177,14 @@ __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
 #ifdef RT_ARCH_ARM64
     rt_a64_sj_drop_below(limit);
 #endif
-    f->resume = RT_EH_PC(ctx);
+    rt_eh_resume_pc = RT_EH_PC(ctx);
     _longjmp(f->jb, 1); /* pairs with the _setjmp in the lifted function */
 }
 
 void rt_eh_no_resume_label(RtEhFrame *f, uint32_t fn_rva) {
     char at[160];
-    rt_eh_describe(f->resume, at, sizeof(at));
+    (void)f;
+    rt_eh_describe(rt_eh_resume_pc, at, sizeof(at));
     fflush(stdout);
     fprintf(stderr, "[rosettost trap] an exception handler continues at %s, which lifted function fn_%x has no resume point for\n", at, fn_rva);
     rt_run_exit_hook();

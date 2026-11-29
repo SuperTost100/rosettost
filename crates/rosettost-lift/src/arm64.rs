@@ -1387,8 +1387,12 @@ fn classify_nonlocal(fn_rva: u32, insns: &BTreeMap<u32, u32>) -> Option<NonLocal
 
 const A64_SETJMP_PREPARE: &str = "rt_a64_sj_prepare(";
 const EH_CAPTURE_CONTEXT: &str = "rt_api_eh_capture_context";
-/// Gives the resume record and the guest-setjmp record of one function the same identity.
-const PAIR_WITH_A64_SETJMP: &str = "{ const void *_lo = (const void *)&_ehf < (const void *)&_a64sjf ? (const void *)&_ehf : (const void *)&_a64sjf; _ehf.low = _lo; _a64sjf.low = _lo; }";
+/// Gives the resume record and the guest-setjmp record of one function the same identity. The
+/// two records are distinct objects, so their addresses are compared as integers.
+const PAIR_WITH_A64_SETJMP: &str = "{ uintptr_t _e = (uintptr_t)&_ehf, _s = (uintptr_t)&_a64sjf; const void *_lo = (const void *)(_e < _s ? _e : _s); _ehf.low = _lo; _a64sjf.low = _lo; }";
+/// The function's guest-setjmp record (see `RtA64SjFrame` in the ARM64 glue).
+const A64_SETJMP_FRAME_DECL: &str =
+    "volatile RtA64SjFrame _a64sjf __attribute__((cleanup(rt_a64_sj_frame_end))) = { 0 };";
 
 fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     let rva_offset = ctx.rva_offset;
@@ -1440,11 +1444,7 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     let has_setjmp = body.iter().any(|s| s.contains(A64_SETJMP_PREPARE));
     if has_setjmp {
         // Where the setjmps in this function register; it unregisters when the function returns.
-        body.insert(
-            0,
-            "RtA64SjFrame _a64sjf __attribute__((cleanup(rt_a64_sj_frame_end))) = { 0 };"
-                .to_string(),
-        );
+        body.insert(0, A64_SETJMP_FRAME_DECL.to_string());
     }
     if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
         if has_setjmp {
@@ -2808,6 +2808,20 @@ mod tests {
         let mut out = Vec::new();
         lift_arm64_word(&ctx, rva, insns[&rva], &mut out);
         out.join("\n")
+    }
+
+    /// The guest-setjmp record changes after `_setjmp` (a second setjmp in the function adds an
+    /// entry), so it must be volatile to keep that change across a longjmp back to the first.
+    /// The frame records are ordered by their addresses as integers.
+    #[test]
+    fn setjmp_frame_record_survives_the_longjmp() {
+        assert!(A64_SETJMP_FRAME_DECL.starts_with("volatile RtA64SjFrame _a64sjf "));
+        for pair in [PAIR_WITH_A64_SETJMP, crate::x64::eh::PAIR_WITH_SETJMP] {
+            assert!(
+                pair.contains("(uintptr_t)&_ehf") && !pair.contains("(const void *)&"),
+                "{pair}"
+            );
+        }
     }
 
     #[test]

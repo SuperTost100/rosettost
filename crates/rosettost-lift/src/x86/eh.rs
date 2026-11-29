@@ -457,7 +457,7 @@ pub(crate) fn resume_prologue(combined_fn_rva: u32, targets: &[u32]) -> Vec<Stri
             targets.len()
         ),
         "if (__builtin_expect(_setjmp(_ehf.jb) != 0, 0)) {".to_string(),
-        "switch ((uint32_t)_ehf.resume - _mod_va) {".to_string(),
+        "switch ((uint32_t)rt_eh_resume_pc - _mod_va) {".to_string(),
     ];
     for t in targets {
         v.push(format!("case 0x{t:x}u: goto L_{t:x};"));
@@ -551,5 +551,10 @@ mod tests {
             "{v}"
         );
         assert!(v.contains("case 0x2040u: goto L_2040;"), "{v}");
+        // The resume address comes from the thread, not from the frame changed after _setjmp.
+        assert!(
+            v.contains("switch ((uint32_t)rt_eh_resume_pc - _mod_va)") && !v.contains(".resume"),
+            "{v}"
+        );
     }
 }

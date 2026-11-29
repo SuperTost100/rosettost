@@ -179,7 +179,8 @@ void rt_eh_frame_unlink(RtEhFrame *f) {
 }
 void rt_eh_no_resume_label(RtEhFrame *f, uint32_t fn_rva) {
     char at[160];
-    rt_x86_describe((uint32_t)f->resume, at, sizeof(at));
+    (void)f;
+    rt_x86_describe((uint32_t)rt_eh_resume_pc, at, sizeof(at));
     fflush(stdout);
     fprintf(stderr, "[rosettost trap] an exception handler continues at %s, which lifted function fn_%x has no resume point for\n", at, fn_rva);
     rt_run_exit_hook();
@@ -223,7 +224,7 @@ __attribute__((noreturn)) static void rt_x86_jump(uint32_t ctx, int by_ebp) {
 #ifdef RT_CRT_GLUE
     rt_sj_drop_below(limit);
 #endif
-    f->resume = eip;
+    rt_eh_resume_pc = eip;
     _longjmp(f->jb, 1);
 }
 /* Continue at ctx. When ctx is the state the exception lowering returns with (eip is its
