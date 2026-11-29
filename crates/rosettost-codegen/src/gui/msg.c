@@ -141,7 +141,7 @@ static void rt_msg_post_input(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t
     rt_msg_post_to(rt_queue_of(w->tid, true), hwnd, msg, wp, lp, true);
 }
 
-static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint32_t timeout_ms, bool *timed_out);
+static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint32_t timeout_ms, bool *timed_out, bool block);
 
 /* The receiver's last touch of a sent message (g_q_mu held): a waiting sender takes the result
    and frees it, a SendMessageCallback goes back to the sender's queue, which runs the
@@ -210,11 +210,11 @@ static bool rt_reply_message(uint64_t r) {
 
 static void rt_nsapp_ensure(void); /* cocoa.c: start AppKit on the main thread */
 
-static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint32_t timeout_ms, bool *timed_out) {
+static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint32_t timeout_ms, bool *timed_out, bool block) {
     if (timed_out) *timed_out = false;
     if (hwnd == 0xFFFFu) {
         uint64_t tops[512]; int n = rt_wnd_toplevels(tops, 512);
-        for (int i = 0; i < n; i++) rt_msg_send_ex(tops[i], msg, wp, lp, unicode, timeout_ms, NULL);
+        for (int i = 0; i < n; i++) rt_msg_send_ex(tops[i], msg, wp, lp, unicode, timeout_ms, NULL, block);
         return 0;
     }
     RtWnd *w = rt_wnd(hwnd);
@@ -231,7 +231,8 @@ static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
     pthread_mutex_unlock(&g_q_mu);
     uint64_t deadline = timeout_ms == 0xFFFFFFFFu ? UINT64_MAX : rt_monotonic_ns() + (uint64_t)timeout_ms * 1000000ULL;
     for (;;) {
-        rt_queue_deliver_sent(me);
+        /* SMTO_BLOCK: messages sent to this thread wait until the send is over */
+        if (!block) rt_queue_deliver_sent(me);
         pthread_mutex_lock(&g_q_mu);
         if (s->done) { pthread_mutex_unlock(&g_q_mu); break; }
         if (rt_monotonic_ns() >= deadline) {
@@ -242,7 +243,7 @@ static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
             g_last_error = 1460; /* ERROR_TIMEOUT */
             return 0;
         }
-        if (!me->sent_h && !me->done_h) {
+        if (block || (!me->sent_h && !me->done_h)) {
             if (me->is_main) { pthread_mutex_unlock(&g_q_mu); rt_nsapp_ensure(); pthread_mutex_lock(&g_q_mu); }
             if (me->is_main && rt_platform_active()) {
                 /* The main thread keeps AppKit's queue moving: worker threads may be waiting
@@ -264,7 +265,7 @@ static uint64_t rt_msg_send_ex(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
 }
 
 static uint64_t rt_msg_send(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode) {
-    return rt_msg_send_ex(hwnd, msg, wp, lp, unicode, 0xFFFFFFFFu, NULL);
+    return rt_msg_send_ex(hwnd, msg, wp, lp, unicode, 0xFFFFFFFFu, NULL, false);
 }
 
 /* SendNotifyMessage / SendMessageCallback: no waiting for another thread's window. */

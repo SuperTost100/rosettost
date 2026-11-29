@@ -9,11 +9,15 @@
 #define WM_REPLY (WM_APP + 2)
 #define WM_STOP (WM_APP + 3)
 #define WM_HOLD (WM_APP + 4)
+#define WM_ASK_MAIN (WM_APP + 5)
+#define WM_PING (WM_APP + 6)
 
 static HWND g_worker_wnd;
 static DWORD g_worker_tid, g_main_tid;
 static HANDLE g_ready, g_go_on, g_hold;
 static volatile LONG g_paint_tid;
+static HWND g_main_wnd;
+static volatile LONG g_pings, g_back_ok;
 
 static LRESULT CALLBACK worker_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -31,6 +35,12 @@ static LRESULT CALLBACK worker_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_HOLD: WaitForSingleObject(g_hold, 3000); return 0; /* busy, so it can't paint by itself */
+    case WM_ASK_MAIN: {
+        /* a send back to the main thread while that thread waits for this one */
+        DWORD_PTR r = 0;
+        g_back_ok = (LONG)SendMessageTimeoutW(g_main_wnd, WM_PING, 0, 0, SMTO_NORMAL, 300, &r);
+        return 1;
+    }
     case WM_STOP: DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -50,6 +60,11 @@ static DWORD WINAPI worker(void *p) {
 }
 
 static DWORD WINAPI release_hold(void *p) { (void)p; Sleep(200); SetEvent(g_hold); return 0; }
+
+static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PING) { g_pings++; return 7; }
+    return DefWindowProcW(h, m, w, l);
+}
 
 static volatile LONG g_cb_tid, g_cb_result, g_cb_data;
 static void CALLBACK on_reply(HWND h, UINT m, ULONG_PTR data, LRESULT r) {
@@ -93,6 +108,36 @@ static void cross_thread(void) {
     LONG painted_by = g_paint_tid;
     WaitForSingleObject(releaser, 5000);
     check_num("update_on_owner", painted_by == (LONG)g_worker_tid, (unsigned long long)painted_by);
+
+    /* ShowWindowAsync returns while the worker is busy, and the worker hides its window when
+       it reads its queue again */
+    ResetEvent(g_hold);
+    PostMessageW(g_worker_wnd, WM_HOLD, 0, 0);
+    Sleep(50);
+    DWORD t0 = GetTickCount();
+    BOOL async_ok = ShowWindowAsync(g_worker_wnd, SW_HIDE);
+    DWORD took = GetTickCount() - t0;
+    BOOL still_shown = IsWindowVisible(g_worker_wnd);
+    SetEvent(g_hold);
+    for (int i = 0; i < 200 && IsWindowVisible(g_worker_wnd); i++) Sleep(5);
+    check_num("show_async_does_not_wait", async_ok && still_shown && took < 1000, took);
+    check("show_async_runs_on_owner", !IsWindowVisible(g_worker_wnd));
+
+    /* SMTO_BLOCK: while this thread waits, the worker's send to it isn't delivered (and times
+       out); with SMTO_NORMAL it is */
+    WNDCLASSW mc; zero(&mc, sizeof mc);
+    mc.lpfnWndProc = main_proc; mc.hInstance = GetModuleHandleW(NULL); mc.lpszClassName = L"RtQueueMain";
+    RegisterClassW(&mc);
+    g_main_wnd = CreateWindowExW(0, L"RtQueueMain", L"main", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    g_pings = 0; g_back_ok = -1;
+    DWORD_PTR br = 0;
+    LRESULT bok = SendMessageTimeoutW(g_worker_wnd, WM_ASK_MAIN, 0, 0, SMTO_BLOCK, 3000, &br);
+    check_num("smto_block_no_reentry", bok && br == 1 && g_pings == 0 && g_back_ok == 0, (unsigned long long)g_pings);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {} /* takes the send that timed out */
+    g_pings = 0; g_back_ok = -1;
+    LRESULT nok = SendMessageTimeoutW(g_worker_wnd, WM_ASK_MAIN, 0, 0, SMTO_NORMAL, 3000, &br);
+    check_num("smto_normal_reentry", nok && g_pings == 1 && g_back_ok == 1, (unsigned long long)g_pings);
+    DestroyWindow(g_main_wnd);
 
     /* a window remembers the instance it was created with */
     check("window_hinstance", (HINSTANCE)GetWindowLongPtrW(g_worker_wnd, GWLP_HINSTANCE) == GetModuleHandleW(NULL));

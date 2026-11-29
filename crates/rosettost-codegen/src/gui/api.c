@@ -126,10 +126,14 @@ RT_GUI_API(rt_api_show_window) {
     if (!w) { g_last_error = 1400; GRET(0); return; }
     GRET(rt_wnd_show(w, GI(1)));
 }
+/* ShowWindowAsync: another thread's window gets the command as a private sent message, so
+   this thread doesn't wait for that thread to read its queue. */
 RT_GUI_API(rt_api_show_window_async) {
     RtWnd *w = rt_wnd(GA(0));
     if (!w) { g_last_error = 1400; GRET(0); return; }
-    GRET(rt_wnd_show(w, GI(1)) || true);
+    if (w->tid != rt_myq()->tid) { GRET(rt_msg_send_notify(GA(0), RT_WM_SHOW_ASYNC, (uint64_t)(uint32_t)GI(1), 0, true, 0, 0)); return; }
+    rt_wnd_show(w, GI(1));
+    GRET(1);
 }
 RT_GUI_API(rt_api_update_window) {
     RtWnd *w = rt_wnd(GA(0));
@@ -536,7 +540,7 @@ RT_GUI_API(rt_api_send_message_w) { GRET(rt_msg_send(GA(0), GU(1), GA(2), GA(3),
 static uint64_t rt_send_timeout(CpuState *c, bool wide) {
     bool to = false;
     uint32_t ms = GU(5);
-    uint64_t r = rt_msg_send_ex(GA(0), GU(1), GA(2), GA(3), wide, ms ? ms : 1, &to);
+    uint64_t r = rt_msg_send_ex(GA(0), GU(1), GA(2), GA(3), wide, ms ? ms : 1, &to, (GU(4) & 0x1u) != 0); /* SMTO_BLOCK */
     if (GP(6)) memcpy(GP(6), &r, 8);
     return (to || (!rt_wnd(GA(0)) && GA(0) != 0xFFFFu)) ? 0 : 1;
 }
