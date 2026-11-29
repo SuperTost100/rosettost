@@ -164,7 +164,12 @@ RT_GUI_API(rt_api_begin_defer_window_pos) {
 RT_GUI_API(rt_api_defer_window_pos) {
     RtDefer *d = (RtDefer *)GP(0);
     if (!d || !rt_wnd(GA(1))) { g_last_error = 1400; GRET(0); return; }
-    if (d->n == d->cap) { d->cap *= 2; d->e = realloc(d->e, sizeof(*d->e) * (size_t)d->cap); }
+    if (d->n == d->cap) {
+        /* Windows frees the batch when it can't grow it; the caller then drops it. */
+        void *e = d->cap <= INT32_MAX / 2 ? realloc(d->e, sizeof(*d->e) * (size_t)d->cap * 2) : NULL;
+        if (!e) { free(d->e); free(d); g_last_error = 8; GRET(0); return; } /* ERROR_NOT_ENOUGH_MEMORY */
+        d->e = e; d->cap *= 2;
+    }
     d->e[d->n].hwnd = GA(1); d->e[d->n].after = GA(2); d->e[d->n].x = GI(3); d->e[d->n].y = GI(4);
     d->e[d->n].cx = GI(5); d->e[d->n].cy = GI(6); d->e[d->n].flags = GU(7);
     d->n++;
