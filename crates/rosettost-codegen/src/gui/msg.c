@@ -887,6 +887,9 @@ static bool rt_peek_once(RtQueue *q, uint8_t *out, uint64_t fh, uint32_t lo, uin
     uint32_t qs = flags >> 16; /* PM_QS_* */
     rt_queue_deliver_sent(q);
     pthread_mutex_lock(&g_q_mu);
+    /* What is queued now is no longer new (GetQueueStatus, MsgWaitForMultipleObjects); only a
+       read without filters clears QS_ALLPOSTMESSAGE. */
+    q->qs_new &= (fh || lo || hi) ? 0x100u : 0u;
     RtQMsg *m = NULL;
     if (!qs || (qs & 0x8u)) m = rt_take_from(&q->post_h, &q->post_t, fh, lo, hi, remove);
     /* WM_QUIT comes back whatever range and window the call filters on */
@@ -1050,8 +1053,8 @@ static void rt_wait_message(void) {
     }
 }
 
-/* GetQueueStatus / GetInputState */
-static uint32_t rt_queue_status(uint32_t flags) {
+/* GetQueueStatus / GetInputState. `clear`: the "new" bits it reports stop being new. */
+static uint32_t rt_queue_status_ex(uint32_t flags, bool clear) {
     RtQueue *q = rt_myq();
     rt_queue_deliver_sent(q);
     pthread_mutex_lock(&g_q_mu);
@@ -1064,12 +1067,13 @@ static uint32_t rt_queue_status(uint32_t flags) {
     }
     if (q->sent_h) cur |= 0x40u;
     uint32_t nw = q->qs_new;
-    q->qs_new &= ~flags;
+    if (clear) q->qs_new &= ~flags;
     pthread_mutex_unlock(&g_q_mu);
     if (rt_find_paint(q->tid, 0)) cur |= 0x20u;
     if (rt_timer_next_due(q->tid) <= rt_monotonic_ns()) cur |= 0x10u;
     return ((cur & flags) << 16) | (nw & flags); /* high word: in the queue; low word: new since the last call */
 }
+static uint32_t rt_queue_status(uint32_t flags) { return rt_queue_status_ex(flags, true); }
 
 /* ROSETTOST_GUI_DUMP=<dir>: after each WM_PAINT, write the top-level window's surface to
    <dir>/<hwnd>.ppm, a debugging aid that also works headless. */
@@ -1277,7 +1281,13 @@ static bool rt_caret_show(uint64_t hwnd, bool show) {
     return true;
 }
 
-/* ---- MsgWaitForMultipleObjects ---- */
-static bool rt_gui_queue_has_input(uint32_t wake_mask) {
-    return (rt_queue_status(wake_mask) >> 16) != 0;
+/* ---- MsgWaitForMultipleObjects ----
+   Whether input that `wake_mask` selects arrived since the thread last read its queue, or, with
+   `available` (MWMO_INPUTAVAILABLE), whether any is queued at all.
+   shortcut: a due timer and a window that needs painting count for as long as they last, not
+   only when they are new. Upgrade by setting QS_TIMER in qs_new when a timer comes due. */
+static bool rt_gui_queue_has_input(uint32_t wake_mask, bool available) {
+    uint32_t st = rt_queue_status_ex(wake_mask, false);
+    uint32_t queued = st >> 16, fresh = st & 0xFFFFu;
+    return (available ? queued : (fresh | (queued & 0x30u))) != 0; /* QS_TIMER | QS_PAINT */
 }

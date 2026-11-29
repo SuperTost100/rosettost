@@ -200,6 +200,23 @@ static void hidden_caret(void) {
     check_num("hidden_caret_wait_blocks", g_caret_cpu < 1500000, g_caret_cpu); /* 400 ms waited, under 150 ms of CPU */
 }
 
+/* MsgWaitForMultipleObjects wakes for input that arrived since the queue was last read; input
+   PeekMessage already saw counts only with MWMO_INPUTAVAILABLE. */
+static void msg_wait_new_input(void) {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+    PostThreadMessageW(g_main_tid, WM_APP + 10, 0, 0);
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    DWORD seen = MsgWaitForMultipleObjects(0, NULL, FALSE, 50, QS_ALLINPUT);
+    check_num("msgwait_skips_seen_input", seen == WAIT_TIMEOUT, seen);
+    DWORD avail = MsgWaitForMultipleObjectsEx(0, NULL, 50, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    check_num("msgwait_inputavailable", avail == WAIT_OBJECT_0, avail);
+    PostThreadMessageW(g_main_tid, WM_APP + 10, 0, 0);
+    DWORD fresh = MsgWaitForMultipleObjects(0, NULL, FALSE, 50, QS_ALLINPUT);
+    check_num("msgwait_new_input", fresh == WAIT_OBJECT_0, fresh);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -251,6 +268,7 @@ void entry(void) {
     wait_message();
     hidden_caret();
     queue_status();
+    msg_wait_new_input();
     timers();
     dialogs();
     quit_filter();

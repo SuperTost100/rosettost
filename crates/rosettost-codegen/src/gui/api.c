@@ -694,10 +694,10 @@ RT_GUI_API(rt_api_register_window_message_w) {
 /* MsgWaitForMultipleObjects[Ex]: the queue counts as handle n, so it returns WAIT_OBJECT_0 + n
    when no handle is signaled and the queue holds input that `wake_mask` selects; otherwise it
    behaves like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns once every object is
-   signaled and input is queued, and takes no signal before then.
-   shortcut: waits in slices of at most 15 ms and checks the queue between them (and counts
-   input already queued as new, as MWMO_INPUTAVAILABLE does). Upgrade by waking the kernel-object
-   wait when a message is queued. */
+   signaled and input is queued, and takes no signal before then. Input counts when it is new
+   since the queue was last read, or with MWMO_INPUTAVAILABLE when any is queued.
+   shortcut: waits in slices of at most 15 ms and checks the queue between them. Upgrade by
+   waking the kernel-object wait when a message is queued. */
 static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, uint32_t wake_mask, uint32_t flags) {
     bool alertable = (flags & 2u) != 0;
     uint64_t deadline = rt_deadline_after_ms(ms);
@@ -708,7 +708,7 @@ static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, boo
         if (q->is_main && rt_platform_active()) rt_platform_pump(0);
         /* The queue and the handles are checked after every slice, the last one included, so
            input or a timer that comes due just before the deadline still counts. */
-        bool input = rt_gui_queue_has_input(wake_mask);
+        bool input = rt_gui_queue_has_input(wake_mask, (flags & 4u) != 0); /* MWMO_INPUTAVAILABLE */
         uint32_t r;
         if (!wait_all) {
             r = rt_ko_wait(c, n, hs, false, 0, alertable); /* signaled handles come first */
