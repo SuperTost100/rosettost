@@ -1030,6 +1030,41 @@ fn load_dll_finds_named_dlls_imported_by_other_named_dlls() {
         "chain=42\n",
         "bare names"
     );
+    // A named DLL wins over a file of the same name in a searched folder: here the current
+    // directory holds another plugin_b.dll (b_value 1), and the one named is in b/.
+    gcc(&[
+        "-O2".as_ref(),
+        "-shared".as_ref(),
+        "-nostdlib".as_ref(),
+        "-e".as_ref(),
+        "DllMain".as_ref(),
+        "-DB_VALUE=1".as_ref(),
+        fixtures.join("plugin_b_win64.c").as_os_str(),
+        "-o".as_ref(),
+        dir_c.join("plugin_b.dll").as_os_str(),
+    ]);
+    let bin = tmp.join("chain_named_wins");
+    let conv = Command::new(rosettost_bin())
+        .current_dir(&dir_c)
+        .args(["convert", "--host-binary"])
+        .args(["--load-dll", "plugin_a.dll", "--load-dll"])
+        .arg(&b_dll)
+        .arg(&host)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        conv.status.success(),
+        "named DLL: convert failed: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let run = Command::new(&bin).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "chain=42\n",
+        "the named plugin_b.dll"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }
 

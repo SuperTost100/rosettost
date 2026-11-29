@@ -131,16 +131,20 @@ pub fn discover_companion_dlls(
         main_pe,
         main_pe.architecture,
         search_dirs,
+        &BTreeMap::new(),
         &mut visited,
         &mut ordered,
     )?;
     Ok(ordered)
 }
 
+/// `named` maps the lowercase file names of the DLLs named on the command line to their paths:
+/// an import of one of them takes that file, not one of the same name in `search_dirs`.
 fn collect_dll_deps(
     pe: &PeFile,
     expected_arch: Architecture,
     search_dirs: &[PathBuf],
+    named: &BTreeMap<String, PathBuf>,
     visited: &mut BTreeSet<String>,
     ordered: &mut Vec<(String, PeFile)>,
 ) -> Result<(), LiftError> {
@@ -182,7 +186,11 @@ fn collect_dll_deps(
         if !visited.insert(dll_lower.clone()) {
             continue;
         }
-        let Some(path) = find_file_case_insensitive(search_dirs, &dll_lower) else {
+        let Some(path) = named
+            .get(&dll_lower)
+            .cloned()
+            .or_else(|| find_file_case_insensitive(search_dirs, &dll_lower))
+        else {
             continue;
         };
         let bytes = fs::read(&path).map_err(|source| LiftError::DllIo {
@@ -197,7 +205,7 @@ fn collect_dll_deps(
                 expected: expected_arch.display_name(),
             });
         }
-        collect_dll_deps(&dll_pe, expected_arch, search_dirs, visited, ordered)?;
+        collect_dll_deps(&dll_pe, expected_arch, search_dirs, named, visited, ordered)?;
         ordered.push((dll_lower, dll_pe));
     }
     Ok(())
@@ -206,7 +214,8 @@ fn collect_dll_deps(
 /// Adds DLLs the program loads by name at run time (`LoadLibrary` of a plugin or a Python
 /// extension module), after their own companion DLLs, to the list `discover_companion_dlls`
 /// returned. Every module is linked in at conversion time, so such a DLL has to be named up
-/// front. A DLL already in the list is skipped.
+/// front. A DLL already in the list is skipped, and an import of a named DLL takes the named
+/// file even when a searched folder has another file of that name.
 pub fn add_runtime_dlls(
     main_pe: &PeFile,
     main_exe_name: Option<&str>,
@@ -231,11 +240,15 @@ pub fn add_runtime_dlls(
             dirs.push(parent.to_path_buf());
         }
     }
-    for path in extra {
-        let name = path
-            .file_name()
+    let file_name = |path: &PathBuf| {
+        path.file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    let named: BTreeMap<String, PathBuf> =
+        extra.iter().map(|p| (file_name(p), p.clone())).collect();
+    for path in extra {
+        let name = file_name(path);
         if !visited.insert(name.clone()) {
             continue;
         }
@@ -251,7 +264,14 @@ pub fn add_runtime_dlls(
                 expected: main_pe.architecture.display_name(),
             });
         }
-        collect_dll_deps(&dll_pe, main_pe.architecture, &dirs, &mut visited, dlls)?;
+        collect_dll_deps(
+            &dll_pe,
+            main_pe.architecture,
+            &dirs,
+            &named,
+            &mut visited,
+            dlls,
+        )?;
         dlls.push((name, dll_pe));
     }
     Ok(())
