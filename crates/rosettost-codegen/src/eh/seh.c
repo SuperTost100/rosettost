@@ -523,7 +523,12 @@ static void rt_eh_unhandled(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ct
         k.kind = RT_EH_CALL_PLAIN;
         k.ctx = ctx;
         int32_t r = (int32_t)(uint32_t)rt_eh_call(c, filter, RT_P2U(ptrs), 0, 0, 0, &k);
-        if (r == -1) return;
+        if (r == -1) {
+            /* The filter runs in the outermost frame's handler, whose continue goes through the
+               same check as any other frame's. */
+            if (rec->ExceptionFlags & RT_EH_NONCONTINUABLE) rt_eh_raise_status(c, here, RT_STATUS_NONCONTINUABLE, rec);
+            return;
+        }
         if (r == 1) {
             /* The outermost __except handler: unwind every frame, then ExitProcess. */
             uint32_t code = rec->ExceptionCode;

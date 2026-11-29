@@ -381,7 +381,12 @@ static void rt_x86_unhandled(CpuState *w, uint32_t rec, uint32_t ctx) {
         wr32_x86(ptrs, rec);
         wr32_x86(ptrs + 4, ctx);
         int32_t r = (int32_t)rt_x86_eh_call(&v, filter, &ptrs, 1, 0, 0, RT_X86_GUARD_NONE, 0, NULL);
-        if (r == -1) return;
+        if (r == -1) {
+            /* The filter runs in the outermost frame's handler, whose continue goes through the
+               same check as any other frame's. */
+            if (RT_XR(rec, RT_XR_FLAGS) & RT_EH_NONCONTINUABLE) rt_x86_raise_status(w, RT_STATUS_NONCONTINUABLE, rec);
+            return;
+        }
         if (r == 1) {
             uint32_t code = RT_XR(rec, RT_XR_CODE);
             rt_x86_unwind(&v, 0, 0, rec, 0, 0);

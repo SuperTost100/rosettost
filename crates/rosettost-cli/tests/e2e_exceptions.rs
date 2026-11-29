@@ -339,6 +339,17 @@ fn seh_checks(arch: Arch, name: &str) {
     );
     assert_eq!(out.status.code(), Some(0x42));
 
+    // A top-level filter that continues a noncontinuable exception raises
+    // STATUS_NONCONTINUABLE_EXCEPTION (0xC0000025) instead of resuming after RaiseException.
+    let out = run(&bin, &["continue"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "", "stderr: {stderr}");
+    assert!(
+        stderr.contains("unhandled exception 0xC0000025"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(out.status.code(), Some(0x25));
+
     // An unhandled int3 (brk #0xf000 on ARM64) is EXCEPTION_BREAKPOINT (0x80000003).
     let out = run(&bin, &["breakpoint"]);
     let stderr = String::from_utf8_lossy(&out.stderr);
