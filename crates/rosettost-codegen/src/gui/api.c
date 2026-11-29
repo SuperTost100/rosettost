@@ -548,9 +548,11 @@ RT_GUI_API(rt_api_send_message_callback_a) { GRET(rt_msg_send_notify(GA(0), GU(1
 RT_GUI_API(rt_api_send_message_callback_w) { GRET(rt_msg_send_notify(GA(0), GU(1), GA(2), GA(3), true, GA(4), GA(5))); }
 RT_GUI_API(rt_api_post_message) {
     uint32_t m = GU(1);
+    if (rt_msg_sync_only(m)) { GRET(0); return; }
     GRET(rt_msg_post(GA(0), m, GA(2), GA(3)));
 }
 RT_GUI_API(rt_api_post_thread_message) {
+    if (rt_msg_sync_only(GU(1))) { GRET(0); return; }
     RtQueue *q = rt_queue_of(GU(0), false);
     if (!q) { g_last_error = 1444; GRET(0); return; } /* ERROR_INVALID_THREAD_ID */
     GRET(rt_msg_post_to(q, 0, GU(1), GA(2), GA(3), false));

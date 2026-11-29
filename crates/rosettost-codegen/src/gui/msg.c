@@ -267,6 +267,28 @@ static uint64_t rt_msg_send(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t l
     return rt_msg_send_ex(hwnd, msg, wp, lp, unicode, 0xFFFFFFFFu, NULL);
 }
 
+/* System messages (below WM_USER) whose wParam or lParam points at the caller's memory. The
+   asynchronous calls (PostMessage, PostThreadMessage, and SendNotifyMessage or
+   SendMessageCallback to another thread's window) return before the receiver reads it, so, as
+   on Windows, they refuse these with ERROR_MESSAGE_SYNC_ONLY. Returns true when `msg` is one.
+   shortcut: the general window messages only; the string and rectangle messages of edit, list
+   box and combo box controls still go through. Add them when a program posts one. */
+static bool rt_msg_sync_only(uint32_t msg) {
+    switch (msg) {
+    case 0x0001: case 0x0081:            /* WM_CREATE, WM_NCCREATE */
+    case 0x000C: case 0x000D:            /* WM_SETTEXT, WM_GETTEXT */
+    case 0x0024: case 0x0083:            /* WM_GETMINMAXINFO, WM_NCCALCSIZE */
+    case 0x002B: case 0x002C: case 0x002D: case 0x0039: /* WM_DRAWITEM, WM_MEASUREITEM, WM_DELETEITEM, WM_COMPAREITEM */
+    case 0x0046: case 0x0047:            /* WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED */
+    case 0x004A: case 0x004E: case 0x0053: /* WM_COPYDATA, WM_NOTIFY, WM_HELP */
+    case 0x007C: case 0x007D:            /* WM_STYLECHANGING, WM_STYLECHANGED */
+    case 0x0214: case 0x0216: case 0x0220: /* WM_SIZING, WM_MOVING, WM_MDICREATE */
+        g_last_error = 1159; /* ERROR_MESSAGE_SYNC_ONLY */
+        return true;
+    default: return false;
+    }
+}
+
 /* SendNotifyMessage / SendMessageCallback: no waiting for another thread's window. */
 static bool rt_msg_send_notify(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint64_t cb, uint64_t data) {
     RtWnd *w = rt_wnd(hwnd);
@@ -277,6 +299,8 @@ static bool rt_msg_send_notify(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
         if (cb) rt_gui_call4(cb, hwnd, msg, data, r);
         return true;
     }
+    /* the runtime's own notifications are private messages, above WM_USER */
+    if (rt_msg_sync_only(msg)) return false;
     RtQueue *tq = rt_queue_of(w->tid, true);
     RtSentMsg *s = (RtSentMsg *)rt_gui_xalloc(sizeof(RtSentMsg));
     s->hwnd = hwnd; s->msg = msg; s->wp = wp; s->lp = lp; s->unicode = unicode; s->notify = true;

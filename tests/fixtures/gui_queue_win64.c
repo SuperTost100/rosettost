@@ -94,6 +94,33 @@ static void cross_thread(void) {
     WaitForSingleObject(releaser, 5000);
     check_num("update_on_owner", painted_by == (LONG)g_worker_tid, (unsigned long long)painted_by);
 
+    /* System messages whose parameters are pointers can't go to another thread without waiting:
+       the sender may free the memory before the receiver reads it. */
+    SetLastError(0);
+    BOOL pm = PostMessageW(g_worker_wnd, WM_SETTEXT, 0, (LPARAM)L"x");
+    DWORD pm_err = GetLastError();
+    check_num("post_pointer_message_fails", !pm && pm_err == ERROR_MESSAGE_SYNC_ONLY, pm_err);
+    SetLastError(0);
+    BOOL pt = PostThreadMessageW(g_worker_tid, WM_SETTEXT, 0, (LPARAM)L"x");
+    DWORD pt_err = GetLastError();
+    check_num("post_thread_pointer_message_fails", !pt && pt_err == ERROR_MESSAGE_SYNC_ONLY, pt_err);
+    SetLastError(0);
+    BOOL sn = SendNotifyMessageW(g_worker_wnd, WM_SETTEXT, 0, (LPARAM)L"x");
+    DWORD sn_err = GetLastError();
+    check_num("notify_pointer_message_fails", !sn && sn_err == ERROR_MESSAGE_SYNC_ONLY, sn_err);
+    SetLastError(0);
+    BOOL sc = SendMessageCallbackW(g_worker_wnd, WM_SETTEXT, 0, (LPARAM)L"x", on_reply, 1);
+    DWORD sc_err = GetLastError();
+    check_num("callback_pointer_message_fails", !sc && sc_err == ERROR_MESSAGE_SYNC_ONLY, sc_err);
+    check("notify_scalar_message", SendNotifyMessageW(g_worker_wnd, WM_CB, 0, 0));
+    /* to a window of this thread SendNotifyMessage is a plain send, so the pointer is fine */
+    HWND own = CreateWindowExW(0, L"STATIC", L"a", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    WCHAR txt[8] = { 0 };
+    BOOL own_ok = SendNotifyMessageW(own, WM_SETTEXT, 0, (LPARAM)L"b");
+    GetWindowTextW(own, txt, 8);
+    check("notify_pointer_own_thread", own_ok && txt[0] == L'b' && txt[1] == 0);
+    DestroyWindow(own);
+
     /* a window remembers the instance it was created with */
     check("window_hinstance", (HINSTANCE)GetWindowLongPtrW(g_worker_wnd, GWLP_HINSTANCE) == GetModuleHandleW(NULL));
 
