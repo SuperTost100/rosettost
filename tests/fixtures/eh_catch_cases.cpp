@@ -6,6 +6,8 @@
 //   the current exception cleared, so a later `throw;` works.
 // - A catch nested in a catch of a recursive function: it must run in the frame of its own
 //   recursion level (on ARM64 the runtime finds a catch funclet's parent frame itself).
+// - Catch blocks three deep in one function: catching in the innermost must not end the two
+//   that enclose it.
 typedef unsigned long DWORD;
 typedef void *HANDLE;
 #ifdef _M_IX86
@@ -72,6 +74,26 @@ __declspec(noinline) void recurse(int level) {
     }
 }
 
+// Returns how many caught objects are alive inside the innermost catch block and after it.
+__declspec(noinline) int three_deep_catches() {
+    int inside = -1, after = -1;
+    try {
+        throw Obj(1);
+    } catch (Obj &a) {
+        try {
+            throw Obj(2);
+        } catch (Obj &b) {
+            try {
+                throw 3;
+            } catch (int) {
+                inside = live;
+            }
+            after = live * 10 + (a.v == 1 && b.v == 2);
+        }
+    }
+    return inside * 100 + after;
+}
+
 extern "C" void entry() {
     long got = 0;
     try {
@@ -93,6 +115,9 @@ extern "C" void entry() {
         }
     }
     check(r == 5 && live == 0, "a later rethrow gets its own object");
+
+    check(three_deep_catches() == 221 && live == 0,
+          "a catch inside two running catch blocks of one function leaves both running");
 
     recurse(0);
     check(seen == 507, "a catch nested in a recursive catch runs in its own level's frame");
