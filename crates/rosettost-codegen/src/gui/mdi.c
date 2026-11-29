@@ -57,13 +57,11 @@
 #define SW_MAXIMIZE 3
 #define SW_SHOWNOACTIVATE 4
 #define SW_MINIMIZE 6
+#define SW_SHOWMINNOACTIVE 7
 #define SW_RESTORE 9
 
 #define SIZE_MINIMIZED 1u
 #define SIZE_MAXIMIZED 2u
-
-#define WS_MINIMIZEBOX 0x00020000u
-#define WS_MAXIMIZEBOX 0x00010000u
 
 #define VK_TAB 0x09u
 #define VK_SHIFT 0x10u
@@ -87,6 +85,8 @@ typedef struct {
     uint64_t hwnd;          /* the client */
     uint64_t win_menu;      /* CLIENTCREATESTRUCT.hWindowMenu, or the one WM_MDISETMENU gave */
     uint64_t listed_in;     /* the menu that holds our separator and items now, or 0 */
+    uint32_t listed_ids[RT_MDI_MENU_MAX]; /* the commands of those items */
+    int nlisted;
     uint32_t first_id;      /* CLIENTCREATESTRUCT.idFirstChild */
     uint64_t active;
     uint64_t *kids;         /* documents in ID order */
@@ -148,38 +148,51 @@ static int rt_mdi_zorder(RtMdi *st, uint64_t *out, int max, bool skip_disabled) 
 }
 
 /* ---- the window menu ----
-   After the app's own items: a separator, then "&1 Title" ... for the documents, the active
-   one checked, with the documents' IDs as commands. */
+   After the app's own items: a separator, then "&1 Title" ... for the visible documents, the
+   active one checked, with the documents' IDs as commands. The items are found again by those
+   commands and the separator as the item just before the first of them, so items the app adds
+   after the list don't keep a separator of ours behind. */
+static bool rt_mdi_listed(const RtMdi *st, uint64_t id) {
+    for (int i = 0; i < st->nlisted; i++) if (st->listed_ids[i] == id) return true;
+    return false;
+}
 static void rt_mdi_menu_unlist(RtMdi *st) {
     RtMenu *m = rt_menu(st->listed_in);
     st->listed_in = 0;
-    if (!m) return;
-    for (int i = m->n - 1; i >= 0; i--) {
-        RtMenuItem *it = &m->items[i];
-        if (it->type & MF_POPUP) continue;
-        if (it->id >= st->first_id && it->id < (uint64_t)st->first_id + RT_MDI_MENU_MAX) {
+    if (m) {
+        int first = -1;
+        for (int i = m->n - 1; i >= 0; i--) {
+            RtMenuItem *it = &m->items[i];
+            if ((it->type & (MF_POPUP | MF_SEPARATOR)) || !rt_mdi_listed(st, it->id)) continue;
             free(it->text);
             memmove(m->items + i, m->items + i + 1, sizeof(RtMenuItem) * (size_t)(m->n - i - 1));
             m->n--;
+            first = i;
+        }
+        if (first > 0 && (m->items[first - 1].type & MF_SEPARATOR)) {
+            free(m->items[first - 1].text);
+            memmove(m->items + first - 1, m->items + first, sizeof(RtMenuItem) * (size_t)(m->n - first));
+            m->n--;
         }
     }
-    if (m->n > 0 && (m->items[m->n - 1].type & MF_SEPARATOR)) { free(m->items[m->n - 1].text); m->n--; }
+    st->nlisted = 0;
 }
 static void rt_mdi_menu_list(RtMdi *st) {
     rt_mdi_menu_unlist(st);
     RtMenu *m = rt_menu(st->win_menu);
-    if (m && st->nkids > 0) {
-        rt_menu_insert(m, -1, MF_SEPARATOR, 0, NULL);
-        for (int i = 0; i < st->nkids && i < RT_MDI_MENU_MAX; i++) {
-            RtWnd *k = rt_wnd(st->kids[i]);
-            const uint16_t *title = k && k->text ? k->text : (const uint16_t *)u"";
-            size_t n = rt_wcslen16(title);
-            uint16_t *t = (uint16_t *)rt_gui_xalloc((n + 4) * 2);
-            t[0] = '&'; t[1] = (uint16_t)('1' + i); t[2] = ' ';
-            memcpy(t + 3, title, n * 2);
-            rt_menu_insert(m, -1, MF_STRING | (st->kids[i] == st->active ? MF_CHECKED : 0), st->first_id + (uint32_t)i, t);
-            free(t);
-        }
+    for (int i = 0; m && i < st->nkids && st->nlisted < RT_MDI_MENU_MAX; i++) {
+        RtWnd *k = rt_wnd(st->kids[i]);
+        if (!k || !(k->style & WS_VISIBLE)) continue;
+        if (!st->nlisted) rt_menu_insert(m, -1, MF_SEPARATOR, 0, NULL);
+        const uint16_t *title = k->text ? k->text : (const uint16_t *)u"";
+        size_t n = rt_wcslen16(title);
+        uint16_t *t = (uint16_t *)rt_gui_xalloc((n + 4) * 2);
+        t[0] = '&'; t[1] = (uint16_t)('1' + st->nlisted); t[2] = ' ';
+        memcpy(t + 3, title, n * 2);
+        uint32_t id = st->first_id + (uint32_t)i;
+        rt_menu_insert(m, -1, MF_STRING | (st->kids[i] == st->active ? MF_CHECKED : 0), id, t);
+        free(t);
+        st->listed_ids[st->nlisted++] = id;
         st->listed_in = st->win_menu;
     }
     RtWnd *f = rt_mdi_frame(st);
@@ -218,12 +231,17 @@ static void rt_mdi_sync_title(RtMdi *st) {
    The order Windows uses: the old document gets WM_NCACTIVATE(FALSE) and WM_MDIACTIVATE, the
    new one comes to the top and gets WM_NCACTIVATE(TRUE), the focus (when the frame is the
    active window), then WM_MDIACTIVATE. A maximized state moves to the new document. */
+static bool rt_mdi_is_active(uint64_t client, uint64_t child) {
+    RtMdi *st = rt_mdi_of(client);
+    return st && st->active == child && rt_wnd(child);
+}
 static void rt_mdi_activate(uint64_t client, uint64_t child) {
     RtMdi *st = rt_mdi_of(client);
     if (!st || st->active == child) return;
     if (child && rt_mdi_slot(st, child) < 0) return;
     uint64_t old = st->active;
-    bool carry = old && child && rt_mdi_zoomed(old);
+    RtWnd *ow = rt_wnd(old);
+    bool carry = ow && child && ow->maximized && !ow->destroying; /* a closing one passes it on itself */
     st->active = child;
     if (old && rt_wnd(old)) {
         rt_msg_send(old, WM_NCACTIVATE, 0, 0, true);
@@ -242,10 +260,15 @@ static void rt_mdi_activate(uint64_t client, uint64_t child) {
         }
         RtWnd *cw = rt_wnd(child);
         if (!cw) return;
+        /* After each callback: when it activated another document, that activation did the
+           rest, and going on would take the focus back from it. */
         rt_wnd_set_pos(cw, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); /* HWND_TOP */
-        if (rt_wnd(child)) rt_msg_send(child, WM_NCACTIVATE, 1, 0, true);
-        if (frame_active && rt_wnd(child)) rt_wnd_set_focus(child);
-        if (rt_wnd(child)) rt_msg_send(child, WM_MDIACTIVATE, old, child, true);
+        if (!rt_mdi_is_active(client, child)) return;
+        rt_msg_send(child, WM_NCACTIVATE, 1, 0, true);
+        if (!rt_mdi_is_active(client, child)) return;
+        if (frame_active) rt_wnd_set_focus(child);
+        if (!rt_mdi_is_active(client, child)) return;
+        rt_msg_send(child, WM_MDIACTIVATE, old, child, true);
     }
     st = rt_mdi_of(client);
     if (!st) return;
@@ -308,6 +331,8 @@ static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, 
     RtWnd *cw = rt_wnd(client);
     if (!st || !cw) /* not an MDI client: an ordinary child */
         return rt_wnd_create_one(exstyle, cls_name, cls_atom, title, style, x, y, cx, cy, client, menu, hinst, param, unicode, raw_cls, raw_title);
+    /* the creation callbacks see what the caller asked for (CW_USEDEFAULT, its own style) */
+    void *mcs = rt_mdi_create_params(raw_cls, raw_title, hinst, x, y, cx, cy, style, param);
     /* MDICREATESTRUCT.style: any style under MDIS_ALLCHILDSTYLES, otherwise an overlapped,
        visible child with only these four taken from the caller */
     if (cw->style & MDIS_ALLCHILDSTYLES) style = (style & ~WS_POPUP) | WS_CHILD;
@@ -324,7 +349,6 @@ static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, 
         int k = st->next_default++ % RT_MAX(1, room + 1);
         x = y = k * RT_MDI_STEP;
     }
-    void *mcs = rt_mdi_create_params(raw_cls, raw_title, hinst, x, y, cx, cy, style, param);
     uint64_t id = st->first_id + (uint32_t)st->nkids;
     /* created hidden, then shown, so showing it activates it (WM_CHILDACTIVATE) once it is
        listed. One created with WS_MAXIMIZE is maximized hidden by rt_wnd_create_one */
@@ -342,7 +366,13 @@ static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, 
     st->kids[st->nkids++] = h;
     rt_mdi_renumber(st); /* a document created during this one's WM_CREATE took the ID first */
     rt_mdi_menu_list(st);
-    if (visible && rt_wnd(h)) {
+    if (visible && rt_wnd(h) && (style & WS_MINIMIZE)) {
+        /* shown as an icon, and active only when there is no other document (as minimizing
+           the active one hands the activation on, see DefMDIChildProc's WM_SIZE) */
+        rt_wnd_show(rt_wnd(h), SW_SHOWMINNOACTIVE);
+        st = rt_mdi_of(client);
+        if (st && !st->active && rt_wnd(h)) rt_mdi_activate(client, h);
+    } else if (visible && rt_wnd(h)) {
         rt_wnd_set_pos(rt_wnd(h), 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
         /* a procedure that keeps WM_CHILDACTIVATE from DefMDIChildProc still gets activated */
         st = rt_mdi_of(client);
@@ -352,7 +382,9 @@ static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, 
 }
 
 /* DestroyWindow on a document (wnd.c), before it goes: it leaves the list and the menu, the
-   next document in z-order becomes active, maximized if this one was. */
+   next document in z-order becomes active, maximized if this one was. The closing document is
+   still the active one during the handover, so it gets its deactivation messages and the next
+   one's WM_MDIACTIVATE names it. */
 static void rt_mdi_child_destroying(uint64_t hwnd) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w || !rt_wnd_is_child(w)) return;
@@ -365,16 +397,21 @@ static void rt_mdi_child_destroying(uint64_t hwnd) {
     st->nkids--;
     rt_mdi_renumber(st);
     if (was_active) {
-        st->active = 0;
-        rt_mdi_sync_title(st);
         uint64_t z[1];
-        if (rt_mdi_zorder(st, z, 1, false) == 1) {
-            rt_mdi_activate(client, z[0]);
-            st = rt_mdi_of(client);
-            if (was_zoomed && st && st->active == z[0] && rt_wnd(z[0]) && !rt_mdi_zoomed(z[0])) rt_wnd_show(rt_wnd(z[0]), SW_MAXIMIZE);
-        }
+        uint64_t next = rt_mdi_zorder(st, z, 1, false) == 1 ? z[0] : 0;
+        rt_mdi_activate(client, next);
+        st = rt_mdi_of(client);
+        if (next && was_zoomed && st && st->active == next && rt_wnd(next) && !rt_mdi_zoomed(next)) rt_wnd_show(rt_wnd(next), SW_MAXIMIZE);
+        if (st && st->active == hwnd) { st->active = 0; rt_mdi_sync_title(st); } /* a callback kept it */
     }
     st = rt_mdi_of(client);
+    if (st) rt_mdi_menu_list(st);
+}
+
+/* ShowWindow or SetWindowPos showed or hid a document (wnd.c): the window menu lists the
+   visible ones. */
+static void rt_mdi_child_shown(uint64_t hwnd) {
+    RtMdi *st = rt_mdi_of_child(hwnd);
     if (st) rt_mdi_menu_list(st);
 }
 
@@ -656,11 +693,11 @@ static uint64_t rt_def_mdi_child_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, 
         return r;
     }
     case WM_GETMINMAXINFO: {
-        /* maximized: the client area filled, the borders outside it */
+        /* maximized: the client area filled, the borders and the title bar outside it */
         RtWnd *cw = rt_wnd(client);
         if (lp && cw) {
-            int b = rt_wnd_border(w->style, w->exstyle);
-            int32_t v[4] = { cw->cr.r - cw->cr.l + 2 * b, cw->cr.b - cw->cr.t + 2 * b, -b, -b };
+            int b = rt_wnd_border(w->style, w->exstyle), cap = rt_wnd_child_caption(w->style, w->exstyle);
+            int32_t v[4] = { cw->cr.r - cw->cr.l + 2 * b, cw->cr.b - cw->cr.t + 2 * b + cap, -b, -b - cap };
             memcpy((uint8_t *)(uintptr_t)lp + 8, v, 16);  /* ptMaxSize, ptMaxPosition */
             memcpy((uint8_t *)(uintptr_t)lp + 32, v, 8);  /* ptMaxTrackSize */
         }
@@ -670,9 +707,22 @@ static uint64_t rt_def_mdi_child_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, 
         if (st->active != hwnd) rt_mdi_activate(client, hwnd);
         return 0;
     case WM_SIZE: {
-        /* the frame's title follows the active document's maximized state */
+        /* the frame's title follows the active document's maximized state, and a minimized
+           active document hands the activation to the next one in z-order that isn't */
         uint64_t r = rt_def_window_proc(hwnd, msg, wp, lp, unicode);
-        if ((st = rt_mdi_of(client)) && st->active == hwnd) rt_mdi_sync_title(st);
+        if (!(st = rt_mdi_of(client)) || st->active != hwnd) return r;
+        if (wp == SIZE_MINIMIZED) {
+            uint64_t z[256];
+            int n = rt_mdi_zorder(st, z, 256, true);
+            for (int i = 0; i < n; i++) {
+                RtWnd *k = rt_wnd(z[i]);
+                if (z[i] == hwnd || !k || k->minimized) continue;
+                rt_mdi_activate(client, z[i]);
+                break;
+            }
+            if (!(st = rt_mdi_of(client)) || st->active != hwnd) return r;
+        }
+        rt_mdi_sync_title(st);
         return r;
     }
     case WM_SYSCOMMAND:
@@ -716,6 +766,8 @@ RT_GUI_API(rt_api_translate_mdi_sys_accel) {
     RtWnd *a = rt_wnd(st->active);
     if (!a || (a->style & WS_DISABLED)) { GRET(0); return; }
     uint32_t sc;
+    /* like any accelerator of a menu item, not while the document's Close item is disabled */
+    if (vk == VK_F4 && !rt_sysmenu_item_enabled(st->active, SC_CLOSE)) { GRET(0); return; }
     if (vk == VK_F4) sc = SC_CLOSE;
     else if (vk == VK_F6) sc = (rt_key_state(VK_SHIFT) & 0x8000) ? SC_PREVWINDOW : SC_NEXTWINDOW;
     else { GRET(0); return; }

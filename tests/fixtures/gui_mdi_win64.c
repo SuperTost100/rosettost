@@ -4,18 +4,26 @@
    flag, WM_MDINEXT, maximize and restore, the frame title while a child is maximized, the
    window menu, DefFrameProc's WM_COMMAND and WM_SIZE, TranslateMDISysAccel, WM_MDIDESTROY,
    tiling both ways and WM_CLOSE; and a child that joins its parent's child list only after
-   WM_NCCREATE, which MFC's MDI frames rely on. Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for
-   32-bit x86. */
+   WM_NCCREATE, which MFC's MDI frames rely on. Then the cases around those: a callback that
+   activates another document mid-activation, a disabled Close item and Ctrl+F4, minimizing the
+   active document, documents created minimized or hidden, the window menu after the app adds
+   to it, and a document's own title bar (layout, hit codes, colors, dragging, sizing and its
+   buttons). Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
 #include "glue_common.h"
 
 #define FIRST_CHILD 50000
 #define IDM_TILE 100
 
-static HWND g_frame, g_client;
+static HWND g_frame, g_client, g_client2;
 static HMENU g_winmenu;
 static char g_log[1024];
 static int g_loglen;
 static LONG_PTR g_create_param;
+static int g_create_x;
+static DWORD g_create_style;
+static WPARAM g_last_syscmd;
+/* WM_NCACTIVATE(TRUE) on g_redirect_from activates g_redirect_to, once */
+static HWND g_redirect_from, g_redirect_to;
 static UINT g_child_cmd;
 static HWND g_child_cmd_hwnd;
 
@@ -50,10 +58,20 @@ static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_listed_create = listed(h);
         MDICREATESTRUCTW *mcs = (MDICREATESTRUCTW *)((CREATESTRUCTW *)l)->lpCreateParams;
         g_create_param = mcs ? mcs->lParam : -1;
+        g_create_x = mcs ? mcs->x : 0;
+        g_create_style = mcs ? mcs->style : 0;
         break;
     }
     case WM_CHILDACTIVATE: logc(letter(h)); logs(":ca "); break;
-    case WM_NCACTIVATE: logc(letter(h)); logs(w ? ":nc1 " : ":nc0 "); break;
+    case WM_NCACTIVATE:
+        logc(letter(h)); logs(w ? ":nc1 " : ":nc0 ");
+        if (w && h == g_redirect_from && g_redirect_to) {
+            HWND to = g_redirect_to;
+            g_redirect_to = NULL;
+            SendMessageW(GetParent(h), WM_MDIACTIVATE, (WPARAM)to, 0);
+        }
+        break;
+    case WM_SYSCOMMAND: g_last_syscmd = w; break;
     case WM_SETFOCUS: logc(letter(h)); logs(":sf "); break;
     case WM_KILLFOCUS: logc(letter(h)); logs(":kf "); break;
     case WM_MDIACTIVATE: logc(letter(h)); logs(":ma("); logc(letter((HWND)w)); logc(letter((HWND)l)); logs(") "); break;
@@ -64,6 +82,20 @@ static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static LRESULT CALLBACK frame_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefFrameProcW(h, g_client, m, w, l);
+}
+static LRESULT CALLBACK frame2_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    return DefFrameProcW(h, g_client2, m, w, l);
+}
+/* A child that changes its z-order from WM_NCCREATE, before it is in its parent's list. */
+static LRESULT CALLBACK zorder_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCCREATE) SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    return DefWindowProcW(h, m, w, l);
+}
+/* Children of `p`, stopping at 100 so a list that loops ends. */
+static int count_children(HWND p) {
+    int n = 0;
+    for (HWND c = GetWindow(p, GW_CHILD); c && n < 100; c = GetWindow(c, GW_HWNDNEXT)) n++;
+    return n;
 }
 
 static HWND active(BOOL *maximized) {
@@ -82,6 +114,45 @@ static int menu_text_is(UINT id, const WCHAR *want) {
     t[0] = 0;
     GetMenuStringW(g_winmenu, id, t, 128, MF_BYCOMMAND);
     return wseq(t, want);
+}
+static int menu_text_in(HMENU m, UINT id, const WCHAR *want) {
+    WCHAR t[128];
+    t[0] = 0;
+    GetMenuStringW(m, id, t, 128, MF_BYCOMMAND);
+    return wseq(t, want);
+}
+static int separators(HMENU m) {
+    int n = 0;
+    for (int i = 0; i < GetMenuItemCount(m); i++) if (GetMenuState(m, i, MF_BYPOSITION) & MF_SEPARATOR) n++;
+    return n;
+}
+static HWND active2(void) { return (HWND)SendMessageW(g_client2, WM_MDIGETACTIVE, 0, 0); }
+static LRESULT hit(HWND h, int x, int y) { return SendMessageW(h, WM_NCHITTEST, 0, MAKELPARAM(x, y)); }
+/* The hit codes along the middle of `h`'s title bar from right to left, without HTCAPTION, and
+   the screen x in the middle of each; `left` gets the code at the bar's left end. */
+static int caption_scan(HWND h, LRESULT *codes, int *xs, int max, LRESULT *left) {
+    RECT wr, cr;
+    GetWindowRect(h, &wr); GetClientRect(h, &cr);
+    int b = ((wr.right - wr.left) - cr.right) / 2, y = wr.top + b + GetSystemMetrics(SM_CYCAPTION) / 2;
+    int n = 0, run = -1;
+    LRESULT last = -1;
+    for (int x = wr.right - b - 1; x >= wr.left + b; x--) {
+        LRESULT c = hit(h, x, y);
+        if (c != last) {
+            if (last != HTCAPTION && last != -1 && n < max) { codes[n] = last; xs[n] = (run + x + 1) / 2; n++; }
+            last = c; run = x;
+        }
+    }
+    *left = last;
+    return n;
+}
+/* Mouse messages the modal loop of a non-client press reads: each posted with the cursor at
+   (x, y) in screen coordinates, the last one the button going up. */
+static void post_drag(HWND h, int x, int y, int up_x, int up_y) {
+    SetCursorPos(x, y);
+    PostMessageW(h, WM_MOUSEMOVE, 0, 0);
+    SetCursorPos(up_x, up_y);
+    PostMessageW(h, WM_LBUTTONUP, 0, 0);
 }
 static int checked(UINT id) { return (GetMenuState(g_winmenu, id, MF_BYCOMMAND) & MF_CHECKED) != 0; }
 static RECT client_rect(HWND h) { RECT r; GetClientRect(h, &r); return r; }
@@ -115,6 +186,17 @@ void entry(void) {
     RegisterClassW(&wc);
     wc.lpfnWndProc = child_proc; wc.lpszClassName = L"RtMdiChild";
     RegisterClassW(&wc);
+    wc.lpfnWndProc = frame2_proc; wc.lpszClassName = L"RtMdiFrame2";
+    RegisterClassW(&wc);
+    wc.lpfnWndProc = zorder_proc; wc.lpszClassName = L"RtZOrderChild";
+    RegisterClassW(&wc);
+
+    /* a child that calls SetWindowPos with a z-order from WM_NCCREATE joins the list once */
+    HWND zp = CreateWindowExW(0, L"STATIC", NULL, WS_POPUP, 0, 0, 100, 100, NULL, NULL, inst, NULL);
+    CreateWindowExW(0, L"STATIC", NULL, WS_CHILD, 0, 0, 10, 10, zp, NULL, inst, NULL);
+    HWND zc = CreateWindowExW(0, L"RtZOrderChild", NULL, WS_CHILD, 0, 0, 10, 10, zp, NULL, inst, NULL);
+    check("nccreate_zorder_linked_once", zc && GetWindow(zc, GW_HWNDNEXT) != zc && count_children(zp) == 2);
+    DestroyWindow(zp);
 
     HMENU bar = CreateMenu();
     g_winmenu = CreatePopupMenu();
@@ -152,6 +234,8 @@ void entry(void) {
     HWND a = (HWND)SendMessageW(g_client, WM_MDICREATE, 0, (LPARAM)&mcs);
     check("mdicreate", a != NULL);
     check("mdicreate_param", g_create_param == 'A');
+    /* WM_CREATE sees the MDICREATESTRUCT as the caller filled it in */
+    check("mdicreate_struct_as_requested", g_create_x == (int)CW_USEDEFAULT && g_create_style == 0);
     /* a child joins its parent's child list after WM_NCCREATE, before WM_CREATE */
     check("child_listed_after_nccreate", g_listed_nccreate == 0 && g_listed_create == 1);
     check("child_id_first", GetWindowLongPtrW(a, GWLP_ID) == FIRST_CHILD);
@@ -191,6 +275,14 @@ void entry(void) {
     check("mdinext_backward", active(NULL) == c);
     SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)a, 0);
     check("mdiactivate", active(NULL) == a && GetWindow(g_client, GW_CHILD) == a);
+    /* B's WM_NCACTIVATE(TRUE) activates C: C stays active and focused, B is activated once */
+    g_redirect_from = b; g_redirect_to = c;
+    log_reset();
+    SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)b, 0);
+    g_redirect_from = NULL;
+    check("activation_switched_by_callback", active(NULL) == c && GetFocus() == c && contains(g_log, "B:nc1 ") && !contains(g_log, "B:sf "));
+    if (active(NULL) != c) put(g_log), put("\n");
+    SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)a, 0);
 
     /* maximize: the flag, the child's client area is the client's, the frame title */
     check("title_plain", title_is(g_frame, L"Frame"));
@@ -242,6 +334,11 @@ void entry(void) {
     keys(1, 1);
     check("accel_ctrl_shift_f6", key(WM_KEYDOWN, VK_F6) && active(NULL) == before);
     keys(1, 0);
+    /* not while the document's system menu has Close disabled */
+    HWND closing = active(NULL);
+    EnableMenuItem(GetSystemMenu(closing, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+    check("accel_ctrl_f4_close_disabled", !key(WM_KEYDOWN, VK_F4) && IsWindow(closing));
+    EnableMenuItem(GetSystemMenu(closing, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_ENABLED);
     check("accel_ctrl_f4", key(WM_KEYDOWN, VK_F4));
     check("ctrl_f4_destroys_active", !IsWindow(c) && active(NULL) != NULL && active(NULL) != c);
     keys(0, 0);
@@ -251,8 +348,11 @@ void entry(void) {
     /* WM_MDIDESTROY: the next child is active, IDs and the menu close the gap */
     SendMessageW(g_client, WM_MDIRESTORE, (WPARAM)active(NULL), 0);
     SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)a, 0);
+    log_reset();
     SendMessageW(g_client, WM_MDIDESTROY, (WPARAM)a, 0);
     check("mdidestroy", !IsWindow(a) && active(NULL) == b);
+    /* the closing document is deactivated, and the next one hears which one it replaces */
+    check_log("destroy_activation_order", "A:nc0 A:ma(AB) B:nc1 A:kf B:sf B:ma(AB) ");
     check("ids_renumbered", GetWindowLongPtrW(b, GWLP_ID) == FIRST_CHILD);
     check("menu_after_destroy", GetMenuItemCount(g_winmenu) == 3 && menu_text_is(FIRST_CHILD, L"&1 Beta2") && checked(FIRST_CHILD));
 
@@ -271,6 +371,13 @@ void entry(void) {
     t1 = child_rect(b); t2 = child_rect(d);
     check("cascade_staggers", t1.left != t2.left && t1.top != t2.top);
 
+    /* minimizing the active document activates the next one that isn't minimized */
+    SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)d, 0);
+    ShowWindow(d, SW_MINIMIZE);
+    check("minimize_active_hands_on", IsIconic(d) && active(NULL) == b && GetFocus() == b);
+    SendMessageW(g_client, WM_MDIRESTORE, (WPARAM)d, 0);
+    check("restore_minimized", !IsIconic(d) && same_size(child_rect(d), t2));
+
     /* WM_MDISETMENU: the children move to the new window menu */
     HMENU bar2 = CreateMenu(), win2 = CreatePopupMenu();
     AppendMenuW(bar2, MF_POPUP, (UINT_PTR)win2, L"&Windows");
@@ -286,5 +393,110 @@ void entry(void) {
 
     DestroyWindow(g_frame);
     check("frame_destroyed", !IsWindow(g_client) && !IsWindow(b) && !IsWindow(d));
+
+    /* A client with MDIS_ALLCHILDSTYLES, where documents can be hidden: the window menu lists
+       the visible ones and follows their visibility */
+    HMENU win3 = CreatePopupMenu();
+    AppendMenuW(win3, MF_STRING, IDM_TILE, L"&Tile");
+    HWND frame2 = CreateWindowExW(0, L"RtMdiFrame2", L"Frame", WS_OVERLAPPEDWINDOW, 40, 40, 520, 420, NULL, NULL, inst, NULL);
+    ccs.hWindowMenu = win3; ccs.idFirstChild = FIRST_CHILD;
+    g_client2 = CreateWindowExW(0, L"MDICLIENT", NULL, WS_CHILD | WS_VISIBLE | MDIS_ALLCHILDSTYLES, 0, 0, 0, 0, frame2, NULL, inst, &ccs);
+    ShowWindow(frame2, SW_SHOW);
+    HWND p = CreateMDIWindowW(L"RtMdiChild", L"P", WS_VISIBLE | WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, g_client2, inst, 'P');
+    HWND q = CreateMDIWindowW(L"RtMdiChild", L"Q", WS_OVERLAPPEDWINDOW, 10, 10, 200, 150, g_client2, inst, 'Q');
+    HWND r = CreateMDIWindowW(L"RtMdiChild", L"R", WS_VISIBLE | WS_OVERLAPPEDWINDOW, 40, 60, 200, 150, g_client2, inst, 'R');
+    check("hidden_child_unlisted", p && q && r && GetMenuItemCount(win3) == 4 && GetMenuState(win3, FIRST_CHILD + 1, MF_BYCOMMAND) == (UINT)-1 &&
+          menu_text_in(win3, FIRST_CHILD, L"&1 P") && menu_text_in(win3, FIRST_CHILD + 2, L"&2 R"));
+    ShowWindow(q, SW_SHOWNA);
+    check("shown_child_listed", GetMenuItemCount(win3) == 5 && menu_text_in(win3, FIRST_CHILD + 1, L"&2 Q") && menu_text_in(win3, FIRST_CHILD + 2, L"&3 R"));
+    ShowWindow(q, SW_HIDE);
+    check("hidden_again_unlisted", GetMenuItemCount(win3) == 4 && GetMenuState(win3, FIRST_CHILD + 1, MF_BYCOMMAND) == (UINT)-1);
+    /* an item the app adds after the list: refreshing keeps one separator, before the documents */
+    AppendMenuW(win3, MF_STRING, 4243, L"After");
+    for (int i = 0; i < 3; i++) SendMessageW(g_client2, WM_MDIREFRESHMENU, 0, 0);
+    check("refresh_keeps_one_separator", separators(win3) == 1 && GetMenuItemCount(win3) == 5 &&
+          (GetMenuState(win3, 2, MF_BYPOSITION) & MF_SEPARATOR) && menu_text_in(win3, 4243, L"After") &&
+          (GetMenuState(win3, 1, MF_BYPOSITION) & MF_SEPARATOR) == 0);
+
+    /* a document created minimized is an icon at the bottom and leaves the active one active */
+    HWND m = CreateMDIWindowW(L"RtMdiChild", L"M", WS_VISIBLE | WS_OVERLAPPEDWINDOW | WS_MINIMIZE, 0, 0, 200, 150, g_client2, inst, 'M');
+    RECT mr = child_rect(m), c2 = client_rect(g_client2);
+    check("created_minimized", m && IsIconic(m) && active2() == r && mr.bottom == c2.bottom && mr.bottom - mr.top < 150);
+    SendMessageW(g_client2, WM_MDIDESTROY, (WPARAM)m, 0);
+
+    /* A document's own title bar: SM_CYCAPTION tall, inside the borders, in the non-client
+       area that GetClientRect and AdjustWindowRectEx leave out */
+    RECT wr, cl;
+    GetWindowRect(r, &wr); GetClientRect(r, &cl);
+    int cap = GetSystemMetrics(SM_CYCAPTION), bw = ((wr.right - wr.left) - cl.right) / 2;
+    check("child_caption_in_nonclient", bw > 0 && (wr.bottom - wr.top) - cl.bottom == 2 * bw + cap);
+    RECT adj = { 0, 0, 100, 100 };
+    AdjustWindowRectEx(&adj, (DWORD)GetWindowLongW(r, GWL_STYLE), FALSE, (DWORD)GetWindowLongW(r, GWL_EXSTYLE));
+    check("adjust_child_caption", adj.right - adj.left == 100 + 2 * bw && adj.bottom - adj.top == 100 + 2 * bw + cap);
+    /* hit codes: the buttons from the right, the caption, the sizing borders and corners */
+    LRESULT codes[8], left = 0;
+    int xs[8];
+    int nb = caption_scan(r, codes, xs, 8, &left);
+    check("caption_buttons_right_to_left", nb == 3 && codes[0] == HTCLOSE && codes[1] == HTMAXBUTTON && codes[2] == HTMINBUTTON && left == HTCAPTION);
+    int mx = (wr.left + wr.right) / 2, my = (wr.top + wr.bottom) / 2, cy = wr.top + bw + cap / 2;
+    check("child_sizing_borders", hit(r, wr.left, my) == HTLEFT && hit(r, wr.right - 1, my) == HTRIGHT && hit(r, mx, wr.top) == HTTOP &&
+          hit(r, mx, wr.bottom - 1) == HTBOTTOM && hit(r, wr.left, wr.top) == HTTOPLEFT && hit(r, wr.right - 1, wr.bottom - 1) == HTBOTTOMRIGHT &&
+          hit(r, mx, my) == HTCLIENT);
+    /* colors: R is active, P is not; the bar's top-left corner holds no text */
+    SendMessageW(r, WM_NCPAINT, 1, 0);
+    SendMessageW(p, WM_NCPAINT, 1, 0);
+    HDC dr = GetWindowDC(r), dp = GetWindowDC(p);
+    int close_l = xs[0] - wr.left;
+    while (close_l > 0 && hit(r, wr.left + close_l - 1, cy) == HTCLOSE) close_l--;
+    check("caption_colors", GetPixel(dr, bw + 1, bw + 1) == GetSysColor(COLOR_ACTIVECAPTION) &&
+          GetPixel(dp, bw + 1, bw + 1) == GetSysColor(COLOR_INACTIVECAPTION) &&
+          GetPixel(dr, 1, (wr.bottom - wr.top) / 2) == GetSysColor(COLOR_ACTIVEBORDER) &&
+          GetPixel(dr, close_l + 3, bw + 5) == GetSysColor(COLOR_BTNFACE));
+    ReleaseDC(r, dr); ReleaseDC(p, dp);
+    SendMessageW(g_client2, WM_MDIACTIVATE, (WPARAM)p, 0);
+    SendMessageW(r, WM_NCPAINT, 1, 0);
+    dr = GetWindowDC(r);
+    check("caption_inactive_after_switch", GetPixel(dr, bw + 1, bw + 1) == GetSysColor(COLOR_INACTIVECAPTION));
+    ReleaseDC(r, dr);
+
+    /* dragging the caption moves the document and activates it (SC_MOVE | HTCAPTION) */
+    RECT rbefore = child_rect(r);
+    int ax = wr.left + bw + 6;
+    post_drag(r, ax + 15, cy + 5, ax + 30, cy + 20);
+    SendMessageW(r, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(ax, cy));
+    RECT after = child_rect(r);
+    check("caption_drag_moves", after.left == rbefore.left + 30 && after.top == rbefore.top + 20 && same_size(after, rbefore) &&
+          active2() == r && g_last_syscmd == (SC_MOVE | HTCAPTION));
+    /* dragging the bottom-right corner sizes it (SC_SIZE | WMSZ_BOTTOMRIGHT) */
+    GetWindowRect(r, &wr);
+    rbefore = child_rect(r);
+    post_drag(r, wr.right + 10, wr.bottom + 5, wr.right - 1 + 25, wr.bottom - 1 + 15);
+    SendMessageW(r, WM_NCLBUTTONDOWN, HTBOTTOMRIGHT, MAKELPARAM(wr.right - 1, wr.bottom - 1));
+    after = child_rect(r);
+    check("border_drag_sizes", after.left == rbefore.left && after.top == rbefore.top && after.right == rbefore.right + 25 &&
+          after.bottom == rbefore.bottom + 15 && g_last_syscmd == (SC_SIZE | WMSZ_BOTTOMRIGHT));
+    /* a button acts when the mouse goes up over it, not elsewhere */
+    nb = caption_scan(r, codes, xs, 8, &left);
+    GetWindowRect(r, &wr);
+    cy = wr.top + bw + cap / 2;
+    post_drag(r, xs[2], cy, xs[2], cy);
+    SendMessageW(r, WM_NCLBUTTONDOWN, HTMINBUTTON, MAKELPARAM(xs[2], cy));
+    check("min_button_minimizes", nb == 3 && IsIconic(r) && g_last_syscmd == SC_MINIMIZE && active2() == p);
+    SendMessageW(g_client2, WM_MDIRESTORE, (WPARAM)r, 0);
+    SendMessageW(r, WM_NCLBUTTONDBLCLK, HTCAPTION, MAKELPARAM(ax, cy));
+    check("caption_double_click_maximizes", IsZoomed(r) && g_last_syscmd == SC_MAXIMIZE);
+    SendMessageW(g_client2, WM_MDIRESTORE, (WPARAM)r, 0);
+    nb = caption_scan(r, codes, xs, 8, &left);
+    GetWindowRect(r, &wr);
+    cy = wr.top + bw + cap / 2;
+    g_last_syscmd = 0;
+    post_drag(r, xs[0], cy, wr.left - 50, cy);
+    SendMessageW(r, WM_NCLBUTTONDOWN, HTCLOSE, MAKELPARAM(xs[0], cy));
+    check("close_button_released_outside", IsWindow(r) && g_last_syscmd == 0);
+    post_drag(r, xs[0], cy, xs[0], cy);
+    SendMessageW(r, WM_NCLBUTTONDOWN, HTCLOSE, MAKELPARAM(xs[0], cy));
+    check("close_button_closes", !IsWindow(r));
+
+    DestroyWindow(frame2);
     finish("gui_mdi");
 }
