@@ -735,7 +735,9 @@ static uint32_t rt_ldap_search(RtLdap *ld, const char *base, uint32_t scope, con
     rt_ber_close(&b, 0x30, al);
     rt_ber_close(&b, 0x63, op);
     rt_ber_close(&b, 0x30, m);
-    uint32_t e = (ld->fd < 0 && ld->lost_bind) ? 0x51 : rt_ldap_connect(ld);
+    /* A rejected rebind can leave a new, anonymous connection open: only a successful bind
+       clears lost_bind. */
+    uint32_t e = ld->lost_bind ? 0x51 : rt_ldap_connect(ld);
     if (!e) {
         ld->next_id = id;
         rt_ldap_put32(ld->pub + RT_LDAP_O_MSGID, id);

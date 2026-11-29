@@ -962,63 +962,65 @@ static bool (*g_rt_async_read_hook)(int fd, void *buf, uint32_t len, void *ov) =
    `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
    glue when it is compiled in. */
 __attribute__((unused)) static bool (*g_rt_cancel_io_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
-/* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes, with the identity
-   of the open file, so a file renamed away is not confused with a new file at the old name. */
-static char *g_fd_delete_path[4096];
-static dev_t g_fd_delete_dev[4096];
-static ino_t g_fd_delete_ino[4096];
+/* FILE_FLAG_DELETE_ON_CLOSE and FileDispositionInfo: a mark with the host path to unlink when the
+   last handle closes, and the identity of the open file, so a file renamed away is not confused
+   with a new file at the old name. A descriptor and its DuplicateHandle copies share one mark,
+   as Windows handles share one file object: a rename or a disposition change through any of
+   them applies to all, and the file goes when the last of them closes. Independent opens of the
+   same file (two hard links, say) keep marks of their own. */
+typedef struct { char *path; dev_t dev; ino_t ino; int refs; } RtDeleteMark;
+static RtDeleteMark *g_fd_delete[4096];
 static pthread_mutex_t g_fd_delete_mu = PTHREAD_MUTEX_INITIALIZER;
-/* Marks `fd` (and the duplicates of it that carry a mark) for deletion at `host_path`, or with
-   NULL clears the mark, as FileDispositionInfo does for every handle of the file. */
+static bool rt_fd_delete_marked(int fd) {
+    if (fd < 0 || fd >= 4096) return false;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    bool marked = g_fd_delete[fd] && g_fd_delete[fd]->path;
+    pthread_mutex_unlock(&g_fd_delete_mu);
+    return marked;
+}
+/* Marks the file `fd` names for deletion at `host_path`, or with NULL clears the mark. */
 static void rt_set_delete_on_close(int fd, const char *host_path) {
     if (fd < 0 || fd >= 4096) return;
     struct stat st;
     bool have_st = fstat(fd, &st) == 0;
-    bool known = host_path && have_st;
+    char *copy = (host_path && have_st) ? strdup(host_path) : NULL;
     pthread_mutex_lock(&g_fd_delete_mu);
-    if (!host_path && have_st) {
-        for (int i = 0; i < 4096; i++) {
-            if (i != fd && g_fd_delete_path[i] && g_fd_delete_dev[i] == st.st_dev && g_fd_delete_ino[i] == st.st_ino) {
-                free(g_fd_delete_path[i]);
-                g_fd_delete_path[i] = NULL;
-            }
-        }
+    RtDeleteMark *m = g_fd_delete[fd];
+    if (copy && !m && (m = (RtDeleteMark*)calloc(1, sizeof(*m))) != NULL) { m->refs = 1; g_fd_delete[fd] = m; }
+    if (m && (copy || !host_path)) {
+        free(m->path);
+        m->path = copy;
+        copy = NULL;
+        if (have_st) { m->dev = st.st_dev; m->ino = st.st_ino; }
     }
-    free(g_fd_delete_path[fd]);
-    g_fd_delete_path[fd] = known ? strdup(host_path) : NULL;
-    if (known) { g_fd_delete_dev[fd] = st.st_dev; g_fd_delete_ino[fd] = st.st_ino; }
     pthread_mutex_unlock(&g_fd_delete_mu);
+    free(copy);
 }
-/* DuplicateHandle: the duplicate shares the open file, and with it the deletion mark. */
+/* DuplicateHandle: the duplicate shares the source's mark, which exists from now on even while
+   it is clear, so a later mark through either handle covers both. */
 static void rt_dup_delete_on_close(int fd, int nfd) {
-    if (fd < 0 || fd >= 4096 || nfd < 0 || nfd >= 4096) return;
+    if (fd < 0 || fd >= 4096 || nfd < 0 || nfd >= 4096 || fd == nfd) return;
     pthread_mutex_lock(&g_fd_delete_mu);
-    free(g_fd_delete_path[nfd]);
-    g_fd_delete_path[nfd] = g_fd_delete_path[fd] ? strdup(g_fd_delete_path[fd]) : NULL;
-    g_fd_delete_dev[nfd] = g_fd_delete_dev[fd];
-    g_fd_delete_ino[nfd] = g_fd_delete_ino[fd];
+    RtDeleteMark *m = g_fd_delete[fd];
+    if (!m && (m = (RtDeleteMark*)calloc(1, sizeof(*m))) != NULL) { m->refs = 1; g_fd_delete[fd] = m; }
+    if (m && !g_fd_delete[nfd]) { m->refs++; g_fd_delete[nfd] = m; }
     pthread_mutex_unlock(&g_fd_delete_mu);
 }
-/* Delete the file a closing descriptor was marked for, if that path still names it and no
-   duplicate of it is still open. shortcut: a file renamed after it was marked is left in place;
+/* A descriptor closes: the last handle of a marked file deletes it, if the marked path still
+   names it. shortcut: a file renamed by path (MoveFile) after it was marked is left in place;
    find its current name through F_GETPATH or /proc/self/fd if an app relies on that. */
 static void rt_delete_on_close(int fd) {
     if (fd < 0 || fd >= 4096) return;
     pthread_mutex_lock(&g_fd_delete_mu);
-    char *p = g_fd_delete_path[fd];
-    g_fd_delete_path[fd] = NULL;
-    dev_t dev = g_fd_delete_dev[fd];
-    ino_t ino = g_fd_delete_ino[fd];
-    bool other = false;
-    for (int i = 0; p && i < 4096 && !other; i++) {
-        other = g_fd_delete_path[i] && g_fd_delete_dev[i] == dev && g_fd_delete_ino[i] == ino;
-    }
+    RtDeleteMark *m = g_fd_delete[fd];
+    g_fd_delete[fd] = NULL;
+    bool last = m && --m->refs == 0;
     pthread_mutex_unlock(&g_fd_delete_mu);
-    if (other) { free(p); return; } /* the last handle deletes it */
-    if (!p) return;
+    if (!last) return;
     struct stat st;
-    if (lstat(p, &st) == 0 && st.st_dev == dev && st.st_ino == ino) unlink(p);
-    free(p);
+    if (m->path && lstat(m->path, &st) == 0 && st.st_dev == m->dev && st.st_ino == m->ino) unlink(m->path);
+    free(m->path);
+    free(m);
 }
 /* Opens the client end of "\\.\pipe\name"; set by the process glue when it is compiled in. */
 static uint64_t (*g_rt_pipe_open_hook)(const char *path, uint32_t access) = NULL;
@@ -1798,7 +1800,7 @@ pub const GLUE_FILE_MAPPING_C: &str = r#"
    is gone for processes that open it later. Count users in the shared object itself if
    converted apps need a name to outlive its creator. */
 typedef struct { bool in_use; int fd; uint32_t prot; uint32_t access; size_t size; char name[256]; char shm[40]; } RtFileMap;
-typedef struct { void *addr; size_t len; } RtMapView;
+typedef struct { void *addr; size_t len; uint32_t prot; } RtMapView; /* prot: the PAGE_* it was mapped with */
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
 static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2122,8 +2124,22 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     pthread_mutex_lock(&g_maps_mu);
     g_map_views[slot].addr = p;
     g_map_views[slot].len = len;
+    g_map_views[slot].prot = is_copy ? 0x08u : is_write ? 0x04u : 0x02u; /* WRITECOPY, READWRITE, READONLY */
     pthread_mutex_unlock(&g_maps_mu);
     return (uint64_t)(uintptr_t)p;
+}
+
+/* The protection a view was mapped with, for a page in one; 0 for a page in none. Called with
+   g_vmaps_mu held: g_maps_mu nests inside it. */
+static uint32_t rt_map_view_prot(uintptr_t a) {
+    uint32_t prot = 0;
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < 128 && !prot; i++) {
+        uintptr_t b = (uintptr_t)g_map_views[i].addr;
+        if (b && g_map_views[i].len && a >= b && a < b + g_map_views[i].len) prot = g_map_views[i].prot;
+    }
+    pthread_mutex_unlock(&g_maps_mu);
+    return prot;
 }
 
 static uint64_t rt_win_unmap_view_of_file(void *addr) {
@@ -2484,7 +2500,12 @@ static uint32_t rt_logical_prot_locked(uintptr_t gpage) {
     RtVmapEx *r = rt_vregion_locked(gpage);
     if (r) return r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE];
     RtProtRec *e = rt_prot_find_locked(gpage, false);
-    return e ? e->prot : 0x04u;
+    if (e) return e->prot;
+#if defined(RT_HANDLE_MAP_OFFSET)
+    uint32_t vp = rt_map_view_prot(gpage); /* a file view VirtualProtect hasn't touched */
+    if (vp) return vp;
+#endif
+    return 0x04u;
 }
 
 static bool rt_set_logical_prot_locked(uintptr_t gpage, uint32_t prot) {
@@ -2496,10 +2517,12 @@ static bool rt_set_logical_prot_locked(uintptr_t gpage, uint32_t prot) {
     return true;
 }
 
-/* Give every host page that overlaps [lo, hi) the most permissive protection of its pages. */
-static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) {
+/* Give every host page that overlaps [lo, hi) the most permissive protection of its pages. On
+   failure *fail (when set) is the host page that failed: the pages below it were changed. */
+static bool rt_apply_host_prot_upto_locked(uintptr_t lo, uintptr_t hi, uintptr_t *fail) {
     const uintptr_t hp = rt_host_page();
     for (uintptr_t h = lo & ~(hp - 1); h < hi; h += hp) {
+        if (fail) *fail = h;
         int rank = 0;
         for (uintptr_t g = h; g < h + hp; g += RT_GPAGE) {
             uint32_t lp = rt_logical_prot_locked(g);
@@ -2513,6 +2536,7 @@ static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) {
     }
     return true;
 }
+static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) { return rt_apply_host_prot_upto_locked(lo, hi, NULL); }
 
 /* Commit [lo, hi) (4 KiB aligned) inside a region with the given protection. */
 static bool rt_vcommit_locked(uintptr_t lo, uintptr_t hi, uint32_t protect) {
@@ -2652,11 +2676,13 @@ static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect
     for (size_t i = 0; i < n; i++) saved[i] = rt_logical_prot_locked(lo + i * RT_GPAGE);
     bool done = true;
     for (uintptr_t a = lo; a < hi && done; a += RT_GPAGE) done = rt_set_logical_prot_locked(a, protect & 0xFFu);
-    if (done) done = rt_apply_host_prot_locked(lo, hi);
+    uintptr_t fail = lo;
+    bool host_tried = done;
+    if (done) done = rt_apply_host_prot_upto_locked(lo, hi, &fail);
     if (!done) { /* put the records back, and the host protection of the pages already changed */
         uint32_t err = g_last_error;
         for (size_t i = 0; i < n; i++) rt_set_logical_prot_locked(lo + i * RT_GPAGE, saved[i]);
-        rt_apply_host_prot_locked(lo, hi);
+        if (host_tried && fail > lo) rt_apply_host_prot_locked(lo, fail);
         g_last_error = err;
     }
     free(saved);

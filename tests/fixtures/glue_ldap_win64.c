@@ -310,6 +310,12 @@ void entry(void) {
     check_num("search_after_lost_bind_needs_rebind", rc == LDAP_SERVER_DOWN && res == NULL, rc);
     if (res) ldap_msgfree(res);
     res = NULL;
+    rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "wrong");
+    check_num("rejected_rebind", rc == LDAP_INVALID_CREDENTIALS, rc);
+    rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);
+    check_num("search_after_rejected_rebind", rc == LDAP_SERVER_DOWN && res == NULL, rc);
+    if (res) ldap_msgfree(res);
+    res = NULL;
     rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "secret");
     check_num("rebind_after_lost_connection", rc == LDAP_SUCCESS, rc);
     rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);

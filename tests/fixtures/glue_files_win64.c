@@ -202,6 +202,30 @@ void entry(void) {
     check("duplicate_keeps_marked_file", GetFileAttributesA("tree\\dup.tmp") != INVALID_FILE_ATTRIBUTES);
     CloseHandle(dupf);
     check("last_handle_deletes_marked_file", GetFileAttributesA("tree\\dup.tmp") == INVALID_FILE_ATTRIBUTES);
+    /* A rename through the original moves the mark the duplicate shares. */
+    f = CreateFileA("tree\\dup.tmp", GENERIC_WRITE | DELETE, FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    dupf = NULL;
+    DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &dupf, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    zero(&rn, sizeof(rn));
+    newname = L"tree\\dup-moved.tmp";
+    nl = 0; while (newname[nl]) { rn.ri.FileName[nl] = newname[nl]; nl++; }
+    rn.ri.FileNameLength = nl * 2;
+    check("rename_marked_duplicate", SetFileInformationByHandle(f, FileRenameInfo, &rn, sizeof(rn)));
+    CloseHandle(f);
+    CloseHandle(dupf);
+    check("duplicate_deletes_the_renamed_file", GetFileAttributesA("tree\\dup-moved.tmp") == INVALID_FILE_ATTRIBUTES);
+    DeleteFileA("tree\\dup-moved.tmp");
+    /* Two names of one file, each opened with its own mark: both names go. */
+    touch("tree\\link-a.tmp", "x");
+    CreateHardLinkA("tree\\link-b.tmp", "tree\\link-a.tmp", NULL);
+    HANDLE la = CreateFileA("tree\\link-a.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    HANDLE lb = CreateFileA("tree\\link-b.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CloseHandle(la);
+    CloseHandle(lb);
+    check("independent_marks_delete_both_links", la != INVALID_HANDLE_VALUE && lb != INVALID_HANDLE_VALUE
+          && GetFileAttributesA("tree\\link-a.tmp") == INVALID_FILE_ATTRIBUTES && GetFileAttributesA("tree\\link-b.tmp") == INVALID_FILE_ATTRIBUTES);
+    DeleteFileA("tree\\link-a.tmp");
+    DeleteFileA("tree\\link-b.tmp");
     /* FileRenameInfo resolves a relative name against RootDirectory. */
     touch("tree\\rootsrc.txt", "r");
     f = CreateFileA("tree\\rootsrc.txt", GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);

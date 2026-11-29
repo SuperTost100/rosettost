@@ -71,6 +71,34 @@ void entry(void) {
             if (b) UnmapViewOfFile(b);
         }
     }
+    /* A failed PAGE_READWRITE over two read-only views leaves both read-only. The upper view is
+       of a file opened only for reading, so the host refuses to make it writable; the lower one
+       is of a writable section. Linux places the second mapping just below the first. */
+    {
+        HANDLE wf = CreateFileA("ro.bin", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        static char zeros[65536];
+        DWORD wr = 0;
+        WriteFile(wf, zeros, sizeof(zeros), &wr, NULL);
+        CloseHandle(wf);
+        HANDLE rf = CreateFileA("ro.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        HANDLE rm = CreateFileMappingW(rf, NULL, PAGE_READONLY, 0, 0, NULL);
+        char *hi = (char *)MapViewOfFile(rm, FILE_MAP_READ, 0, 0, 65536);
+        char *lo = (char *)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 65536);
+        if (hi && lo && lo + 65536 == hi) {
+            DWORD old = 0;
+            BOOL ok = VirtualProtect(lo, 2 * 65536, PAGE_READWRITE, &old);
+            MEMORY_BASIC_INFORMATION mbi;
+            zero(&mbi, sizeof(mbi));
+            VirtualQuery(lo, &mbi, sizeof(mbi));
+            check_num("failed_protect_keeps_read_only_view", !ok && mbi.Protect == PAGE_READONLY, mbi.Protect);
+        } else {
+            check("failed_protect_keeps_read_only_view (views not adjacent, skipped)", 1);
+        }
+        if (lo) UnmapViewOfFile(lo);
+        if (hi) UnmapViewOfFile(hi);
+        CloseHandle(rm);
+        CloseHandle(rf);
+    }
     CloseHandle(m);
 
     /* Reserve, then commit pages inside the reservation at their own address. */

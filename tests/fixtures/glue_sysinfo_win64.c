@@ -16,6 +16,20 @@ HRESULT WINAPI WerGetFlags(HANDLE process, PDWORD flags);
 static WCHAR g_wbuf[1024];
 static char g_buf[1024];
 
+/* Appends through a handle of its own with FILE_WRITE_TO_END_OF_FILE. */
+#define APPENDS 4000
+static DWORD WINAPI append_worker(LPVOID arg) {
+    (void)arg;
+    HANDLE h = CreateFileA("append.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    for (int i = 0; i < APPENDS; i++) {
+        IO_STATUS_BLOCK io;
+        LARGE_INTEGER end; end.QuadPart = -1;
+        NtWriteFile(h, NULL, NULL, NULL, &io, (PVOID)"abcd", 4, &end, NULL);
+    }
+    CloseHandle(h);
+    return 0;
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
 
@@ -213,6 +227,19 @@ void entry(void) {
     NtReadFile(f, NULL, NULL, NULL, &io, all, 8, &off, NULL);
     check_num("nt_write_to_end_of_file", s == 0 && io.Information == 7 && seq(all, "ntdataZ"), io.Information);
     CloseHandle(f);
+    {
+        HANDLE ap = CreateFileA("append.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+        HANDLE t1 = CreateThread(NULL, 0, append_worker, NULL, 0, NULL);
+        HANDLE t2 = CreateThread(NULL, 0, append_worker, NULL, 0, NULL);
+        WaitForSingleObject(t1, 60000);
+        WaitForSingleObject(t2, 60000);
+        CloseHandle(t1);
+        CloseHandle(t2);
+        LARGE_INTEGER sz; sz.QuadPart = 0;
+        GetFileSizeEx(ap, &sz);
+        check_num("concurrent_appends_keep_every_write", sz.QuadPart == 2 * APPENDS * 4, (unsigned long long)sz.QuadPart);
+        CloseHandle(ap);
+    }
 
     /* NtQuerySystemInformation: SystemBasicInformation matches GetSystemInfo, a short buffer
        gets STATUS_INFO_LENGTH_MISMATCH and the needed size, and a class it doesn't answer gets

@@ -1205,6 +1205,34 @@ static uint32_t rt_nt_status_to_dos(uint32_t st) {
     }
 }
 
+/* FILE_WRITE_TO_END_OF_FILE: the end is found and written in one step, so two handles appending
+   at once both keep their data. The write goes through a second descriptor of the same file
+   opened with O_APPEND, which leaves the handle's own flags (and its offset writes) alone; the
+   handle's position then moves to the end, as after any synchronous write. A file that can't be
+   reopened (a pipe, or one renamed in the meantime) falls back to seeking to the end. */
+static ssize_t rt_nt_append(int fd, const void *buf, uint32_t len) {
+    struct stat sb, ab;
+    int afd = -1;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) {
+#ifdef __APPLE__
+        char p[MAXPATHLEN];
+        if (fcntl(fd, F_GETPATH, p) != -1) afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#else
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#endif
+        if (afd >= 0 && (fstat(afd, &ab) != 0 || ab.st_dev != sb.st_dev || ab.st_ino != sb.st_ino)) { close(afd); afd = -1; }
+    }
+    if (afd < 0) return (lseek(fd, 0, SEEK_END) < 0 && errno != ESPIPE) ? -1 : write(fd, buf, len);
+    ssize_t n = write(afd, buf, len);
+    int e = errno;
+    close(afd);
+    if (n >= 0) lseek(fd, 0, SEEK_END);
+    errno = e;
+    return n;
+}
+
 /* NtReadFile / NtWriteFile, completed synchronously: IO_STATUS_BLOCK {status, information}. */
 static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint32_t len, const int64_t *off, bool is_write) {
     int fd = rt_handle_to_fd(h);
@@ -1212,9 +1240,8 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     ssize_t n;
     bool use_off = off && *off >= 0;
     if (is_write) {
-        if (off && *off == -1) { /* FILE_WRITE_TO_END_OF_FILE */
-            n = lseek(fd, 0, SEEK_END) < 0 && errno != ESPIPE ? -1 : write(fd, buf, len);
-        } else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
+        if (off && *off == -1) n = rt_nt_append(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
+        else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
     } else {
         n = use_off ? pread(fd, buf, len, (off_t)*off) : read(fd, buf, len);
         if (n < 0 && errno == ESPIPE) n = read(fd, buf, len);
