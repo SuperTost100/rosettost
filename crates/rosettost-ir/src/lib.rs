@@ -1472,7 +1472,10 @@ fn audit_import_with_dlls(
         };
     }
 
+    // A lowered API this architecture can't call yet stays unresolved even when a companion
+    // DLL exports it, as in the lifter's resolver.
     if depth < 8
+        && lookup_api(&imp.dll_lower, &imp.symbol).is_none()
         && let Some(dll) = dll_map.get(&imp.dll_lower)
         && let Some(exp) = find_export(dll, &imp.symbol)
     {

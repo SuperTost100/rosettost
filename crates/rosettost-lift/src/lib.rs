@@ -871,7 +871,59 @@ fn sanitize_ident(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rosettost_pe::ExportEntry;
+    use rosettost_pe::{ExportEntry, ImportEntry};
+
+    fn x86_image() -> PeFile {
+        let mut pe = x64::insn_runs::tests::image_with_code(&[0xc3]);
+        pe.architecture = Architecture::X86;
+        pe.imports.clear();
+        pe
+    }
+
+    /// The audit and the resolver agree on a catalog API that x86 guests can't call yet
+    /// (msvcrt's __C_specific_handler) when a companion DLL exports it: it is unsupported.
+    #[test]
+    fn audit_matches_the_resolver_for_lowerings_x86_cannot_call() {
+        let sym = ImportSymbol::ByName("__C_specific_handler".into());
+        assert!(lookup_api("msvcr71.dll", &sym).is_some());
+        assert!(lookup_api_for_arch(Architecture::X86, "msvcr71.dll", &sym).is_none());
+        let mut dll = x86_image();
+        dll.is_dll = true;
+        dll.exports = vec![ExportEntry {
+            name: Some("__C_specific_handler".into()),
+            ordinal: 1,
+            rva: 0x1000,
+            forwarder: None,
+        }];
+        let mut main = x86_image();
+        main.imports = vec![ImportEntry {
+            dll_name: "msvcr71.dll".into(),
+            dll_lower: "msvcr71.dll".into(),
+            symbol: sym.clone(),
+            iat_rva: 0x1100,
+            delay_load: false,
+        }];
+        let dlls = vec![("msvcr71.dll".to_string(), dll)];
+        let report = rosettost_ir::audit_pe_graph(Some("main.exe"), &main, &dlls);
+        assert_eq!(
+            report.unsupported_imports.len(),
+            1,
+            "{:?}",
+            report.unsupported_imports
+        );
+        let lookup = BTreeMap::from([("msvcr71.dll".to_string(), (0x10000u32, &dlls[0].1))]);
+        assert!(
+            resolve_target_recursive(
+                Architecture::X86,
+                "msvcr71.dll",
+                "msvcr71.dll",
+                &sym,
+                &lookup,
+                0
+            )
+            .is_none()
+        );
+    }
 
     /// An x86 DLL forwarding to an x86-only CRT export (`MSVCRT._ftol`) needs no msvcrt.dll,
     /// so an msvcrt.dll of another architecture in the search folder doesn't matter.
