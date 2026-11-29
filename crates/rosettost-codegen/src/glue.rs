@@ -2630,10 +2630,11 @@ static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect
     return 1;
 }
 
+/* Whether the host page holding a is mapped. msync fails with ENOMEM on an unmapped page on
+   both hosts, while macOS's mincore succeeds there. */
 static bool rt_page_mapped(uintptr_t a) {
-    unsigned char v;
     uintptr_t hp = rt_host_page();
-    return mincore((void*)(a & ~(hp - 1)), 1, (void*)&v) == 0 || errno != ENOMEM;
+    return msync((void*)(a & ~(hp - 1)), hp, MS_ASYNC) == 0 || errno != ENOMEM;
 }
 
 /* MEMORY_BASIC_INFORMATION (48 bytes): BaseAddress, AllocationBase, AllocationProtect,
@@ -2647,18 +2648,14 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
     pthread_mutex_lock(&g_vmaps_mu);
     bool tail;
     RtVmapEx *r = rt_vmapping_locked(base, &tail);
-    if (r && tail) {
-        /* host pages past a region's 4 KiB pages: free, as the rest of a 64 KiB granule is */
-        region = (uintptr_t)r->addr + r->map_len - base;
-        state = 0x10000u; /* MEM_FREE */
-    } else if (r) {
+    if (r && !tail) {
         uintptr_t rb = (uintptr_t)r->addr, re = rb + r->len;
         uint32_t first = r->pages[(base - rb) / RT_GPAGE];
         uintptr_t a = base;
         while (a < re && r->pages[(a - rb) / RT_GPAGE] == first) a += RT_GPAGE;
         alloc_base = rb; alloc_prot = r->alloc_protect; region = a - base;
         state = first ? 0x1000u : 0x2000u; prot = first; type = 0x20000u; /* MEM_PRIVATE */
-    } else if (rt_stack_find(base, &alloc_base, &region)) {
+    } else if (!r && rt_stack_find(base, &alloc_base, &region)) {
         /* A guest stack: one committed read-write reservation, whose pages keep the protection
            VirtualProtect gave them. */
         uintptr_t hi = (uintptr_t)region, a = base;
@@ -2667,14 +2664,22 @@ static uint64_t rt_win_virtual_query(const void *addr, void *buf, size_t len) {
         region = a - base;
         alloc_prot = 0x04u; state = 0x1000u; type = 0x20000u;
     } else {
+        /* Free memory runs through unmapped pages and the host pages past a region's 4 KiB
+           pages (r is such a tail here) alike, up to the next allocation. */
         bool in_image = base >= g_image_base && base < g_image_base + g_pe_image_size;
-        bool mapped = in_image || rt_page_mapped(base);
+        bool mapped = !r && (in_image || rt_page_mapped(base));
         uint32_t first = rt_logical_prot_locked(base);
         uintptr_t end = in_image ? ((g_image_base + g_pe_image_size + RT_GPAGE - 1) & ~(RT_GPAGE - 1)) : UINTPTR_MAX;
         uintptr_t a = base;
         int steps = 0;
-        while (a < end && steps++ < 16384 && !rt_vregion_locked(a) && (in_image || rt_page_mapped(a) == mapped)
-               && (!mapped || rt_logical_prot_locked(a) == first)) a += RT_GPAGE;
+        while (a < end && steps++ < 16384) {
+            bool t, ok;
+            RtVmapEx *v = rt_vmapping_locked(a, &t);
+            if (mapped) ok = !v && (in_image || rt_page_mapped(a)) && rt_logical_prot_locked(a) == first;
+            else ok = v ? t : !rt_page_mapped(a);
+            if (!ok) break;
+            a += RT_GPAGE;
+        }
         region = a - base;
         if (mapped) {
             state = 0x1000u; prot = first; alloc_prot = 0x04u;

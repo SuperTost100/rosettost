@@ -243,6 +243,20 @@ void entry(void) {
     DWORD perr = GetLastError();
     check_num("protect_past_region_fails", one && !pdone && perr == ERROR_INVALID_ADDRESS, perr);
     check("one_page_release", one && VirtualFree(one, 0, MEM_RELEASE));
+    /* Two one-page regions 64 KiB apart leave one free range of 60 KiB between them, host page
+       padding included. */
+    char *pair = (char *)VirtualAlloc(NULL, 0x20000, MEM_RESERVE, PAGE_NOACCESS);
+    char *rlo = NULL, *rhi = NULL;
+    if (pair && VirtualFree(pair, 0, MEM_RELEASE)) {
+        rlo = (char *)VirtualAlloc(pair, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        rhi = (char *)VirtualAlloc(pair + 0x10000, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    memset(&pmb, 0, sizeof(pmb));
+    got = rlo && rhi && VirtualQuery(rlo + 4096, &pmb, sizeof(pmb));
+    check_num("free_range_between_regions", rlo == pair && rhi == pair + 0x10000 && got && pmb.State == MEM_FREE && pmb.RegionSize == 0x10000 - 4096,
+              (unsigned long long)pmb.RegionSize);
+    if (rlo) VirtualFree(rlo, 0, MEM_RELEASE);
+    if (rhi) VirtualFree(rhi, 0, MEM_RELEASE);
     char *three = (char *)VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_NOACCESS);
     memset(&pmb, 0, sizeof(pmb));
     got = three && VirtualQuery(three, &pmb, sizeof(pmb));
