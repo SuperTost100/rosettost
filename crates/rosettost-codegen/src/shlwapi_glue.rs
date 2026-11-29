@@ -1346,8 +1346,8 @@ static uint32_t rt_shl_sh_str_dup(const void *s, uint64_t *out, bool w) {
     *out = (uint64_t)(uintptr_t)d;
     return 0;
 }
-/* UrlCreateFromPath(pszPath, pszUrl, pcchUrl, dwFlags), built as Wine builds it: "file:", then
-   "///" before a drive letter, then the path, all through UrlEscape with URL_ESCAPE_PERCENT. So
+/* UrlCreateFromPath(pszPath, pszUrl, pcchUrl, dwFlags): "file:", then "///" before a drive
+   letter, then the path, all through UrlEscape with URL_ESCAPE_PERCENT. So
    "C:\a b\c" becomes "file:///C:/a%20b/c", "\a" becomes "file:///a", the relative "a\b" becomes
    "file:a/b" and "\\host\share" becomes "file://host/share". Characters above U+00FF stay as
    they are. A path that already is a URL comes back as it is, with S_FALSE. *pcchUrl takes the

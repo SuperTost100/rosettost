@@ -118,7 +118,7 @@ pub(crate) fn ordinal_name(dll: &str, ord: u16) -> Option<&'static str> {
         return oleaut32_ordinal_name(ord);
     }
     if dll == "shlwapi.dll" {
-        // Wine's shlwapi.spec: exports Windows gives no name in older import libraries.
+        // Exports Windows' shlwapi.dll has only by ordinal in older import libraries.
         return match ord {
             157 => Some("StrCmpICA"),
             158 => Some("StrCmpICW"),
