@@ -161,10 +161,19 @@ static void test_desktop_location(void) {
     LPITEMIDLIST desk = NULL;
     check_hr("folderlocation_desktop", SHGetFolderLocation(NULL, CSIDL_DESKTOP, NULL, 0, &desk), S_OK);
     check("desktop_is_empty_id_list", desk && desk->mkid.cb == 0);
-    static WCHAR from_pidl[MAX_PATH];
-    int dn = 0;
-    if (desk && SHGetPathFromIDListW(desk, from_pidl)) dn = wlen(from_pidl);
-    check("desktop_id_list_path", dn > 10 && from_pidl[1] == L':' && wseq(from_pidl + dn - 8, L"\\Desktop"));
+    /* The test sets HOME; its Desktop is HOME's Windows path plus \Desktop, C:\Desktop for "/" */
+    static WCHAR from_pidl[MAX_PATH], want[MAX_PATH];
+    static char home[MAX_PATH];
+    DWORD hn = GetEnvironmentVariableA("HOME", home, MAX_PATH);
+    while (hn && home[hn - 1] == '/') hn--;
+    int i = 0;
+    want[i++] = 'C'; want[i++] = ':';
+    for (DWORD k = 0; k < hn; k++) want[i++] = home[k] == '/' ? '\\' : (WCHAR)home[k];
+    want[i] = 0;
+    wcat(want, L"\\Desktop");
+    from_pidl[0] = 0;
+    if (desk) SHGetPathFromIDListW(desk, from_pidl);
+    check_w("desktop_id_list_path", from_pidl, want);
     CoTaskMemFree(desk);
     desk = NULL;
     check_hr("special_folderlocation_desktop", SHGetSpecialFolderLocation(NULL, CSIDL_DESKTOP, &desk), S_OK);
