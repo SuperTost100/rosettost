@@ -279,10 +279,7 @@ RT_GUI_API(rt_api_get_top_window) {
     GRET(rt_wnd_get_rel(GA(0), 5));
 }
 RT_GUI_API(rt_api_get_next_window) { GRET(rt_wnd_get_rel(GA(0), GU(1) == 2 ? 2 : 3)); }
-RT_GUI_API(rt_api_get_desktop_window) {
-    if (!g_desktop_hwnd) g_desktop_hwnd = 0x00010010ULL; /* a handle no real window has */
-    GRET(g_desktop_hwnd);
-}
+RT_GUI_API(rt_api_get_desktop_window) { GRET(g_desktop_hwnd); }
 RT_GUI_API(rt_api_get_shell_window) { GRET(0); }
 RT_GUI_API(rt_api_is_window) { GRET(rt_wnd(GA(0)) != NULL || (GA(0) && GA(0) == g_desktop_hwnd)); }
 RT_GUI_API(rt_api_is_window_visible) { RtWnd *w = rt_wnd(GA(0)); GRET(w && rt_wnd_visible(w) ? 1 : (w && (w->style & WS_VISIBLE) && w->minimized && !rt_wnd_is_child(w))); }

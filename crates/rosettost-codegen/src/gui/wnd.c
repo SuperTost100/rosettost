@@ -367,7 +367,7 @@ typedef struct RtWnd {
 #define RT_MAX_WINDOWS 8192
 static RtWnd *g_wnds; /* RT_MAX_WINDOWS slots */
 static int g_first_top = -1; /* z-order of top-level windows */
-static uint64_t g_desktop_hwnd = 0;
+static const uint64_t g_desktop_hwnd = 0x00010010ULL; /* GetDesktopWindow: a handle no real window has */
 
 static void rt_wnd_tables_init(void) {
     if (!g_wnds) g_wnds = (RtWnd *)rt_gui_xalloc(sizeof(RtWnd) * RT_MAX_WINDOWS);

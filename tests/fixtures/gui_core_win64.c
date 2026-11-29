@@ -846,13 +846,16 @@ static void test_async_select(void) {
 static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 /* The desktop window's DC is the screen's, as GetDC(NULL) is: the LCL reads the screen's DPI
    and color depth from GetDC(GetDesktopWindow()), and sizes every image list by that DPI.
-   That DC belongs to the desktop window. */
+   Both DCs belong to the desktop window, even before the program first asks for its handle:
+   entry() reads the screen DC's window before any other call. */
+static HWND g_screen_dc_window;
 static void test_desktop_dc(void) {
     HWND desk = GetDesktopWindow();
     HDC dc = GetDC(desk);
     check_num("desktop_dc", dc != NULL && GetDeviceCaps(dc, LOGPIXELSX) == 96 && GetDeviceCaps(dc, LOGPIXELSY) == 96 &&
               GetDeviceCaps(dc, BITSPIXEL) == 32, (unsigned long long)(ULONG_PTR)dc);
     check_num("desktop_dc_window", desk && WindowFromDC(dc) == desk, (unsigned long long)(ULONG_PTR)WindowFromDC(dc));
+    check_num("screen_dc_window", g_screen_dc_window == desk, (unsigned long long)(ULONG_PTR)g_screen_dc_window);
     check("desktop_dc_release", dc && ReleaseDC(desk, dc) == 1);
     HDC wdc = GetWindowDC(desk);
     check("desktop_window_dc", wdc != NULL && GetDeviceCaps(wdc, LOGPIXELSX) == 96);
@@ -1000,6 +1003,9 @@ static void test_console_imports(void) {
 
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HDC screen = GetDC(NULL);
+    g_screen_dc_window = WindowFromDC(screen);
+    ReleaseDC(NULL, screen);
     test_message_order();
     test_minimize();
     test_message_only();
