@@ -618,14 +618,15 @@ pub(crate) const RESUME_FRAME_DECL: &str =
 /// for the NTSTATUS) with the context's Rip at `rip`. The dispatcher either resumes elsewhere
 /// or continues here: at one of `labels` (decoded instructions of this function: the
 /// instruction itself, so it runs again, or the next one), or at another address of a live
-/// frame.
+/// frame. In a resumable module any other address is a jump there (a Go handler continues at
+/// the runtime's `sigresume`).
 pub(crate) fn fault_stmt(
     rip: u32,
     labels: &[u32],
     code: &str,
     nparams: u32,
-    p0: &str,
-    p1: &str,
+    (p0, p1): (&str, &str),
+    resumable: bool,
 ) -> String {
     let mut s = format!(
         "{{ uint64_t _ip = rt_eh_raise_fault(c, {code}, _mod_base + 0x{rip:x}ULL, {nparams}u, {p0}, {p1});"
@@ -635,7 +636,11 @@ pub(crate) fn fault_stmt(
             " if (_ip == _mod_base + 0x{l:x}ULL) goto L_{l:x};"
         ));
     }
-    s.push_str(" rt_eh_continue_at(c, _ip); }");
+    if resumable {
+        s.push_str(" return rt_resumable_continue(c, _ip); }");
+    } else {
+        s.push_str(" rt_eh_continue_at(c, _ip); }");
+    }
     s
 }
 
@@ -703,9 +708,16 @@ mod tests {
     #[test]
     fn fault_continuations_only_jump_to_decoded_labels() {
         // `int 0x2c` reports the next instruction as Rip; without it decoded there is no label.
-        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, "0", "0");
+        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, ("0", "0"), false);
         assert!(!s.contains("goto"), "{s}");
-        let s = fault_stmt(0x1000, &[0x1000, 0x1001], "0x80000003u", 1, "0", "0");
+        let s = fault_stmt(
+            0x1000,
+            &[0x1000, 0x1001],
+            "0x80000003u",
+            1,
+            ("0", "0"),
+            false,
+        );
         assert!(
             s.contains("goto L_1000;") && s.contains("goto L_1001;"),
             "{s}"
