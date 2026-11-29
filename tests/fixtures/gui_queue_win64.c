@@ -163,6 +163,43 @@ static void wait_message(void) {
     check("wait_message_until_message", g_wm_got);
 }
 
+/* CPU time of the calling thread, in 100 ns units. */
+static ULONGLONG thread_cpu(void) {
+    FILETIME c, e, k, u;
+    GetThreadTimes(GetCurrentThread(), &c, &e, &k, &u);
+    return ((ULONGLONG)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((ULONGLONG)u.dwHighDateTime << 32 | u.dwLowDateTime);
+}
+static DWORD g_post_tid;
+static DWORD WINAPI post_later(void *p) { Sleep((DWORD)(ULONG_PTR)p); PostThreadMessageW(g_post_tid, WM_APP + 12, 0, 0); return 0; }
+
+/* GetMessage blocks while the caret is hidden, after its blink time has passed. */
+static volatile ULONGLONG g_caret_cpu;
+static DWORD WINAPI caret_thread(void *p) {
+    (void)p;
+    MSG m;
+    HWND h = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 50, 20, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CreateCaret(h, NULL, 1, 10);
+    ShowCaret(h);
+    PostThreadMessageW(GetCurrentThreadId(), WM_APP + 12, 0, 0);
+    GetMessageW(&m, NULL, 0, 0); /* the caret blinks, and its next blink is due in 530 ms */
+    HideCaret(h);
+    Sleep(600);
+    g_post_tid = GetCurrentThreadId();
+    HANDLE poster = CreateThread(NULL, 0, post_later, (void *)(ULONG_PTR)400, 0, NULL);
+    ULONGLONG t0 = thread_cpu();
+    GetMessageW(&m, NULL, 0, 0);
+    g_caret_cpu = thread_cpu() - t0;
+    WaitForSingleObject(poster, 5000);
+    DestroyCaret();
+    DestroyWindow(h);
+    return 0;
+}
+static void hidden_caret(void) {
+    HANDLE th = CreateThread(NULL, 0, caret_thread, NULL, 0, NULL);
+    WaitForSingleObject(th, 10000);
+    check_num("hidden_caret_wait_blocks", g_caret_cpu < 1500000, g_caret_cpu); /* 400 ms waited, under 150 ms of CPU */
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -212,6 +249,7 @@ void entry(void) {
     g_main_tid = GetCurrentThreadId();
     cross_thread();
     wait_message();
+    hidden_caret();
     queue_status();
     timers();
     dialogs();

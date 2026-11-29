@@ -946,7 +946,11 @@ static bool rt_queue_ready_locked(RtQueue *q, uint64_t fh, uint32_t lo, uint32_t
    take. */
 static void rt_queue_wait(RtQueue *q, uint64_t deadline, uint64_t fh, uint32_t lo, uint32_t hi) {
     uint64_t t = rt_timer_next_due(q->tid);
-    if (g_caret.hwnd && g_caret.next_ns && g_caret.next_ns < t) t = g_caret.next_ns;
+    /* the caret's next blink, when it shows and this thread blinks it (rt_caret_tick) */
+    if (g_caret.hwnd && !g_caret.hide && g_caret.next_ns && g_caret.next_ns < t) {
+        RtWnd *cw = rt_wnd(g_caret.hwnd);
+        if (cw && cw->tid == q->tid) t = g_caret.next_ns;
+    }
     if (t < deadline) deadline = t;
     /* AppKit starts when the main thread first waits: a worker creating the first window waits
        for the main thread to run AppKit's queue */
