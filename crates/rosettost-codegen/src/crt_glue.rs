@@ -2223,7 +2223,8 @@ mod tests {
             rva: 0x1000,
             name: "fn_1000".to_string(),
             body_statements: vec![
-                "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
+                "volatile RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };"
+                    .to_string(),
                 "{ jmp_buf *_jb = rt_sj_prepare(c, &_sjf); if (_setjmp(*_jb)) {} }".to_string(),
                 "return;".to_string(),
             ],

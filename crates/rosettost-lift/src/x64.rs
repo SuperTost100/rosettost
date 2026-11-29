@@ -1434,7 +1434,8 @@ fn lift_function(
         // The frame record setjmp registers in; it unregisters when this function returns.
         body.insert(
             0,
-            "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
+            "volatile RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };"
+                .to_string(),
         );
     }
     if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
