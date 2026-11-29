@@ -240,14 +240,47 @@ fn crt_starts_processes(name: &str) -> bool {
     n.starts_with("spawn") || n.starts_with("exec")
 }
 
-/// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime.
+/// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime. Only
+/// their real names count, so a program's own `msvcr_helper.dll` keeps its exports.
 pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
     dll_lower.starts_with("api-ms-win-crt-")
         || dll_lower == "ucrtbase.dll"
-        || dll_lower == "msvcrt.dll"
+        || dll_lower == "ucrtbased.dll"
         || dll_lower == "crtdll.dll"
-        || (dll_lower.starts_with("msvcr") && dll_lower.ends_with(".dll"))
-        || dll_lower.starts_with("vcruntime")
+        || is_msvcrt_dll(dll_lower)
+        || is_vcruntime_dll(dll_lower)
+}
+
+/// msvcrt.dll and the versioned Visual C++ runtimes: msvcrt20.dll, msvcrt40.dll, msvcr70.dll
+/// to msvcr120.dll, and their debug builds (msvcrtd.dll, msvcr90d.dll).
+pub(crate) fn is_msvcrt_dll(dll_lower: &str) -> bool {
+    let Some(rest) = dll_lower
+        .strip_prefix("msvcr")
+        .and_then(|r| r.strip_suffix(".dll"))
+    else {
+        return false;
+    };
+    let (t, rest) = match rest.strip_prefix('t') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let digits = rest.strip_suffix('d').unwrap_or(rest);
+    digits.bytes().all(|b| b.is_ascii_digit()) && (t || !digits.is_empty())
+}
+
+/// vcruntime140.dll, vcruntime140_1.dll and their debug builds (vcruntime140d.dll).
+fn is_vcruntime_dll(dll_lower: &str) -> bool {
+    let Some(rest) = dll_lower
+        .strip_prefix("vcruntime")
+        .and_then(|r| r.strip_suffix(".dll"))
+    else {
+        return false;
+    };
+    let rest = rest.strip_suffix('d').unwrap_or(rest);
+    let (version, part) = rest.split_once('_').unwrap_or((rest, "0"));
+    [version, part]
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn normalize_dll(dll_lower: &str) -> &str {
@@ -1491,6 +1524,39 @@ fn audit_import_with_dlls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crt_dlls_are_known_by_their_real_names() {
+        for crt in [
+            "msvcrt.dll",
+            "msvcrtd.dll",
+            "msvcrt20.dll",
+            "msvcr71.dll",
+            "msvcr90d.dll",
+            "msvcr120.dll",
+            "crtdll.dll",
+            "ucrtbase.dll",
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "vcruntime140d.dll",
+        ] {
+            assert!(is_crt_dll(crt), "{crt}");
+        }
+        for other in [
+            "msvcr_helper.dll",
+            "msvcr.dll",
+            "msvcrtx.dll",
+            "vcruntime_shim.dll",
+            "vcruntime.dll",
+        ] {
+            assert!(!is_crt_dll(other), "{other}");
+        }
+        // A companion named like a CRT no longer takes the host's strlen.
+        let strlen = ImportSymbol::ByName("strlen".into());
+        assert!(lookup_api("msvcr_helper.dll", &strlen).is_none());
+        assert!(lookup_api("msvcr100.dll", &strlen).is_some());
+    }
 
     #[test]
     fn resolves_direct_and_glue_apis() {
