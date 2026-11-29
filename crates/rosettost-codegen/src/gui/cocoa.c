@@ -785,11 +785,15 @@ static uint64_t rt_input_hit(RtWnd *top, int sx, int sy, int *hit) {
             RtWnd *ch = &g_wnds[c];
             if (!(ch->style & WS_VISIBLE)) continue;
             if (!rt_rect_has(ch->wr, x - cx, y - cy)) continue;
+            uint64_t chh = ch->hwnd;
             rt_wnd_unlock();
-            int64_t h = (int64_t)rt_msg_send(ch->hwnd, WM_NCHITTEST, 0, RT_MAKELONG(x, y), true);
+            int64_t h = (int64_t)rt_msg_send(chh, WM_NCHITTEST, 0, RT_MAKELONG(x, y), true);
             rt_wnd_lock();
+            /* The window procedure may have destroyed the child, or its parent, and a new window
+               may hold the slot: then the point stays with `w`, and the sibling links are stale. */
+            if (ch->hwnd != chh || !ch->used || ch->parent != cur || w->hwnd != cur || !w->used) break;
             if (h == -1) continue; /* HTTRANSPARENT */
-            child = ch->hwnd;
+            child = chh;
             break;
         }
         rt_wnd_unlock();
