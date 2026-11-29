@@ -1025,37 +1025,65 @@ __attribute__((unused)) static bool (*g_rt_fd_async_hook)(int fd) = NULL;
    `tid` when that is nonzero. Returns true when it cancelled something. Set by the named pipe
    glue when it is compiled in. */
 __attribute__((unused)) static bool (*g_rt_cancel_io_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
-/* FILE_FLAG_DELETE_ON_CLOSE: the host path to unlink when the handle closes, with the identity
-   of the open file, so a file renamed away is not confused with a new file at the old name. */
-static char *g_fd_delete_path[4096];
-static dev_t g_fd_delete_dev[4096];
-static ino_t g_fd_delete_ino[4096];
+/* FILE_FLAG_DELETE_ON_CLOSE and FileDispositionInfo: a mark with the host path to unlink when the
+   last handle closes, and the identity of the open file, so a file renamed away is not confused
+   with a new file at the old name. A descriptor and its DuplicateHandle copies share one mark,
+   as Windows handles share one file object: a rename or a disposition change through any of
+   them applies to all, and the file goes when the last of them closes. Independent opens of the
+   same file (two hard links, say) keep marks of their own. */
+typedef struct { char *path; dev_t dev; ino_t ino; int refs; } RtDeleteMark;
+static RtDeleteMark *g_fd_delete[4096];
 static pthread_mutex_t g_fd_delete_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool rt_fd_delete_marked(int fd) {
+    if (fd < 0 || fd >= 4096) return false;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    bool marked = g_fd_delete[fd] && g_fd_delete[fd]->path;
+    pthread_mutex_unlock(&g_fd_delete_mu);
+    return marked;
+}
+/* Marks the file `fd` names for deletion at `host_path`, or with NULL clears the mark. */
 static void rt_set_delete_on_close(int fd, const char *host_path) {
     if (fd < 0 || fd >= 4096) return;
     struct stat st;
-    bool known = host_path && fstat(fd, &st) == 0;
+    bool have_st = fstat(fd, &st) == 0;
+    char *copy = (host_path && have_st) ? strdup(host_path) : NULL;
     pthread_mutex_lock(&g_fd_delete_mu);
-    free(g_fd_delete_path[fd]);
-    g_fd_delete_path[fd] = known ? strdup(host_path) : NULL;
-    if (known) { g_fd_delete_dev[fd] = st.st_dev; g_fd_delete_ino[fd] = st.st_ino; }
+    RtDeleteMark *m = g_fd_delete[fd];
+    if (copy && !m && (m = (RtDeleteMark*)calloc(1, sizeof(*m))) != NULL) { m->refs = 1; g_fd_delete[fd] = m; }
+    if (m && (copy || !host_path)) {
+        free(m->path);
+        m->path = copy;
+        copy = NULL;
+        if (have_st) { m->dev = st.st_dev; m->ino = st.st_ino; }
+    }
+    pthread_mutex_unlock(&g_fd_delete_mu);
+    free(copy);
+}
+/* DuplicateHandle: the duplicate shares the source's mark, which exists from now on even while
+   it is clear, so a later mark through either handle covers both. */
+static void rt_dup_delete_on_close(int fd, int nfd) {
+    if (fd < 0 || fd >= 4096 || nfd < 0 || nfd >= 4096 || fd == nfd) return;
+    pthread_mutex_lock(&g_fd_delete_mu);
+    RtDeleteMark *m = g_fd_delete[fd];
+    if (!m && (m = (RtDeleteMark*)calloc(1, sizeof(*m))) != NULL) { m->refs = 1; g_fd_delete[fd] = m; }
+    if (m && !g_fd_delete[nfd]) { m->refs++; g_fd_delete[nfd] = m; }
     pthread_mutex_unlock(&g_fd_delete_mu);
 }
-/* Delete the file a closing descriptor was marked for, if that path still names it. shortcut:
-   a file renamed after it was marked is left in place; find its current name through
-   F_GETPATH or /proc/self/fd if an app relies on that. */
+/* A descriptor closes: the last handle of a marked file deletes it, if the marked path still
+   names it. shortcut: a file renamed by path (MoveFile) after it was marked is left in place;
+   find its current name through F_GETPATH or /proc/self/fd if an app relies on that. */
 static void rt_delete_on_close(int fd) {
     if (fd < 0 || fd >= 4096) return;
     pthread_mutex_lock(&g_fd_delete_mu);
-    char *p = g_fd_delete_path[fd];
-    g_fd_delete_path[fd] = NULL;
-    dev_t dev = g_fd_delete_dev[fd];
-    ino_t ino = g_fd_delete_ino[fd];
+    RtDeleteMark *m = g_fd_delete[fd];
+    g_fd_delete[fd] = NULL;
+    bool last = m && --m->refs == 0;
     pthread_mutex_unlock(&g_fd_delete_mu);
-    if (!p) return;
+    if (!last) return;
     struct stat st;
-    if (lstat(p, &st) == 0 && st.st_dev == dev && st.st_ino == ino) unlink(p);
-    free(p);
+    if (m->path && lstat(m->path, &st) == 0 && st.st_dev == m->dev && st.st_ino == m->ino) unlink(m->path);
+    free(m->path);
+    free(m);
 }
 /* Opens the client end of "\\.\pipe\name"; set by the process glue when it is compiled in. */
 static uint64_t (*g_rt_pipe_open_hook)(const char *path, uint32_t access) = NULL;
@@ -1600,6 +1628,7 @@ static uint64_t rt_win_duplicate_handle(uint64_t src, uint64_t *dst_out) {
     }
     pthread_mutex_unlock(&g_open_files_mu);
     rt_mark_win_pipe(nfd, rt_is_win_pipe(fd));
+    rt_dup_delete_on_close(fd, nfd);
     *dst_out = RT_HANDLE_FD_OFFSET + (uint64_t)nfd;
     return 1;
 }
@@ -1837,7 +1866,7 @@ pub const GLUE_FILE_MAPPING_C: &str = r#"
    is gone for processes that open it later. Count users in the shared object itself if
    converted apps need a name to outlive its creator. */
 typedef struct { bool in_use; int fd; uint32_t prot; uint32_t access; size_t size; char name[256]; char shm[40]; } RtFileMap;
-typedef struct { void *addr; size_t len; } RtMapView;
+typedef struct { void *addr; size_t len; uint32_t prot; } RtMapView; /* prot: the PAGE_* it was mapped with */
 static RtFileMap g_file_maps[RT_MAX_FILE_MAPS];
 static RtMapView g_map_views[128];
 static pthread_mutex_t g_maps_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2121,7 +2150,7 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     if ((wants_write && (!section_writable || !handle_writes)) || (!wants_write && !handle_reads)) { g_last_error = 5; return 0; }
     if (off % 0x10000u) { g_last_error = 1132; return 0; } /* ERROR_MAPPED_ALIGNMENT */
     /* A view may not reach past the section: the pages beyond a shared memory object fault. */
-    if (map_sz && (off > map_sz || (len && len > map_sz - off))) { g_last_error = 5; return 0; }
+    if (map_sz && (off >= map_sz || (len && len > map_sz - off))) { g_last_error = 5; return 0; }
     if (len == 0) {
         if (map_sz > off) len = map_sz - (size_t)off;
         else if (fd >= 0) { struct stat st; if (fstat(fd, &st) == 0 && (uint64_t)st.st_size > off) len = (size_t)((uint64_t)st.st_size - off); }
@@ -2134,27 +2163,53 @@ static uint64_t rt_win_map_view_of_file(uint64_t hmap, uint32_t access, uint32_t
     bool is_write = (access & 2u) != 0;
     int prot = PROT_READ | ((is_write || is_copy) ? PROT_WRITE : 0);
     int flags = (fd < 0) ? (MAP_PRIVATE | MAP_ANON) : (is_copy ? MAP_PRIVATE : MAP_SHARED);
+    /* A view is only handed out with a slot to record it, so UnmapViewOfFile can find it. The
+       slot is reserved with a placeholder address until the mapping exists. */
+    static char reserved_view;
+    int slot = -1;
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < 128; i++) if (!g_map_views[i].addr) { slot = i; g_map_views[i].addr = &reserved_view; g_map_views[i].len = 0; break; }
+    pthread_mutex_unlock(&g_maps_mu);
+    if (slot < 0) { g_last_error = 8; return 0; }
+    #define RT_VIEW_SLOT_FREE() do { pthread_mutex_lock(&g_maps_mu); g_map_views[slot].addr = NULL; pthread_mutex_unlock(&g_maps_mu); } while (0)
 #ifdef RT_ARCH_X86
     /* The host maps whole host pages (16 KiB on Apple Silicon), so the view reserves all of them
        and no other allocation can share one. */
     size_t hp = (size_t)sysconf(_SC_PAGESIZE);
     size_t span = (len + hp - 1u) & ~(hp - 1u);
     uint32_t view_va = rt_x86_pages_alloc(span, hp > 0x10000u ? (uint32_t)hp : 0x10000u, 0x40000u);
-    if (!view_va) { g_last_error = 8; return 0; }
+    if (!view_va) { RT_VIEW_SLOT_FREE(); g_last_error = 8; return 0; }
     void *p = mmap(g_x86_mem + view_va, len, prot, flags | MAP_FIXED, fd, (off_t)off);
-    if (p == MAP_FAILED) { int e = errno; rt_x86_pages_free(view_va, span); g_last_error = rt_errno_to_win32(e); return 0; }
+    if (p == MAP_FAILED) { int e = errno; rt_x86_pages_free(view_va, span); RT_VIEW_SLOT_FREE(); g_last_error = rt_errno_to_win32(e); return 0; }
     len = span;
 #else
     void *p = mmap(NULL, len, prot, flags, fd, (off_t)off);
-    if (p == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0; }
+    if (p == MAP_FAILED) { int e = errno; RT_VIEW_SLOT_FREE(); g_last_error = rt_errno_to_win32(e); return 0; }
 #endif
+    #undef RT_VIEW_SLOT_FREE
     pthread_mutex_lock(&g_maps_mu);
-    for (int i = 0; i < 128; i++) if (!g_map_views[i].addr) { g_map_views[i].addr = p; g_map_views[i].len = len; break; }
+    g_map_views[slot].addr = p;
+    g_map_views[slot].len = len;
+    g_map_views[slot].prot = is_copy ? 0x08u : is_write ? 0x04u : 0x02u; /* WRITECOPY, READWRITE, READONLY */
     pthread_mutex_unlock(&g_maps_mu);
     return (uint64_t)(uintptr_t)p;
 }
 
+/* The protection a view was mapped with, for a page in one; 0 for a page in none. Called with
+   g_vmaps_mu held: g_maps_mu nests inside it. */
+static uint32_t rt_map_view_prot(uintptr_t a) {
+    uint32_t prot = 0;
+    pthread_mutex_lock(&g_maps_mu);
+    for (int i = 0; i < 128 && !prot; i++) {
+        uintptr_t b = (uintptr_t)g_map_views[i].addr;
+        if (b && g_map_views[i].len && a >= b && a < b + g_map_views[i].len) prot = g_map_views[i].prot;
+    }
+    pthread_mutex_unlock(&g_maps_mu);
+    return prot;
+}
+
 static uint64_t rt_win_unmap_view_of_file(void *addr) {
+    if (!addr) { g_last_error = 487; return 0; } /* ERROR_INVALID_ADDRESS; free slots hold NULL */
     pthread_mutex_lock(&g_maps_mu);
     for (int i = 0; i < 128; i++) {
         if (g_map_views[i].addr == addr) {
@@ -2511,7 +2566,12 @@ static uint32_t rt_logical_prot_locked(uintptr_t gpage) {
     RtVmapEx *r = rt_vregion_locked(gpage);
     if (r) return r->pages[(gpage - (uintptr_t)r->addr) / RT_GPAGE];
     RtProtRec *e = rt_prot_find_locked(gpage, false);
-    return e ? e->prot : 0x04u;
+    if (e) return e->prot;
+#if defined(RT_HANDLE_MAP_OFFSET)
+    uint32_t vp = rt_map_view_prot(gpage); /* a file view VirtualProtect hasn't touched */
+    if (vp) return vp;
+#endif
+    return 0x04u;
 }
 
 static bool rt_set_logical_prot_locked(uintptr_t gpage, uint32_t prot) {
@@ -2523,10 +2583,12 @@ static bool rt_set_logical_prot_locked(uintptr_t gpage, uint32_t prot) {
     return true;
 }
 
-/* Give every host page that overlaps [lo, hi) the most permissive protection of its pages. */
-static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) {
+/* Give every host page that overlaps [lo, hi) the most permissive protection of its pages. On
+   failure *fail (when set) is the host page that failed: the pages below it were changed. */
+static bool rt_apply_host_prot_upto_locked(uintptr_t lo, uintptr_t hi, uintptr_t *fail) {
     const uintptr_t hp = rt_host_page();
     for (uintptr_t h = lo & ~(hp - 1); h < hi; h += hp) {
+        if (fail) *fail = h;
         int rank = 0;
         for (uintptr_t g = h; g < h + hp; g += RT_GPAGE) {
             uint32_t lp = rt_logical_prot_locked(g);
@@ -2540,6 +2602,7 @@ static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) {
     }
     return true;
 }
+static bool rt_apply_host_prot_locked(uintptr_t lo, uintptr_t hi) { return rt_apply_host_prot_upto_locked(lo, hi, NULL); }
 
 /* Commit [lo, hi) (4 KiB aligned) inside a region with the given protection. */
 static bool rt_vcommit_locked(uintptr_t lo, uintptr_t hi, uint32_t protect) {
@@ -2652,6 +2715,7 @@ static uint64_t rt_win_virtual_free(void *addr, size_t size, uint32_t free_type)
 
 /* VirtualProtect: committed pages of a VirtualAlloc region, or any other mapped memory (the
    image, stacks, mapped views). Reports the old logical protection of the first page. */
+static bool rt_page_mapped(uintptr_t a);
 static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect, uint32_t *old) {
     bool ok;
     rt_page_prot(protect, &ok);
@@ -2666,22 +2730,28 @@ static uint64_t rt_win_virtual_protect(void *addr, size_t size, uint32_t protect
             if (!r->pages[(a - (uintptr_t)r->addr) / RT_GPAGE]) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* not committed */
         }
     } else {
+        /* The whole range is checked first, so an unmapped page in it changes nothing. */
         for (uintptr_t a = lo; a < hi; a += RT_GPAGE) {
-            if (rt_vregion_locked(a)) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; } /* runs into a region */
+            if (rt_vregion_locked(a) || !rt_page_mapped(a)) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 487; return 0; }
         }
     }
     uint32_t first = rt_logical_prot_locked(lo);
-    uint32_t saved[64];
     size_t n = (hi - lo) / RT_GPAGE;
-    for (size_t i = 0; i < n && i < 64; i++) saved[i] = rt_logical_prot_locked(lo + i * RT_GPAGE);
+    uint32_t *saved = (uint32_t*)malloc(n * sizeof(uint32_t));
+    if (!saved) { pthread_mutex_unlock(&g_vmaps_mu); g_last_error = 8; return 0; }
+    for (size_t i = 0; i < n; i++) saved[i] = rt_logical_prot_locked(lo + i * RT_GPAGE);
     bool done = true;
     for (uintptr_t a = lo; a < hi && done; a += RT_GPAGE) done = rt_set_logical_prot_locked(a, protect & 0xFFu);
-    if (done) done = rt_apply_host_prot_locked(lo, hi);
-    if (!done && n <= 64) { /* unmapped memory: put the records back */
+    uintptr_t fail = lo;
+    bool host_tried = done;
+    if (done) done = rt_apply_host_prot_upto_locked(lo, hi, &fail);
+    if (!done) { /* put the records back, and the host protection of the pages already changed */
         uint32_t err = g_last_error;
         for (size_t i = 0; i < n; i++) rt_set_logical_prot_locked(lo + i * RT_GPAGE, saved[i]);
+        if (host_tried && fail > lo) rt_apply_host_prot_locked(lo, fail);
         g_last_error = err;
     }
+    free(saved);
     pthread_mutex_unlock(&g_vmaps_mu);
     if (!done) return 0;
     *old = first;
@@ -3687,10 +3757,13 @@ static uint64_t rt_thread_current_handle(void) {
     return rt_thread_handle_addref(h) ? h : 0;
 }
 
+/* OpenThread: a thread that is still running has a slot even after its last handle closed
+   (rt_maybe_reap_thread_locked keeps it until the thread finishes), so it can be opened again. */
 static uint64_t rt_thread_open_by_tid(uint32_t tid) {
     pthread_mutex_lock(&g_threads_mu);
     for (size_t i = 0; i < RT_MAX_THREADS; i++) {
-        if (g_threads[i].in_use && !g_threads[i].handle_closed && g_threads[i].win_tid == tid) {
+        if (g_threads[i].in_use && g_threads[i].win_tid == tid) {
+            g_threads[i].handle_closed = false;
             g_threads[i].handle_refs++;
             pthread_mutex_unlock(&g_threads_mu);
             return RT_HANDLE_THREAD_OFFSET + i;

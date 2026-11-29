@@ -70,6 +70,8 @@ typedef struct RtLdap {
     int fd;                   /* -1 until the first operation connects */
     uint32_t next_id;
     uint32_t referrals;
+    bool named_bind;          /* the connection is bound to a DN, not anonymous */
+    bool lost_bind;           /* a bound connection was lost: searches wait for a new bind */
 } RtLdap;
 
 typedef struct { const uint8_t *p, *e; } RtBerCur;
@@ -415,7 +417,14 @@ static RtLdap *rt_ldap_open_w(const uint16_t *host, uint32_t port, int secure) {
     return ld;
 }
 
-static void rt_ldap_drop(RtLdap *ld) { if (ld->fd >= 0) { close(ld->fd); ld->fd = -1; } }
+/* A new connection starts anonymous, so losing one that was bound to a DN keeps the session
+   from reconnecting until the caller binds again: a search would otherwise run with less
+   access than the caller authenticated for and look complete. */
+static void rt_ldap_drop(RtLdap *ld) {
+    if (ld->fd >= 0) { close(ld->fd); ld->fd = -1; }
+    if (ld->named_bind) ld->lost_bind = true;
+    ld->named_bind = false;
+}
 
 /* Connects on the first operation, as Windows does: to each host of the space-separated list
    in turn ("host", "host:port", "[v6]:port"). */
@@ -554,19 +563,20 @@ static uint32_t rt_ldap_simple_bind(RtLdap *ld, const char *dn, const char *pw) 
             free(buf);
         }
     }
+    if (!e) { ld->named_bind = dn && *dn; ld->lost_bind = false; }
     pthread_mutex_unlock(&ld->mu);
     return rt_ldap_result(ld, e);
 }
 
-/* ldap_bind_s: LDAP_AUTH_SIMPLE binds with `cred` as the password. shortcut: the SSPI methods
-   (Negotiate, NTLM, Digest) have no Mac equivalent here, so a bind with the logged-on user's
-   credentials (dn and cred NULL) binds anonymously and one with explicit credentials fails
-   with LDAP_AUTH_METHOD_NOT_SUPPORTED; add SASL GSS-SPNEGO through GSS.framework when an app
-   needs Kerberos binds. */
+/* ldap_bind_s: LDAP_AUTH_SIMPLE binds with `cred` as the password. shortcut: the SASL and SSPI
+   methods (Negotiate, NTLM, Digest) have no implementation here, so they fail with
+   LDAP_AUTH_METHOD_NOT_SUPPORTED, also with the logged-on user's credentials (dn and cred
+   NULL): binding anonymously instead would report an authentication that did not happen. An
+   app that wants an anonymous session binds with ldap_simple_bind_s(ld, NULL, NULL). Add SASL
+   GSS-SPNEGO through GSS.framework when an app needs Kerberos binds. */
 static uint32_t rt_ldap_bind(RtLdap *ld, const char *dn, const char *cred, uint32_t method) {
     if (!rt_ldap_valid(ld)) return rt_ldap_result(NULL, 0x59);
     if (method == 0x80u) return rt_ldap_simple_bind(ld, dn, cred);
-    if (method == 0x486u && !dn && !cred) return rt_ldap_simple_bind(ld, NULL, NULL);
     if (method == 0x83u || (method & 0x86u) == 0x86u) return rt_ldap_result(ld, 0x07); /* SASL, SSPI */
     return rt_ldap_result(ld, 0x59);
 }
@@ -725,7 +735,9 @@ static uint32_t rt_ldap_search(RtLdap *ld, const char *base, uint32_t scope, con
     rt_ber_close(&b, 0x30, al);
     rt_ber_close(&b, 0x63, op);
     rt_ber_close(&b, 0x30, m);
-    uint32_t e = rt_ldap_connect(ld);
+    /* A rejected rebind can leave a new, anonymous connection open: only a successful bind
+       clears lost_bind. */
+    uint32_t e = ld->lost_bind ? 0x51 : rt_ldap_connect(ld);
     if (!e) {
         ld->next_id = id;
         rt_ldap_put32(ld->pub + RT_LDAP_O_MSGID, id);

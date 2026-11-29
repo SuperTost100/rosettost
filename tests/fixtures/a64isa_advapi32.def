@@ -5,3 +5,6 @@ RegQueryValueExW
 RegCloseKey
 RegSetValueExW
 RegDeleteValueW
+RegEnumValueW
+RegEnumKeyExW
+RegQueryInfoKeyW

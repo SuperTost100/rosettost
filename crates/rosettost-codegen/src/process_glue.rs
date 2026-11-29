@@ -350,7 +350,12 @@ static int rt_proc_spawn(pid_t *pid, const char *prog, char **argv, char **envp,
         tmp[i] = fcntl(fds[i], F_DUPFD_CLOEXEC, 10);
         if (tmp[i] < 0) tmp[i] = fds[i];
     }
-    for (int i = 0; i < 3; i++) posix_spawn_file_actions_adddup2(&fa, tmp[i], i);
+    /* A standard descriptor the parent closed (_close(0) before _spawnv) gives the child
+       /dev/null there instead of failing the spawn, as Windows starts it with no such handle. */
+    for (int i = 0; i < 3; i++) {
+        if (tmp[i] == fds[i] && fcntl(fds[i], F_GETFD) == -1) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", O_RDWR, 0);
+        else posix_spawn_file_actions_adddup2(&fa, tmp[i], i);
+    }
     /* Mapping descriptors are close-on-exec here: dup2 from a copy onto the same number gives
        the child a descriptor without the flag. */
     int keep[128], keep_tmp[128];
