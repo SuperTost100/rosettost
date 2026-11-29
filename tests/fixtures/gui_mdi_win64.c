@@ -2,9 +2,9 @@
    CLIENTCREATESTRUCT, children from WM_MDICREATE, CreateMDIWindow and CreateWindowEx with
    WS_EX_MDICHILD, the activation messages in Windows' order, WM_MDIGETACTIVE and its maximized
    flag, WM_MDINEXT, maximize and restore, the frame title while a child is maximized, the
-   window menu, DefFrameProc's WM_COMMAND and WM_SIZE, TranslateMDISysAccel, WM_MDIDESTROY and
-   tiling; and a child that joins its parent's child list only after WM_NCCREATE, which MFC's
-   MDI frames rely on. Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for
+   window menu, DefFrameProc's WM_COMMAND and WM_SIZE, TranslateMDISysAccel, WM_MDIDESTROY,
+   tiling both ways and WM_CLOSE; and a child that joins its parent's child list only after
+   WM_NCCREATE, which MFC's MDI frames rely on. Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for
    32-bit x86. */
 #include "glue_common.h"
 
@@ -263,6 +263,10 @@ void entry(void) {
     RECT x;
     check("tile_side_by_side", !IntersectRect(&x, &t1, &t2) && t1.top == 0 && t2.top == 0 &&
           (t1.right - t1.left) + (t2.right - t2.left) == all.right && t1.bottom == all.bottom);
+    check("tile_horizontal", SendMessageW(g_client, WM_MDITILE, MDITILE_HORIZONTAL, 0) != 0);
+    t1 = child_rect(b); t2 = child_rect(d);
+    check("tile_stacked", !IntersectRect(&x, &t1, &t2) && t1.left == 0 && t2.left == 0 &&
+          (t1.bottom - t1.top) + (t2.bottom - t2.top) == all.bottom && t1.right == all.right);
     check("cascade", SendMessageW(g_client, WM_MDICASCADE, 0, 0) != 0);
     t1 = child_rect(b); t2 = child_rect(d);
     check("cascade_staggers", t1.left != t2.left && t1.top != t2.top);
@@ -275,6 +279,10 @@ void entry(void) {
     check("setmenu_frame_menu", GetMenu(g_frame) == bar2);
     check("setmenu_items_moved", GetMenuItemCount(g_winmenu) == 1 && GetMenuItemCount(win2) == 3);
     check("refreshmenu_returns_frame_menu", (HMENU)SendMessageW(g_client, WM_MDIREFRESHMENU, 0, 0) == bar2);
+
+    /* DefMDIChildProc's WM_CLOSE destroys the child through WM_MDIDESTROY */
+    SendMessageW(d, WM_CLOSE, 0, 0);
+    check("close_destroys_child", !IsWindow(d) && active(NULL) == b && GetMenuItemCount(win2) == 2);
 
     DestroyWindow(g_frame);
     check("frame_destroyed", !IsWindow(g_client) && !IsWindow(b) && !IsWindow(d));
