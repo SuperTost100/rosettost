@@ -177,35 +177,22 @@ static uint64_t rt_win_module_file_name_a(uint64_t hmod, char *buf, uint32_t cap
     return n;
 }
 
-/* --- Environment: names are case-insensitive, as on Windows --- */
-static const char *rt_getenv_ci(const char *name) {
-    const char *v = getenv(name);
-    if (v || !environ) return v;
-    size_t n = strlen(name);
-    for (char **e = environ; *e; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') return *e + n + 1;
-    return NULL;
-}
-
+/* --- Environment: the guest's view (rt_env_guest_get), names case-insensitive --- */
 static uint64_t rt_win_get_env(const char *name, void *buf, uint32_t size, bool wide) {
     if (!name) { g_last_error = 87; return 0; }
-    const char *v = rt_getenv_ci(name);
+    char *v = rt_env_guest_get(name);
     if (!v) { g_last_error = 203; return 0; } /* ERROR_ENVVAR_NOT_FOUND */
     g_last_error = 0;
-    return rt_return_str(v, size, buf, wide);
+    uint64_t r = rt_return_str(v, size, buf, wide);
+    free(v);
+    return r;
 }
 
 static uint64_t rt_win_set_env(const char *name, const char *val) {
     if (!name || !*name || strchr(name, '=')) { g_last_error = 87; return 0; }
-    const char *cur = rt_getenv_ci(name);
-    char real[512];
-    snprintf(real, sizeof(real), "%s", name);
-    if (cur && !getenv(name) && environ) {
-        /* Keep the spelling the variable already has. */
-        size_t n = strlen(name);
-        for (char **e = environ; *e; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') { snprintf(real, sizeof(real), "%.*s", (int)n, *e); break; }
-    }
-    if (!val) { if (!cur) { g_last_error = 203; return 0; } unsetenv(real); return 1; }
-    return setenv(real, val, 1) == 0 ? 1 : (g_last_error = 8, 0);
+    if (!val && !rt_env_host_get(name, NULL, 0)) { g_last_error = 203; return 0; }
+    if (!rt_env_guest_set(name, val)) { g_last_error = 8; return 0; }
+    return 1;
 }
 
 /* ExpandEnvironmentStrings: %NAME% expands, unknown names stay as written. Returns the size
@@ -217,18 +204,19 @@ static uint64_t rt_win_expand_env(const char *src, void *dst, uint32_t cap, bool
     if (!out) { g_last_error = 8; return 0; }
     for (const char *p = src; *p; ) {
         const char *end = (*p == '%') ? strchr(p + 1, '%') : NULL;
-        const char *val = NULL;
+        char *val = NULL;
         size_t take = 1;
         if (end && end > p + 1) {
             char name[512];
             snprintf(name, sizeof(name), "%.*s", (int)(end - p - 1), p + 1);
-            val = rt_getenv_ci(name);
+            val = rt_env_guest_get(name);
             if (val) take = (size_t)(end - p) + 1;
         }
         const char *piece = val ? val : p;
         size_t plen = val ? strlen(val) : 1;
-        if (o + plen + 1 > outcap) { outcap = (o + plen + 1) * 2; char *no = (char*)realloc(out, outcap); if (!no) { free(out); g_last_error = 8; return 0; } out = no; }
+        if (o + plen + 1 > outcap) { outcap = (o + plen + 1) * 2; char *no = (char*)realloc(out, outcap); if (!no) { free(out); free(val); g_last_error = 8; return 0; } out = no; }
         memcpy(out + o, piece, plen); o += plen;
+        free(val);
         p += take;
     }
     out[o] = '\0';
@@ -239,12 +227,14 @@ static uint64_t rt_win_expand_env(const char *src, void *dst, uint32_t cap, bool
 }
 
 static uint64_t rt_win_get_env_strings_a(void) {
+    char **env = rt_env_guest_vector();
     size_t total = 2;
-    if (environ) for (char **e = environ; *e; e++) total += strlen(*e) + 1;
+    for (char **e = env; e && *e; e++) total += strlen(*e) + 1;
     char *block = (char*)calloc(total, 1);
-    if (!block) return 0;
+    if (!block) { rt_free_env_vector(env); return 0; }
     size_t pos = 0;
-    if (environ) for (char **e = environ; *e; e++) { size_t n = strlen(*e) + 1; memcpy(block + pos, *e, n); pos += n; }
+    for (char **e = env; e && *e; e++) { size_t n = strlen(*e) + 1; memcpy(block + pos, *e, n); pos += n; }
+    rt_free_env_vector(env);
     return (uint64_t)(uintptr_t)block;
 }
 

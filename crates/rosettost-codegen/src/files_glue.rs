@@ -96,6 +96,17 @@ static bool rt_map_existing(const char *win, char *host, size_t cap, struct stat
     return true;
 }
 
+/* rt_map_existing for the attribute queries program searches make: a missing "tool.exe" that is
+   a native "tool" names that program (see rt_native_exe_alias). */
+static bool rt_map_existing_program(const char *win, char *host, size_t cap, struct stat *lst) {
+    if (rt_map_existing(win, host, cap, lst)) return true;
+    char alias[2048];
+    if (g_last_error != 2 || !rt_native_exe_alias(host, alias, sizeof(alias)) || lstat(alias, lst) != 0) return false;
+    snprintf(host, cap, "%s", alias);
+    g_last_error = 0;
+    return true;
+}
+
 /* --- Directory search --- */
 /* FindFirstFile turns "?" into DOS_QM (">"), "*" before "." into DOS_STAR ("<") and "." before
    "?", "*" or the end into DOS_DOT ("\""), then matches like FsRtlIsNameInExpression. "*.*"
@@ -277,7 +288,7 @@ static uint64_t rt_win_find_first_stream(const char *path, uint8_t *data) {
 /* --- Attributes --- */
 static uint64_t rt_win_get_attrs(const char *path) {
     char host[2048]; struct stat lst;
-    if (!rt_map_existing(path, host, sizeof(host), &lst)) return 0xFFFFFFFFULL;
+    if (!rt_map_existing_program(path, host, sizeof(host), &lst)) return 0xFFFFFFFFULL;
     bool ok; uint32_t a = rt_path_attrs(host, NULL, &ok);
     return ok ? a : 0xFFFFFFFFULL;
 }
@@ -286,7 +297,7 @@ static uint64_t rt_win_get_attrs(const char *path) {
 static uint64_t rt_win_get_attrs_ex(const char *path, uint32_t level, uint8_t *info) {
     if (level != 0 || !info) { g_last_error = 87; return 0; }
     char host[2048]; struct stat lst;
-    if (!rt_map_existing(path, host, sizeof(host), &lst)) return 0;
+    if (!rt_map_existing_program(path, host, sizeof(host), &lst)) return 0;
     bool ok; uint32_t a = rt_path_attrs(host, NULL, &ok);
     struct stat st;
     if (stat(host, &st) != 0) st = lst;
@@ -770,8 +781,6 @@ static uint64_t rt_win_temp_file_name(const char *dir, const char *prefix, uint3
     return 0;
 }
 
-/* SearchPath: a path searches only itself; a bare name searches the program's folder, the current
-   directory and PATH. ext is appended when the name has no extension. */
 /* SetSearchPathMode(flags): BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE (1) or ..._DISABLE_...
    (0x10000), with BASE_SEARCH_PATH_PERMANENT (0x8000) to lock the choice. Safe search moves the
    current folder after the system folders, which SearchPath has none of here, so the mode is
@@ -785,6 +794,9 @@ static uint64_t rt_set_search_path_mode(uint32_t flags) {
     return 1;
 }
 
+/* SearchPath: a path searches only itself; a bare name searches the program's folder, the current
+   directory and PATH. ext is appended when the name has no extension. A native program "tool"
+   is found as "tool.exe" (rt_native_exe_alias), under its Windows name. */
 static uint64_t rt_win_search_path(const char *path, const char *file, const char *ext, uint32_t cap, void *buf, uint64_t *file_part, bool wide) {
     if (!file || !*file) { g_last_error = 87; return 0; }
     const char *base = file;
@@ -823,7 +835,9 @@ static uint64_t rt_win_search_path(const char *path, const char *file, const cha
         if (dirs[i][0]) snprintf(cand, sizeof(cand), "%s%s%s", dirs[i], rt_is_path_sep(dirs[i][strlen(dirs[i]) - 1]) ? "" : "\\", name);
         else snprintf(cand, sizeof(cand), "%s", name);
         struct stat st;
-        if (!rt_map_win_path(cand, host, sizeof(host)) || stat(host, &st) != 0) continue;
+        char alias[2048];
+        if (!rt_map_win_path(cand, host, sizeof(host))) continue;
+        if (stat(host, &st) != 0 && !rt_native_exe_alias(host, alias, sizeof(alias))) continue; /* tool.exe: a native tool */
         if (!rt_win_full_path(cand, full, sizeof(full))) continue;
         uint64_t r = rt_return_str(full, cap, buf, wide);
         if (file_part && buf && r < cap) {
