@@ -171,6 +171,8 @@ user32 DrawFocusRect rt_api_draw_focus_rect
 user32 DrawEdge rt_api_draw_edge
 user32 DrawTextA rt_api_draw_text_a
 user32 DrawTextW rt_api_draw_text_w
+user32 DrawStateW rt_api_draw_state_w
+user32 DrawStateA rt_api_draw_state_a
 user32 DrawTextExA rt_api_draw_text_ex_a
 user32 DrawTextExW rt_api_draw_text_ex_w
 user32 SetRect rt_api_set_rect
