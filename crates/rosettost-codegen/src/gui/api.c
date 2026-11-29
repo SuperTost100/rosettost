@@ -720,7 +720,11 @@ static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, boo
             if (r != RT_WAIT_TIMEOUT) return r;
         }
         uint64_t now = rt_monotonic_ns();
-        if (now >= deadline) return RT_WAIT_TIMEOUT;
+        if (now >= deadline) {
+            /* Wait-all without input took no look at the handles, so run a queued APC here. */
+            if (wait_all && !input && alertable) return rt_ko_wait(c, 0, NULL, false, 0, true);
+            return RT_WAIT_TIMEOUT;
+        }
         uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
         uint32_t slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
         /* Wait-all only sleeps here: waiting on its handles would take their signals before

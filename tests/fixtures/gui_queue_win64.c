@@ -217,6 +217,21 @@ static void msg_wait_new_input(void) {
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
 }
 
+/* An alertable wait-all with no timeout still runs a queued APC. */
+static volatile LONG g_apc_runs;
+static void CALLBACK count_apc(ULONG_PTR p) { (void)p; g_apc_runs++; }
+static void msg_wait_all_apc(void) {
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    QueueUserAPC(count_apc, GetCurrentThread(), 0);
+    DWORD a = MsgWaitForMultipleObjectsEx(1, &ev, 0, QS_ALLINPUT, MWMO_WAITALL | MWMO_ALERTABLE);
+    check_num("msgwait_all_runs_apc", a == WAIT_IO_COMPLETION && g_apc_runs == 1, a);
+    DWORD b = MsgWaitForMultipleObjectsEx(1, &ev, 0, QS_ALLINPUT, MWMO_WAITALL | MWMO_ALERTABLE);
+    check_num("msgwait_all_no_apc", b == WAIT_TIMEOUT, b);
+    CloseHandle(ev);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -269,6 +284,7 @@ void entry(void) {
     hidden_caret();
     queue_status();
     msg_wait_new_input();
+    msg_wait_all_apc();
     timers();
     dialogs();
     quit_filter();
