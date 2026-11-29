@@ -421,19 +421,25 @@ static int rt_sys_image_index(const char *host, bool exists, bool dir, const cha
     }
     pthread_mutex_lock(&g_sysil_mu);
     if (!g_sysil_small) {
-        g_sysil_small = rt_il_create(rt_sys_metric(49), rt_sys_metric(50), RT_ILC_COLOR32 | RT_ILC_MASK, 16, 16);
-        g_sysil_large = rt_il_create(rt_sys_metric(11), rt_sys_metric(12), RT_ILC_COLOR32 | RT_ILC_MASK, 16, 16);
+        /* both or neither, so a later lookup can try again */
+        uint64_t s = rt_il_create(rt_sys_metric(49), rt_sys_metric(50), RT_ILC_COLOR32 | RT_ILC_MASK, 16, 16);
+        uint64_t l = s ? rt_il_create(rt_sys_metric(11), rt_sys_metric(12), RT_ILC_COLOR32 | RT_ILC_MASK, 16, 16) : 0;
+        if (s && l) { g_sysil_small = s; g_sysil_large = l; }
+        else if (s) rt_il_destroy(s);
     }
     *small = g_sysil_small;
     *large = g_sysil_large;
     int idx = -1;
     for (int i = 0; i < g_sysil_n && idx < 0; i++) if (strcmp(g_sysil_keys[i], key) == 0) idx = i;
     if (idx < 0 && g_sysil_small && g_sysil_large) {
-        uint64_t is = rt_shell_icon(host, exists, dir, rt_sys_metric(49)), il = rt_shell_icon(host, exists, dir, rt_sys_metric(11));
-        int a = is ? rt_il_replace_icon(g_sysil_small, -1, is) : -1;
-        int b = il ? rt_il_replace_icon(g_sysil_large, -1, il) : -1;
+        uint64_t is = rt_shell_icon(host, exists, dir, name, rt_sys_metric(49)), il = rt_shell_icon(host, exists, dir, name, rt_sys_metric(11));
+        /* append to both or to neither, so the indexes stay in step */
+        int a = is && il ? rt_il_replace_icon(g_sysil_small, -1, is) : -1;
+        int b = a >= 0 ? rt_il_replace_icon(g_sysil_large, -1, il) : -1;
         if (is) rt_icon_destroy(is);
         if (il) rt_icon_destroy(il);
+        if (a >= 0 && a != b) rt_il_truncate(g_sysil_small, a);
+        if (b >= 0 && a != b) rt_il_truncate(g_sysil_large, b);
         if (a >= 0 && a == b) {
             if (g_sysil_n == g_sysil_cap) {
                 g_sysil_cap = g_sysil_cap ? g_sysil_cap * 2 : 32;

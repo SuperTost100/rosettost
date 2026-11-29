@@ -171,17 +171,21 @@ static int rt_il_add_bitmap(uint64_t himl, uint64_t hbm, uint64_t hmask, bool us
 
 /* Draw image `i` (the ILD_* style in `style`) at (x, y), cropped to dx x dy when nonzero. */
 static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx, int dy, uint32_t bk, uint32_t fg, uint32_t style) {
+    if (fg == RT_CLR_DEFAULT || fg == RT_CLR_NONE) fg = rt_sys_color(RT_COLOR_HIGHLIGHT);
+    /* the list's pixels are read under its lock, which growth takes too (the shell grows the
+       system image list from any thread), and drawn from a copy after */
+    pthread_mutex_lock(&g_il_mu);
     RtImageList *il = rt_il(himl);
-    if (!il || i < 0 || i >= il->n) { g_last_error = 87; return false; }
-    if (!rt_dc_get(hdc)) { g_last_error = 6; return false; }
+    if (!il || i < 0 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; return false; }
+    if (!rt_dc_get(hdc)) { pthread_mutex_unlock(&g_il_mu); g_last_error = 6; return false; }
     int w = dx > 0 ? RT_MIN(dx, il->cx) : il->cx, h = dy > 0 ? RT_MIN(dy, il->cy) : il->cy;
     if (bk == RT_CLR_DEFAULT) bk = il->bk;
     if (style & RT_ILD_TRANSPARENT) bk = RT_CLR_NONE;
-    if (fg == RT_CLR_DEFAULT || fg == RT_CLR_NONE) fg = rt_sys_color(RT_COLOR_HIGHLIGHT);
     int blend = (style & RT_ILD_BLEND50) ? 128 : (style & RT_ILD_BLEND25) ? 64 : 0;
-    uint32_t *out = (uint32_t *)malloc((size_t)w * (size_t)h * 4);
-    if (!out) { g_last_error = 8; return false; }
-    for (int layer = 0; layer < 2; layer++) {
+    uint32_t *out = (uint32_t *)malloc((size_t)w * (size_t)h * 4 * 2);
+    if (!out) { pthread_mutex_unlock(&g_il_mu); g_last_error = 8; return false; }
+    int layers = 0;
+    for (int layer = 0; layer < 2; layer++, layers++) {
         int idx = i;
         if (layer == 1) {
             int ov = (int)((style & RT_ILD_OVERLAYMASK) >> 8);
@@ -220,11 +224,12 @@ static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx,
                         outv = 0xFF000000u | (r << 16) | (g << 8) | b;
                     }
                 }
-                out[(size_t)yy * w + xx] = outv;
+                out[(size_t)(layer * h + yy) * w + xx] = outv;
             }
         }
-        rt_cc_blend(hdc, x, y, out, w, h);
     }
+    pthread_mutex_unlock(&g_il_mu);
+    for (int layer = 0; layer < layers; layer++) rt_cc_blend(hdc, x, y, out + (size_t)layer * w * h, w, h);
     free(out);
     return true;
 }
@@ -274,6 +279,13 @@ static int rt_il_replace_icon(uint64_t himl, int i, uint64_t hicon) {
     return i;
 }
 RT_GUI_API(rt_api_imagelist_replace_icon) { GRETI(rt_il_replace_icon(GA(0), GI(1), GA(2))); }
+/* Drops the images from index n on, to undo an append. */
+static void rt_il_truncate(uint64_t himl, int n) {
+    pthread_mutex_lock(&g_il_mu);
+    RtImageList *il = rt_il(himl);
+    if (il && n >= 0 && n < il->n) { il->n = n; rt_il_drop_bitmaps(il); }
+    pthread_mutex_unlock(&g_il_mu);
+}
 /* ImageList_Remove(himl, i): -1 removes all. */
 RT_GUI_API(rt_api_imagelist_remove) {
     pthread_mutex_lock(&g_il_mu);
@@ -398,13 +410,16 @@ RT_GUI_API(rt_api_imagelist_get_image_info) {
 }
 /* ImageList_GetIcon(himl, i, flags) */
 RT_GUI_API(rt_api_imagelist_get_icon) {
+    pthread_mutex_lock(&g_il_mu);
     RtImageList *il = rt_il(GA(0));
     int i = GI(1);
-    if (!il || i < 0 || i >= il->n) { g_last_error = 87; GRET(0); return; }
-    size_t cell = (size_t)il->cx * (size_t)il->cy;
+    if (!il || i < 0 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; GRET(0); return; }
+    int cx = il->cx, cy = il->cy;
+    size_t cell = (size_t)cx * (size_t)cy;
     uint32_t *px = (uint32_t *)rt_gui_xalloc(cell * 4);
     for (size_t k = 0; k < cell; k++) px[k] = il->mask[cell * (size_t)i + k] ? 0 : (il->px[cell * (size_t)i + k] | 0xFF000000u);
-    uint64_t h = rt_icon_from_pixels(px, il->cx, il->cy);
+    pthread_mutex_unlock(&g_il_mu);
+    uint64_t h = rt_icon_from_pixels(px, cx, cy);
     free(px);
     if (!h) g_last_error = 120; /* ERROR_CALL_NOT_IMPLEMENTED: no icon support in this build */
     GRET(h);
