@@ -1019,7 +1019,9 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
     if (flags & SWP_HIDEWINDOW) w->style &= ~WS_VISIBLE;
     if (!rt_wnd_is_child(w)) {
         rt_platform_set_frame(w);
-        if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) rt_platform_show(w, (flags & SWP_SHOWWINDOW) != 0, !(flags & SWP_NOACTIVATE));
+        /* SWP_STATECHANGED: minimized or restored, which AppKit has to follow even when the
+           window was visible before and stays visible */
+        if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_STATECHANGED)) rt_platform_show(w, (w->style & WS_VISIBLE) != 0, !(flags & SWP_NOACTIVATE));
     }
     /* repaint */
     if (!(flags & SWP_NOREDRAW)) {
@@ -1107,7 +1109,7 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
             w->minimized = true; w->maximized = false; w->style |= WS_MINIMIZE; w->style &= ~WS_MAXIMIZE;
             break;
         }
-        rt_wnd_set_minimized(w, true);
+        if (rt_wnd_set_minimized(w, true)) flags |= SWP_STATECHANGED;
         w = rt_wnd(hwnd);
         if (!w) return was;
         break;
@@ -1132,7 +1134,7 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
         }
         if (rt_wnd_is_child(w)) { w->minimized = false; w->style &= ~WS_MINIMIZE; }
         else {
-            rt_wnd_set_minimized(w, false);
+            if (rt_wnd_set_minimized(w, false)) flags |= SWP_STATECHANGED;
             w = rt_wnd(hwnd);
             if (!w) return was;
         }
