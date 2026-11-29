@@ -251,6 +251,18 @@ void entry(void) {
     check("mitigation_dynamic_code", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &dcp, sizeof dcp) && dcp.Flags == 1 && dcp.ProhibitDynamicCode);
     PROCESS_MITIGATION_DEP_POLICY dep;
     check("mitigation_dep", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDEPPolicy, &dep, sizeof dep) && dep.Enable && dep.Permanent);
+    /* ProcessMitigationOptionsMask: the creation option bits this system knows, in one or two
+       ULONG64s. */
+    ULONG64 opts[2] = { 0, 0 };
+    BOOL opts_ok = GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, opts, sizeof opts);
+    check("mitigation_options_mask", opts_ok && (opts[0] & PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_MASK) == PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_MASK &&
+          (opts[0] & PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE) && (opts[1] & PROCESS_CREATION_MITIGATION_POLICY2_CET_USER_SHADOW_STACKS_MASK));
+    ULONG64 opts1 = 0;
+    check("mitigation_options_mask_one_word", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, &opts1, sizeof opts1) && opts1 == opts[0]);
+    SetLastError(0);
+    BOOL opts_odd = GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, opts, 12);
+    DWORD opts_err = GetLastError();
+    check_num("mitigation_options_mask_bad_size", !opts_odd && opts_err == ERROR_INVALID_PARAMETER, opts_err);
     SetLastError(0);
     check_num("mitigation_wrong_size", !GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &dep, sizeof dep) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
     SetLastError(0);

@@ -46,10 +46,21 @@ static bool rt_ver_cond(int cmp, uint32_t cond) {
 /* GetProcessMitigationPolicy(process, policy, buffer, length) for this process: DEP (0) is on
    and permanent, ProcessDynamicCodePolicy (2) has ProhibitDynamicCode (see
    rt_dynamic_code_blocked), and the other policies are off. Every policy is a DWORD of flags
-   except DEP's 8 bytes and the options mask (5), which is not a policy to query here. */
+   except DEP's 8 bytes and the options mask (5). */
 static uint64_t rt_get_process_mitigation_policy(uint64_t process, uint32_t policy, uint8_t *buf, uint64_t len) {
     if (process != ~0ULL) { g_last_error = 5; return 0; } /* shortcut: this process's pseudo handle only */
-    if (policy == 5 || policy > 18) { g_last_error = 87; return 0; }
+    if (policy > 18) { g_last_error = 87; return 0; }
+    if (policy == 5) {
+        /* ProcessMitigationOptionsMask: the PROCESS_CREATION_MITIGATION_POLICY_* bits that
+           Windows 10 22H2 knows, in one or two ULONG64s: DEP, ATL thunks and SEHOP, every
+           two-bit field of the first word, and the second word's fields up to CET user shadow
+           stacks. rt_win_create_process takes these bits in PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
+           and doesn't apply them. */
+        static const uint64_t mask[2] = { 0x3333333333333307ULL, 0x33333330ULL };
+        if (!buf || (len != 8u && len != 16u)) { g_last_error = 87; return 0; }
+        memcpy(buf, mask, (size_t)len);
+        return 1;
+    }
     uint64_t need = policy == 0 ? 8u : 4u;
     if (!buf || len != need) { g_last_error = 87; return 0; }
     memset(buf, 0, (size_t)need);
