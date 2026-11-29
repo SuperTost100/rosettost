@@ -524,8 +524,8 @@ static void rt_eh_unhandled(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ct
         k.ctx = ctx;
         int32_t r = (int32_t)(uint32_t)rt_eh_call(c, filter, RT_P2U(ptrs), 0, 0, 0, &k);
         if (r == -1) {
-            /* The filter runs in the outermost frame's handler, whose continue goes through the
-               same check as any other frame's. */
+            /* RaiseException's documentation: any attempt to continue a noncontinuable
+               exception raises STATUS_NONCONTINUABLE_EXCEPTION, the top-level filter's too. */
             if (rec->ExceptionFlags & RT_EH_NONCONTINUABLE) rt_eh_raise_status(c, here, RT_STATUS_NONCONTINUABLE, rec);
             return;
         }
@@ -546,6 +546,9 @@ static void rt_eh_unhandled(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ct
    continue handlers, the top-level filter. Returns when execution continues at ctx. */
 static void rt_eh_dispatch(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ctx) {
     int handled = rt_eh_call_vectored(c, &g_eh_veh, rec, ctx);
+    /* RaiseException's documentation: any attempt to continue a noncontinuable exception
+       raises STATUS_NONCONTINUABLE_EXCEPTION, a vectored handler's included. */
+    if (handled && (rec->ExceptionFlags & RT_EH_NONCONTINUABLE)) rt_eh_raise_status(c, here, RT_STATUS_NONCONTINUABLE, rec);
     if (!handled) handled = rt_eh_dispatch_frames(c, here, rec, ctx);
     if (!handled) {
         rt_eh_unhandled(c, here, rec, ctx);

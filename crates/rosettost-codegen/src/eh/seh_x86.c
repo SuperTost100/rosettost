@@ -382,8 +382,8 @@ static void rt_x86_unhandled(CpuState *w, uint32_t rec, uint32_t ctx) {
         wr32_x86(ptrs + 4, ctx);
         int32_t r = (int32_t)rt_x86_eh_call(&v, filter, &ptrs, 1, 0, 0, RT_X86_GUARD_NONE, 0, NULL);
         if (r == -1) {
-            /* The filter runs in the outermost frame's handler, whose continue goes through the
-               same check as any other frame's. */
+            /* RaiseException's documentation: any attempt to continue a noncontinuable
+               exception raises STATUS_NONCONTINUABLE_EXCEPTION, the top-level filter's too. */
             if (RT_XR(rec, RT_XR_FLAGS) & RT_EH_NONCONTINUABLE) rt_x86_raise_status(w, RT_STATUS_NONCONTINUABLE, rec);
             return;
         }
@@ -403,6 +403,9 @@ static void rt_x86_unhandled(CpuState *w, uint32_t rec, uint32_t ctx) {
    ctx. */
 static void rt_x86_dispatch(CpuState *w, uint32_t rec, uint32_t ctx) {
     int handled = rt_x86_call_vectored(w, &g_eh_veh, rec, ctx);
+    /* RaiseException's documentation: any attempt to continue a noncontinuable exception
+       raises STATUS_NONCONTINUABLE_EXCEPTION, a vectored handler's included. */
+    if (handled && (RT_XR(rec, RT_XR_FLAGS) & RT_EH_NONCONTINUABLE)) rt_x86_raise_status(w, RT_STATUS_NONCONTINUABLE, rec);
     if (!handled) handled = rt_x86_dispatch_frames(w, rec, ctx);
     if (!handled) {
         rt_x86_unhandled(w, rec, ctx);

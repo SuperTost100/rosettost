@@ -2,8 +2,8 @@
    (and aarch64 and i686) without the Windows SDK: imports resolve through eh_kernel32.def and eh_vcruntime.def.
    __try/__except/__finally compile to __C_specific_handler scope tables (vcruntime140.dll).
    Prints "ok <check>" or "FAIL <check>" per check and "eh_seh=ok" at the end. The harness also
-   runs it with "unhandled", "filter", "continue" and "breakpoint" to check how the process
-   ends. */
+   runs it with "unhandled", "filter", "continue", "vectored" and "breakpoint" to check how the
+   process ends. */
 typedef unsigned long DWORD;
 #ifdef _WIN64
 typedef unsigned long long ULONG_PTR;
@@ -257,6 +257,13 @@ static LONG WINAPI top_continue(EXCEPTION_POINTERS *p) {
     return top_calls++ == 0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* The same, as a vectored handler. */
+static int veh_continue_calls;
+static LONG WINAPI veh_continue(EXCEPTION_POINTERS *p) {
+    (void)p;
+    return veh_continue_calls++ == 0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int is(const char *a, const char *b) {
     while (*a && *a == *b) a++, b++;
     return *a == *b;
@@ -292,6 +299,12 @@ void entry(void) {
         /* A noncontinuable exception can't be continued, by the top-level filter either. */
         SetUnhandledExceptionFilter(top_continue);
         RaiseException(0xE0000077, EXCEPTION_NONCONTINUABLE, 0, 0);
+        put("continued\n");
+        ExitProcess(0);
+    }
+    if (is(mode, "vectored")) {
+        AddVectoredExceptionHandler(1, veh_continue);
+        RaiseException(0xE0000078, EXCEPTION_NONCONTINUABLE, 0, 0);
         put("continued\n");
         ExitProcess(0);
     }
