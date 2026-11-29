@@ -1042,6 +1042,7 @@ static int rt_clip_rect_op(CpuState *c, int mode) {
     if (d.l > d.r) { int32_t t = d.l; d.l = d.r; d.r = t; }
     if (d.t > d.b) { int32_t t = d.t; d.t = d.b; d.b = t; }
     RtRgn r; rt_rgn_init(&r); rt_rgn_set_rect(&r, d);
+    if (mode == 1 && !dc->st.has_clip) mode = 5; /* IntersectClipRect without a clip takes the rectangle */
     int k = rt_gdi_combine_clip(dc, &r, mode);
     rt_rgn_free(&r);
     rt_gdi_unlock();
