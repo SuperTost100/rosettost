@@ -567,6 +567,9 @@ static void rt_eh_raise(CpuState *c, uint64_t here, RtExcRec *rec) {
 }
 
 static void rt_eh_raise_status(CpuState *c, uint64_t here, uint32_t status, RtExcRec *nested) {
+    /* A handler continued STATUS_NONCONTINUABLE_EXCEPTION itself: raising it again would reach
+       the same handler forever, so the process ends with that status. */
+    if (status == RT_STATUS_NONCONTINUABLE && nested && nested->ExceptionCode == RT_STATUS_NONCONTINUABLE) rt_eh_die(nested);
     RtExcRec r;
     memset(&r, 0, sizeof(r));
     r.ExceptionCode = status;

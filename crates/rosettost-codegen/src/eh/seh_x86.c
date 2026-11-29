@@ -444,6 +444,9 @@ static void rt_x86_raise_record(CpuState *c, uint32_t here, uint32_t rec_in) {
 }
 /* Raises a noncontinuable status (an invalid disposition or unwind target) from the runtime. */
 __attribute__((noreturn)) static void rt_x86_raise_status(CpuState *w, uint32_t status, uint32_t nested_rec) {
+    /* A handler continued STATUS_NONCONTINUABLE_EXCEPTION itself: raising it again would reach
+       the same handler forever, so the process ends with that status. */
+    if (status == RT_STATUS_NONCONTINUABLE && nested_rec && RT_XR(nested_rec, RT_XR_CODE) == RT_STATUS_NONCONTINUABLE) rt_x86_die(nested_rec);
     CpuState v = *w;
     uint32_t ctx = rt_x86_alloca(&v, RT_XC_SIZE + 16u);
     uint32_t rec = rt_x86_alloca(&v, RT_XR_SIZE);

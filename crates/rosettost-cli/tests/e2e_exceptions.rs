@@ -341,7 +341,8 @@ fn seh_checks(arch: Arch, name: &str) {
 
     // A top-level filter or a vectored handler that continues a noncontinuable exception raises
     // STATUS_NONCONTINUABLE_EXCEPTION (0xC0000025) instead of resuming after RaiseException.
-    for mode in ["continue", "vectored"] {
+    // One that continues that status too ends the process with it.
+    for mode in ["continue", "vectored", "continue-always", "vectored-always"] {
         let out = run(&bin, &[mode]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "", "{mode}: {stderr}");
