@@ -490,6 +490,18 @@ static uint64_t rt_win_set_file_info(uint64_t h, uint32_t cls, const uint8_t *bu
         memcpy(w, buf + 20, nbytes);
         bool ok = rt_utf16_to_utf8(w, name, sizeof(name));
         free(w);
+        /* A relative name with a RootDirectory handle names a file in that directory. */
+        uint64_t root = 0;
+        memcpy(&root, buf + 8, 8);
+        if (ok && root && !rt_is_path_sep(name[0]) && !(name[0] && name[1] == ':')) {
+            int rfd = rt_handle_to_fd(root);
+            char rhost[2048], rwin[2048];
+            if (rfd < 0 || !rt_fd_host_path(rfd, rhost, sizeof(rhost)) || !rt_host_to_win_path(rhost, rwin, sizeof(rwin))) { g_last_error = 6; return 0; }
+            char joined[2048];
+            int jn = snprintf(joined, sizeof(joined), "%s\\%s", rwin, name);
+            if (jn < 0 || (size_t)jn >= sizeof(name)) { g_last_error = 206; return 0; }
+            memcpy(name, joined, (size_t)jn + 1);
+        }
         if (!ok || !rt_map_win_path(name, dst, sizeof(dst)) || !rt_fd_host_path(fd, path, sizeof(path))) { g_last_error = ok ? g_last_error : 206; return 0; }
         struct stat dst_st;
         if (!replace && lstat(dst, &dst_st) == 0) { g_last_error = 183; return 0; }
@@ -804,7 +816,8 @@ static uint64_t rt_win_search_path(const char *path, const char *file, const cha
             rt_win_cwd_copy(dirs[nd++], sizeof(dirs[0]));
             list = getenv("PATH");
         }
-        char sep = (list && strchr(list, ';')) ? ';' : ':';
+        /* An explicit path is a Windows list ("C:\a;D:\b"); only the host PATH is split on ':'. */
+        char sep = (path || (list && strchr(list, ';'))) ? ';' : ':';
         bool host_list = (path == NULL && sep == ':');
         while (list && *list && nd < 66) {
             const char *e = strchr(list, sep);

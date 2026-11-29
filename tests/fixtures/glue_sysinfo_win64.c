@@ -204,6 +204,14 @@ void entry(void) {
     s = NtReadFile(f, NULL, NULL, NULL, &io, rb, 8, &off, NULL);
     check_num("nt_read_eof", (ULONG)s == 0xC0000011u && io.Information == 0, (ULONG)s);
     check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
+    /* ByteOffset FILE_WRITE_TO_END_OF_FILE (-1) appends, wherever the file pointer is. */
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    off.QuadPart = -1;
+    s = NtWriteFile(f, NULL, NULL, NULL, &io, (PVOID)"Z", 1, &off, NULL);
+    off.QuadPart = 0;
+    char all[8] = { 0 };
+    NtReadFile(f, NULL, NULL, NULL, &io, all, 8, &off, NULL);
+    check_num("nt_write_to_end_of_file", s == 0 && io.Information == 7 && seq(all, "ntdataZ"), io.Information);
     CloseHandle(f);
 
     /* NtQuerySystemInformation: SystemBasicInformation matches GetSystemInfo, a short buffer

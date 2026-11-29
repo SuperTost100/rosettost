@@ -1212,8 +1212,9 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     ssize_t n;
     bool use_off = off && *off >= 0;
     if (is_write) {
-        if (off && *off == -1) n = write(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
-        else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
+        if (off && *off == -1) { /* FILE_WRITE_TO_END_OF_FILE */
+            n = lseek(fd, 0, SEEK_END) < 0 && errno != ESPIPE ? -1 : write(fd, buf, len);
+        } else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
     } else {
         n = use_off ? pread(fd, buf, len, (off_t)*off) : read(fd, buf, len);
         if (n < 0 && errno == ESPIPE) n = read(fd, buf, len);
@@ -1821,6 +1822,8 @@ static uint64_t rt_win_set_buffer_size(uint64_t h, uint32_t coord) {
 typedef struct { uint16_t vk; uint16_t ch; uint32_t ctrl; } RtKey;
 static RtKey g_key_queue[256];
 static size_t g_key_head = 0, g_key_count = 0;
+/* The head key's key-down record was read and its key-up record is still queued. */
+static bool g_key_head_up_only = false;
 static pthread_mutex_t g_key_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void rt_key_push(uint16_t vk, uint16_t ch, uint32_t ctrl) {
@@ -1912,9 +1915,11 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
     else rt_fill_keys(fd, false);
     uint32_t n = 0;
     size_t idx = 0;
-    while (n + 1 < len + 1 && idx < g_key_count && recs && n < len) {
+    bool half = false; /* stopped after a key-down record */
+    while (idx < g_key_count && recs && n < len) {
         RtKey k = g_key_queue[(g_key_head + idx) % 256];
-        for (int down = 1; down >= 0 && n < len; down--) {
+        int down = (idx == 0 && g_key_head_up_only) ? 0 : 1;
+        for (; down >= 0 && n < len; down--) {
             uint8_t *r = recs + 20 * n;
             memset(r, 0, 20);
             uint16_t type = 1; uint32_t bdown = (uint32_t)down; uint16_t rep = 1;
@@ -1924,9 +1929,13 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
             memcpy(r + 16, &k.ctrl, 4);
             n++;
         }
+        if (down >= 0) { half = true; break; } /* the key-up did not fit */
         idx++;
     }
-    if (!peek) { g_key_head = (g_key_head + idx) % 256; g_key_count -= idx; }
+    if (!peek) {
+        g_key_head = (g_key_head + idx) % 256; g_key_count -= idx;
+        if (idx > 0 || half) g_key_head_up_only = half;
+    }
     pthread_mutex_unlock(&g_key_mu);
     if (got) *got = n;
     return 1;
@@ -1937,7 +1946,7 @@ static uint64_t rt_win_console_input_count(uint64_t h, uint32_t *count) {
     if (fd < 0 || !isatty(fd) || !count) { g_last_error = 6; return 0; }
     pthread_mutex_lock(&g_key_mu);
     rt_fill_keys(fd, false);
-    *count = (uint32_t)(g_key_count * 2);
+    *count = (uint32_t)(g_key_count * 2 - (g_key_count && g_key_head_up_only ? 1 : 0));
     pthread_mutex_unlock(&g_key_mu);
     return 1;
 }
@@ -2386,7 +2395,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_console_input(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, false, true);"
         }
         "rt_api_flush_console_input_buffer" => {
-            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
+            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; g_key_head_up_only = false; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
         }
         "rt_api_beep" => "c->rax = rt_win_beep((uint32_t)c->rdx);",
         _ => return None,

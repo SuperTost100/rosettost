@@ -31,6 +31,48 @@ void entry(void) {
     check("map_copy_keeps_file", first_bytes(f, 1) == 'A');
     CloseHandle(f);
 
+    /* Views of a 64 KiB pagefile section: one that starts at the end of the section fails,
+       UnmapViewOfFile(NULL) fails after a real unmap, and every view the call hands out can be
+       unmapped again. */
+    m = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 65536, NULL);
+    check("pagefile_section", m != NULL);
+    SetLastError(0);
+    v = (char *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 65536, 0);
+    check_num("view_at_section_end_fails", v == NULL, (ULONG_PTR)v);
+    v = (char *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    check("unmap_view", v != NULL && UnmapViewOfFile(v));
+    check("unmap_null_fails", !UnmapViewOfFile(NULL));
+    {
+        static char *views[200];
+        int mapped = 0, unmapped = 0;
+        for (int i = 0; i < 200; i++) { views[i] = (char *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0); if (views[i]) mapped++; }
+        for (int i = 0; i < 200; i++) if (views[i] && UnmapViewOfFile(views[i])) unmapped++;
+        check_num("every_view_unmaps", mapped > 0 && unmapped == mapped, (unsigned long long)mapped << 32 | (unsigned)unmapped);
+    }
+    /* VirtualProtect over a view and the unmapped page after it fails and leaves the view
+       writable. Two views mapped one after the other usually sit side by side; the upper one is
+       unmapped to leave the hole. */
+    {
+        char *a = (char *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 65536);
+        char *b = (char *)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 65536);
+        char *lo = a < b ? a : b, *hi = a < b ? b : a;
+        if (a && b && hi == lo + 65536) {
+            UnmapViewOfFile(hi);
+            DWORD old = 0;
+            SetLastError(0);
+            BOOL ok = VirtualProtect(lo + 65536 - 4096, 8192, PAGE_READONLY, &old);
+            check_num("protect_into_unmapped_fails", !ok && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
+            lo[65536 - 4096] = 5;
+            check("protect_failure_keeps_view_writable", lo[65536 - 4096] == 5);
+            UnmapViewOfFile(lo);
+        } else {
+            check("protect_into_unmapped_fails (views not adjacent, skipped)", 1);
+            if (a) UnmapViewOfFile(a);
+            if (b) UnmapViewOfFile(b);
+        }
+    }
+    CloseHandle(m);
+
     /* Reserve, then commit pages inside the reservation at their own address. */
     char *r = (char *)VirtualAlloc(NULL, 1 << 20, MEM_RESERVE, PAGE_NOACCESS);
     check("reserve", r != NULL);
