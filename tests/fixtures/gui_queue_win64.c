@@ -193,6 +193,47 @@ static const DLGTEMPLATE *bad_dialog(DWORD extra_style) {
     *p++ = 0; /* creation data */
     return t;
 }
+
+/* A WH_CBT hook that keeps one window from being destroyed. */
+static HWND g_keep;
+static int g_veto_calls;
+static LRESULT CALLBACK keep_hook(int code, WPARAM w, LPARAM l) {
+    if (code == HCBT_DESTROYWND && (HWND)w == g_keep) { g_veto_calls++; return g_veto_calls < 5; }
+    return CallNextHookEx(NULL, code, w, l);
+}
+static void destroy_veto(void) {
+    HWND owner = CreateWindowExW(0, L"RtQueueMain", L"owner", WS_OVERLAPPEDWINDOW, 0, 0, 50, 50, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    g_keep = CreateWindowExW(0, L"RtQueueMain", L"owned", WS_POPUP, 0, 0, 20, 20, owner, NULL, GetModuleHandleW(NULL), NULL);
+    HHOOK hk = SetWindowsHookExW(WH_CBT, keep_hook, NULL, GetCurrentThreadId());
+    g_veto_calls = 0;
+    BOOL gone = DestroyWindow(owner);
+    /* the kept popup keeps its owner: the hook is asked once, and the owner can go later */
+    check_num("owned_veto_keeps_owner", !gone && g_veto_calls == 1 && IsWindow(owner) && IsWindow(g_keep), (unsigned long long)g_veto_calls);
+    UnhookWindowsHookEx(hk);
+    check("owner_destroyed_after_veto", DestroyWindow(owner) && !IsWindow(owner) && !IsWindow(g_keep));
+}
+
+/* Class names keep all their characters, up to the 256 WNDCLASS allows. */
+static void long_class_names(void) {
+    WCHAR name[300];
+    for (int i = 0; i < 299; i++) name[i] = (WCHAR)('a' + i % 26);
+    name[256] = 0;
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = name;
+    ATOM a = RegisterClassW(&wc);
+    HWND h = a ? CreateWindowExW(0, name, L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL) : NULL;
+    WCHAR got[300]; got[0] = 0;
+    int n = h ? GetClassNameW(h, got, 300) : 0;
+    check_num("class_name_256_chars", h && n == 256 && wseq(got, name), (unsigned long long)n);
+    if (h) DestroyWindow(h);
+    /* a name sharing the first 255 characters is another class */
+    name[255] = L'#';
+    check("class_name_compares_all", CreateWindowExW(0, name, L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL) == NULL);
+    name[255] = L'v'; name[256] = L'x'; name[257] = 0;
+    wc.lpszClassName = name;
+    check("class_name_too_long", RegisterClassW(&wc) == 0);
+}
+
 static void dialogs(void) {
     SetLastError(0);
     HWND d = CreateDialogIndirectParamW(GetModuleHandleW(NULL), bad_dialog(0), NULL, dlg_proc, 0);
@@ -209,6 +250,8 @@ void entry(void) {
     queue_status();
     timers();
     dialogs();
+    destroy_veto();
+    long_class_names();
     quit_filter();
     finish("gui_queue");
 }

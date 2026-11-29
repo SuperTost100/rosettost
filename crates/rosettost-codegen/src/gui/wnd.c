@@ -207,10 +207,11 @@ static RtWndProcC rt_builtin_proc_fn(uint64_t addr) {
 }
 
 /* ---- classes ---- */
+#define RT_CLASS_NAME_MAX 256 /* WNDCLASS: lpszClassName is at most 256 characters */
 typedef struct {
     bool used;
     uint16_t atom;
-    uint16_t name[80];
+    uint16_t name[RT_CLASS_NAME_MAX + 1];
     uint32_t style;
     uint64_t proc;
     bool unicode;
@@ -268,6 +269,7 @@ static RtClass *rt_class_find(const uint16_t *name, uint16_t atom, uint64_t hins
 static uint16_t rt_class_register(const uint16_t *name, uint16_t int_atom, uint32_t style, uint64_t proc, bool unicode,
                                   int cls_extra, int wnd_extra, uint64_t hinst, uint64_t icon, uint64_t cursor, uint64_t brush,
                                   uint64_t menu_name, const uint16_t *menu_name_w, uint64_t icon_sm, bool builtin) {
+    if (!int_atom && rt_wcslen16(name) > RT_CLASS_NAME_MAX) { g_last_error = 87; return 0; } /* ERROR_INVALID_PARAMETER */
     rt_wnd_lock();
     for (int i = 0; i < RT_MAX_CLASSES; i++) {
         RtClass *k = &g_classes[i];
@@ -284,9 +286,7 @@ static uint16_t rt_class_register(const uint16_t *name, uint16_t int_atom, uint3
         k->used = true;
         if (int_atom) k->atom = int_atom;
         else {
-            size_t n = rt_wcslen16(name);
-            if (n > 79) n = 79;
-            memcpy(k->name, name, n * 2);
+            memcpy(k->name, name, rt_wcslen16(name) * 2);
             k->atom = g_next_atom++;
         }
         k->style = style; k->proc = proc; k->unicode = unicode;
@@ -928,7 +928,13 @@ static uint64_t rt_wnd_destroy(uint64_t hwnd) {
         for (int i = 0; i < RT_MAX_WINDOWS && !owned; i++) if (g_wnds[i].used && g_wnds[i].owner == hwnd && !g_wnds[i].destroying) owned = g_wnds[i].hwnd;
         rt_wnd_unlock();
         if (!owned) break;
-        rt_wnd_destroy(owned);
+        if (!rt_wnd_destroy(owned) && rt_wnd(owned)) {
+            /* A WH_CBT hook kept the owned window: the owner stays too, and may be destroyed
+               again later. */
+            w = rt_wnd(hwnd);
+            if (w) { w->destroying = false; return 0; }
+            return 1;
+        }
     }
     w = rt_wnd(hwnd);
     if (!w) return 1;
