@@ -986,7 +986,8 @@ fn x86_dynamic_extra_pop(imp: &rosettost_ir::ResolvedImport) -> Option<u32> {
 fn is_kernel32_family(dll_lower: &str) -> bool {
     dll_lower == "kernel32.dll"
         || dll_lower == "kernelbase.dll"
-        || dll_lower.starts_with("api-ms-win-core-")
+        || (dll_lower.starts_with("api-ms-win-core-")
+            && !dll_lower.starts_with("api-ms-win-core-winrt-"))
 }
 
 /// The system DLLs, other than kernel32, whose lowered APIs the program reaches, sorted: their
@@ -1405,6 +1406,10 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
     }
     // Native entry point `main`.
     out.push_str("int main(int argc, char **argv) {\n");
+    if module.required_features.contains(&Feature::Process) {
+        // A child this program created suspended waits here, then becomes the real program.
+        out.push_str("    rt_suspended_start(argv);\n");
+    }
     out.push_str("    rt_install_crash_handler();\n");
     let x86 = module.architecture == Architecture::X86;
     if x86 {

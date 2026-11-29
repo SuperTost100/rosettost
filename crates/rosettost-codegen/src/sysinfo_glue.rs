@@ -107,6 +107,38 @@ static void rt_mem_totals(uint64_t *total, uint64_t *avail) {
 }
 
 /* MEMORYSTATUSEX (64 bytes) when ex, MEMORYSTATUS (56 bytes) otherwise. */
+/* NtQuerySystemInformation. SystemBasicInformation holds what GetSystemInfo and
+   GlobalMemoryStatusEx report.
+   shortcut: other classes get STATUS_INVALID_INFO_CLASS (callers treat it as "not available");
+   answer a class when an app needs its data. */
+static uint32_t rt_nt_query_system_information(uint32_t cls, uint8_t *buf, uint32_t len, uint64_t ret_len) {
+    if (cls != 0) return 0xC0000003u; /* STATUS_INVALID_INFO_CLASS */
+    if (ret_len) wr32(ret_len, 0x40u);
+    if (len != 0x40u) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    if (!buf) return 0xC0000005u;
+    uint8_t si[48];
+    rt_win_get_system_info(si);
+    uint64_t total = 0, avail = 0;
+    rt_mem_totals(&total, &avail);
+    uint32_t page, gran, pages;
+    memcpy(&page, si + 4, 4);
+    memcpy(&gran, si + 40, 4);
+    pages = (uint32_t)(total / (page ? page : 4096u));
+    uint32_t timer = 156250u, lowest = 1u; /* 15.625 ms in 100 ns units */
+    memset(buf, 0, 0x40);
+    memcpy(buf + 4, &timer, 4);
+    memcpy(buf + 8, &page, 4);
+    memcpy(buf + 0xC, &pages, 4);
+    memcpy(buf + 0x10, &lowest, 4);
+    memcpy(buf + 0x14, &pages, 4);
+    memcpy(buf + 0x18, &gran, 4);
+    memcpy(buf + 0x20, si + 8, 8);  /* lowest and highest user address */
+    memcpy(buf + 0x28, si + 16, 8);
+    memcpy(buf + 0x30, si + 24, 8); /* active processor mask */
+    buf[0x38] = si[32];             /* processor count */
+    return 0;
+}
+
 static uint64_t rt_win_memory_status(uint8_t *m, bool ex) {
     if (!m) return 0;
     if (ex) { uint32_t len = 0; memcpy(&len, m, 4); if (len != 64) { g_last_error = 87; return 0; } }
@@ -177,35 +209,22 @@ static uint64_t rt_win_module_file_name_a(uint64_t hmod, char *buf, uint32_t cap
     return n;
 }
 
-/* --- Environment: names are case-insensitive, as on Windows --- */
-static const char *rt_getenv_ci(const char *name) {
-    const char *v = getenv(name);
-    if (v || !environ) return v;
-    size_t n = strlen(name);
-    for (char **e = environ; *e; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') return *e + n + 1;
-    return NULL;
-}
-
+/* --- Environment: the guest's view (rt_env_guest_get), names case-insensitive --- */
 static uint64_t rt_win_get_env(const char *name, void *buf, uint32_t size, bool wide) {
     if (!name) { g_last_error = 87; return 0; }
-    const char *v = rt_getenv_ci(name);
+    char *v = rt_env_guest_get(name);
     if (!v) { g_last_error = 203; return 0; } /* ERROR_ENVVAR_NOT_FOUND */
     g_last_error = 0;
-    return rt_return_str(v, size, buf, wide);
+    uint64_t r = rt_return_str(v, size, buf, wide);
+    free(v);
+    return r;
 }
 
 static uint64_t rt_win_set_env(const char *name, const char *val) {
     if (!name || !*name || strchr(name, '=')) { g_last_error = 87; return 0; }
-    const char *cur = rt_getenv_ci(name);
-    char real[512];
-    snprintf(real, sizeof(real), "%s", name);
-    if (cur && !getenv(name) && environ) {
-        /* Keep the spelling the variable already has. */
-        size_t n = strlen(name);
-        for (char **e = environ; *e; e++) if (strncasecmp(*e, name, n) == 0 && (*e)[n] == '=') { snprintf(real, sizeof(real), "%.*s", (int)n, *e); break; }
-    }
-    if (!val) { if (!cur) { g_last_error = 203; return 0; } unsetenv(real); return 1; }
-    return setenv(real, val, 1) == 0 ? 1 : (g_last_error = 8, 0);
+    if (!val && !rt_env_host_get(name, NULL, 0)) { g_last_error = 203; return 0; }
+    if (!rt_env_guest_set(name, val)) { g_last_error = 8; return 0; }
+    return 1;
 }
 
 /* ExpandEnvironmentStrings: %NAME% expands, unknown names stay as written. Returns the size
@@ -217,18 +236,19 @@ static uint64_t rt_win_expand_env(const char *src, void *dst, uint32_t cap, bool
     if (!out) { g_last_error = 8; return 0; }
     for (const char *p = src; *p; ) {
         const char *end = (*p == '%') ? strchr(p + 1, '%') : NULL;
-        const char *val = NULL;
+        char *val = NULL;
         size_t take = 1;
         if (end && end > p + 1) {
             char name[512];
             snprintf(name, sizeof(name), "%.*s", (int)(end - p - 1), p + 1);
-            val = rt_getenv_ci(name);
+            val = rt_env_guest_get(name);
             if (val) take = (size_t)(end - p) + 1;
         }
         const char *piece = val ? val : p;
         size_t plen = val ? strlen(val) : 1;
-        if (o + plen + 1 > outcap) { outcap = (o + plen + 1) * 2; char *no = (char*)realloc(out, outcap); if (!no) { free(out); g_last_error = 8; return 0; } out = no; }
+        if (o + plen + 1 > outcap) { outcap = (o + plen + 1) * 2; char *no = (char*)realloc(out, outcap); if (!no) { free(out); free(val); g_last_error = 8; return 0; } out = no; }
         memcpy(out + o, piece, plen); o += plen;
+        free(val);
         p += take;
     }
     out[o] = '\0';
@@ -239,12 +259,14 @@ static uint64_t rt_win_expand_env(const char *src, void *dst, uint32_t cap, bool
 }
 
 static uint64_t rt_win_get_env_strings_a(void) {
+    char **env = rt_env_guest_vector();
     size_t total = 2;
-    if (environ) for (char **e = environ; *e; e++) total += strlen(*e) + 1;
+    for (char **e = env; e && *e; e++) total += strlen(*e) + 1;
     char *block = (char*)calloc(total, 1);
-    if (!block) return 0;
+    if (!block) { rt_free_env_vector(env); return 0; }
     size_t pos = 0;
-    if (environ) for (char **e = environ; *e; e++) { size_t n = strlen(*e) + 1; memcpy(block + pos, *e, n); pos += n; }
+    for (char **e = env; e && *e; e++) { size_t n = strlen(*e) + 1; memcpy(block + pos, *e, n); pos += n; }
+    rt_free_env_vector(env);
     return (uint64_t)(uintptr_t)block;
 }
 
@@ -514,10 +536,149 @@ static uint64_t rt_win_format_message(uint32_t flags, uint64_t source, uint32_t 
 }
 
 /* --- Resources --- */
+/* PE files on disk mapped for their resources only (the icons ExtractIconEx takes from a file
+   the program didn't load): the headers and sections laid out at their RVAs, so the resource code
+   reads them like a loaded module. Each read maps its own copy and releases it when done.
+   shortcut: at most 16 mapped at once, each up to 256 MB; grow the table if more threads read
+   icons from files at the same time. */
+#define RT_MAX_DATA_IMAGES 16
+static uint64_t g_data_images[RT_MAX_DATA_IMAGES];
+static pthread_mutex_t g_data_images_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Whether the resource directory at `off` (from the resource root, `room` bytes before the image
+   ends) and everything the resource lookups follow from it lie inside the image: entries, names,
+   subdirectories (types, names, languages) and the data they point at. `budget` caps the entries
+   visited, so directories that share subdirectories can't make the walk explode. */
+static bool rt_data_image_dir_ok(const uint8_t *root, uint32_t room, uint32_t image_size, uint32_t off, int level, uint32_t *budget) {
+    if ((uint64_t)off + 16 > room) return false;
+    uint16_t nn, ni; memcpy(&nn, root + off + 12, 2); memcpy(&ni, root + off + 14, 2);
+    uint32_t n = (uint32_t)nn + ni;
+    if ((uint64_t)off + 16 + 8ull * n > room || n > *budget) return false;
+    *budget -= n;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t nm, eo; memcpy(&nm, root + off + 16 + 8 * i, 4); memcpy(&eo, root + off + 20 + 8 * i, 4);
+        if (nm & 0x80000000u) {
+            uint32_t so = nm & 0x7FFFFFFFu;
+            if ((uint64_t)so + 2 > room) return false;
+            uint16_t len; memcpy(&len, root + so, 2);
+            if ((uint64_t)so + 2 + 2ull * len > room) return false;
+        }
+        if (level < 2) {
+            if ((eo & 0x80000000u) && !rt_data_image_dir_ok(root, room, image_size, eo & 0x7FFFFFFFu, level + 1, budget)) return false;
+        } else if (!(eo & 0x80000000u)) {
+            if ((uint64_t)eo + 16 > room) return false;
+            uint32_t drva, dsz; memcpy(&drva, root + eo, 4); memcpy(&dsz, root + eo + 4, 4);
+            if ((uint64_t)drva + dsz > image_size) return false;
+        }
+    }
+    return true;
+}
+/* Whether what rt_resource_root and the resource lookups read of an image of `image_size` bytes
+   lies inside it. A loaded module's tables come from the converted program; a file from disk can
+   hold anything. */
+static bool rt_data_image_ok(const uint8_t *img, uint32_t image_size) {
+    if (image_size < 0x40) return false;
+    uint32_t lfanew; memcpy(&lfanew, img + 0x3C, 4);
+    if (lfanew > 0x1000 || (uint64_t)lfanew + 24 + 112 + 24 > image_size) return false;
+    const uint8_t *opt = img + lfanew + 24;
+    uint16_t magic; memcpy(&magic, opt, 2);
+    uint32_t count, rva, size;
+    memcpy(&count, opt + (magic == 0x20B ? 108 : 92), 4);
+    const uint8_t *dirs = opt + (magic == 0x20B ? 112 : 96);
+    memcpy(&rva, dirs + 16, 4); memcpy(&size, dirs + 20, 4);
+    if (count < 3 || !rva || !size) return true; /* no resources: nothing is read */
+    if (rva >= image_size) return false;
+    uint32_t budget = 1u << 20;
+    return rt_data_image_dir_ok(img + rva, image_size - rva, image_size, 0, 0, &budget);
+}
+static uint64_t rt_data_image_map(const uint8_t *f, size_t n) {
+    if (n < 0x40 || f[0] != 'M' || f[1] != 'Z') return 0;
+    uint32_t pe; memcpy(&pe, f + 0x3C, 4);
+    if ((uint64_t)pe + 24 > n || memcmp(f + pe, "PE\0\0", 4) != 0) return 0;
+    uint16_t nsec, optsz; memcpy(&nsec, f + pe + 6, 2); memcpy(&optsz, f + pe + 20, 2);
+    size_t opt = (size_t)pe + 24, sect = opt + optsz;
+    if (opt + 64 > n || sect + (size_t)nsec * 40 > n) return 0;
+    uint32_t image_size, headers; memcpy(&image_size, f + opt + 56, 4); memcpy(&headers, f + opt + 60, 4);
+    if (!image_size || image_size > (256u << 20) || headers > n || headers > image_size) return 0;
+    uint8_t *img = (uint8_t*)calloc(1, image_size);
+    if (!img) return 0;
+    memcpy(img, f, headers);
+    for (uint16_t i = 0; i < nsec; i++) {
+        const uint8_t *s = f + sect + (size_t)i * 40;
+        uint32_t va, raw_size, raw_off; memcpy(&va, s + 12, 4); memcpy(&raw_size, s + 16, 4); memcpy(&raw_off, s + 20, 4);
+        if (va >= image_size || raw_off >= n) continue;
+        size_t len = raw_size;
+        if (len > n - raw_off) len = n - raw_off;
+        if (len > image_size - va) len = image_size - va;
+        memcpy(img + va, f + raw_off, len);
+    }
+    if (!rt_data_image_ok(img, image_size)) { free(img); return 0; }
+    return (uint64_t)(uintptr_t)img;
+}
+/* A data image of the file contents `f`, registered so the resource code accepts it as a
+   module; 0 when it isn't a PE file with sound resource tables, or the table is full. Release it
+   with rt_data_image_free. */
+static uint64_t rt_data_image_load(const uint8_t *f, size_t n) {
+    uint64_t base = rt_data_image_map(f, n);
+    if (!base) return 0;
+    pthread_mutex_lock(&g_data_images_mu);
+    int slot = -1;
+    for (int i = 0; i < RT_MAX_DATA_IMAGES && slot < 0; i++) if (!g_data_images[i]) slot = i;
+    if (slot >= 0) g_data_images[slot] = base;
+    pthread_mutex_unlock(&g_data_images_mu);
+    if (slot < 0) { free((void*)(uintptr_t)base); return 0; }
+    return base;
+}
+static void rt_data_image_free(uint64_t base) {
+    pthread_mutex_lock(&g_data_images_mu);
+    for (int i = 0; i < RT_MAX_DATA_IMAGES; i++) if (g_data_images[i] == base) g_data_images[i] = 0;
+    pthread_mutex_unlock(&g_data_images_mu);
+    free((void*)(uintptr_t)base);
+}
+
 static bool rt_module_base(uint64_t hmod, uint64_t *base) {
     if (hmod == 0) { *base = g_image_base; return true; }
     if (hmod >= g_image_base && hmod < g_image_base + g_pe_image_size) { *base = hmod; return true; }
-    return false;
+    pthread_mutex_lock(&g_data_images_mu);
+    bool found = false;
+    for (int i = 0; i < RT_MAX_DATA_IMAGES && !found; i++)
+        if (g_data_images[i] && hmod == g_data_images[i]) found = true;
+    pthread_mutex_unlock(&g_data_images_mu);
+    if (found) *base = hmod;
+    return found;
+}
+
+static const uint8_t *rt_resource_root(uint64_t base, uint32_t *rsrc_rva);
+/* The `index`-th entry of resource type `type` in the module at `base`, in directory order
+   (named entries first, then IDs, as Windows stores them): its ID, or its name copied into
+   `name` (UTF-16, NUL-terminated) with *id set to 0. The number of entries when index < 0. */
+static int rt_resource_nth(uint64_t base, uint16_t type, int index, uint16_t *id, uint16_t *name, size_t name_cap) {
+    uint32_t rva = 0;
+    const uint8_t *root = rt_resource_root(base, &rva);
+    if (!root) return 0;
+    const uint8_t *tdir = NULL;
+    uint16_t nn, ni;
+    memcpy(&nn, root + 12, 2); memcpy(&ni, root + 14, 2);
+    for (int i = 0; i < nn + ni && !tdir; i++) {
+        uint32_t nm, off; memcpy(&nm, root + 16 + 8 * i, 4); memcpy(&off, root + 20 + 8 * i, 4);
+        if (!(nm & 0x80000000u) && nm == type && (off & 0x80000000u)) tdir = root + (off & 0x7FFFFFFFu);
+    }
+    if (!tdir) return 0;
+    memcpy(&nn, tdir + 12, 2); memcpy(&ni, tdir + 14, 2);
+    int count = nn + ni;
+    if (index < 0) return count;
+    if (index >= count) return 0;
+    uint32_t nm; memcpy(&nm, tdir + 16 + 8 * index, 4);
+    if (nm & 0x80000000u) {
+        const uint8_t *s = root + (nm & 0x7FFFFFFFu);
+        uint16_t len; memcpy(&len, s, 2);
+        size_t k = len < name_cap ? len : name_cap - 1;
+        memcpy(name, s + 2, k * 2);
+        name[k] = 0;
+        *id = 0;
+    } else {
+        *id = (uint16_t)nm;
+    }
+    return 1;
 }
 
 static const uint8_t *rt_resource_root(uint64_t base, uint32_t *rsrc_rva) {
@@ -1827,6 +1988,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_global_memory_status_ex" => {
             "c->rax = rt_win_memory_status((uint8_t*)(uintptr_t)c->rcx, true);"
+        }
+        "rt_api_nt_query_system_information" => {
+            "c->rax = rt_nt_query_system_information((uint32_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, c->r9);"
         }
         "rt_api_get_large_page_minimum" => "c->rax = 0; /* no large pages */",
         "rt_api_get_active_processor_count" => {

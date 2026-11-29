@@ -290,6 +290,21 @@ static void rt_co_uninitialize(void) {
     if (--g_com_inits == 0 && !g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
 }
 
+/* RoInitialize(RO_INIT_SINGLETHREADED 0 or RO_INIT_MULTITHREADED 1) enters a COM apartment. */
+static uint32_t rt_ro_initialize(uint32_t type) {
+    if (type > 1u) return RT_OLE_E_INVALIDARG;
+    return rt_co_initialize_ex(type == 0u ? 2u : 0u);
+}
+
+/* RoActivateInstance and RoGetActivationFactory: no Windows Runtime class is registered. */
+static uint32_t rt_ro_activate(uint64_t class_id, uint64_t out) {
+    if (!out) return RT_OLE_E_POINTER;
+    RT_OLE_WRP(out, 0);
+    if (!class_id) return RT_OLE_E_INVALIDARG;
+    if (!g_com_inits && !__atomic_load_n(&g_com_mta_threads, __ATOMIC_SEQ_CST)) return RT_CO_E_NOTINITIALIZED;
+    return RT_REGDB_E_CLASSNOTREG;
+}
+
 /* No COM servers are registered on a Mac, so every class is unknown. */
 static uint32_t rt_co_create_instance(uint64_t ppv) {
     if (!ppv) return RT_OLE_E_POINTER;
@@ -647,7 +662,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv at [rsp+0x20]).
         "rt_api_co_initialize" => "c->rax = rt_co_initialize_ex(2u);",
         "rt_api_co_initialize_ex" => "c->rax = rt_co_initialize_ex((uint32_t)c->rdx);",
-        "rt_api_co_uninitialize" => "rt_co_uninitialize();",
+        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize();",
+        "rt_api_ro_initialize" => "c->rax = rt_ro_initialize((uint32_t)c->rcx);",
+        "rt_api_ro_activate_instance" => "c->rax = rt_ro_activate(c->rcx, c->rdx);",
+        "rt_api_ro_get_activation_factory" => "c->rax = rt_ro_activate(c->rcx, c->r8);",
         "rt_api_co_create_instance" => "c->rax = rt_co_create_instance(rd64(c->rsp + 0x20));",
         // CoTaskMemAlloc(cb), CoTaskMemRealloc(pv, cb), CoTaskMemFree(pv).
         "rt_api_co_task_mem_alloc" => "c->rax = RT_OLE_ALLOC((size_t)c->rcx);",

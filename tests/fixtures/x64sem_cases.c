@@ -109,6 +109,16 @@ __attribute__((noinline)) static u64 pushw_popw(void) {
     return r;
 }
 
+/* Segment selectors read with mov: SS (0x2b) and CS (0x33) are the same in 64-bit Windows and
+   Linux processes. A 32-bit read zero-extends; a 16-bit one keeps the rest of the register. */
+__attribute__((noinline)) static u64 mov_from_sreg(void) {
+    u64 r;
+    __asm__ volatile("mov $-1, %%rax\n mov %%ss, %%eax\n mov $0x1111222233334444, %%rdx\n mov %%cs, %%dx\n"
+                     " shl $16, %%rax\n xor %%rdx, %%rax\n mov %%rax, %0"
+                     : "=r"(r)::"rax", "rdx");
+    return r;
+}
+
 /* ---- 6. bt/bts/btr/btc on memory address a bit string ---- */
 /* Result: CF | dword0 << 8 | dword1 << 32 (dwords read back after the instruction). */
 #define BT_CASE(fn, insn, off)                                                              \
@@ -453,6 +463,7 @@ static void run(void) {
     set_mxcsr(0x1F80);
 
     put_hex("pushw_popw", pushw_popw());
+    put_hex("mov_from_sreg", mov_from_sreg());
     put_hex("x87_across_call", x87_across_call());
 
     put_xmm("cvttpd2dq", x_cvttpd2dq, pd_a, pd_b);

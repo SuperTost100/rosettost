@@ -748,6 +748,9 @@ const DYNAMIC_DLLS: &[&str] = &[
     "dwmapi.dll",
     "msimg32.dll",
     "bcryptprimitives.dll",
+    // combase's WinRT basics: Free Pascal's LCL loads the api set to ask about dark mode
+    "combase.dll",
+    "api-ms-win-core-winrt-l1-1-0.dll",
 ];
 
 /// Lowered system APIs that `GetProcAddress` can return although nothing imports them.
