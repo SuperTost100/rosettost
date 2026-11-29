@@ -835,6 +835,22 @@ static void test_drag_drop(HWND main) {
 }
 
 /* ---- network, trust and ShellExecuteEx ---- */
+/* GetCharABCWidthsI takes a count of glyphs, from an index array or a first index. */
+static void test_glyph_widths(void) {
+    HDC dc = GetDC(NULL);
+    ABC abc[3], want[2];
+    for (int i = 0; i < 3; i++) { abc[i].abcA = 0x55; abc[i].abcB = 0x55; abc[i].abcC = 0x55; }
+    BOOL one = GetCharABCWidthsI(dc, 'A', 1, NULL, abc);
+    check("abc_widths_i_count", one && abc[1].abcA == 0x55 && abc[1].abcB == 0x55 && abc[1].abcC == 0x55);
+    WORD idx[2] = { 'W', 'i' };
+    BOOL listed = GetCharABCWidthsI(dc, 0, 2, idx, abc);
+    GetCharABCWidthsW(dc, 'W', 'W', &want[0]);
+    GetCharABCWidthsW(dc, 'i', 'i', &want[1]);
+    check_num("abc_widths_i_indices", listed && abc[0].abcB == want[0].abcB && abc[1].abcB == want[1].abcB && abc[2].abcB == 0x55,
+              abc[1].abcB);
+    ReleaseDC(NULL, dc);
+}
+
 static void test_system(void) {
     DWORD flags = 0xFF;
     SetLastError(5);
@@ -937,6 +953,7 @@ void entry(void) {
     test_shell_folder();
     test_this_pc();
     test_frame_controls();
+    test_glyph_widths();
     HWND main = make_window(L"RtMain", main_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL, 100);
     test_windows(main);
     test_drag_drop(main);

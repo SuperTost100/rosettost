@@ -1322,7 +1322,26 @@ RT_GUI_API(rt_api_get_char_abc_widths_w) { GRET(rt_char_widths(GA(0), GU(1), GU(
 RT_GUI_API(rt_api_get_char_abc_widths_a) { GRET(rt_char_widths(GA(0), GU(1), GU(2), GP(3), 1)); }
 RT_GUI_API(rt_api_get_char_abc_widths_float_w) { GRET(rt_char_widths(GA(0), GU(1), GU(2), GP(3), 2)); }
 RT_GUI_API(rt_api_get_char_abc_widths_float_a) { GRET(rt_char_widths(GA(0), GU(1), GU(2), GP(3), 2)); }
-RT_GUI_API(rt_api_get_char_abc_widths_i) { GRET(rt_char_widths(GA(0), GU(1), GU(2), GP(4), 1)); }
+/* GetCharABCWidthsI(hdc, giFirst, cgi, pgi, pabc): cgi glyphs, from pgi or giFirst on; our
+   glyph indices are the characters. */
+RT_GUI_API(rt_api_get_char_abc_widths_i) {
+    uint32_t first = GU(1), n = GU(2);
+    const uint8_t *gi = GP(3);
+    uint8_t *out = GP(4);
+    if (!out) { g_last_error = 87; GRET(0); return; }
+    rt_gdi_lock();
+    RtDC *dc = rt_dc_get(GA(0));
+    if (!dc) { rt_gdi_unlock(); g_last_error = 6; GRET(0); return; }
+    RtFontObj *f = rt_dc_font(dc);
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t g16 = 0;
+        if (gi) memcpy(&g16, gi + 2 * (size_t)i, 2);
+        int32_t v[3] = { 0, f ? rt_font_glyph(f, gi ? g16 : first + i).adv : 0, 0 };
+        memcpy(out + 12 * (size_t)i, v, 12);
+    }
+    rt_gdi_unlock();
+    GRET(1);
+}
 /* GetCharacterPlacementW: one glyph per character, our glyph "indices" being the characters
    (ExtTextOut with ETO_GLYPH_INDEX takes them back). */
 static uint32_t rt_char_placement(uint64_t hdc, const uint16_t *s, int n, uint8_t *res) {
