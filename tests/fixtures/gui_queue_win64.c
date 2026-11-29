@@ -140,6 +140,29 @@ static void queue_status(void) {
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
 }
 
+/* WaitMessage returns once a message is there, however long that takes. */
+static HANDLE g_wm_ready;
+static volatile LONG g_wm_got;
+static DWORD WINAPI wait_message_thread(void *p) {
+    (void)p;
+    MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE); /* the queue */
+    SetEvent(g_wm_ready);
+    WaitMessage();
+    g_wm_got = PeekMessageW(&m, NULL, 0, 0, PM_REMOVE) && m.message == WM_APP + 11;
+    return 0;
+}
+static void wait_message(void) {
+    DWORD tid;
+    g_wm_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, wait_message_thread, NULL, 0, &tid);
+    WaitForSingleObject(g_wm_ready, 5000);
+    Sleep(1300); /* longer than any internal wake of the wait */
+    PostThreadMessageW(tid, WM_APP + 11, 0, 0);
+    WaitForSingleObject(th, 5000);
+    check("wait_message_until_message", g_wm_got);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -188,6 +211,7 @@ void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_main_tid = GetCurrentThreadId();
     cross_thread();
+    wait_message();
     queue_status();
     timers();
     dialogs();

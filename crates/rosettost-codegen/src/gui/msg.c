@@ -1032,12 +1032,18 @@ static bool rt_peek_message(uint8_t *out, uint64_t fh, uint32_t lo, uint32_t hi,
     return false;
 }
 
-/* WaitMessage: until something arrives. */
+/* WaitMessage: until a message is there. rt_queue_wait also returns without one (its fallback
+   deadline, a caret blink, a wake for another reason), so it loops.
+   shortcut: a message PeekMessage(PM_NOREMOVE) already saw ends the wait at once, where Windows
+   waits for a new one. Upgrade with a wait on the queue's new-input bits (qs_new). */
 static void rt_wait_message(void) {
     RtQueue *q = rt_myq();
     uint8_t tmp[48];
-    if (rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
-    rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
+    for (;;) {
+        rt_caret_tick();
+        if (rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
+        rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
+    }
 }
 
 /* GetQueueStatus / GetInputState */
