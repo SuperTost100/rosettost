@@ -2548,6 +2548,9 @@ fn mem_type(bits: u32) -> String {
 
 /// LDXR/STXR and friends, LDAR/STLR, and the CAS family. STXR is emulated with a compare-and-swap
 /// against the value LDXR saw, which is what the exclusive monitor guarantees in practice.
+/// shortcut: the compare-and-swap can't see another thread's writes that put the reserved value
+/// back (an ABA), so STXR and STXP succeed where hardware would fail them; track reservations
+/// per address if a guest's lock-free code relies on that failure.
 fn lift_exclusive(rva: u32, w: u32, out: &mut Vec<String>) {
     let size = (w >> 30) & 3;
     let o2 = (w >> 23) & 1;
