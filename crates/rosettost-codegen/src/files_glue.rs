@@ -394,9 +394,112 @@ static uint64_t rt_win_get_file_time(uint64_t h, uint8_t *create, uint8_t *acces
 
 /* GetFileInformationByHandleEx for the basic, standard, name, attribute tag, ID, compression
    and alignment classes. */
+/* --- Directory listing by handle: the FILE_*_DIR_INFO classes of GetFileInformationByHandleEx ---
+   Each directory handle keeps its own position, as on Windows: a "Restart" class starts over, the
+   other one continues. An entry that didn't fit in the caller's buffer is returned first by the
+   next call. */
+typedef struct { DIR *dir; char *pending; dev_t dev; ino_t ino; } RtDirEnum;
+static RtDirEnum g_dir_enum[4096];
+static pthread_mutex_t g_dir_enum_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool rt_dir_enum_closer(uint64_t h) {
+    int fd = rt_handle_to_fd(h);
+    if (fd >= 0 && fd < 4096) {
+        pthread_mutex_lock(&g_dir_enum_mu);
+        if (g_dir_enum[fd].dir) closedir(g_dir_enum[fd].dir);
+        free(g_dir_enum[fd].pending);
+        g_dir_enum[fd].dir = NULL; g_dir_enum[fd].pending = NULL;
+        pthread_mutex_unlock(&g_dir_enum_mu);
+    }
+    return false;
+}
+
+/* Writes one entry of class 10 (FILE_ID_BOTH_DIR_INFO, the name at 104) or 14
+   (FILE_FULL_DIR_INFO, the name at 68) at `e`, or returns 0 when it needs more than `room`. */
+static uint32_t rt_dir_entry(int dfd, const char *name, uint32_t base, uint8_t *e, uint32_t room) {
+    size_t wn = rt_utf8_to_utf16_n(name, -1, NULL, 0);
+    uint32_t name_bytes = (uint32_t)((wn ? wn - 1 : 0) * 2);
+    uint32_t size = (base == 10u ? 104u : 68u) + name_bytes;
+    if (size > room) return 0;
+    struct stat lst, st;
+    if (fstatat(dfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) memset(&lst, 0, sizeof(lst));
+    bool have_target = S_ISLNK(lst.st_mode) ? fstatat(dfd, name, &st, 0) == 0 : (st = lst, true);
+    memset(e, 0, size);
+    uint64_t ct, at, wt, cht;
+    rt_stat_times(&lst, &ct, &at, &wt, &cht);
+    uint64_t eof = S_ISDIR(lst.st_mode) ? 0 : (uint64_t)lst.st_size;
+    uint64_t alloc = S_ISDIR(lst.st_mode) ? 0 : (uint64_t)lst.st_blocks * 512ULL;
+    uint32_t attrs = rt_attrs_from_stat(name, &lst, have_target ? &st : NULL);
+    memcpy(e + 8, &ct, 8); memcpy(e + 16, &at, 8); memcpy(e + 24, &wt, 8); memcpy(e + 32, &cht, 8);
+    memcpy(e + 40, &eof, 8); memcpy(e + 48, &alloc, 8);
+    memcpy(e + 56, &attrs, 4); memcpy(e + 60, &name_bytes, 4);
+    if (S_ISLNK(lst.st_mode)) { uint32_t tag = 0xA000000Cu; memcpy(e + 64, &tag, 4); } /* EaSize holds the reparse tag */
+    if (base == 10u) { uint64_t id = (uint64_t)lst.st_ino; memcpy(e + 96, &id, 8); }
+    uint16_t *w = (uint16_t*)malloc(wn * 2 + 2);
+    if (!w) return 0;
+    rt_utf8_to_utf16_n(name, -1, w, wn);
+    memcpy(e + (base == 10u ? 104u : 68u), w, name_bytes);
+    free(w);
+    return size;
+}
+
+/* Fills `buf` with as many entries as fit. ERROR_NO_MORE_FILES at the end of the listing,
+   ERROR_MORE_DATA when not even one entry fits. */
+static uint64_t rt_dir_list(int fd, uint32_t cls, uint8_t *buf, uint32_t size) {
+    uint32_t base = (cls == 10u || cls == 11u) ? 10u : 14u;
+    bool restart = (cls == 11u || cls == 15u);
+    if (fd < 0 || fd >= 4096) { g_last_error = 6; return 0; }
+    struct stat dst;
+    if (fstat(fd, &dst) != 0) { g_last_error = 6; return 0; }
+    pthread_mutex_lock(&g_dir_enum_mu);
+    RtDirEnum *de = &g_dir_enum[fd];
+    /* A listing left by a descriptor that was closed some other way belongs to another directory. */
+    if (de->dir && (de->dev != dst.st_dev || de->ino != dst.st_ino)) {
+        closedir(de->dir); free(de->pending);
+        de->dir = NULL; de->pending = NULL;
+    }
+    if (!de->dir) {
+        int dup_fd = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        DIR *d = dup_fd >= 0 ? fdopendir(dup_fd) : NULL;
+        if (!d) {
+            if (dup_fd >= 0) close(dup_fd);
+            pthread_mutex_unlock(&g_dir_enum_mu);
+            g_last_error = errno == ENOTDIR ? 87u : rt_errno_to_win32(errno);
+            return 0;
+        }
+        rt_register_typed_closer(rt_dir_enum_closer);
+        de->dir = d; de->dev = dst.st_dev; de->ino = dst.st_ino;
+        restart = false;
+    }
+    if (restart) { rewinddir(de->dir); free(de->pending); de->pending = NULL; }
+    uint32_t used = 0, prev = 0, count = 0;
+    for (;;) {
+        char *name = de->pending;
+        de->pending = NULL;
+        if (!name) {
+            struct dirent *ent = readdir(de->dir);
+            if (!ent) break;
+            name = strdup(ent->d_name);
+            if (!name) break;
+        }
+        uint32_t off = (used + 7u) & ~7u;
+        uint32_t n = off < size ? rt_dir_entry(fd, name, base, buf + off, size - off) : 0;
+        if (n == 0) { de->pending = name; break; }
+        free(name);
+        if (count > 0) { uint32_t next = off - prev; memcpy(buf + prev, &next, 4); }
+        prev = off; used = off + n; count++;
+    }
+    pthread_mutex_unlock(&g_dir_enum_mu);
+    if (count == 0) { g_last_error = de->pending ? 234u : 18u; return 0; } /* ERROR_MORE_DATA, ERROR_NO_MORE_FILES */
+    g_last_error = 0;
+    return 1;
+}
+
 static uint64_t rt_win_file_info_ex(uint64_t h, uint32_t cls, uint8_t *buf, uint32_t size) {
     struct stat st; uint32_t a, tag;
     if (!buf) { g_last_error = 998; return 0; }
+    /* FileIdBothDirectory(Restart)Info and FileFullDirectory(Restart)Info list a directory. */
+    if (cls == 10u || cls == 11u || cls == 14u || cls == 15u) return rt_dir_list(rt_handle_to_fd(h), cls, buf, size);
     int fd = rt_fd_stat(h, &st, &a, &tag);
     if (fd < 0) return 0;
     uint64_t ct, at, wt, cht;
@@ -539,6 +642,206 @@ static uint64_t rt_win_set_file_info(uint64_t h, uint32_t cls, const uint8_t *bu
         g_last_error = 87;
         return 0;
     }
+}
+
+/* --- NT file calls: NtCreateFile, NtOpenFile on files, NtSetInformationFile --- */
+static uint32_t rt_win32_to_ntstatus(uint32_t e) {
+    switch (e) {
+    case 0: return 0;
+    case 2: return 0xC0000034u;   /* STATUS_OBJECT_NAME_NOT_FOUND */
+    case 3: return 0xC000003Au;   /* STATUS_OBJECT_PATH_NOT_FOUND */
+    case 5: return 0xC0000022u;   /* STATUS_ACCESS_DENIED */
+    case 6: return 0xC0000008u;   /* STATUS_INVALID_HANDLE */
+    case 8: return 0xC0000017u;   /* STATUS_NO_MEMORY */
+    case 17: return 0xC00000D4u;  /* STATUS_NOT_SAME_DEVICE */
+    case 19: return 0xC00000A2u;  /* STATUS_MEDIA_WRITE_PROTECTED */
+    case 32: return 0xC0000043u;  /* STATUS_SHARING_VIOLATION */
+    case 80: case 183: return 0xC0000035u; /* STATUS_OBJECT_NAME_COLLISION */
+    case 87: return 0xC000000Du;  /* STATUS_INVALID_PARAMETER */
+    case 112: return 0xC000007Fu; /* STATUS_DISK_FULL */
+    case 123: return 0xC0000033u; /* STATUS_OBJECT_NAME_INVALID */
+    case 145: return 0xC0000101u; /* STATUS_DIRECTORY_NOT_EMPTY */
+    case 206: return 0xC0000106u; /* STATUS_NAME_TOO_LONG */
+    case 267: return 0xC0000103u; /* STATUS_NOT_A_DIRECTORY */
+    case 1921: return 0xC0000280u; /* STATUS_REPARSE_POINT_NOT_RESOLVED */
+    default: return 0xC0000001u;  /* STATUS_UNSUCCESSFUL */
+    }
+}
+
+/* OBJECT_ATTRIBUTES: Length, RootDirectory at 8, ObjectName (UNICODE_STRING*) at 16, Attributes
+   at 24. The name is converted to UTF-8 in `name` (empty when there is none). */
+static bool rt_nt_object_attrs(const uint8_t *oa, uint64_t *root, char *name, size_t cap, uint32_t *attrs) {
+    if (!oa) return false;
+    uint64_t us = 0; uint32_t a = 0;
+    memcpy(root, oa + 8, 8); memcpy(&us, oa + 16, 8); memcpy(&a, oa + 24, 4);
+    *attrs = a;
+    name[0] = 0;
+    if (!us) return true;
+    uint16_t len = 0; uint64_t buf = 0;
+    memcpy(&len, (const void*)(uintptr_t)us, 2); memcpy(&buf, (const uint8_t*)(uintptr_t)us + 8, 8);
+    size_t n = len / 2u;
+    if (n == 0) return true;
+    if (!buf) return false;
+    uint16_t *w = (uint16_t*)malloc((n + 1) * 2);
+    if (!w) return false;
+    memcpy(w, (const void*)(uintptr_t)buf, n * 2); w[n] = 0;
+    bool ok = rt_utf16_to_utf8(w, name, cap);
+    free(w);
+    return ok;
+}
+
+static void rt_nt_iosb(uint8_t *iosb, uint32_t status, uint64_t info) {
+    if (!iosb) return;
+    uint64_t st = status;
+    memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8);
+}
+
+/* The path an NT object name names, in a form rt_win_create_file_ex takes: a name relative to the
+   directory handle `root` (empty for the directory itself), or an absolute "\??\C:\..." name. */
+static uint32_t rt_nt_name_path(uint64_t root, const char *name, char *out, size_t cap) {
+    if (root) {
+        int dfd = rt_handle_to_fd(root);
+        char dir[2048];
+        if (dfd < 0 || !rt_fd_host_path(dfd, dir, sizeof(dir))) return 0xC0000008u;
+        if (name[0] == '\\' || name[0] == '/') return 0xC0000033u; /* relative names only */
+        int n = name[0] ? snprintf(out, cap, "%s/%s", strcmp(dir, "/") == 0 ? "" : dir, name) : snprintf(out, cap, "%s", dir);
+        if (n < 0 || (size_t)n >= cap) return 0xC0000106u;
+        for (char *p = out; *p; p++) if (*p == '\\') *p = '/';
+        return 0;
+    }
+    const char *p = name;
+    if (strncmp(p, "\\??\\", 4) == 0) p += 4;
+    else if (strncasecmp(p, "\\DosDevices\\", 12) == 0) p += 12;
+    else return 0xC0000033u; /* a device name other than the DOS drives */
+    if (snprintf(out, cap, "%s", p) >= (int)cap) return 0xC0000106u;
+    return 0;
+}
+
+/* NtCreateFile (and NtOpenFile, with FILE_OPEN). The NT dispositions map to CreateFile's, a
+   directory is made for FILE_DIRECTORY_FILE with FILE_CREATE or FILE_OPEN_IF, and
+   FILE_DIRECTORY_FILE / FILE_NON_DIRECTORY_FILE check what was opened.
+   shortcut: OBJ_DONT_REPARSE (no symbolic link anywhere in the path) fails with
+   STATUS_INVALID_PARAMETER, as on Windows versions without it, so callers open one component
+   at a time with FILE_OPEN_REPARSE_POINT; implement it with openat per component if an app
+   needs it for longer paths. */
+static uint32_t rt_nt_create_file(uint64_t *out, uint32_t access, const uint8_t *oa, uint8_t *iosb, uint32_t fattrs, uint32_t share, uint32_t disposition, uint32_t options) {
+    if (!out || !oa) return 0xC000000Du;
+    *out = 0;
+    uint64_t root = 0; uint32_t attrs = 0; char name[1024], path[2048];
+    if (!rt_nt_object_attrs(oa, &root, name, sizeof(name), &attrs)) return 0xC0000033u;
+    if (attrs & 0x1000u) return 0xC000000Du; /* OBJ_DONT_REPARSE */
+    uint32_t st = rt_nt_name_path(root, name, path, sizeof(path));
+    if (st) return st;
+    static const uint32_t win_disp[6] = { 2, 3, 1, 4, 5, 2 }; /* SUPERSEDE, OPEN, CREATE, OPEN_IF, OVERWRITE, OVERWRITE_IF */
+    if (disposition > 5) return 0xC000000Du;
+    bool want_dir = (options & 0x1u) != 0, no_dir = (options & 0x40u) != 0;
+    if (want_dir && no_dir) return 0xC000000Du;
+    bool created = false;
+    if (want_dir && (disposition == 2 || disposition == 3)) {
+        char mapped[2048];
+        if (!rt_map_win_path(path, mapped, sizeof(mapped))) return rt_win32_to_ntstatus(g_last_error);
+        if (mkdir(mapped, 0777) == 0) created = true;
+        else if (errno != EEXIST || disposition == 2) return errno == EEXIST ? 0xC0000035u : rt_win32_to_ntstatus(rt_errno_to_win32(errno));
+        disposition = 1;
+    }
+    uint32_t fattr = 0x02000000u | (fattrs & 1u); /* directories open; FILE_ATTRIBUTE_READONLY */
+    if (options & 0x200000u) fattr |= 0x00200000u; /* FILE_OPEN_REPARSE_POINT */
+    if (options & 0x1000u) fattr |= 0x04000000u; /* FILE_DELETE_ON_CLOSE */
+    uint64_t h = rt_win_create_file_ex(path, access, share, win_disp[disposition], fattr);
+    if (h == RT_INVALID_HANDLE) return rt_win32_to_ntstatus(g_last_error);
+    bool existed = g_last_error == 183u;
+    int fd = rt_handle_to_fd(h);
+    struct stat sb;
+    if (fd >= 0 && fstat(fd, &sb) == 0 && !S_ISLNK(sb.st_mode)) {
+        if (want_dir && !S_ISDIR(sb.st_mode)) { rt_win_close_handle(h); return 0xC0000103u; } /* STATUS_NOT_A_DIRECTORY */
+        if (no_dir && S_ISDIR(sb.st_mode)) { rt_win_close_handle(h); return 0xC00000BAu; } /* STATUS_FILE_IS_A_DIRECTORY */
+    }
+    if (attrs & 0x2u) rt_fd_set_inherit(fd, true); /* OBJ_INHERIT */
+    /* FILE_SUPERSEDED 0, FILE_OPENED 1, FILE_CREATED 2, FILE_OVERWRITTEN 3 */
+    uint64_t info;
+    switch (created ? 2u : disposition) {
+    case 0: info = existed ? 0u : 2u; break;
+    case 2: info = 2u; break;
+    case 3: info = existed ? 1u : 2u; break;
+    case 4: info = 3u; break;
+    case 5: info = existed ? 3u : 2u; break;
+    default: info = 1u; break;
+    }
+    rt_nt_iosb(iosb, 0, info);
+    *out = h;
+    g_last_error = 0;
+    return 0;
+}
+
+/* NtSetInformationFile: the classes that SetFileInformationByHandle also has, whose structures
+   are the same. A rename's target may be relative to a RootDirectory handle. */
+static uint32_t rt_nt_set_information_file(uint64_t h, uint8_t *iosb, const uint8_t *buf, uint32_t len, uint32_t cls) {
+    uint32_t win_cls;
+    switch (cls) {
+    case 4: win_cls = 0; break;   /* FileBasicInformation */
+    case 10: case 65: win_cls = 3; break; /* FileRenameInformation(Ex) */
+    case 13: win_cls = 4; break;  /* FileDispositionInformation */
+    case 19: win_cls = 5; break;  /* FileAllocationInformation */
+    case 20: win_cls = 6; break;  /* FileEndOfFileInformation */
+    case 64: win_cls = 21; break; /* FileDispositionInformationEx */
+    default: return 0xC0000003u;  /* STATUS_INVALID_INFO_CLASS */
+    }
+    if (!buf) return 0xC000000Du;
+    if (win_cls == 3) {
+        /* {Flags or ReplaceIfExists, RootDirectory at 8, FileNameLength at 16, FileName at 20} */
+        if (len < 20) return 0xC0000004u;
+        uint64_t rdir = 0; uint32_t nbytes = 0, flags = 0;
+        memcpy(&rdir, buf + 8, 8); memcpy(&nbytes, buf + 16, 4);
+        if (len < 20 + nbytes) return 0xC0000004u;
+        if (cls == 65) memcpy(&flags, buf, 4); else flags = buf[0] ? 1u : 0u; /* FILE_RENAME_REPLACE_IF_EXISTS */
+        uint16_t *w = (uint16_t*)calloc(nbytes / 2 + 1, 2);
+        if (!w) return 0xC0000017u;
+        memcpy(w, buf + 20, nbytes);
+        char name[1024], path[2048];
+        bool ok = rt_utf16_to_utf8(w, name, sizeof(name));
+        free(w);
+        if (!ok) return 0xC0000033u;
+        uint32_t st = rt_nt_name_path(rdir, name, path, sizeof(path));
+        if (st) return st;
+        /* FILE_RENAME_INFO with the resolved name and no root. */
+        size_t wn = rt_utf8_to_utf16_n(path, -1, NULL, 0);
+        uint8_t *ri = (uint8_t*)calloc(1, 24 + wn * 2);
+        if (!ri) return 0xC0000017u;
+        ri[0] = (flags & 1u) ? 1 : 0;
+        uint32_t wbytes = (uint32_t)((wn ? wn - 1 : 0) * 2);
+        memcpy(ri + 16, &wbytes, 4);
+        rt_utf8_to_utf16_n(path, -1, (uint16_t*)(void*)(ri + 20), wn);
+        uint64_t r = rt_win_set_file_info(h, 3, ri, (uint32_t)(20 + wn * 2));
+        free(ri);
+        if (!r) return rt_win32_to_ntstatus(g_last_error);
+    } else if (!rt_win_set_file_info(h, win_cls, buf, len)) {
+        return g_last_error == 24u ? 0xC0000004u : rt_win32_to_ntstatus(g_last_error); /* STATUS_INFO_LENGTH_MISMATCH */
+    }
+    rt_nt_iosb(iosb, 0, 0);
+    return 0;
+}
+
+/* RtlIsDosDeviceName_U: for a path whose last component is a DOS device (CON, PRN, AUX, NUL,
+   COM1-9, LPT1-9, CONIN$, CONOUT$, with any extension and trailing dots or spaces), its offset
+   in bytes in the high word and its length in bytes in the low word; 0 otherwise. */
+static uint32_t rt_rtl_is_dos_device_name(const uint16_t *path) {
+    if (!path) return 0;
+    size_t n = 0, start = 0;
+    while (path[n]) { if (path[n] == '\\' || path[n] == '/' || (path[n] == ':' && n == 1)) start = n + 1; n++; }
+    size_t end = n;
+    while (end > start && (path[end - 1] == ' ' || path[end - 1] == '.')) end--;
+    size_t stem = start;
+    while (stem < end && path[stem] != '.' && path[stem] != ':') stem++;
+    size_t len = stem - start;
+    while (len > 0 && path[start + len - 1] == ' ') len--;
+    char s[8];
+    if (len < 3 || len > 7) return 0;
+    for (size_t i = 0; i < len; i++) { uint16_t ch = path[start + i]; if (ch > 0x7F) return 0; s[i] = (char)toupper((int)ch); }
+    s[len] = 0;
+    bool dev = strcmp(s, "CON") == 0 || strcmp(s, "PRN") == 0 || strcmp(s, "AUX") == 0 || strcmp(s, "NUL") == 0
+        || strcmp(s, "CONIN$") == 0 || strcmp(s, "CONOUT$") == 0
+        || (len == 4 && (strncmp(s, "COM", 3) == 0 || strncmp(s, "LPT", 3) == 0) && s[3] >= '1' && s[3] <= '9');
+    return dev ? (uint32_t)(((start * 2) << 16) | (len * 2)) : 0;
 }
 
 /* GetFinalPathNameByHandle: VOLUME_NAME_DOS gives "\\?\C:\...", GUID the volume GUID path, NT the
@@ -915,6 +1218,79 @@ static uint64_t rt_win_volume_info(const char *root, void *name, uint32_t name_c
     return 1;
 }
 
+/* GetVolumeInformationByHandleW: the volume of every file is C:; the serial number is the one
+   GetFileInformationByHandle reports for the file. */
+static uint64_t rt_win_volume_info_by_handle(uint64_t h, void *name, uint32_t name_cap, uint32_t *serial, uint32_t *maxlen, uint32_t *fsflags, void *fs, uint32_t fs_cap) {
+    int fd = rt_handle_to_fd(h);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) != 0) { g_last_error = 6; return 0; }
+    if (!rt_win_volume_info("C:\\", name, name_cap, NULL, maxlen, fsflags, fs, fs_cap, true)) return 0;
+    if (serial) *serial = (uint32_t)sb.st_dev;
+    return 1;
+}
+
+/* NtQueryVolumeInformationFile: the volume, device, size and attribute classes, for the C:
+   volume every file is on. Sizes come from fstatvfs on the file, in 512-byte sectors as
+   GetDiskFreeSpace counts them. A buffer too short for a name gets the part that fits and
+   STATUS_BUFFER_OVERFLOW. */
+static uint32_t rt_nt_query_volume_information_file(uint64_t h, uint8_t *iosb, uint8_t *buf, uint32_t len, uint32_t cls) {
+    int fd = rt_handle_to_fd(h);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) != 0) return 0xC0000008u; /* STATUS_INVALID_HANDLE */
+    uint8_t out[600];
+    memset(out, 0, sizeof(out));
+    uint32_t fixed, total;
+    uint16_t label[64], fsname[64];
+    uint32_t maxlen = 255, fsflags = 0;
+    if ((cls == 1 || cls == 5) && !rt_win_volume_info("C:\\", label, 64, NULL, &maxlen, &fsflags, fsname, 64, true))
+        return rt_win32_to_ntstatus(g_last_error);
+    switch (cls) {
+    case 1: { /* FileFsVolumeInformation: creation time, serial, label length, SupportsObjects, label */
+        uint32_t serial = (uint32_t)sb.st_dev, n = 0;
+        while (label[n]) n++;
+        uint32_t bytes = n * 2;
+        memcpy(out + 8, &serial, 4); memcpy(out + 12, &bytes, 4); memcpy(out + 18, label, bytes);
+        fixed = 18; total = 18 + bytes;
+        break;
+    }
+    case 3: case 7: { /* FileFsSizeInformation, FileFsFullSizeInformation */
+        struct statvfs v;
+        if (fstatvfs(fd, &v) != 0) return rt_win32_to_ntstatus(rt_errno_to_win32(errno));
+        uint64_t unit = (uint64_t)v.f_frsize ? (uint64_t)v.f_frsize : 4096;
+        uint64_t blocks = (uint64_t)v.f_blocks, avail = (uint64_t)v.f_bavail, actual = (uint64_t)v.f_bfree;
+        uint32_t spc = (uint32_t)(unit / 512 ? unit / 512 : 1), bps = 512;
+        memcpy(out, &blocks, 8); memcpy(out + 8, &avail, 8);
+        if (cls == 7) { memcpy(out + 16, &actual, 8); memcpy(out + 24, &spc, 4); memcpy(out + 28, &bps, 4); fixed = total = 32; }
+        else { memcpy(out + 16, &spc, 4); memcpy(out + 20, &bps, 4); fixed = total = 24; }
+        break;
+    }
+    case 4: { /* FileFsDeviceInformation: a disk, or what a pipe or character device is */
+        uint32_t type = 7u; /* FILE_DEVICE_DISK */
+        if (S_ISFIFO(sb.st_mode) || S_ISSOCK(sb.st_mode)) type = 0x11u; /* FILE_DEVICE_NAMED_PIPE */
+        else if (S_ISCHR(sb.st_mode)) type = isatty(fd) ? 0x50u : 0x15u; /* FILE_DEVICE_CONSOLE, FILE_DEVICE_NULL */
+        memcpy(out, &type, 4);
+        fixed = total = 8;
+        break;
+    }
+    case 5: { /* FileFsAttributeInformation: flags, longest component, name length, name */
+        uint32_t n = 0;
+        while (fsname[n]) n++;
+        uint32_t bytes = n * 2;
+        memcpy(out, &fsflags, 4); memcpy(out + 4, &maxlen, 4); memcpy(out + 8, &bytes, 4); memcpy(out + 12, fsname, bytes);
+        fixed = 12; total = 12 + bytes;
+        break;
+    }
+    default:
+        return 0xC0000003u; /* STATUS_INVALID_INFO_CLASS */
+    }
+    if (!buf || len < fixed) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    uint32_t n = len < total ? len : total;
+    memcpy(buf, out, n);
+    uint32_t st = n < total ? 0x80000005u : 0u; /* STATUS_BUFFER_OVERFLOW */
+    rt_nt_iosb(iosb, st, n);
+    return st;
+}
+
 /* A double-null-terminated list ("C:\\\0\0"): length without the final terminator. */
 static uint64_t rt_return_multi(const char *s, uint32_t cap, void *buf, bool wide, uint32_t *len_out) {
     size_t n = strlen(s);
@@ -1187,6 +1563,24 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_drive_type_w" => "RT_W2U(_p, c->rcx, 1); c->rax = rt_win_drive_type(_p);",
         "rt_api_get_volume_information_a" => {
             "c->rax = rt_win_volume_info((const char*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (void*)(uintptr_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38), false);"
+        }
+        "rt_api_nt_create_file" => {
+            "c->rax = rt_nt_create_file((uint64_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38), (uint32_t)rd64(c->rsp + 0x40));"
+        }
+        "rt_api_nt_set_information_file" => {
+            "c->rax = rt_nt_set_information_file(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (const uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_nt_query_volume_information_file" => {
+            "c->rax = rt_nt_query_volume_information_file(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_get_volume_information_by_handle_w" => {
+            "c->rax = rt_win_volume_info_by_handle(c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (void*)(uintptr_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38));"
+        }
+        "rt_api_rtl_is_dos_device_name_u" => {
+            "c->rax = rt_rtl_is_dos_device_name((const uint16_t*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_reopen_file" => {
+            "int _fd = rt_handle_to_fd(c->rcx); char _p[2048]; if (_fd < 0 || !rt_fd_host_path(_fd, _p, sizeof(_p))) { g_last_error = 6; c->rax = RT_INVALID_HANDLE; } else c->rax = rt_win_create_file_ex(_p, (uint32_t)c->rdx, (uint32_t)c->r8, 3u, (uint32_t)c->r9 | 0x02000000u);"
         }
         "rt_api_get_volume_information_w" => {
             "RT_W2U(_p, c->rcx, 0); c->rax = rt_win_volume_info(_p, (void*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (void*)(uintptr_t)rd64(c->rsp + 0x30), (uint32_t)rd64(c->rsp + 0x38), true);"
