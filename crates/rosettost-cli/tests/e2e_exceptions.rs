@@ -10,6 +10,7 @@
 //!   `_CxxThrowException` and `__CxxFrameHandler3`.
 //! - `eh_fh4_msvc.cpp` with `eh_fh4_x64.s` or `eh_fh4_arm64.s`: hand-written FuncInfo4 tables
 //!   for `__CxxFrameHandler4`.
+//! - `eh_fpc_msvc.c` with `eh_fpc_x64.s`: Free Pascal's scope tables and language handler.
 //! - The MSVC fixtures are built for x64 and ARM64 (clang for aarch64-pc-windows-msvc).
 //!
 //! Each fixture prints `ok <check>` or `FAIL <check>` and a final `<tag>=ok`.
@@ -420,6 +421,21 @@ fn x64_fh4_tables_go_through_the_lowered_cxx_frame_handler4() {
     };
     let out = run(&bin, &[]);
     assert_checks(&out, "eh_fh4");
+    assert_eq!(out.status.code(), Some(0));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Free Pascal's scope tables (`{ Typ, Start, End, Handler }`): catch-all, typed and implicit
+/// scopes resume at addresses only the tables name, and finally procedures are only called by
+/// the language handler.
+#[test]
+fn x64_free_pascal_scope_tables_resume_their_except_blocks() {
+    let dir = fresh_dir("x64_fpc");
+    let Some(bin) = build_msvc(&dir, &["eh_fpc_msvc.c", "eh_fpc_x64.s"], &[]) else {
+        return;
+    };
+    let out = run(&bin, &[]);
+    assert_checks(&out, "eh_fpc");
     assert_eq!(out.status.code(), Some(0));
     let _ = fs::remove_dir_all(&dir);
 }
