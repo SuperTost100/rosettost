@@ -209,6 +209,124 @@ static bool rt_crt_map_wpath(const uint16_t *wpath, char *out, size_t cap) {
 #define RT_O_U8TEXT 0x40000
 #define RT_S_IWRITE 0x0080
 
+/* ---- msvcrt's low-level I/O table, the __pioinfo data export ----
+   Some apps read and write msvcrt's descriptor table directly: Perl sets an entry's handle to
+   INVALID_HANDLE_VALUE after closesocket so that _close frees the descriptor without closing
+   the socket a second time. msvcrt.dll keeps 64 pointers (IOINFO_ARRAYS) to blocks of 32
+   (IOINFO_ARRAY_ELTS) entries of this layout, 56 bytes on x64, for descriptors 0 to 2047; a
+   block exists once a descriptor in it was opened. Descriptors here are host descriptors, so
+   entry n mirrors host descriptor n. The table is kept only after the first module that imports
+   __pioinfo asks for it, so other apps pay nothing.
+   shortcut: entries track the descriptors this C runtime opens, dups and closes; one made by
+   _popen or by a host call and never passed through _open_osfhandle stays empty. Hook those
+   paths too if an app reads such an entry. */
+typedef struct {
+    uint64_t osfhnd;       /* the Win32 handle, or INVALID_HANDLE_VALUE (-1) */
+    uint8_t osfile;        /* FOPEN 0x01, FEOFLAG 0x02, FCRLF 0x04, FPIPE 0x08, FNOINHERIT 0x10,
+                              FAPPEND 0x20, FDEV 0x40, FTEXT 0x80 */
+    uint8_t pipech;        /* look-ahead byte for pipes and devices, LF when empty */
+    uint8_t pad[2];
+    int32_t lockinitflag;
+    uint8_t lock[40];      /* CRITICAL_SECTION */
+} RtCrtIoInfo;
+_Static_assert(sizeof(RtCrtIoInfo) == 56, "msvcrt.dll ioinfo is 56 bytes on x64");
+#define RT_IOINFO_L2E 5
+#define RT_IOINFO_ELTS (1 << RT_IOINFO_L2E)
+#define RT_IOINFO_ARRAYS 64
+#define RT_FOPEN 0x01u
+#define RT_FPIPE 0x08u
+#define RT_FNOINHERIT 0x10u
+#define RT_FAPPEND 0x20u
+#define RT_FDEV 0x40u
+#define RT_FTEXT 0x80u
+static RtCrtIoInfo *g_crt_pioinfo[RT_IOINFO_ARRAYS];
+static bool g_crt_pioinfo_on;
+static pthread_mutex_t g_crt_pioinfo_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* The entry for `fd`, making its block when `create`; NULL when the table is off or fd is out
+   of msvcrt's range. Takes g_crt_pioinfo_mu held. */
+static RtCrtIoInfo *rt_crt_ioinfo_locked(int fd, bool create) {
+    if (!g_crt_pioinfo_on || fd < 0 || fd >= RT_IOINFO_ARRAYS * RT_IOINFO_ELTS) return NULL;
+    RtCrtIoInfo **blk = &g_crt_pioinfo[fd >> RT_IOINFO_L2E];
+    if (!*blk) {
+        if (!create) return NULL;
+        RtCrtIoInfo *b = (RtCrtIoInfo*)calloc(RT_IOINFO_ELTS, sizeof(RtCrtIoInfo));
+        if (!b) return NULL;
+        for (int i = 0; i < RT_IOINFO_ELTS; i++) { b[i].osfhnd = ~0ULL; b[i].pipech = 10; }
+        *blk = b;
+    }
+    return &(*blk)[fd & (RT_IOINFO_ELTS - 1)];
+}
+
+/* Records an open descriptor with its _O_* flags (text mode unless _O_BINARY). */
+static void rt_crt_ioinfo_open(int fd, int wflags) {
+    if (!g_crt_pioinfo_on) return;
+    struct stat st;
+    uint8_t f = RT_FOPEN;
+    if (!(wflags & RT_O_BINARY)) f |= RT_FTEXT;
+    if (wflags & RT_O_APPEND) f |= RT_FAPPEND;
+    if (wflags & RT_O_NOINHERIT) f |= RT_FNOINHERIT;
+    if (fstat(fd, &st) == 0) {
+        if (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) f |= RT_FPIPE;
+        else if (S_ISCHR(st.st_mode)) f |= RT_FDEV;
+    }
+    pthread_mutex_lock(&g_crt_pioinfo_mu);
+    RtCrtIoInfo *e = rt_crt_ioinfo_locked(fd, true);
+    if (e) { e->osfhnd = RT_HANDLE_FD_OFFSET + (uint64_t)fd; e->osfile = f; e->pipech = 10; }
+    pthread_mutex_unlock(&g_crt_pioinfo_mu);
+}
+
+/* _setmode: the entry's FTEXT follows the descriptor's mode. */
+static void rt_crt_ioinfo_set_text(int fd, bool text) {
+    if (!g_crt_pioinfo_on) return;
+    pthread_mutex_lock(&g_crt_pioinfo_mu);
+    RtCrtIoInfo *e = rt_crt_ioinfo_locked(fd, false);
+    if (e && (e->osfile & RT_FOPEN)) e->osfile = (uint8_t)(text ? (e->osfile | RT_FTEXT) : (e->osfile & ~RT_FTEXT));
+    pthread_mutex_unlock(&g_crt_pioinfo_mu);
+}
+
+/* Frees the entry of a closed descriptor. */
+static void rt_crt_ioinfo_close(int fd) {
+    if (!g_crt_pioinfo_on) return;
+    pthread_mutex_lock(&g_crt_pioinfo_mu);
+    RtCrtIoInfo *e = rt_crt_ioinfo_locked(fd, false);
+    if (e) { e->osfhnd = ~0ULL; e->osfile = 0; e->pipech = 10; }
+    pthread_mutex_unlock(&g_crt_pioinfo_mu);
+}
+
+/* 1 when the app cleared the handle of an open entry (osfhnd = INVALID_HANDLE_VALUE): _close
+   then frees the descriptor without closing anything, as msvcrt does. 0 otherwise. */
+static bool rt_crt_ioinfo_detached(int fd) {
+    if (!g_crt_pioinfo_on) return false;
+    pthread_mutex_lock(&g_crt_pioinfo_mu);
+    RtCrtIoInfo *e = rt_crt_ioinfo_locked(fd, false);
+    bool detached = e && (e->osfile & RT_FOPEN) && e->osfhnd == ~0ULL;
+    pthread_mutex_unlock(&g_crt_pioinfo_mu);
+    return detached;
+}
+
+/* The handle the table holds for an open entry, or 0 when the entry is not tracked. */
+static uint64_t rt_crt_ioinfo_handle(int fd) {
+    if (!g_crt_pioinfo_on) return 0;
+    pthread_mutex_lock(&g_crt_pioinfo_mu);
+    RtCrtIoInfo *e = rt_crt_ioinfo_locked(fd, false);
+    uint64_t h = (e && (e->osfile & RT_FOPEN)) ? e->osfhnd : 0;
+    pthread_mutex_unlock(&g_crt_pioinfo_mu);
+    return h;
+}
+
+/* The __pioinfo export: turns the table on and enters the standard descriptors. */
+static RtCrtIoInfo **rt_crt_pioinfo(void) {
+    if (!g_crt_pioinfo_on) {
+        g_crt_pioinfo_on = true;
+        pthread_mutex_lock(&g_crt_pioinfo_mu);
+        rt_crt_ioinfo_locked(0, true); /* block 0 always exists, as in msvcrt */
+        pthread_mutex_unlock(&g_crt_pioinfo_mu);
+        for (int fd = 0; fd < 3; fd++) if (fcntl(fd, F_GETFD) != -1) rt_crt_ioinfo_open(fd, 0);
+    }
+    return g_crt_pioinfo;
+}
+
 /* Windows sharing for CRT opens, through the table CreateFile checks (g_open_files), so a
    _SH_DENYRW open keeps both CRT and Win32 opens out. _SH_DENYRW 0x10, _SH_DENYWR 0x20,
    _SH_DENYRD 0x30, _SH_DENYNO 0x40; opens without a share flag (_open, fopen) deny nothing. */
@@ -310,6 +428,7 @@ static int rt_crt_open_host_locked(const char *host, int wflags, int pmode, uint
         else if (wflags & RT_O_WTEXT) m = RT_O_WTEXT;
         g_crt_fd_mode[fd] = m;
     }
+    rt_crt_ioinfo_open(fd, wflags);
     return fd;
 }
 static int rt_crt_open(const char *path, int wflags, int pmode, int shflag) {
@@ -329,7 +448,14 @@ static bool rt_crt_fd_valid(int fd) { return fd >= 0 && fcntl(fd, F_GETFD) != -1
    state), so a descriptor from _open_osfhandle releases what CreateFile set up. CloseHandle keeps
    the standard descriptors open, but _close(0..2) closes them. */
 static int rt_crt_close(int fd) {
+    /* The app cleared the entry's handle in __pioinfo: free the descriptor, close nothing. */
+    if (rt_crt_ioinfo_detached(fd)) {
+        rt_crt_ioinfo_close(fd);
+        if (fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
+        return 0;
+    }
     if (!rt_crt_fd_valid(fd)) { rt_crt_fail(RT_WEBADF); return -1; }
+    rt_crt_ioinfo_close(fd);
     if (fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
     if (fd > 2) {
         if (!rt_win_close_handle(RT_HANDLE_FD_OFFSET + (uint64_t)fd)) { rt_crt_fail(rt_crt_errno_from_win32(g_last_error)); return -1; }
@@ -445,6 +571,25 @@ static uint64_t rt_crt_wfopen(const uint16_t *wpath, const uint16_t *wmode, int 
     free(mode);
     return f;
 }
+/* Detaches a host stream from its descriptor before fclose: drops the buffered data and points
+   the FILE at a fresh /dev/null descriptor, which fclose then closes. */
+#if defined(__GLIBC__)
+#include <stdio_ext.h>
+#endif
+static void rt_crt_stream_drop_fd(FILE *fp) {
+    int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+#if defined(__APPLE__)
+    fpurge(fp);
+    if (nul >= 0 && nul <= SHRT_MAX) { fp->_file = (short)nul; return; }
+#elif defined(__GLIBC__)
+    __fpurge(fp);
+    if (nul >= 0) { fp->_fileno = nul; return; }
+#endif
+    /* shortcut: on other C libraries (or without /dev/null) the stream keeps its descriptor
+       number, so a reused number can still be flushed into and closed. Add that library's FILE
+       field here when Rosettost runs on one. */
+    if (nul >= 0) close(nul);
+}
 static int rt_crt_fclose(uint64_t g) {
     int i = rt_crt_stream_index(g);
     if (i < 0) { rt_crt_fail(RT_WEINVAL); return -1; }
@@ -458,10 +603,19 @@ static int rt_crt_fclose(uint64_t g) {
     pthread_mutex_unlock(&g_crt_streams_mu);
     int fd = fileno(fp);
     if (fd >= 0 && fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
-    if (fd >= 0) rt_crt_share_forget(fd);
+    /* A descriptor whose handle the app cleared in __pioinfo (Perl, after closesocket) is freed
+       without touching the handle. The host descriptor number may already belong to another
+       file, so the stream's buffer is dropped and the stream is closed on a descriptor of its
+       own: nothing is written to or closed on the old number. */
+    bool detached = fd >= 0 && rt_crt_ioinfo_detached(fd);
+    if (detached) rt_crt_stream_drop_fd(fp);
+    else if (fd >= 0) rt_crt_share_forget(fd);
+    if (fd >= 0) rt_crt_ioinfo_close(fd);
     int rc = fclose(fp);
+    int err = errno;
+    if (detached) rc = 0; /* the handle was already closed or handed over, as on Windows */
     if (tmp) { unlink(tmp); free(tmp); }
-    if (rc != 0) { rt_crt_fail_host(errno); return -1; }
+    if (rc != 0) { rt_crt_fail_host(err); return -1; }
     return 0;
 }
 /* freopen(path, mode, stream): the host freopen reopens the same FILE object with the new access
@@ -493,6 +647,8 @@ static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
         return 0;
     }
     FILE *nfp = freopen(host, hm, fp);
+    /* The host freopen closed the old descriptor whether or not the new open worked. */
+    if (old_fd >= 0) rt_crt_ioinfo_close(old_fd);
     if (nfp) rt_crt_share_record_locked(fileno(nfp), access, share);
     pthread_mutex_unlock(&g_open_files_mu);
     if (!nfp) {
@@ -502,6 +658,7 @@ static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
     }
     int fd = fileno(nfp);
     if (fd >= 0 && fd < RT_CRT_MAX_FD) g_crt_fd_mode[fd] = 0;
+    rt_crt_ioinfo_open(fd, md.wflags);
     g_crt_iob[i].flag = rt_crt_mode_flag(md);
     g_crt_iob[i].file = fd;
     g_crt_streams[i].enc = md.enc;
@@ -1095,6 +1252,7 @@ static int rt_crt_setmode(int fd, int mode) {
     }
     uint32_t old = g_crt_fd_mode[fd];
     g_crt_fd_mode[fd] = (uint32_t)mode;
+    rt_crt_ioinfo_set_text(fd, mode != RT_O_BINARY);
     return old ? (int)old : RT_O_TEXT;
 }
 /* _locking(fd, mode, nbytes) from the current position: _LK_UNLCK 0, _LK_LOCK 1, _LK_NBLCK 2,

@@ -128,7 +128,7 @@ pub(crate) fn brk_stmt(rva: u32, imm: u32, labels: &[u32]) -> String {
         _ => "0x80000003u",
     };
     let nparams = if code == "0x80000003u" { 1 } else { 0 };
-    crate::x64::eh::fault_stmt(rva, labels, code, nparams, "0", "0")
+    crate::x64::eh::fault_stmt(rva, labels, code, nparams, ("0", "0"), false)
 }
 
 #[cfg(test)]
