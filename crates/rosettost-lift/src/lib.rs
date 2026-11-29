@@ -160,8 +160,11 @@ fn collect_dll_deps(
             } else {
                 Some(ImportSymbol::ByName(fwd_sym_part.to_string()))
             };
-            if fwd_sym.is_some_and(|s| lookup_api(&fwd_dll, &s).is_none())
-                && seen_local.insert(fwd_dll.clone())
+            // The same pair of lookups as for imports: an x86-only CRT export needs no DLL.
+            if fwd_sym.is_some_and(|s| {
+                lookup_api_for_arch(expected_arch, &fwd_dll, &s).is_none()
+                    && lookup_api(&fwd_dll, &s).is_none()
+            }) && seen_local.insert(fwd_dll.clone())
             {
                 candidate_dlls.push((fwd_dll.clone(), fwd_dll));
             }
@@ -210,11 +213,14 @@ pub fn add_runtime_dlls(
     }
     // Every named DLL's folder is searched for the imports of each, so one that imports
     // another named later is linked after it, whatever the order on the command line.
+    // A bare file name is in the current directory.
     let mut dirs = search_dirs.to_vec();
     for path in extra {
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-            && !dirs.iter().any(|d| d == parent)
-        {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        if !dirs.iter().any(|d| d == parent) {
             dirs.push(parent.to_path_buf());
         }
     }
@@ -860,4 +866,33 @@ fn sanitize_ident(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rosettost_pe::ExportEntry;
+
+    /// An x86 DLL forwarding to an x86-only CRT export (`MSVCRT._ftol`) needs no msvcrt.dll,
+    /// so an msvcrt.dll of another architecture in the search folder doesn't matter.
+    #[test]
+    fn forwarders_use_the_architecture_aware_lookup() {
+        let dir = std::env::temp_dir().join(format!("rosettost_fwd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let x64_dll = x64::insn_runs::tests::image_with_code(&[0xc3]);
+        fs::write(dir.join("msvcrt.dll"), &x64_dll.raw).unwrap();
+        let mut x86 = x64::insn_runs::tests::image_with_code(&[0xc3]);
+        x86.architecture = Architecture::X86;
+        x86.imports.clear();
+        x86.exports = vec![ExportEntry {
+            name: Some("ftol".into()),
+            ordinal: 1,
+            rva: 0,
+            forwarder: Some("MSVCRT._ftol".into()),
+        }];
+        let found = discover_companion_dlls(&x86, None, std::slice::from_ref(&dir));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(matches!(found.as_deref(), Ok([])), "{:?}", found.err());
+    }
 }

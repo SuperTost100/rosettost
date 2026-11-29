@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod bitops;
 pub(crate) mod eh;
 pub(crate) mod guest;
-mod insn_runs;
+pub(crate) mod insn_runs;
 pub(crate) mod simd;
 pub(crate) mod x87;
 
