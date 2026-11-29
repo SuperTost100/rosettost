@@ -98,79 +98,82 @@ typedef struct {
 
 /* --- Errors --- */
 /* LdapMapErrorToWin32 returns "the closest Win32 error code" for an LDAP code (Microsoft's
-   LdapMapErrorToWin32 page). The pairs are the ones Microsoft documents for the ADSI LDAP
-   provider, which maps every LDAP code to a Win32 error ("Win32 Error Codes",
-   learn.microsoft.com/windows/win32/adsi/win32-error-codes): eleven codes take a general
-   Win32 error and the others the ERROR_DS_* error named after the same LDAP result. Four
-   codes are not on that page: the sort and offset errors take the winerror.h ERROR_DS_*
-   code of the same name, and LDAP_SASL_BIND_IN_PROGRESS and LDAP_VIRTUAL_LIST_VIEW_ERROR,
-   which have none, give ERROR_DS_GENERIC_ERROR like every code without a meaning. */
+   LdapMapErrorToWin32 page). Each pair names where it comes from:
+   - MS-ERREF: the table in [MS-ERREF] section 2.4, "LDAP Error to Win32 Error Mapping"
+     (learn.microsoft.com/openspecs/windows_protocols/ms-erref), whose Win32 column is the
+     value wldap32's LdapMapErrorToWin32 returns. That table puts LDAP_NO_RESULTS_RETURNED
+     on 0x5d and LDAP_CONTROL_NOT_FOUND on 0x5e, the other way round from winldap.h and
+     Microsoft's LDAP "Return Values" list, so those two pairs follow the names ("by name").
+   - ADSI LDAP provider: Microsoft's "Win32 Error Codes" page for ADSI
+     (learn.microsoft.com/windows/win32/adsi/win32-error-codes), for the four codes the
+     MS-ERREF table leaves blank. No Microsoft page covers those for wldap32 itself.
+   - Chosen: codes no Microsoft page maps give ERROR_DS_GENERIC_ERROR, which MS-ERREF uses
+     for LDAP_OTHER and LDAP_LOCAL_ERROR, results that say no more than "it failed". */
 static uint32_t rt_ldap_map_win32(uint32_t e) {
     switch (e) {
-    /* General Win32 errors. */
-    case 0x00: return 0;     /* LDAP_SUCCESS: NO_ERROR */
-    case 0x09: return 234;   /* LDAP_PARTIAL_RESULTS: ERROR_MORE_DATA */
-    case 0x31: return 1326;  /* LDAP_INVALID_CREDENTIALS: ERROR_LOGON_FAILURE */
-    case 0x32: return 5;     /* LDAP_INSUFFICIENT_RIGHTS: ERROR_ACCESS_DENIED */
-    case 0x44: return 5010;  /* LDAP_ALREADY_EXISTS: ERROR_OBJECT_ALREADY_EXISTS */
-    case 0x50: return 31;    /* LDAP_OTHER: ERROR_GEN_FAILURE */
-    case 0x55: return 1460;  /* LDAP_TIMEOUT: ERROR_TIMEOUT */
-    case 0x58: return 1223;  /* LDAP_USER_CANCELLED: ERROR_CANCELLED */
-    case 0x5a: return 8;     /* LDAP_NO_MEMORY: ERROR_NOT_ENOUGH_MEMORY */
-    case 0x5b: return 1225;  /* LDAP_CONNECT_ERROR: ERROR_CONNECTION_REFUSED */
-    case 0x5f: return 234;   /* LDAP_MORE_RESULTS_TO_RETURN: ERROR_MORE_DATA */
-    /* Directory service errors, ERROR_DS_<name>. */
-    case 0x01: return 8224;  /* LDAP_OPERATIONS_ERROR: OPERATIONS_ERROR */
-    case 0x02: return 8225;  /* LDAP_PROTOCOL_ERROR: PROTOCOL_ERROR */
-    case 0x03: return 8226;  /* LDAP_TIMELIMIT_EXCEEDED: TIMELIMIT_EXCEEDED */
-    case 0x04: return 8227;  /* LDAP_SIZELIMIT_EXCEEDED: SIZELIMIT_EXCEEDED */
-    case 0x05: return 8229;  /* LDAP_COMPARE_FALSE: COMPARE_FALSE */
-    case 0x06: return 8230;  /* LDAP_COMPARE_TRUE: COMPARE_TRUE */
-    case 0x07: return 8231;  /* LDAP_AUTH_METHOD_NOT_SUPPORTED: AUTH_METHOD_NOT_SUPPORTED */
-    case 0x08: return 8232;  /* LDAP_STRONG_AUTH_REQUIRED: STRONG_AUTH_REQUIRED */
-    case 0x0a: return 8235;  /* LDAP_REFERRAL: REFERRAL */
-    case 0x0b: return 8228;  /* LDAP_ADMIN_LIMIT_EXCEEDED: ADMIN_LIMIT_EXCEEDED */
-    case 0x0c: return 8236;  /* LDAP_UNAVAILABLE_CRIT_EXTENSION: UNAVAILABLE_CRIT_EXTENSION */
-    case 0x0d: return 8237;  /* LDAP_CONFIDENTIALITY_REQUIRED: CONFIDENTIALITY_REQUIRED */
-    case 0x10: return 8202;  /* LDAP_NO_SUCH_ATTRIBUTE: NO_ATTRIBUTE_OR_VALUE */
-    case 0x11: return 8204;  /* LDAP_UNDEFINED_TYPE: ATTRIBUTE_TYPE_UNDEFINED */
-    case 0x12: return 8238;  /* LDAP_INAPPROPRIATE_MATCHING: INAPPROPRIATE_MATCHING */
-    case 0x13: return 8239;  /* LDAP_CONSTRAINT_VIOLATION: CONSTRAINT_VIOLATION */
-    case 0x14: return 8205;  /* LDAP_ATTRIBUTE_OR_VALUE_EXISTS: ATTRIBUTE_OR_VALUE_EXISTS */
-    case 0x15: return 8203;  /* LDAP_INVALID_SYNTAX: INVALID_ATTRIBUTE_SYNTAX */
-    case 0x20: return 8240;  /* LDAP_NO_SUCH_OBJECT: NO_SUCH_OBJECT */
-    case 0x21: return 8241;  /* LDAP_ALIAS_PROBLEM: ALIAS_PROBLEM */
-    case 0x22: return 8242;  /* LDAP_INVALID_DN_SYNTAX: INVALID_DN_SYNTAX */
-    case 0x23: return 8243;  /* LDAP_IS_LEAF: IS_LEAF */
-    case 0x24: return 8244;  /* LDAP_ALIAS_DEREF_PROBLEM: ALIAS_DEREF_PROBLEM */
-    case 0x30: return 8233;  /* LDAP_INAPPROPRIATE_AUTH: INAPPROPRIATE_AUTH */
-    case 0x33: return 8206;  /* LDAP_BUSY: BUSY */
-    case 0x34: return 8207;  /* LDAP_UNAVAILABLE: UNAVAILABLE */
-    case 0x35: return 8245;  /* LDAP_UNWILLING_TO_PERFORM: UNWILLING_TO_PERFORM */
-    case 0x36: return 8246;  /* LDAP_LOOP_DETECT: LOOP_DETECT */
-    case 0x3c: return 8261;  /* LDAP_SORT_CONTROL_MISSING: SORT_CONTROL_MISSING (not on the page) */
-    case 0x3d: return 8262;  /* LDAP_OFFSET_RANGE_ERROR: OFFSET_RANGE_ERROR (not on the page) */
-    case 0x40: return 8247;  /* LDAP_NAMING_VIOLATION: NAMING_VIOLATION */
-    case 0x41: return 8212;  /* LDAP_OBJECT_CLASS_VIOLATION: OBJ_CLASS_VIOLATION */
-    case 0x42: return 8213;  /* LDAP_NOT_ALLOWED_ON_NONLEAF: CANT_ON_NON_LEAF */
-    case 0x43: return 8214;  /* LDAP_NOT_ALLOWED_ON_RDN: CANT_ON_RDN */
-    case 0x45: return 8215;  /* LDAP_NO_OBJECT_CLASS_MODS: CANT_MOD_OBJ_CLASS */
-    case 0x46: return 8248;  /* LDAP_RESULTS_TOO_LARGE: OBJECT_RESULTS_TOO_LARGE */
-    case 0x47: return 8249;  /* LDAP_AFFECTS_MULTIPLE_DSAS: AFFECTS_MULTIPLE_DSAS */
-    case 0x51: return 8250;  /* LDAP_SERVER_DOWN: SERVER_DOWN */
-    case 0x52: return 8251;  /* LDAP_LOCAL_ERROR: LOCAL_ERROR */
-    case 0x53: return 8252;  /* LDAP_ENCODING_ERROR: ENCODING_ERROR */
-    case 0x54: return 8253;  /* LDAP_DECODING_ERROR: DECODING_ERROR */
-    case 0x56: return 8234;  /* LDAP_AUTH_UNKNOWN: AUTH_UNKNOWN */
-    case 0x57: return 8254;  /* LDAP_FILTER_ERROR: FILTER_UNKNOWN */
-    case 0x59: return 8255;  /* LDAP_PARAM_ERROR: PARAM_ERROR */
-    case 0x5c: return 8256;  /* LDAP_NOT_SUPPORTED: NOT_SUPPORTED */
-    case 0x5d: return 8258;  /* LDAP_CONTROL_NOT_FOUND: CONTROL_NOT_FOUND */
-    case 0x5e: return 8257;  /* LDAP_NO_RESULTS_RETURNED: NO_RESULTS_RETURNED */
-    case 0x60: return 8259;  /* LDAP_CLIENT_LOOP: CLIENT_LOOP */
-    case 0x61: return 8260;  /* LDAP_REFERRAL_LIMIT_EXCEEDED: REFERRAL_LIMIT_EXCEEDED */
-    /* LDAP_SASL_BIND_IN_PROGRESS, LDAP_VIRTUAL_LIST_VIEW_ERROR and unknown codes. */
-    default: return 8341;    /* ERROR_DS_GENERIC_ERROR */
+    case 0x00: return 0;     /* LDAP_SUCCESS: NO_ERROR (MS-ERREF) */
+    case 0x01: return 110;   /* LDAP_OPERATIONS_ERROR: ERROR_OPEN_FAILED (MS-ERREF) */
+    case 0x02: return 124;   /* LDAP_PROTOCOL_ERROR: ERROR_INVALID_LEVEL (MS-ERREF) */
+    case 0x03: return 1460;  /* LDAP_TIMELIMIT_EXCEEDED: ERROR_TIMEOUT (MS-ERREF) */
+    case 0x04: return 234;   /* LDAP_SIZELIMIT_EXCEEDED: ERROR_MORE_DATA (MS-ERREF) */
+    case 0x05: return 8341;  /* LDAP_COMPARE_FALSE: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x06: return 8341;  /* LDAP_COMPARE_TRUE: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x07: return 5;     /* LDAP_AUTH_METHOD_NOT_SUPPORTED: ERROR_ACCESS_DENIED (MS-ERREF) */
+    case 0x08: return 5;     /* LDAP_STRONG_AUTH_REQUIRED: ERROR_ACCESS_DENIED (MS-ERREF) */
+    case 0x09: return 234;   /* LDAP_PARTIAL_RESULTS: ERROR_MORE_DATA (MS-ERREF) */
+    case 0x0a: return 8235;  /* LDAP_REFERRAL: ERROR_DS_REFERRAL, ADSI LDAP provider (no wldap32-specific source) */
+    case 0x0b: return 1816;  /* LDAP_ADMIN_LIMIT_EXCEEDED: ERROR_NOT_ENOUGH_QUOTA (MS-ERREF) */
+    case 0x0c: return 1003;  /* LDAP_UNAVAILABLE_CRIT_EXTENSION: ERROR_CAN_NOT_COMPLETE (MS-ERREF) */
+    case 0x0d: return 8237;  /* LDAP_CONFIDENTIALITY_REQUIRED: ERROR_DS_CONFIDENTIALITY_REQUIRED, ADSI LDAP provider (no wldap32-specific source) */
+    case 0x10: return 87;    /* LDAP_NO_SUCH_ATTRIBUTE: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x11: return 8341;  /* LDAP_UNDEFINED_TYPE: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x12: return 87;    /* LDAP_INAPPROPRIATE_MATCHING: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x13: return 87;    /* LDAP_CONSTRAINT_VIOLATION: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x14: return 183;   /* LDAP_ATTRIBUTE_OR_VALUE_EXISTS: ERROR_ALREADY_EXISTS (MS-ERREF) */
+    case 0x15: return 123;   /* LDAP_INVALID_SYNTAX: ERROR_INVALID_NAME (MS-ERREF) */
+    case 0x20: return 2;     /* LDAP_NO_SUCH_OBJECT: ERROR_FILE_NOT_FOUND (MS-ERREF) */
+    case 0x21: return 8341;  /* LDAP_ALIAS_PROBLEM: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x22: return 87;    /* LDAP_INVALID_DN_SYNTAX: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x23: return 8341;  /* LDAP_IS_LEAF: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x24: return 8341;  /* LDAP_ALIAS_DEREF_PROBLEM: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x30: return 5;     /* LDAP_INAPPROPRIATE_AUTH: ERROR_ACCESS_DENIED (MS-ERREF) */
+    case 0x31: return 1326;  /* LDAP_INVALID_CREDENTIALS: ERROR_LOGON_FAILURE (MS-ERREF) */
+    case 0x32: return 5;     /* LDAP_INSUFFICIENT_RIGHTS: ERROR_ACCESS_DENIED (MS-ERREF) */
+    case 0x33: return 170;   /* LDAP_BUSY: ERROR_BUSY (MS-ERREF) */
+    case 0x34: return 55;    /* LDAP_UNAVAILABLE: ERROR_DEV_NOT_EXIST (MS-ERREF) */
+    case 0x35: return 1003;  /* LDAP_UNWILLING_TO_PERFORM: ERROR_CAN_NOT_COMPLETE (MS-ERREF) */
+    case 0x36: return 8341;  /* LDAP_LOOP_DETECT: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x3c: return 8261;  /* LDAP_SORT_CONTROL_MISSING: ERROR_DS_SORT_CONTROL_MISSING (MS-ERREF) */
+    case 0x3d: return 8262;  /* LDAP_OFFSET_RANGE_ERROR: ERROR_DS_OFFSET_RANGE_ERROR (MS-ERREF) */
+    case 0x40: return 87;    /* LDAP_NAMING_VIOLATION: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x41: return 87;    /* LDAP_OBJECT_CLASS_VIOLATION: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x42: return 1003;  /* LDAP_NOT_ALLOWED_ON_NONLEAF: ERROR_CAN_NOT_COMPLETE (MS-ERREF) */
+    case 0x43: return 5;     /* LDAP_NOT_ALLOWED_ON_RDN: ERROR_ACCESS_DENIED (MS-ERREF) */
+    case 0x44: return 183;   /* LDAP_ALREADY_EXISTS: ERROR_ALREADY_EXISTS (MS-ERREF) */
+    case 0x45: return 5;     /* LDAP_NO_OBJECT_CLASS_MODS: ERROR_ACCESS_DENIED (MS-ERREF) */
+    case 0x46: return 122;   /* LDAP_RESULTS_TOO_LARGE: ERROR_INSUFFICIENT_BUFFER (MS-ERREF) */
+    case 0x47: return 1003;  /* LDAP_AFFECTS_MULTIPLE_DSAS: ERROR_CAN_NOT_COMPLETE (MS-ERREF) */
+    case 0x50: return 8341;  /* LDAP_OTHER: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x51: return 58;    /* LDAP_SERVER_DOWN: ERROR_BAD_NET_RESP (MS-ERREF) */
+    case 0x52: return 8341;  /* LDAP_LOCAL_ERROR: ERROR_DS_GENERIC_ERROR (MS-ERREF) */
+    case 0x53: return 59;    /* LDAP_ENCODING_ERROR: ERROR_UNEXP_NET_ERR (MS-ERREF) */
+    case 0x54: return 59;    /* LDAP_DECODING_ERROR: ERROR_UNEXP_NET_ERR (MS-ERREF) */
+    case 0x55: return 1053;  /* LDAP_TIMEOUT: ERROR_SERVICE_REQUEST_TIMEOUT (MS-ERREF) */
+    case 0x56: return 1323;  /* LDAP_AUTH_UNKNOWN: ERROR_WRONG_PASSWORD (MS-ERREF) */
+    case 0x57: return 87;    /* LDAP_FILTER_ERROR: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x58: return 1223;  /* LDAP_USER_CANCELLED: ERROR_CANCELLED (MS-ERREF) */
+    case 0x59: return 87;    /* LDAP_PARAM_ERROR: ERROR_INVALID_PARAMETER (MS-ERREF) */
+    case 0x5a: return 8;     /* LDAP_NO_MEMORY: ERROR_NOT_ENOUGH_MEMORY (MS-ERREF) */
+    case 0x5b: return 1225;  /* LDAP_CONNECT_ERROR: ERROR_CONNECTION_REFUSED (MS-ERREF) */
+    case 0x5c: return 1003;  /* LDAP_NOT_SUPPORTED: ERROR_CAN_NOT_COMPLETE (MS-ERREF) */
+    case 0x5d: return 1168;  /* LDAP_CONTROL_NOT_FOUND: ERROR_NOT_FOUND (MS-ERREF, by name) */
+    case 0x5e: return 234;   /* LDAP_NO_RESULTS_RETURNED: ERROR_MORE_DATA (MS-ERREF, by name) */
+    case 0x5f: return 234;   /* LDAP_MORE_RESULTS_TO_RETURN: ERROR_MORE_DATA (MS-ERREF) */
+    case 0x60: return 8259;  /* LDAP_CLIENT_LOOP: ERROR_DS_CLIENT_LOOP, ADSI LDAP provider (no wldap32-specific source) */
+    case 0x61: return 8260;  /* LDAP_REFERRAL_LIMIT_EXCEEDED: ERROR_DS_REFERRAL_LIMIT_EXCEEDED, ADSI LDAP provider (no wldap32-specific source) */
+    /* LDAP_SASL_BIND_IN_PROGRESS (0x0e), LDAP_VIRTUAL_LIST_VIEW_ERROR (0x4c) and codes
+       without a meaning: ERROR_DS_GENERIC_ERROR (chosen, no Microsoft source). */
+    default: return 8341;
     }
 }
 

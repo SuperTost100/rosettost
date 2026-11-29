@@ -177,6 +177,57 @@ static int bv_is(struct berval *v, const char *s) {
     return v && v->bv_len == slen(s) && mem_eq((const unsigned char *)v->bv_val, s, (int)v->bv_len) && v->bv_val[v->bv_len] == 0;
 }
 
+/* LdapMapErrorToWin32 pairs, grouped by their source (see rt_ldap_map_win32): the table in
+   [MS-ERREF] 2.4 "LDAP Error to Win32 Error Mapping", with 0x5d and 0x5e taken by name; the
+   ADSI LDAP provider's "Win32 Error Codes" page for the codes MS-ERREF leaves blank; and
+   ERROR_DS_GENERIC_ERROR for codes neither page maps. */
+static const ULONG MAP_ERREF[][2] = {
+    {LDAP_SUCCESS, ERROR_SUCCESS}, {LDAP_OPERATIONS_ERROR, ERROR_OPEN_FAILED},
+    {LDAP_PROTOCOL_ERROR, ERROR_INVALID_LEVEL}, {LDAP_TIMELIMIT_EXCEEDED, ERROR_TIMEOUT},
+    {LDAP_SIZELIMIT_EXCEEDED, ERROR_MORE_DATA}, {LDAP_COMPARE_FALSE, ERROR_DS_GENERIC_ERROR},
+    {LDAP_COMPARE_TRUE, ERROR_DS_GENERIC_ERROR}, {LDAP_AUTH_METHOD_NOT_SUPPORTED, ERROR_ACCESS_DENIED},
+    {LDAP_STRONG_AUTH_REQUIRED, ERROR_ACCESS_DENIED}, {LDAP_PARTIAL_RESULTS, ERROR_MORE_DATA},
+    {LDAP_ADMIN_LIMIT_EXCEEDED, ERROR_NOT_ENOUGH_QUOTA}, {LDAP_UNAVAILABLE_CRIT_EXTENSION, ERROR_CAN_NOT_COMPLETE},
+    {LDAP_NO_SUCH_ATTRIBUTE, ERROR_INVALID_PARAMETER}, {LDAP_UNDEFINED_TYPE, ERROR_DS_GENERIC_ERROR},
+    {LDAP_INAPPROPRIATE_MATCHING, ERROR_INVALID_PARAMETER}, {LDAP_CONSTRAINT_VIOLATION, ERROR_INVALID_PARAMETER},
+    {LDAP_ATTRIBUTE_OR_VALUE_EXISTS, ERROR_ALREADY_EXISTS}, {LDAP_INVALID_SYNTAX, ERROR_INVALID_NAME},
+    {LDAP_NO_SUCH_OBJECT, ERROR_FILE_NOT_FOUND}, {LDAP_ALIAS_PROBLEM, ERROR_DS_GENERIC_ERROR},
+    {LDAP_INVALID_DN_SYNTAX, ERROR_INVALID_PARAMETER}, {LDAP_IS_LEAF, ERROR_DS_GENERIC_ERROR},
+    {LDAP_ALIAS_DEREF_PROBLEM, ERROR_DS_GENERIC_ERROR}, {LDAP_INAPPROPRIATE_AUTH, ERROR_ACCESS_DENIED},
+    {LDAP_INVALID_CREDENTIALS, ERROR_LOGON_FAILURE}, {LDAP_INSUFFICIENT_RIGHTS, ERROR_ACCESS_DENIED},
+    {LDAP_BUSY, ERROR_BUSY}, {LDAP_UNAVAILABLE, ERROR_DEV_NOT_EXIST},
+    {LDAP_UNWILLING_TO_PERFORM, ERROR_CAN_NOT_COMPLETE}, {LDAP_LOOP_DETECT, ERROR_DS_GENERIC_ERROR},
+    {LDAP_SORT_CONTROL_MISSING, ERROR_DS_SORT_CONTROL_MISSING}, {LDAP_OFFSET_RANGE_ERROR, ERROR_DS_OFFSET_RANGE_ERROR},
+    {LDAP_NAMING_VIOLATION, ERROR_INVALID_PARAMETER}, {LDAP_OBJECT_CLASS_VIOLATION, ERROR_INVALID_PARAMETER},
+    {LDAP_NOT_ALLOWED_ON_NONLEAF, ERROR_CAN_NOT_COMPLETE}, {LDAP_NOT_ALLOWED_ON_RDN, ERROR_ACCESS_DENIED},
+    {LDAP_ALREADY_EXISTS, ERROR_ALREADY_EXISTS}, {LDAP_NO_OBJECT_CLASS_MODS, ERROR_ACCESS_DENIED},
+    {LDAP_RESULTS_TOO_LARGE, ERROR_INSUFFICIENT_BUFFER}, {LDAP_AFFECTS_MULTIPLE_DSAS, ERROR_CAN_NOT_COMPLETE},
+    {LDAP_OTHER, ERROR_DS_GENERIC_ERROR}, {LDAP_SERVER_DOWN, ERROR_BAD_NET_RESP},
+    {LDAP_LOCAL_ERROR, ERROR_DS_GENERIC_ERROR}, {LDAP_ENCODING_ERROR, ERROR_UNEXP_NET_ERR},
+    {LDAP_DECODING_ERROR, ERROR_UNEXP_NET_ERR}, {LDAP_TIMEOUT, ERROR_SERVICE_REQUEST_TIMEOUT},
+    {LDAP_AUTH_UNKNOWN, ERROR_WRONG_PASSWORD}, {LDAP_FILTER_ERROR, ERROR_INVALID_PARAMETER},
+    {LDAP_USER_CANCELLED, ERROR_CANCELLED}, {LDAP_PARAM_ERROR, ERROR_INVALID_PARAMETER},
+    {LDAP_NO_MEMORY, ERROR_NOT_ENOUGH_MEMORY}, {LDAP_CONNECT_ERROR, ERROR_CONNECTION_REFUSED},
+    {LDAP_NOT_SUPPORTED, ERROR_CAN_NOT_COMPLETE}, {LDAP_MORE_RESULTS_TO_RETURN, ERROR_MORE_DATA},
+};
+static const ULONG MAP_BY_NAME[][2] = {
+    {LDAP_CONTROL_NOT_FOUND, ERROR_NOT_FOUND}, {LDAP_NO_RESULTS_RETURNED, ERROR_MORE_DATA},
+};
+static const ULONG MAP_ADSI[][2] = {
+    {LDAP_REFERRAL, ERROR_DS_REFERRAL}, {LDAP_CONFIDENTIALITY_REQUIRED, ERROR_DS_CONFIDENTIALITY_REQUIRED},
+    {LDAP_CLIENT_LOOP, ERROR_DS_CLIENT_LOOP}, {LDAP_REFERRAL_LIMIT_EXCEEDED, ERROR_DS_REFERRAL_LIMIT_EXCEEDED},
+};
+static const ULONG MAP_GENERIC[][2] = {
+    {LDAP_SASL_BIND_IN_PROGRESS, ERROR_DS_GENERIC_ERROR}, {LDAP_VIRTUAL_LIST_VIEW_ERROR, ERROR_DS_GENERIC_ERROR},
+    {0x0f, ERROR_DS_GENERIC_ERROR}, {0x1234, ERROR_DS_GENERIC_ERROR},
+};
+/* Checks every pair of a table and prints the first LDAP code that maps to something else. */
+static void check_map(const char *name, const ULONG (*t)[2], int n) {
+    int i = 0;
+    while (i < n && LdapMapErrorToWin32(t[i][0]) == t[i][1]) i++;
+    check_num(name, i == n, i < n ? t[i][0] : 0);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     WSADATA wsa;
@@ -196,30 +247,10 @@ void entry(void) {
     check("err2string_gap", seq(ldap_err2string(0x0f), "Unknown LDAP error"));
     check("err2string_unknown", seq(ldap_err2string(0x1234), "Unknown LDAP error"));
     check("err2string_w", wseq(ldap_err2stringW(LDAP_NO_SUCH_OBJECT), L"The object does not exist"));
-    /* The general Win32 errors, the ERROR_DS_* errors of the same name, the two codes mapped by
-       name from winerror.h, and the generic error for codes without a pair. */
-    check("map_error_general", LdapMapErrorToWin32(LDAP_SUCCESS) == ERROR_SUCCESS
-                               && LdapMapErrorToWin32(LDAP_INVALID_CREDENTIALS) == ERROR_LOGON_FAILURE
-                               && LdapMapErrorToWin32(LDAP_INSUFFICIENT_RIGHTS) == ERROR_ACCESS_DENIED
-                               && LdapMapErrorToWin32(LDAP_NO_MEMORY) == ERROR_NOT_ENOUGH_MEMORY
-                               && LdapMapErrorToWin32(LDAP_TIMEOUT) == ERROR_TIMEOUT
-                               && LdapMapErrorToWin32(LDAP_CONNECT_ERROR) == ERROR_CONNECTION_REFUSED
-                               && LdapMapErrorToWin32(LDAP_ALREADY_EXISTS) == ERROR_OBJECT_ALREADY_EXISTS
-                               && LdapMapErrorToWin32(LDAP_PARTIAL_RESULTS) == ERROR_MORE_DATA
-                               && LdapMapErrorToWin32(LDAP_OTHER) == ERROR_GEN_FAILURE);
-    check("map_error_ds", LdapMapErrorToWin32(LDAP_NO_SUCH_OBJECT) == ERROR_DS_NO_SUCH_OBJECT
-                          && LdapMapErrorToWin32(LDAP_PARAM_ERROR) == ERROR_DS_PARAM_ERROR
-                          && LdapMapErrorToWin32(LDAP_SERVER_DOWN) == ERROR_DS_SERVER_DOWN
-                          && LdapMapErrorToWin32(LDAP_FILTER_ERROR) == ERROR_DS_FILTER_UNKNOWN
-                          && LdapMapErrorToWin32(LDAP_NO_SUCH_ATTRIBUTE) == ERROR_DS_NO_ATTRIBUTE_OR_VALUE
-                          && LdapMapErrorToWin32(LDAP_BUSY) == ERROR_DS_BUSY
-                          && LdapMapErrorToWin32(LDAP_REFERRAL_LIMIT_EXCEEDED) == ERROR_DS_REFERRAL_LIMIT_EXCEEDED);
-    check("map_error_by_name", LdapMapErrorToWin32(LDAP_SORT_CONTROL_MISSING) == ERROR_DS_SORT_CONTROL_MISSING
-                               && LdapMapErrorToWin32(LDAP_OFFSET_RANGE_ERROR) == ERROR_DS_OFFSET_RANGE_ERROR);
-    check("map_error_generic", LdapMapErrorToWin32(LDAP_SASL_BIND_IN_PROGRESS) == ERROR_DS_GENERIC_ERROR
-                               && LdapMapErrorToWin32(LDAP_VIRTUAL_LIST_VIEW_ERROR) == ERROR_DS_GENERIC_ERROR
-                               && LdapMapErrorToWin32(0x0f) == ERROR_DS_GENERIC_ERROR
-                               && LdapMapErrorToWin32(0x1234) == ERROR_DS_GENERIC_ERROR);
+    check_map("map_error_erref", MAP_ERREF, sizeof(MAP_ERREF) / sizeof(MAP_ERREF[0]));
+    check_map("map_error_by_name", MAP_BY_NAME, sizeof(MAP_BY_NAME) / sizeof(MAP_BY_NAME[0]));
+    check_map("map_error_adsi", MAP_ADSI, sizeof(MAP_ADSI) / sizeof(MAP_ADSI[0]));
+    check_map("map_error_generic", MAP_GENERIC, sizeof(MAP_GENERIC) / sizeof(MAP_GENERIC[0]));
 
     /* A session connects on its first operation. */
     LDAP *ld = ldap_init("127.0.0.1", port);
@@ -348,7 +379,7 @@ void entry(void) {
     SetLastError(0);
     rc = ld ? ldap_simple_bind_s(ld, NULL, NULL) : 0;
     check_num("closed_port_server_down", rc == LDAP_SERVER_DOWN && LdapGetLastError() == LDAP_SERVER_DOWN, rc);
-    check_num("closed_port_last_error", GetLastError() == ERROR_DS_SERVER_DOWN, GetLastError());
+    check_num("closed_port_last_error", GetLastError() == ERROR_BAD_NET_RESP, GetLastError());
     res = (LDAPMessage *)1;
     rc = ld ? ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res) : 0;
     check_num("closed_port_search", rc == LDAP_SERVER_DOWN && res == NULL, rc);
