@@ -1,221 +1,260 @@
-//! vcomp140.dll, the MSVC OpenMP runtime, on pthreads. MSVC outlines each `#pragma omp parallel`
-//! body into a wrapper function and calls `_vcomp_fork(if, nargs, wrapper, args...)`; the
-//! runtime runs the wrapper on every thread of a team (the calling thread is thread 0) and the
-//! wrapper asks the runtime for its share of each loop. The semantics follow the documented
-//! OpenMP 2.0 behaviour and the observed vcomp ABI (as Wine's vcomp also implements it): static
-//! schedules split the iterations evenly with the remainder on the first threads, dynamic and
-//! guided schedules hand out chunks under one lock, and team threads stay in a pool for the next
-//! parallel region.
+//! vcomp140.dll, the MSVC OpenMP runtime, on pthreads. MSVC outlines the body of each
+//! `#pragma omp parallel` into a function and calls `_vcomp_fork(if, nargs, body, args...)`.
+//! Every thread of the team runs the body, the calling thread as thread 0, and the body asks the
+//! runtime for its share of each worksharing loop. The behaviour follows the OpenMP 2.0
+//! specification that MSVC implements (Microsoft's "OpenMP in Visual C++" documentation):
 //!
-//! The team threads are guest threads (TEB, guest stack, DLL thread notifications) made with
-//! `rt_win_create_native_thread`, so wrappers see the same environment as on Windows. x86 guests
+//! - Static schedules without a chunk give each thread one contiguous block, the blocks differing
+//!   in size by at most one iteration. With a chunk, thread `t` runs chunks `t`, `t + T`, ...
+//! - Dynamic schedules hand out chunks from a shared counter with an atomic add; guided ones
+//!   shrink the chunk with the work left (half of the remaining share of each thread, never below
+//!   the requested chunk).
+//! - `single` goes to the first thread that reaches it, decided by one compare-and-swap.
+//! - Barriers are sense-reversing: the last thread to arrive flips the team's sense.
+//! - A nested region runs on a team of one unless nesting is on (`omp_set_nested`,
+//!   `OMP_NESTED`), and the team size comes from the `num_threads` clause, then
+//!   `omp_set_num_threads`, then `OMP_NUM_THREADS`, then the processor count.
+//!
+//! Workers are guest threads (TEB, guest stack, DLL thread notifications) made with
+//! `rt_win_create_native_thread`. They stay parked between regions and are reused. x86 guests
 //! have no adapters for these calls yet, so they stay unsupported there (the glue still compiles
 //! for x86 modules).
 
 pub const GLUE_VCOMP_C: &str = r##"
 /* --- vcomp140.dll (OpenMP) --- */
-#define RT_OMP_DYN_STATIC 0x01u
-#define RT_OMP_DYN_CHUNKED 0x02u
-#define RT_OMP_DYN_GUIDED 0x03u
-#define RT_OMP_DYN_INCREMENT 0x40u
+/* _vcomp_for_dynamic_init flags: the schedule kind, and bit 6 for a loop that counts up. */
+#define RT_OMP_KIND_STATIC 1u
+#define RT_OMP_KIND_DYNAMIC 2u
+#define RT_OMP_KIND_GUIDED 3u
+#define RT_OMP_COUNTS_UP 0x40u
 
-/* State shared by the threads of one team for one worksharing construct. The dynamic loop
-   bounds are kept in 64 bits for both the 32-bit and the _i8 entry points; the 32-bit ones
-   compute in 32 bits and truncate what they hand out, so the results match 32-bit arithmetic. */
-typedef struct {
-    uint32_t single;
-    uint32_t dynamic;
-    uint64_t dyn_first, dyn_last, dyn_iterations, dyn_chunksize;
-    int64_t dyn_step;
-} RtOmpTask;
+/* A worksharing loop as the runtime sees it: `count` iterations, iteration i having the value
+   origin + i * delta in the loop variable's width (`mask`). */
+typedef struct { uint64_t origin; int64_t delta; uint64_t count; uint64_t mask; } RtOmpRange;
 
-typedef struct {
-    pthread_cond_t cv;
-    int num_threads, finished_threads;
+/* A loop shared out on demand (dynamic and guided schedules). Each member counts the loops it
+   enters, so the n-th loop of a region is the same object for every member; the first member to
+   enter it creates it, and the last one to find it empty frees it. */
+typedef struct RtOmpShared {
+    struct RtOmpShared *next;
+    uint32_t ordinal;
+    uint32_t kind;
+    RtOmpRange range;
+    uint64_t min_chunk;
+    uint64_t claimed;   /* iterations handed out so far, updated atomically */
+    int drained;        /* members that found the loop empty */
+} RtOmpShared;
+
+typedef struct RtOmpTeam {
+    int size;
+    uint64_t body;
     int nargs;
-    uint64_t wrapper;
     const uint64_t *args;
-    uint32_t barrier;
-    int barrier_count;
+    pthread_mutex_t lock;     /* the shared loop list, the barrier sleep and the join */
+    pthread_cond_t wake;
+    int outstanding;          /* workers still running the body */
+    int barrier_count;        /* members that have reached the current barrier */
+    bool barrier_sense;
+    uint32_t singles_taken;   /* single constructs claimed, updated with compare-and-swap */
+    RtOmpShared *shared;
 } RtOmpTeam;
 
-typedef struct RtOmpThread {
+/* One thread's place in its current team, with the ICVs it carries into nested regions. */
+typedef struct RtOmpMember {
     RtOmpTeam *team;
-    RtOmpTask *task;
-    int thread_num;
-    bool parallel;
-    int fork_threads; /* the num_threads clause for the next fork (_vcomp_set_num_threads) */
-    uint32_t single, dynamic, dynamic_type;
-    uint64_t dynamic_begin, dynamic_end;
-    /* pool workers */
-    struct RtOmpThread *next_idle;
-    pthread_cond_t cv;
-} RtOmpThread;
+    int index;
+    int nthreads;             /* nthreads-var: the team size this thread asks for */
+    int clause_threads;       /* num_threads clause for the next region only, 0 for none */
+    int active_levels;        /* enclosing parallel regions with more than one thread */
+    bool sense;               /* this member's barrier sense */
+    uint32_t singles_seen, loops_seen;
+    RtOmpShared *current;     /* the dynamic loop this member is in */
+    bool static_pending;      /* schedule(static) through the dynamic interface */
+    uint64_t static_begin, static_end;
+} RtOmpMember;
 
-/* One lock guards every team, task and the idle pool, as in vcomp. */
-static pthread_mutex_t g_omp_mu = PTHREAD_MUTEX_INITIALIZER;
-static _Thread_local RtOmpThread *g_omp_cur;
-static RtOmpThread *g_omp_idle;
-static int g_omp_num_threads, g_omp_num_procs;
-static bool g_omp_nested;
 static pthread_once_t g_omp_once = PTHREAD_ONCE_INIT;
+static int g_omp_procs, g_omp_default_threads;
+static bool g_omp_nested;
 
-/* The team size defaults to the processor count, which GetSystemInfo also reports, and
-   OMP_NUM_THREADS overrides it as the Visual C++ runtime documents. */
-static void rt_omp_init_once(void) {
+static bool rt_omp_env_true(const char *v) {
+    return v && (!strcasecmp(v, "true") || !strcmp(v, "1") || !strcasecmp(v, "yes"));
+}
+/* The ICV defaults: the processor count (what GetSystemInfo reports), OMP_NUM_THREADS and
+   OMP_NESTED as Microsoft documents them for its runtime. */
+static void rt_omp_setup(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    g_omp_num_procs = n > 0 ? (int)n : 1;
-    g_omp_num_threads = g_omp_num_procs;
+    g_omp_procs = n > 0 ? (int)n : 1;
+    g_omp_default_threads = g_omp_procs;
     const char *env = getenv("OMP_NUM_THREADS");
     if (env && *env) {
         char *end = NULL;
         long v = strtol(env, &end, 10);
-        if (end != env && v >= 1 && v <= 4096) g_omp_num_threads = (int)v;
+        if (end != env && v >= 1 && v <= 4096) g_omp_default_threads = (int)v;
     }
+    g_omp_nested = rt_omp_env_true(getenv("OMP_NESTED"));
 }
 
-/* This thread's OpenMP state; outside a parallel region it is a team of one. */
-static RtOmpThread *rt_omp_thread(void) {
-    pthread_once(&g_omp_once, rt_omp_init_once);
-    if (g_omp_cur) return g_omp_cur;
-    /* Thread-local, so a short-lived thread that only asks omp_get_max_threads leaks nothing. */
-    static _Thread_local struct { RtOmpThread thread; RtOmpTask task; } d;
-    memset(&d, 0, sizeof(d));
-    d.thread.task = &d.task;
-    d.thread.single = 1;
-    d.thread.dynamic = 1;
-    g_omp_cur = &d.thread;
-    return g_omp_cur;
+/* Outside any region a thread is the only member of a team of its own, kept in thread-local
+   storage, so nothing is allocated for threads that only query the runtime. */
+static _Thread_local RtOmpMember *g_omp_self;
+static _Thread_local RtOmpTeam g_omp_solo_team;
+static _Thread_local RtOmpMember g_omp_solo_member;
+static _Thread_local bool g_omp_solo_ready;
+
+static RtOmpMember *rt_omp_me(void) {
+    pthread_once(&g_omp_once, rt_omp_setup);
+    if (g_omp_self) return g_omp_self;
+    if (!g_omp_solo_ready) {
+        memset(&g_omp_solo_team, 0, sizeof(g_omp_solo_team));
+        g_omp_solo_team.size = 1;
+        pthread_mutex_init(&g_omp_solo_team.lock, NULL);
+        pthread_cond_init(&g_omp_solo_team.wake, NULL);
+        memset(&g_omp_solo_member, 0, sizeof(g_omp_solo_member));
+        g_omp_solo_member.team = &g_omp_solo_team;
+        g_omp_solo_member.nthreads = g_omp_default_threads;
+        g_omp_solo_ready = true;
+    }
+    g_omp_self = &g_omp_solo_member;
+    return g_omp_self;
 }
 
-static int rt_omp_team_size(const RtOmpThread *t) { return t->team ? t->team->num_threads : 1; }
+/* --- the worker pool --- */
+typedef struct RtOmpWorker {
+    struct RtOmpWorker *link;
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    RtOmpTeam *team;          /* the job: run this team's body as member `index` */
+    int index;
+    int nthreads, active_levels;
+    bool busy;
+} RtOmpWorker;
+static pthread_mutex_t g_omp_pool_lock = PTHREAD_MUTEX_INITIALIZER;
+static RtOmpWorker *g_omp_pool;
 
-/* Calls the outlined region `fn(args...)` on the guest stack below `stack_top`, from the forking
-   thread's registers (`base`) or from zeroed ones for a pool worker. Wrappers take pointer-sized
-   arguments only, passed like any other x64 or ARM64 call. */
-static void rt_omp_call_wrapper(const CpuState *base, uint64_t stack_top, uint64_t fn, int nargs, const uint64_t *args) {
-    (void)rt_guest_call_at(base, stack_top, fn, nargs, args);
+static void rt_omp_member_init(RtOmpMember *m, RtOmpTeam *team, int index, int nthreads, int active_levels) {
+    memset(m, 0, sizeof(*m));
+    m->team = team;
+    m->index = index;
+    m->nthreads = nthreads;
+    m->active_levels = active_levels;
 }
 
-/* A pool worker: runs the wrapper of each team it joins, then waits on its own condition for
-   the next one. A worker idle for 5 seconds ends, as vcomp's do. */
-static uint64_t rt_omp_worker(void *arg, uint64_t stack_top) {
-    RtOmpThread *t = (RtOmpThread*)arg;
-    g_omp_cur = t;
-    pthread_mutex_lock(&g_omp_mu);
+static uint64_t rt_omp_worker_main(void *arg, uint64_t stack_top) {
+    RtOmpWorker *w = (RtOmpWorker*)arg;
+    pthread_once(&g_omp_once, rt_omp_setup);
     for (;;) {
-        RtOmpTeam *team = t->team;
-        if (team) {
-            pthread_mutex_unlock(&g_omp_mu);
-            rt_omp_call_wrapper(NULL, stack_top, team->wrapper, team->nargs, team->args);
-            pthread_mutex_lock(&g_omp_mu);
-            t->team = NULL;
-            t->next_idle = g_omp_idle;
-            g_omp_idle = t;
-            if (++team->finished_threads >= team->num_threads) pthread_cond_broadcast(&team->cv);
-            continue;
-        }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += 5;
-        int rc = 0;
-        while (!t->team && rc == 0) rc = pthread_cond_timedwait(&t->cv, &g_omp_mu, &ts);
-        if (!t->team) break; /* timed out idle */
+        pthread_mutex_lock(&w->lock);
+        while (!w->team) pthread_cond_wait(&w->ready, &w->lock);
+        RtOmpTeam *team = w->team;
+        RtOmpMember me;
+        rt_omp_member_init(&me, team, w->index, w->nthreads, w->active_levels);
+        pthread_mutex_unlock(&w->lock);
+        g_omp_self = &me;
+        (void)rt_guest_call_at(NULL, stack_top, team->body, team->nargs, team->args);
+        g_omp_self = NULL;
+        pthread_mutex_lock(&w->lock);
+        w->team = NULL;
+        pthread_mutex_unlock(&w->lock);
+        pthread_mutex_lock(&g_omp_pool_lock);
+        w->busy = false;
+        pthread_mutex_unlock(&g_omp_pool_lock);
+        pthread_mutex_lock(&team->lock);
+        if (--team->outstanding == 0) pthread_cond_broadcast(&team->wake);
+        pthread_mutex_unlock(&team->lock);
     }
-    /* Leave the idle pool. */
-    for (RtOmpThread **p = &g_omp_idle; *p; p = &(*p)->next_idle) {
-        if (*p == t) { *p = t->next_idle; break; }
-    }
-    pthread_mutex_unlock(&g_omp_mu);
-    pthread_cond_destroy(&t->cv);
-    free(t);
-    g_omp_cur = NULL;
     return 0;
 }
 
-static void rt_omp_join_team(RtOmpThread *w, RtOmpTeam *team, RtOmpTask *task, bool parallel) {
-    w->team = team;
-    w->task = task;
-    w->thread_num = team->num_threads++;
-    w->parallel = parallel;
-    w->fork_threads = 0;
-    w->single = 1;
-    w->dynamic = 1;
-    w->dynamic_type = 0;
+/* An idle worker, marked busy, or a new one; NULL when no thread can be made. */
+static RtOmpWorker *rt_omp_hire(void) {
+    pthread_mutex_lock(&g_omp_pool_lock);
+    for (RtOmpWorker *w = g_omp_pool; w; w = w->link) {
+        if (!w->busy) { w->busy = true; pthread_mutex_unlock(&g_omp_pool_lock); return w; }
+    }
+    RtOmpWorker *w = (RtOmpWorker*)calloc(1, sizeof(RtOmpWorker));
+    if (w) {
+        pthread_mutex_init(&w->lock, NULL);
+        pthread_cond_init(&w->ready, NULL);
+        w->busy = true;
+        uint64_t h = rt_win_create_native_thread(rt_omp_worker_main, w);
+        if (h) {
+            rt_close_thread_handle(h);
+            w->link = g_omp_pool;
+            g_omp_pool = w;
+        } else {
+            pthread_mutex_destroy(&w->lock);
+            pthread_cond_destroy(&w->ready);
+            free(w);
+            w = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_omp_pool_lock);
+    return w;
 }
 
-/* _vcomp_fork(ifval, nargs, wrapper, ...). */
-static void rt_omp_fork(CpuState *c, uint32_t ifval, int nargs, uint64_t wrapper, const uint64_t *args) {
-    RtOmpThread *prev = rt_omp_thread();
-    if (prev->parallel && !g_omp_nested) ifval = 0; /* nested regions run serially by default */
-    int want = !ifval ? 1 : prev->fork_threads ? prev->fork_threads : g_omp_num_threads;
+/* --- parallel regions --- */
+static void rt_omp_parallel(CpuState *c, bool if_clause, uint64_t body, int nargs, const uint64_t *args) {
+    RtOmpMember *outer = rt_omp_me();
+    int want = outer->clause_threads ? outer->clause_threads : outer->nthreads;
+    outer->clause_threads = 0; /* the clause covers this region only */
+    if (!if_clause || (outer->active_levels > 0 && !g_omp_nested) || want < 1) want = 1;
 
     RtOmpTeam team;
     memset(&team, 0, sizeof(team));
-    pthread_cond_init(&team.cv, NULL);
-    team.num_threads = 1;
+    pthread_mutex_init(&team.lock, NULL);
+    pthread_cond_init(&team.wake, NULL);
+    team.body = body;
     team.nargs = nargs;
-    team.wrapper = wrapper;
     team.args = args;
-    RtOmpTask task;
-    memset(&task, 0, sizeof(task));
-    RtOmpThread self;
-    memset(&self, 0, sizeof(self));
-    self.team = &team;
-    self.task = &task;
-    self.parallel = ifval || prev->parallel;
-    self.single = 1;
-    self.dynamic = 1;
+    team.size = 1;
+    int levels = outer->active_levels + (want > 1 ? 1 : 0);
 
-    if (want > 1) {
-        pthread_mutex_lock(&g_omp_mu);
-        while (team.num_threads < want && g_omp_idle) {
-            RtOmpThread *w = g_omp_idle;
-            g_omp_idle = w->next_idle;
-            w->next_idle = NULL;
-            rt_omp_join_team(w, &team, &task, self.parallel);
-            pthread_cond_signal(&w->cv);
-        }
-        while (team.num_threads < want) {
-            RtOmpThread *w = calloc(1, sizeof(RtOmpThread));
-            if (!w) break;
-            pthread_cond_init(&w->cv, NULL);
-            int num = team.num_threads;
-            rt_omp_join_team(w, &team, &task, self.parallel);
-            uint64_t h = rt_win_create_native_thread(rt_omp_worker, w);
-            if (!h) {
-                /* Run with the threads made so far, as vcomp does when CreateThread fails. */
-                team.num_threads = num;
-                pthread_cond_destroy(&w->cv);
-                free(w);
-                break;
-            }
-            rt_close_thread_handle(h);
-        }
-        pthread_mutex_unlock(&g_omp_mu);
+    /* Hire the workers first, so the team size is final before anyone runs the body. */
+    RtOmpWorker *crew[256];
+    int hired = 0;
+    while (hired + 1 < want && hired < (int)(sizeof(crew) / sizeof(crew[0]))) {
+        RtOmpWorker *w = rt_omp_hire();
+        if (!w) break; /* run with the threads there are */
+        crew[hired++] = w;
+    }
+    team.size = 1 + hired;
+    if (team.size == 1) levels = outer->active_levels;
+    team.outstanding = hired;
+    for (int i = 0; i < hired; i++) {
+        RtOmpWorker *w = crew[i];
+        pthread_mutex_lock(&w->lock);
+        w->index = i + 1;
+        w->nthreads = outer->nthreads;
+        w->active_levels = levels;
+        w->team = &team;
+        pthread_cond_signal(&w->ready);
+        pthread_mutex_unlock(&w->lock);
     }
 
-    g_omp_cur = &self;
+    RtOmpMember master;
+    rt_omp_member_init(&master, &team, 0, outer->nthreads, levels);
+    g_omp_self = &master;
 #ifdef RT_ARCH_ARM64
     uint64_t top = c->sp;
 #else
     uint64_t top = c->rsp;
 #endif
-    rt_omp_call_wrapper(c, top, wrapper, nargs, args);
-    g_omp_cur = prev;
-    prev->fork_threads = 0;
+    (void)rt_guest_call_at(c, top, body, nargs, args);
+    g_omp_self = outer;
 
-    if (team.num_threads > 1) {
-        pthread_mutex_lock(&g_omp_mu);
-        team.finished_threads++;
-        while (team.finished_threads < team.num_threads) pthread_cond_wait(&team.cv, &g_omp_mu);
-        pthread_mutex_unlock(&g_omp_mu);
-    }
-    pthread_cond_destroy(&team.cv);
+    /* The end of the region joins the team. */
+    pthread_mutex_lock(&team.lock);
+    while (team.outstanding > 0) pthread_cond_wait(&team.wake, &team.lock);
+    pthread_mutex_unlock(&team.lock);
+    for (RtOmpShared *s = team.shared; s; ) { RtOmpShared *n = s->next; free(s); s = n; }
+    pthread_mutex_destroy(&team.lock);
+    pthread_cond_destroy(&team.wake);
 }
 
-/* The variadic arguments of _vcomp_fork: argument `i` of the call (0-based). */
-static uint64_t rt_omp_fork_arg(CpuState *c, int i) {
+/* Argument `i` (0-based) of the lowered call: x64 passes four in registers and the rest at
+   rsp + 8 * i, ARM64 passes eight in x0-x7 and the rest from sp. */
+static uint64_t rt_omp_arg(CpuState *c, int i) {
 #ifdef RT_ARCH_ARM64
     return i < 8 ? c->x[i] : rd64(c->sp + 8u * (uint64_t)(i - 8));
 #else
@@ -229,268 +268,280 @@ static uint64_t rt_omp_fork_arg(CpuState *c, int i) {
 #endif
 }
 
+/* _vcomp_fork(if, nargs, body, ...): the body's arguments follow `body` in the variadic part. */
 static void rt_omp_fork_call(CpuState *c) {
-    uint32_t ifval = (uint32_t)rt_omp_fork_arg(c, 0);
-    int nargs = (int)(int32_t)(uint32_t)rt_omp_fork_arg(c, 1);
-    uint64_t wrapper = rt_omp_fork_arg(c, 2);
+    bool if_clause = (uint32_t)rt_omp_arg(c, 0) != 0;
+    int nargs = (int)(int32_t)(uint32_t)rt_omp_arg(c, 1);
+    uint64_t body = rt_omp_arg(c, 2);
     if (nargs < 0) nargs = 0;
     if (nargs > 4096) rt_trap("_vcomp_fork: implausible argument count");
-    uint64_t small[16];
-    uint64_t *args = nargs <= 16 ? small : malloc(sizeof(uint64_t) * (size_t)nargs);
+    uint64_t inline_args[16];
+    uint64_t *args = nargs <= 16 ? inline_args : (uint64_t*)malloc(sizeof(uint64_t) * (size_t)nargs);
     if (!args) rt_trap("out of memory for _vcomp_fork arguments");
-    for (int i = 0; i < nargs; i++) args[i] = rt_omp_fork_arg(c, 3 + i);
-    rt_omp_fork(c, ifval, nargs, wrapper, args);
-    if (args != small) free(args);
+    for (int i = 0; i < nargs; i++) args[i] = rt_omp_arg(c, 3 + i);
+    rt_omp_parallel(c, if_clause, body, nargs, args);
+    if (args != inline_args) free(args);
 }
 
+/* A sense-reversing barrier: each member flips its own sense on arrival; the last to arrive
+   resets the count and publishes the new sense, which releases the others. */
 static void rt_omp_barrier(void) {
-    RtOmpTeam *team = rt_omp_thread()->team;
-    if (!team) return;
-    pthread_mutex_lock(&g_omp_mu);
-    if (++team->barrier_count >= team->num_threads) {
-        team->barrier++;
-        team->barrier_count = 0;
-        pthread_cond_broadcast(&team->cv);
+    RtOmpMember *m = rt_omp_me();
+    RtOmpTeam *t = m->team;
+    if (t->size <= 1) return;
+    m->sense = !m->sense;
+    pthread_mutex_lock(&t->lock);
+    if (++t->barrier_count == t->size) {
+        t->barrier_count = 0;
+        t->barrier_sense = m->sense;
+        pthread_cond_broadcast(&t->wake);
     } else {
-        uint32_t gen = team->barrier;
-        while (team->barrier == gen) pthread_cond_wait(&team->cv, &g_omp_mu);
+        while (t->barrier_sense != m->sense) pthread_cond_wait(&t->wake, &t->lock);
     }
-    pthread_mutex_unlock(&g_omp_mu);
+    pthread_mutex_unlock(&t->lock);
 }
 
-/* The first thread of the team to reach a `single` construct runs it. */
+/* single: member's k-th single construct goes to whoever moves the team's count from k - 1 to k
+   first. Everyone passes the constructs in the same order, so each one is claimed once. */
 static int rt_omp_single_begin(void) {
-    RtOmpThread *t = rt_omp_thread();
-    int ret = 0;
-    pthread_mutex_lock(&g_omp_mu);
-    t->single++;
-    if ((int32_t)(t->single - t->task->single) > 0) { t->task->single = t->single; ret = 1; }
-    pthread_mutex_unlock(&g_omp_mu);
-    return ret;
+    RtOmpMember *m = rt_omp_me();
+    uint32_t k = ++m->singles_seen;
+    uint32_t expected = k - 1;
+    return __atomic_compare_exchange_n(&m->team->singles_taken, &expected, k, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? 1 : 0;
 }
 
-/* schedule(static) without a chunk size: one contiguous block per thread, the remainder going
-   one iteration each to the first threads. `bits` is 32 or 64; begin and end are written as
-   that width. */
-static void rt_omp_static_simple(uint64_t first, uint64_t last, int64_t step, bool increment,
-                                 uint64_t begin_p, uint64_t end_p, int bits) {
-    RtOmpThread *t = rt_omp_thread();
-    uint64_t mask = bits == 32 ? 0xFFFFFFFFULL : ~0ULL;
-    uint64_t n = (uint64_t)rt_omp_team_size(t), num = (uint64_t)t->thread_num;
+/* --- worksharing loops --- */
+/* The range of a loop from first, last and step. A positive step counts toward `last` from
+   `first` in the direction `up` gives; a negative one counts down. step 0 has no iterations. */
+static RtOmpRange rt_omp_range(uint64_t first, uint64_t last, int64_t step, bool up, int bits) {
+    RtOmpRange r;
+    r.mask = bits == 32 ? 0xFFFFFFFFULL : ~0ULL;
+    r.origin = first & r.mask;
+    r.count = 0;
+    r.delta = 0;
+    if (step == 0) return r;
+    uint64_t mag = step < 0 ? (uint64_t)0 - (uint64_t)step : (uint64_t)step;
+    if (step < 0) up = false;
+    uint64_t span = (up ? last - first : first - last) & r.mask;
+    r.count = span / mag + 1;
+    r.delta = up ? (int64_t)mag : -(int64_t)mag;
+    return r;
+}
+static uint64_t rt_omp_value(const RtOmpRange *r, uint64_t i) { return (r->origin + i * (uint64_t)r->delta) & r->mask; }
+
+/* Member `t` of `n` takes the t-th of n blocks whose sizes differ by at most one: the first
+   count % n blocks have one iteration more. *len is 0 when the block is empty. */
+static uint64_t rt_omp_block(uint64_t count, uint64_t n, uint64_t t, uint64_t *len) {
+    uint64_t base = count / n, extra = count % n;
+    *len = base + (t < extra ? 1 : 0);
+    return t * base + (t < extra ? t : extra);
+}
+
+static void rt_omp_store(uint64_t at, uint64_t v, int bits) {
+    if (!at) return;
+    if (bits == 32) wr32(at, (uint32_t)v); else wr64(at, v);
+}
+
+/* The bounds of a block as the compiled loop reads them; an empty block ends one step before it
+   begins, so `for (i = begin; i <= end; i += step)` (or >= counting down) runs no iteration. */
+static void rt_omp_block_bounds(const RtOmpRange *r, uint64_t start, uint64_t len, uint64_t *begin, uint64_t *end) {
+    *begin = rt_omp_value(r, start);
+    *end = len ? rt_omp_value(r, start + len - 1) : (*begin - (uint64_t)r->delta) & r->mask;
+}
+
+/* _vcomp_for_static_simple_init(first, last, step, up, &begin, &end): schedule(static). */
+static void rt_omp_static_block(uint64_t first, uint64_t last, int64_t step, bool up, uint64_t begin_at, uint64_t end_at, int bits) {
+    RtOmpMember *m = rt_omp_me();
+    RtOmpRange r = rt_omp_range(first, last, step, up, bits);
+    uint64_t len = 0, start = r.count ? rt_omp_block(r.count, (uint64_t)m->team->size, (uint64_t)m->index, &len) : 0;
+    if (!r.delta) r.delta = 1; /* step 0: report an empty block that still reads as one */
     uint64_t b, e;
-    if (n == 1) { b = first; e = last; }
-    else if (step <= 0) { b = 0; e = increment ? ~0ULL : 1; }
-    else {
-        uint64_t iterations;
-        if (increment) iterations = 1 + ((last - first) & mask) / (uint64_t)step;
-        else { iterations = 1 + ((first - last) & mask) / (uint64_t)step; step = -step; }
-        iterations &= mask;
-        uint64_t per = iterations / n, rem = iterations - per * n;
-        if (num < rem) per++;
-        else if (per) first += rem * (uint64_t)step;
-        else { per = 0; }
-        if (!per) { b = first; e = first - (uint64_t)step; }
-        else { b = first + per * num * (uint64_t)step; e = b + (per - 1) * (uint64_t)step; }
-    }
-    if (bits == 32) { wr32(begin_p, (uint32_t)b); wr32(end_p, (uint32_t)e); }
-    else { wr64(begin_p, b); wr64(end_p, e); }
+    rt_omp_block_bounds(&r, start, len, &b, &e);
+    rt_omp_store(begin_at, b, bits);
+    rt_omp_store(end_at, e, bits);
 }
 
-/* schedule(static, chunk): thread k runs chunks k, k + n, k + 2n, ...; the caller loops
-   *loops times from *begin..*end, adding *next to both each time. */
-static void rt_omp_static_init(int64_t first, int64_t last, int64_t step, int64_t chunk, uint64_t loops_p,
-                               uint64_t begin_p, uint64_t end_p, uint64_t next_p, uint64_t lastchunk_p, int bits) {
-    RtOmpThread *t = rt_omp_thread();
-    int n = rt_omp_team_size(t), num = t->thread_num;
-    uint64_t mask = bits == 32 ? 0xFFFFFFFFULL : ~0ULL;
-    bool have_begin = begin_p != 0;
-    uint64_t loops = 0;
-    int64_t b = 0, e = 0, nx = 0, lc = 0;
-    bool write_rest = true;
-    if (n == 1 && chunk != 1) { loops = 1; b = first; e = last; nx = 0; lc = first; }
-    else if (first == last) {
-        loops = num == 0;
-        if (num != 0) write_rest = false;
-        else { b = first; e = last; nx = 0; lc = first; }
-    } else if (step <= 0) { loops = 0; write_rest = false; }
-    else {
-        uint64_t iterations;
-        if (first < last) iterations = 1 + (((uint64_t)last - (uint64_t)first) & mask) / (uint64_t)step;
-        else { iterations = 1 + (((uint64_t)first - (uint64_t)last) & mask) / (uint64_t)step; step = -step; }
-        iterations &= mask;
-        if (chunk < 1) chunk = 1;
-        uint64_t chunks = iterations / (uint64_t)chunk + (iterations % (uint64_t)chunk != 0);
-        uint64_t per = chunks / (uint64_t)n, rem = chunks - per * (uint64_t)n;
-        loops = per + ((uint64_t)num < rem);
-        b = first + (int64_t)num * chunk * step;
-        e = b + (chunk - 1) * step;
-        nx = chunk * (int64_t)n * step;
-        lc = first + (int64_t)(chunks - 1) * chunk * step;
-    }
-    if (bits == 32) {
-        wr32(loops_p, (uint32_t)loops);
-        if (!write_rest) return;
-        if (have_begin) wr32(begin_p, (uint32_t)b);
-        wr32(end_p, (uint32_t)e);
-        wr32(next_p, (uint32_t)nx);
-        if (have_begin) wr32(lastchunk_p, (uint32_t)lc);
-    } else {
-        wr64(loops_p, loops);
-        if (!write_rest) return;
-        if (have_begin) wr64(begin_p, (uint64_t)b);
-        wr64(end_p, (uint64_t)e);
-        wr64(next_p, (uint64_t)nx);
-        if (have_begin) wr64(lastchunk_p, (uint64_t)lc);
-    }
+/* _vcomp_for_static_init(first, last, step, chunk, &loops, &begin, &end, &next, &lastchunk):
+   schedule(static, chunk). The member runs *loops chunks: the first from *begin to *end, each
+   following one *next further on. *lastchunk is where the loop's final chunk starts. The
+   direction comes from first and last, as MSVC passes the step's size. */
+static void rt_omp_static_chunks(int64_t first, int64_t last, int64_t step, int64_t chunk, uint64_t loops_at, uint64_t begin_at,
+                                 uint64_t end_at, uint64_t next_at, uint64_t lastchunk_at, int bits) {
+    RtOmpMember *m = rt_omp_me();
+    RtOmpRange r = rt_omp_range((uint64_t)first, (uint64_t)last, step, first <= last, bits);
+    uint64_t n = (uint64_t)m->team->size, t = (uint64_t)m->index;
+    uint64_t size = chunk < 1 ? 1 : (uint64_t)chunk;
+    uint64_t chunks = r.count ? (r.count - 1) / size + 1 : 0;
+    uint64_t mine = chunks > t ? (chunks - t - 1) / n + 1 : 0;
+    if (!r.delta) r.delta = 1;
+    uint64_t start = t * size;
+    uint64_t b = rt_omp_value(&r, start), e = (b + (size - 1) * (uint64_t)r.delta) & r.mask;
+    if (bits == 32) rt_omp_store(loops_at, mine & 0xFFFFFFFFu, 32); else rt_omp_store(loops_at, mine, 64);
+    rt_omp_store(begin_at, b, bits);
+    rt_omp_store(end_at, e, bits);
+    rt_omp_store(next_at, (n * size * (uint64_t)r.delta) & r.mask, bits);
+    rt_omp_store(lastchunk_at, rt_omp_value(&r, chunks ? (chunks - 1) * size : 0), bits);
 }
 
-/* schedule(dynamic | guided | runtime): flags hold the kind and RT_OMP_DYN_INCREMENT. */
+/* _vcomp_for_dynamic_init(flags, first, last, step, chunk): the schedule kind is in the low
+   bits of flags. schedule(static) through this interface is the member's block, handed out by
+   the first _vcomp_for_dynamic_next. Kinds other than static and guided share out like
+   schedule(dynamic). */
 static void rt_omp_dynamic_init(uint32_t flags, uint64_t first, uint64_t last, int64_t step, uint64_t chunk, int bits) {
-    RtOmpThread *t = rt_omp_thread();
-    RtOmpTask *task = t->task;
-    uint64_t mask = bits == 32 ? 0xFFFFFFFFULL : ~0ULL;
-    uint64_t n = (uint64_t)rt_omp_team_size(t), num = (uint64_t)t->thread_num;
-    uint32_t type = flags & ~RT_OMP_DYN_INCREMENT;
-    if (step <= 0) { t->dynamic_type = 0; return; }
-    uint64_t iterations;
-    if (flags & RT_OMP_DYN_INCREMENT) iterations = 1 + ((last - first) & mask) / (uint64_t)step;
-    else { iterations = 1 + ((first - last) & mask) / (uint64_t)step; step = -step; }
-    iterations &= mask;
-    if (type == RT_OMP_DYN_STATIC) {
-        uint64_t per = iterations / n, rem = iterations - per * n;
-        if (num < rem) per++;
-        else if (per) first += rem * (uint64_t)step;
-        else { t->dynamic_type = 0; return; }
-        t->dynamic_type = RT_OMP_DYN_STATIC;
-        t->dynamic_begin = (first + per * num * (uint64_t)step) & mask;
-        t->dynamic_end = (t->dynamic_begin + (per - 1) * (uint64_t)step) & mask;
+    RtOmpMember *m = rt_omp_me();
+    RtOmpTeam *t = m->team;
+    RtOmpRange r = rt_omp_range(first, last, step, (flags & RT_OMP_COUNTS_UP) != 0, bits);
+    uint32_t kind = flags & ~RT_OMP_COUNTS_UP;
+    m->current = NULL;
+    m->static_pending = false;
+    if (kind == RT_OMP_KIND_STATIC) {
+        uint64_t len = 0, start = r.count ? rt_omp_block(r.count, (uint64_t)t->size, (uint64_t)m->index, &len) : 0;
+        if (len) {
+            rt_omp_block_bounds(&r, start, len, &m->static_begin, &m->static_end);
+            m->static_pending = true;
+        }
         return;
     }
-    /* Any other kind is handed out as guided, the closest documented schedule. */
-    if (type != RT_OMP_DYN_CHUNKED && type != RT_OMP_DYN_GUIDED) type = RT_OMP_DYN_GUIDED;
-    pthread_mutex_lock(&g_omp_mu);
-    t->dynamic++;
-    t->dynamic_type = type;
-    if ((int32_t)(t->dynamic - task->dynamic) > 0) {
-        task->dynamic = t->dynamic;
-        task->dyn_first = first & mask;
-        task->dyn_last = last & mask;
-        task->dyn_iterations = iterations;
-        task->dyn_step = step;
-        task->dyn_chunksize = chunk & mask;
+    uint32_t ordinal = ++m->loops_seen;
+    pthread_mutex_lock(&t->lock);
+    RtOmpShared *s = t->shared;
+    while (s && s->ordinal != ordinal) s = s->next;
+    if (!s) {
+        s = (RtOmpShared*)calloc(1, sizeof(RtOmpShared));
+        if (!s) rt_trap("out of memory for an OpenMP loop");
+        s->ordinal = ordinal;
+        s->kind = kind == RT_OMP_KIND_GUIDED ? RT_OMP_KIND_GUIDED : RT_OMP_KIND_DYNAMIC;
+        s->range = r;
+        s->min_chunk = chunk & r.mask ? chunk & r.mask : 1;
+        s->next = t->shared;
+        t->shared = s;
     }
-    pthread_mutex_unlock(&g_omp_mu);
+    pthread_mutex_unlock(&t->lock);
+    m->current = s;
 }
 
-/* The next chunk of a dynamic loop for this thread: 1 with *begin..*end set, or 0 when done. */
-static int rt_omp_dynamic_next(uint64_t begin_p, uint64_t end_p, int bits) {
-    RtOmpThread *t = rt_omp_thread();
-    RtOmpTask *task = t->task;
-    uint64_t mask = bits == 32 ? 0xFFFFFFFFULL : ~0ULL;
-    uint64_t b = 0, e = 0;
-    int ret = 0;
-    if (t->dynamic_type == RT_OMP_DYN_STATIC) {
-        b = t->dynamic_begin; e = t->dynamic_end;
-        t->dynamic_type = 0;
-        ret = 1;
-    } else if (t->dynamic_type == RT_OMP_DYN_CHUNKED || t->dynamic_type == RT_OMP_DYN_GUIDED) {
-        uint64_t n = (uint64_t)rt_omp_team_size(t);
-        pthread_mutex_lock(&g_omp_mu);
-        if (t->dynamic == task->dynamic && task->dyn_iterations != 0) {
-            uint64_t it = task->dyn_iterations < task->dyn_chunksize ? task->dyn_iterations : task->dyn_chunksize;
-            if (t->dynamic_type == RT_OMP_DYN_GUIDED && task->dyn_iterations > n * task->dyn_chunksize)
-                it = (task->dyn_iterations + n - 1) / n;
-            if (it == 0) it = 1; /* a chunk size of 0 still makes progress */
-            b = task->dyn_first;
-            e = (task->dyn_first + (it - 1) * (uint64_t)task->dyn_step) & mask;
-            task->dyn_iterations -= it;
-            task->dyn_first = (task->dyn_first + it * (uint64_t)task->dyn_step) & mask;
-            if (!task->dyn_iterations) e = task->dyn_last;
-            ret = 1;
+/* Takes the next chunk of the member's loop: returns 1 with its bounds stored, or 0 when the
+   loop has no iterations left, after which the member leaves it. */
+static int rt_omp_dynamic_next(uint64_t begin_at, uint64_t end_at, int bits) {
+    RtOmpMember *m = rt_omp_me();
+    if (m->static_pending) {
+        m->static_pending = false;
+        rt_omp_store(begin_at, m->static_begin, bits);
+        rt_omp_store(end_at, m->static_end, bits);
+        return 1;
+    }
+    RtOmpShared *s = m->current;
+    if (!s) return 0;
+    uint64_t total = s->range.count, start, len;
+    if (s->kind == RT_OMP_KIND_DYNAMIC) {
+        start = __atomic_fetch_add(&s->claimed, s->min_chunk, __ATOMIC_RELAXED);
+        len = start < total ? (total - start < s->min_chunk ? total - start : s->min_chunk) : 0;
+    } else {
+        /* guided: half of each member's share of what is left, at least the requested chunk */
+        uint64_t n2 = 2u * (uint64_t)m->team->size;
+        start = __atomic_load_n(&s->claimed, __ATOMIC_RELAXED);
+        do {
+            if (start >= total) { len = 0; break; }
+            uint64_t left = total - start;
+            len = (left + n2 - 1) / n2;
+            if (len < s->min_chunk) len = s->min_chunk;
+            if (len > left) len = left;
+        } while (!__atomic_compare_exchange_n(&s->claimed, &start, start + len, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    }
+    if (len == 0) {
+        /* The last member to find the loop empty unlinks and frees it. */
+        RtOmpTeam *t = m->team;
+        m->current = NULL;
+        pthread_mutex_lock(&t->lock);
+        if (++s->drained == t->size) {
+            for (RtOmpShared **p = &t->shared; *p; p = &(*p)->next) if (*p == s) { *p = s->next; break; }
+            free(s);
         }
-        pthread_mutex_unlock(&g_omp_mu);
+        pthread_mutex_unlock(&t->lock);
+        return 0;
     }
-    if (ret) {
-        if (bits == 32) { wr32(begin_p, (uint32_t)b); wr32(end_p, (uint32_t)e); }
-        else { wr64(begin_p, b); wr64(end_p, e); }
-    }
-    return ret;
+    uint64_t b, e;
+    rt_omp_block_bounds(&s->range, start, len, &b, &e);
+    rt_omp_store(begin_at, b, bits);
+    rt_omp_store(end_at, e, bits);
+    return 1;
 }
 
-/* reduction(op: double): the op is in bits 8-11 of flags. vcomp maps the operators that make no
-   sense for doubles (&, |, ^) to logical or, and anything past || to ||. */
-static void rt_omp_reduction_r8(uint32_t flags, uint64_t dest, double val) {
+/* --- reductions and atomics --- */
+/* _vcomp_reduction_r8(flags, &shared, value): combines a member's partial result into the
+   shared variable. The operator is in bits 8-11 of flags: 0 and 1 add (OpenMP combines `-`
+   partial results by adding them), 2 multiplies, 6 is `&&` and 7 is `||`. C has no bitwise
+   operators on doubles, so the remaining codes can't come from a valid program. */
+static void rt_omp_reduce_r8(uint32_t flags, uint64_t dest, double val) {
     uint32_t op = (flags >> 8) & 0xFu;
-    if (op > 7) op = 7;
-    uint64_t *p = (uint64_t*)(uintptr_t)dest;
-    uint64_t old = __atomic_load_n(p, __ATOMIC_RELAXED), nv;
+    if (op == 3 || op == 4 || op == 5 || op > 7) rt_trap("_vcomp_reduction_r8: operator code not valid for a double");
+    uint64_t *slot = (uint64_t*)(uintptr_t)dest;
+    uint64_t seen = __atomic_load_n(slot, __ATOMIC_RELAXED), want;
     do {
-        double cur, r;
-        memcpy(&cur, &old, 8);
-        switch (op) {
-        case 0: case 1: r = cur + val; break;
-        case 2: r = cur * val; break;
-        case 6: r = (cur != 0.0 && val != 0.0) ? 1.0 : 0.0; break;
-        default: r = (cur != 0.0 || val != 0.0) ? 1.0 : 0.0; break;
-        }
-        memcpy(&nv, &r, 8);
-    } while (!__atomic_compare_exchange_n(p, &old, nv, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+        double cur, out;
+        memcpy(&cur, &seen, 8);
+        if (op == 2) out = cur * val;
+        else if (op == 6) out = (cur != 0.0 && val != 0.0) ? 1.0 : 0.0;
+        else if (op == 7) out = (cur != 0.0 || val != 0.0) ? 1.0 : 0.0;
+        else out = cur + val;
+        memcpy(&want, &out, 8);
+    } while (!__atomic_compare_exchange_n(slot, &seen, want, true, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
 }
 
-/* Critical sections and OpenMP locks: the guest slot holds a pointer to one of these. */
-typedef struct { pthread_mutex_t mu; } RtOmpLock;
-static RtOmpLock *rt_omp_lock_new(bool recursive) {
-    RtOmpLock *l = malloc(sizeof(RtOmpLock));
+/* --- critical sections and locks: the guest slot holds a pointer to one of these --- */
+typedef struct { pthread_mutex_t mutex; } RtOmpMutex;
+static RtOmpMutex *rt_omp_mutex_new(int type) {
+    RtOmpMutex *l = (RtOmpMutex*)malloc(sizeof(RtOmpMutex));
     if (!l) rt_trap("out of memory for an OpenMP lock");
     pthread_mutexattr_t a;
     pthread_mutexattr_init(&a);
-    /* omp_lock_t is not nestable: setting it twice on one thread is an error vcomp reports,
-       which an error-checking mutex detects. */
-    pthread_mutexattr_settype(&a, recursive ? PTHREAD_MUTEX_RECURSIVE : PTHREAD_MUTEX_ERRORCHECK);
-    pthread_mutex_init(&l->mu, &a);
+    pthread_mutexattr_settype(&a, type);
+    pthread_mutex_init(&l->mutex, &a);
     pthread_mutexattr_destroy(&a);
     return l;
 }
-/* _vcomp_enter_critsect(CRITICAL_SECTION **slot): the first thread in creates the lock. */
-static void rt_omp_enter_critsect(uint64_t slot) {
-    if (!slot) return;
-    uint64_t *p = (uint64_t*)(uintptr_t)slot;
-    uint64_t cur = __atomic_load_n(p, __ATOMIC_ACQUIRE);
-    if (!cur) {
-        RtOmpLock *l = rt_omp_lock_new(true);
-        uint64_t want = (uint64_t)(uintptr_t)l, expected = 0;
-        if (__atomic_compare_exchange_n(p, &expected, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) cur = want;
-        else { pthread_mutex_destroy(&l->mu); free(l); cur = expected; }
+/* _vcomp_enter_critsect(&slot): a named or unnamed `critical` has one static pointer, NULL
+   until some thread enters. Concurrent first entries race to install their lock and the loser
+   frees its own. Critical sections may be re-entered by their owner, as CRITICAL_SECTION can. */
+static void rt_omp_critical_enter(uint64_t slot_at) {
+    if (!slot_at) return;
+    uint64_t *slot = (uint64_t*)(uintptr_t)slot_at;
+    uint64_t have = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!have) {
+        RtOmpMutex *mine = rt_omp_mutex_new(PTHREAD_MUTEX_RECURSIVE);
+        uint64_t mine_v = (uint64_t)(uintptr_t)mine;
+        if (__atomic_compare_exchange_n(slot, &have, mine_v, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) have = mine_v;
+        else { pthread_mutex_destroy(&mine->mutex); free(mine); }
     }
-    pthread_mutex_lock(&((RtOmpLock*)(uintptr_t)cur)->mu);
+    pthread_mutex_lock(&((RtOmpMutex*)(uintptr_t)have)->mutex);
 }
-static void rt_omp_leave_critsect(uint64_t lock) {
-    if (lock) pthread_mutex_unlock(&((RtOmpLock*)(uintptr_t)lock)->mu);
+static void rt_omp_critical_leave(uint64_t lock) {
+    if (lock) pthread_mutex_unlock(&((RtOmpMutex*)(uintptr_t)lock)->mutex);
 }
-static void rt_omp_set_lock(uint64_t slot) {
-    RtOmpLock *l = slot ? (RtOmpLock*)(uintptr_t)rd64(slot) : NULL;
+/* omp_lock_t is not nestable: setting it again on the owning thread is a program error, which
+   an error-checking mutex reports. */
+static RtOmpMutex *rt_omp_lock_of(uint64_t slot_at) { return slot_at ? (RtOmpMutex*)(uintptr_t)rd64(slot_at) : NULL; }
+static void rt_omp_lock_set(uint64_t slot_at) {
+    RtOmpMutex *l = rt_omp_lock_of(slot_at);
+    if (l && pthread_mutex_lock(&l->mutex) == EDEADLK) rt_trap("omp_set_lock called by the thread that holds the lock");
+}
+static void rt_omp_lock_unset(uint64_t slot_at) {
+    RtOmpMutex *l = rt_omp_lock_of(slot_at);
+    if (l) pthread_mutex_unlock(&l->mutex);
+}
+static void rt_omp_lock_destroy(uint64_t slot_at) {
+    RtOmpMutex *l = rt_omp_lock_of(slot_at);
     if (!l) return;
-    if (pthread_mutex_lock(&l->mu) == EDEADLK) rt_trap("omp_set_lock called while holding the lock");
-}
-static void rt_omp_unset_lock(uint64_t slot) {
-    RtOmpLock *l = slot ? (RtOmpLock*)(uintptr_t)rd64(slot) : NULL;
-    if (l) pthread_mutex_unlock(&l->mu);
-}
-static void rt_omp_destroy_lock(uint64_t slot) {
-    RtOmpLock *l = slot ? (RtOmpLock*)(uintptr_t)rd64(slot) : NULL;
-    if (!l) return;
-    pthread_mutex_destroy(&l->mu);
+    pthread_mutex_destroy(&l->mutex);
     free(l);
+    wr64(slot_at, 0);
 }
 
+#define RT_OMP_ARG(i) rt_omp_arg(c, (i))
 #ifdef RT_ARCH_ARM64
-/* Arguments past x7 are on the stack (the nine-argument static loop initializers pass
-   `lastchunk` there). */
-#define RT_OMP_ARG(i) rt_omp_fork_arg(c, (i))
 /* The first floating-point argument: d0 on ARM64, the third argument's xmm2 on x64. */
 #define RT_OMP_DBL_ARG3 (rt_a64_v[0].f64[0])
 #else
-#define RT_OMP_ARG(i) rt_omp_fork_arg(c, (i))
 static inline double rt_omp_xmm_double(const CpuState *c, int i) { double d; memcpy(&d, c->xmm[i], 8); return d; }
 #define RT_OMP_DBL_ARG3 rt_omp_xmm_double(c, 2)
 #endif
@@ -506,19 +557,19 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_vcomp_single_begin" => "RT_OMP_RET(rt_omp_single_begin());",
         "rt_api_vcomp_nothing" => "",
         "rt_api_vcomp_set_num_threads" => {
-            "int n = (int)(int32_t)(uint32_t)RT_OMP_ARG(0); if (n >= 1) rt_omp_thread()->fork_threads = n;"
+            "int n = (int)(int32_t)(uint32_t)RT_OMP_ARG(0); if (n >= 1) rt_omp_me()->clause_threads = n;"
         }
         "rt_api_vcomp_for_static_simple_init" => {
-            "rt_omp_static_simple((uint32_t)RT_OMP_ARG(0), (uint32_t)RT_OMP_ARG(1), (int32_t)(uint32_t)RT_OMP_ARG(2), (uint32_t)RT_OMP_ARG(3) != 0, RT_OMP_ARG(4), RT_OMP_ARG(5), 32);"
+            "rt_omp_static_block((uint32_t)RT_OMP_ARG(0), (uint32_t)RT_OMP_ARG(1), (int32_t)(uint32_t)RT_OMP_ARG(2), (uint32_t)RT_OMP_ARG(3) != 0, RT_OMP_ARG(4), RT_OMP_ARG(5), 32);"
         }
         "rt_api_vcomp_for_static_simple_init_i8" => {
-            "rt_omp_static_simple(RT_OMP_ARG(0), RT_OMP_ARG(1), (int64_t)RT_OMP_ARG(2), (uint32_t)RT_OMP_ARG(3) != 0, RT_OMP_ARG(4), RT_OMP_ARG(5), 64);"
+            "rt_omp_static_block(RT_OMP_ARG(0), RT_OMP_ARG(1), (int64_t)RT_OMP_ARG(2), (uint32_t)RT_OMP_ARG(3) != 0, RT_OMP_ARG(4), RT_OMP_ARG(5), 64);"
         }
         "rt_api_vcomp_for_static_init" => {
-            "rt_omp_static_init((int32_t)(uint32_t)RT_OMP_ARG(0), (int32_t)(uint32_t)RT_OMP_ARG(1), (int32_t)(uint32_t)RT_OMP_ARG(2), (int32_t)(uint32_t)RT_OMP_ARG(3), RT_OMP_ARG(4), RT_OMP_ARG(5), RT_OMP_ARG(6), RT_OMP_ARG(7), RT_OMP_ARG(8), 32);"
+            "rt_omp_static_chunks((int32_t)(uint32_t)RT_OMP_ARG(0), (int32_t)(uint32_t)RT_OMP_ARG(1), (int32_t)(uint32_t)RT_OMP_ARG(2), (int32_t)(uint32_t)RT_OMP_ARG(3), RT_OMP_ARG(4), RT_OMP_ARG(5), RT_OMP_ARG(6), RT_OMP_ARG(7), RT_OMP_ARG(8), 32);"
         }
         "rt_api_vcomp_for_static_init_i8" => {
-            "rt_omp_static_init((int64_t)RT_OMP_ARG(0), (int64_t)RT_OMP_ARG(1), (int64_t)RT_OMP_ARG(2), (int64_t)RT_OMP_ARG(3), RT_OMP_ARG(4), RT_OMP_ARG(5), RT_OMP_ARG(6), RT_OMP_ARG(7), RT_OMP_ARG(8), 64);"
+            "rt_omp_static_chunks((int64_t)RT_OMP_ARG(0), (int64_t)RT_OMP_ARG(1), (int64_t)RT_OMP_ARG(2), (int64_t)RT_OMP_ARG(3), RT_OMP_ARG(4), RT_OMP_ARG(5), RT_OMP_ARG(6), RT_OMP_ARG(7), RT_OMP_ARG(8), 64);"
         }
         "rt_api_vcomp_for_dynamic_init" => {
             "rt_omp_dynamic_init((uint32_t)RT_OMP_ARG(0), (uint32_t)RT_OMP_ARG(1), (uint32_t)RT_OMP_ARG(2), (int32_t)(uint32_t)RT_OMP_ARG(3), (uint32_t)RT_OMP_ARG(4), 32);"
@@ -533,7 +584,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RT_OMP_RET(rt_omp_dynamic_next(RT_OMP_ARG(0), RT_OMP_ARG(1), 64));"
         }
         "rt_api_vcomp_reduction_r8" => {
-            "rt_omp_reduction_r8((uint32_t)RT_OMP_ARG(0), RT_OMP_ARG(1), RT_OMP_DBL_ARG3);"
+            "rt_omp_reduce_r8((uint32_t)RT_OMP_ARG(0), RT_OMP_ARG(1), RT_OMP_DBL_ARG3);"
         }
         "rt_api_vcomp_atomic_add_i4" => {
             "if (RT_OMP_ARG(0)) __atomic_fetch_add((int32_t*)(uintptr_t)RT_OMP_ARG(0), (int32_t)(uint32_t)RT_OMP_ARG(1), __ATOMIC_SEQ_CST);"
@@ -541,23 +592,23 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_vcomp_atomic_add_i8" => {
             "if (RT_OMP_ARG(0)) __atomic_fetch_add((int64_t*)(uintptr_t)RT_OMP_ARG(0), (int64_t)RT_OMP_ARG(1), __ATOMIC_SEQ_CST);"
         }
-        "rt_api_vcomp_enter_critsect" => "rt_omp_enter_critsect(RT_OMP_ARG(0));",
-        "rt_api_vcomp_leave_critsect" => "rt_omp_leave_critsect(RT_OMP_ARG(0));",
-        "rt_api_omp_get_thread_num" => "RT_OMP_RET((uint32_t)rt_omp_thread()->thread_num);",
-        "rt_api_omp_get_num_threads" => "RT_OMP_RET((uint32_t)rt_omp_team_size(rt_omp_thread()));",
-        "rt_api_omp_get_max_threads" => "rt_omp_thread(); RT_OMP_RET((uint32_t)g_omp_num_threads);",
-        "rt_api_omp_get_num_procs" => "rt_omp_thread(); RT_OMP_RET((uint32_t)g_omp_num_procs);",
-        "rt_api_omp_in_parallel" => "RT_OMP_RET(rt_omp_thread()->parallel ? 1u : 0u);",
-        "rt_api_omp_set_nested" => "rt_omp_thread(); g_omp_nested = (uint32_t)RT_OMP_ARG(0) != 0;",
+        "rt_api_vcomp_enter_critsect" => "rt_omp_critical_enter(RT_OMP_ARG(0));",
+        "rt_api_vcomp_leave_critsect" => "rt_omp_critical_leave(RT_OMP_ARG(0));",
+        "rt_api_omp_get_thread_num" => "RT_OMP_RET((uint32_t)rt_omp_me()->index);",
+        "rt_api_omp_get_num_threads" => "RT_OMP_RET((uint32_t)rt_omp_me()->team->size);",
+        "rt_api_omp_get_max_threads" => "RT_OMP_RET((uint32_t)rt_omp_me()->nthreads);",
+        "rt_api_omp_get_num_procs" => "rt_omp_me(); RT_OMP_RET((uint32_t)g_omp_procs);",
+        "rt_api_omp_in_parallel" => "RT_OMP_RET(rt_omp_me()->active_levels > 0 ? 1u : 0u);",
+        "rt_api_omp_set_nested" => "rt_omp_me(); g_omp_nested = (uint32_t)RT_OMP_ARG(0) != 0;",
         "rt_api_omp_set_num_threads" => {
-            "rt_omp_thread(); int n = (int)(int32_t)(uint32_t)RT_OMP_ARG(0); if (n >= 1) g_omp_num_threads = n;"
+            "int n = (int)(int32_t)(uint32_t)RT_OMP_ARG(0); if (n >= 1) rt_omp_me()->nthreads = n;"
         }
         "rt_api_omp_init_lock" => {
-            "if (RT_OMP_ARG(0)) wr64(RT_OMP_ARG(0), (uint64_t)(uintptr_t)rt_omp_lock_new(false));"
+            "if (RT_OMP_ARG(0)) wr64(RT_OMP_ARG(0), (uint64_t)(uintptr_t)rt_omp_mutex_new(PTHREAD_MUTEX_ERRORCHECK));"
         }
-        "rt_api_omp_destroy_lock" => "rt_omp_destroy_lock(RT_OMP_ARG(0));",
-        "rt_api_omp_set_lock" => "rt_omp_set_lock(RT_OMP_ARG(0));",
-        "rt_api_omp_unset_lock" => "rt_omp_unset_lock(RT_OMP_ARG(0));",
+        "rt_api_omp_destroy_lock" => "rt_omp_lock_destroy(RT_OMP_ARG(0));",
+        "rt_api_omp_set_lock" => "rt_omp_lock_set(RT_OMP_ARG(0));",
+        "rt_api_omp_unset_lock" => "rt_omp_lock_unset(RT_OMP_ARG(0));",
         _ => return None,
     };
     Some(body)
