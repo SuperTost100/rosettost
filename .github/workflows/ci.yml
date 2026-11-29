@@ -97,6 +97,7 @@ jobs:
             /tmp/rosettost-ci/Win32GuiApp.app/Contents/MacOS/win32_gui_app_win64 | tee /tmp/rosettost-ci/gui-selftest.log
           grep "window=NSWindow visible=1 .* placement=ok drawRect=ok" /tmp/rosettost-ci/gui-selftest.log
           grep -F 'NSWindow.title="Rosettost Native Window (worker)" paint_after_worker_invalidate=ok' /tmp/rosettost-ci/gui-selftest.log
+          grep -Fx "[rosettost gui-selftest] menu=File:Quit,Owner Drawn,<sep>,<sep>,Paste,-" /tmp/rosettost-ci/gui-selftest.log
           grep "sending Quit" /tmp/rosettost-ci/gui-selftest.log
           grep "^win32_gui=ok$" /tmp/rosettost-ci/gui-selftest.log
       - name: Convert and run official Windows x64 sqlite3.exe as a signed Apple Silicon .app
