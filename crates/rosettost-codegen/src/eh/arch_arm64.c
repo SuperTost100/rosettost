@@ -382,6 +382,11 @@ static void rt_eh_capture(const CpuState *c, uint64_t pc, RtCtx *x) {
     x->Fpcr = (uint32_t)rt_a64_fpcr;
     x->Fpsr = (uint32_t)rt_a64_get_fpsr();
 }
+/* Writes a captured context to a CONTEXT the guest owns. Windows writes ContextFlags through
+   Fpsr and leaves the debug registers alone. */
+static void rt_eh_store_ctx(RtCtx *dst, const RtCtx *src) {
+    memcpy(dst, src, __builtin_offsetof(RtCtx, Bcr));
+}
 static void rt_eh_load(CpuState *c, const RtCtx *x) {
     for (int i = 0; i < 31; i++) c->x[i] = x->X[i];
     c->sp = x->Sp;

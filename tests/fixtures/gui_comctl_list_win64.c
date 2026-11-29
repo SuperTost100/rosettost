@@ -567,6 +567,9 @@ static void test_report(HWND parent, HINSTANCE hinst) {
     CHECK(cbi == 2);
     notes_clear();
     CHECK(lv_text_is(lv, cbi, 0, L"cbw") && note_count(LVN_GETDISPINFOW) == 1 && g_notes[0].item == cbi);
+    /* its subitems nobody set come from the parent too */
+    notes_clear();
+    CHECK(lv_text_is(lv, cbi, 1, L"cbw") && note_count(LVN_GETDISPINFOW) == 1 && g_notes[0].item == cbi && g_notes[0].sub == 1);
 
     /* LVN_DELETEALLITEMS answered TRUE: no LVN_DELETEITEM for each item */
     notes_clear();

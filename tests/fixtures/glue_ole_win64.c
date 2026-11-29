@@ -136,6 +136,33 @@ static void com_checks(void) {
     CoUninitialize();
     CoUninitialize();
 
+    /* WinRT basics through the api set, loaded at run time as Free Pascal's LCL does: RoInitialize
+       shares the COM apartment count, and no runtime class is registered. */
+    HMODULE rt = LoadLibraryA("api-ms-win-core-winrt-l1-1-0.dll");
+    HRESULT (WINAPI *ro_init)(int) = (HRESULT (WINAPI *)(int))(void *)GetProcAddress(rt, "RoInitialize");
+    void (WINAPI *ro_uninit)(void) = (void (WINAPI *)(void))(void *)GetProcAddress(rt, "RoUninitialize");
+    HRESULT (WINAPI *ro_activate)(void *, void **) = (HRESULT (WINAPI *)(void *, void **))(void *)GetProcAddress(rt, "RoActivateInstance");
+    HRESULT (WINAPI *ro_factory)(void *, const GUID *, void **) = (HRESULT (WINAPI *)(void *, const GUID *, void **))(void *)GetProcAddress(rt, "RoGetActivationFactory");
+    check("winrt_exports", rt && ro_init && ro_uninit && ro_activate && ro_factory);
+    if (rt && ro_init && ro_uninit && ro_activate && ro_factory) {
+        void *fake_class = (void *)&g_clsid, *obj = (void *)1;
+        check("ro_init_mta", ro_init(1) == S_OK);
+        check("ro_init_again", ro_init(1) == S_FALSE);
+        check("ro_init_changed_mode", ro_init(0) == RPC_E_CHANGED_MODE);
+        check("ro_activate_not_registered", ro_activate(fake_class, &obj) == REGDB_E_CLASSNOTREG && obj == NULL);
+        obj = (void *)1;
+        check("ro_factory_not_registered", ro_factory(fake_class, &g_iid_unknown, &obj) == REGDB_E_CLASSNOTREG && obj == NULL);
+        check("ro_activate_null_out", ro_activate(fake_class, NULL) == E_POINTER);
+        ro_uninit();
+        ro_uninit();
+        check("ro_uninit_balanced", CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_OK);
+        CoUninitialize();
+    }
+    /* combase exports them, and ole32 does not. */
+    HMODULE combase = LoadLibraryA("combase.dll");
+    check("winrt_in_combase", combase && GetProcAddress(combase, "RoInitialize") && GetProcAddress(combase, "RoGetActivationFactory"));
+    check("winrt_not_in_ole32", GetProcAddress(GetModuleHandleA("ole32.dll"), "RoInitialize") == NULL);
+
     unsigned char *m = CoTaskMemAlloc(16);
     check("task_alloc", m != NULL);
     for (int i = 0; i < 16; i++) m[i] = (unsigned char)(i + 1);

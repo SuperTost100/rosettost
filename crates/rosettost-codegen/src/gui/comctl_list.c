@@ -922,6 +922,9 @@ static bool rt_lv_info(RtList *l, int i, int sub, uint32_t mask, RtLvInfo *o) {
         o->image = it->image; o->indent = it->indent; o->lparam = it->lparam; o->state = it->state;
         if (mask & RT_LVIF_TEXT) {
             uint16_t *s = sub < it->nsub ? it->sub[sub] : NULL;
+            /* a subitem nobody set takes the item's own kind: the parent supplies the subitems of
+               a LPSTR_TEXTCALLBACK item too (7-Zip fills every column that way) */
+            if (!s && sub > 0 && it->nsub > 0 && it->sub[0] == RT_LV_CB) s = RT_LV_CB;
             if (s == RT_LV_CB) cb |= RT_LVIF_TEXT;
             else o->text = rt_gui_wdup(s ? s : (const uint16_t *)u"", -1);
         }

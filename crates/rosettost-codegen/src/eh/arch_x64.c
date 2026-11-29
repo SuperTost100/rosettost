@@ -303,6 +303,17 @@ static void rt_eh_capture(const CpuState *c, uint64_t rip, RtCtx *x) {
     memcpy(x->Xmm, c->xmm, sizeof(x->Xmm));
 }
 
+/* Writes a captured context to a CONTEXT the guest owns. Windows writes ContextFlags through the
+   end of the XMM save area (0x30 to 0x300) but not the debug registers (0x48 to 0x78), the home
+   area or the AVX part. Free Pascal passes buffers that end before the AVX part, so writing the
+   whole CONTEXT overwrote its stack frame. */
+static void rt_eh_store_ctx(RtCtx *dst, const RtCtx *src) {
+    unsigned char *d = (unsigned char *)dst;
+    const unsigned char *s = (const unsigned char *)src;
+    memcpy(d + 0x30, s + 0x30, 0x48 - 0x30);
+    memcpy(d + 0x78, s + 0x78, 0x300 - 0x78);
+}
+
 static void rt_eh_load(CpuState *c, const RtCtx *x) {
     c->rax = x->Gpr[0]; c->rcx = x->Gpr[1]; c->rdx = x->Gpr[2]; c->rbx = x->Gpr[3];
     c->rsp = x->Gpr[4]; c->rbp = x->Gpr[5]; c->rsi = x->Gpr[6]; c->rdi = x->Gpr[7];
