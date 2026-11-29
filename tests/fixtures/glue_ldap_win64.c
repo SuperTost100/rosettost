@@ -128,6 +128,7 @@ static void serve(SOCKET c) {
         } else if (op == 0x63) {            /* SearchRequest */
             int base_s, base_l;
             tlv_at(body, &base_s, &base_l);
+            if (base_l == 7 && mem_eq(body + base_s, "dc=drop", 7)) break; /* the connection is lost */
             if (base_l != (int)slen(BASE) || !mem_eq(body + base_s, BASE, base_l)) {
                 send_result(c, id, 0x65, 0x20, BASE); /* noSuchObject, matched up to the base */
                 continue;
@@ -299,6 +300,21 @@ void entry(void) {
     check("no_such_object_result", res != NULL && ldap_first_entry(ld, res) == NULL && res->lm_returncode == LDAP_NO_SUCH_OBJECT);
     ldap_msgfree(res);
     check("bad_scope", ldap_search_s(ld, (PCHAR)BASE, 7, NULL, NULL, 0, &res) == LDAP_PARAM_ERROR);
+
+    /* After losing the connection it bound, the session does not search again anonymously: it
+       fails until the caller binds again. */
+    res = NULL;
+    rc = ldap_search_s(ld, "dc=drop", LDAP_SCOPE_BASE, NULL, NULL, 0, &res);
+    check_num("search_connection_lost", rc == LDAP_SERVER_DOWN && res == NULL, rc);
+    rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);
+    check_num("search_after_lost_bind_needs_rebind", rc == LDAP_SERVER_DOWN && res == NULL, rc);
+    if (res) ldap_msgfree(res);
+    res = NULL;
+    rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "secret");
+    check_num("rebind_after_lost_connection", rc == LDAP_SUCCESS, rc);
+    rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);
+    check_num("search_after_rebind", rc == LDAP_SUCCESS && res != NULL, rc);
+    if (res) ldap_msgfree(res);
     check("unbind", ldap_unbind_s(ld) == LDAP_SUCCESS);
 
     /* Anonymous binds: the SSPI bind with the current user's credentials binds anonymously. */

@@ -70,6 +70,8 @@ typedef struct RtLdap {
     int fd;                   /* -1 until the first operation connects */
     uint32_t next_id;
     uint32_t referrals;
+    bool named_bind;          /* the connection is bound to a DN, not anonymous */
+    bool lost_bind;           /* a bound connection was lost: searches wait for a new bind */
 } RtLdap;
 
 typedef struct { const uint8_t *p, *e; } RtBerCur;
@@ -415,7 +417,14 @@ static RtLdap *rt_ldap_open_w(const uint16_t *host, uint32_t port, int secure) {
     return ld;
 }
 
-static void rt_ldap_drop(RtLdap *ld) { if (ld->fd >= 0) { close(ld->fd); ld->fd = -1; } }
+/* A new connection starts anonymous, so losing one that was bound to a DN keeps the session
+   from reconnecting until the caller binds again: a search would otherwise run with less
+   access than the caller authenticated for and look complete. */
+static void rt_ldap_drop(RtLdap *ld) {
+    if (ld->fd >= 0) { close(ld->fd); ld->fd = -1; }
+    if (ld->named_bind) ld->lost_bind = true;
+    ld->named_bind = false;
+}
 
 /* Connects on the first operation, as Windows does: to each host of the space-separated list
    in turn ("host", "host:port", "[v6]:port"). */
@@ -554,6 +563,7 @@ static uint32_t rt_ldap_simple_bind(RtLdap *ld, const char *dn, const char *pw) 
             free(buf);
         }
     }
+    if (!e) { ld->named_bind = dn && *dn; ld->lost_bind = false; }
     pthread_mutex_unlock(&ld->mu);
     return rt_ldap_result(ld, e);
 }
@@ -725,7 +735,7 @@ static uint32_t rt_ldap_search(RtLdap *ld, const char *base, uint32_t scope, con
     rt_ber_close(&b, 0x30, al);
     rt_ber_close(&b, 0x63, op);
     rt_ber_close(&b, 0x30, m);
-    uint32_t e = rt_ldap_connect(ld);
+    uint32_t e = (ld->fd < 0 && ld->lost_bind) ? 0x51 : rt_ldap_connect(ld);
     if (!e) {
         ld->next_id = id;
         rt_ldap_put32(ld->pub + RT_LDAP_O_MSGID, id);
