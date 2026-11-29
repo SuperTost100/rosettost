@@ -231,8 +231,40 @@ void entry(void) {
     check("query_committed", vc == vr + psz && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == psz && mbi.Type == MEM_PRIVATE);
     DWORD oldp = 0;
     check("protect_read_only", VirtualProtect(vc, psz, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && vc[0] == 42);
-    check("protect_back", VirtualProtect(vc, psz, PAGE_EXECUTE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    /* The dynamic code policy (ProhibitDynamicCode) refuses executable protections and leaves
+       the old one in place. */
+    SetLastError(0);
+    check_num("protect_executable_blocked", !VirtualProtect(vc, psz, PAGE_EXECUTE_READWRITE, &oldp) && GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED &&
+              VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY, GetLastError());
+    check("protect_back", VirtualProtect(vc, psz, PAGE_READWRITE, &oldp) && oldp == PAGE_READONLY);
     vc[1] = 1;
+    SetLastError(0);
+    check_num("alloc_executable_blocked", !VirtualAlloc(NULL, psz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ) && GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED, GetLastError());
+    char *vx = (char *)VirtualAllocEx(GetCurrentProcess(), NULL, psz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (vx) vx[0] = 7;
+    check("alloc_ex_this_process", vx && vx[0] == 7 && VirtualFree(vx, 0, MEM_RELEASE));
+    SetLastError(0);
+    check_num("alloc_ex_executable_blocked", !VirtualAllocEx(GetCurrentProcess(), NULL, psz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) &&
+              GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED, GetLastError());
+    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY dcp;
+    dcp.Flags = 0xFFFFFFFFu;
+    check("mitigation_dynamic_code", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &dcp, sizeof dcp) && dcp.Flags == 1 && dcp.ProhibitDynamicCode);
+    PROCESS_MITIGATION_DEP_POLICY dep;
+    check("mitigation_dep", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDEPPolicy, &dep, sizeof dep) && dep.Enable && dep.Permanent);
+    /* ProcessMitigationOptionsMask: the creation option bits this system knows, in one or two
+       ULONG64s. */
+    ULONG64 opts[2] = { 0, 0 };
+    BOOL opts_ok = GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, opts, sizeof opts);
+    check("mitigation_options_mask", opts_ok && (opts[0] & PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_MASK) == PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_MASK &&
+          (opts[0] & PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE) && (opts[1] & PROCESS_CREATION_MITIGATION_POLICY2_CET_USER_SHADOW_STACKS_MASK));
+    ULONG64 opts1 = 0;
+    check("mitigation_options_mask_one_word", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, &opts1, sizeof opts1) && opts1 == opts[0]);
+    SetLastError(0);
+    BOOL opts_odd = GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, opts, 12);
+    DWORD opts_err = GetLastError();
+    check_num("mitigation_options_mask_bad_size", !opts_odd && opts_err == ERROR_INVALID_PARAMETER, opts_err);
+    SetLastError(0);
+    check_num("mitigation_wrong_size", !GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &dep, sizeof dep) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
     SetLastError(0);
     check_num("protect_reserved_fails", !VirtualProtect(vr + 4 * psz, psz, PAGE_READWRITE, &oldp) && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
     check("decommit", VirtualFree(vc, psz, MEM_DECOMMIT) && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
