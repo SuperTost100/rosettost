@@ -450,9 +450,8 @@ static void rt_wnd_vis_region(RtWnd *w, bool whole_window, RtRgn *out) {
 
 /* Window DCs: GetDC, GetWindowDC, BeginPaint. */
 static uint64_t rt_wnd_get_dc(uint64_t hwnd, bool whole, const RtRgn *extra_clip, bool paint) {
-    if (!hwnd || hwnd == g_desktop_hwnd) {
-        /* The screen DC, which the desktop window's is too: drawing on it has nowhere to go,
-           but reading metrics works. */
+    if (!hwnd) {
+        /* The screen DC: drawing on it has nowhere to go, but reading metrics works. */
         rt_gdi_lock();
         RtDC *dc; uint64_t h = rt_dc_new(RT_DC_INFO, &dc);
         if (dc) { dc->dev_w = 1920; dc->dev_h = 1080; }
