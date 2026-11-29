@@ -588,6 +588,21 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
         /* lengths may differ between the two forms; Windows allows overestimates here */
         return msg_unicode ? n : n * 3;
     }
+    case 0x0220u: { /* WM_MDICREATE: MDICREATESTRUCT szClass at 0, szTitle at 8 */
+        if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
+        uint8_t mc[56];
+        memcpy(mc, (const void *)(uintptr_t)lp, 56);
+        void *conv[2] = { NULL, NULL };
+        for (int i = 0; i < 2; i++) {
+            uint64_t v; memcpy(&v, mc + 8 * i, 8);
+            if (!v || RT_IS_INTRES(v)) continue;
+            conv[i] = msg_unicode ? (void *)rt_gui_w2a((const uint16_t *)(uintptr_t)v, -1) : (void *)rt_gui_a2w((const char *)(uintptr_t)v, -1);
+            v = (uint64_t)(uintptr_t)conv[i]; memcpy(mc + 8 * i, &v, 8);
+        }
+        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)mc, proc_unicode);
+        free(conv[0]); free(conv[1]);
+        return r;
+    }
     case WM_NCCREATE: case WM_CREATE: {
         /* CREATESTRUCT: lpszName at 56, lpszClass at 64 */
         if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
@@ -710,9 +725,16 @@ static void rt_wnd_default_client(RtWnd *w, RtRect *cr) {
     *cr = r;
 }
 
-static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
-                              uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
-                              uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
+static void rt_wnd_child_maximize(RtWnd *w, bool show);
+/* MDI children (mdi.c): created through their client, told before DestroyWindow takes them. */
+static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
+                                    uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t client, uint64_t menu,
+                                    uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title);
+static void rt_mdi_child_destroying(uint64_t hwnd);
+
+static uint64_t rt_wnd_create_one(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
+                                  uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
+                                  uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
     rt_wnd_lock();
     rt_wnd_tables_init();
     RtClass *k = rt_class_find(cls_name, cls_atom, hinst);
@@ -849,11 +871,23 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     }
     w = rt_wnd(hwnd);
     if (!w) return 0;
-    if (style & WS_VISIBLE) {
+    if (rt_wnd_is_child(w) && (style & WS_MAXIMIZE)) {
+        /* a child created maximized fills its parent's client area, shown or not */
+        rt_wnd_child_maximize(w, (style & WS_VISIBLE) != 0);
+    } else if (style & WS_VISIBLE) {
         int cmd = (style & WS_MAXIMIZE) ? 3 : (style & WS_MINIMIZE) ? 6 : 1;
         rt_wnd_show(w, rt_wnd_is_child(w) ? 5 : cmd);
     }
     return hwnd;
+}
+
+/* CreateWindowEx: windows with WS_EX_MDICHILD are made by their MDI client. */
+static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
+                              uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
+                              uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
+    if (exstyle & WS_EX_MDICHILD)
+        return rt_mdi_create_child(exstyle, cls_name, cls_atom, title, style, x, y, cx, cy, parent, menu, hinst, param, unicode, raw_cls, raw_title);
+    return rt_wnd_create_one(exstyle, cls_name, cls_atom, title, style, x, y, cx, cy, parent, menu, hinst, param, unicode, raw_cls, raw_title);
 }
 
 /* WM_NCCALCSIZE with the default computation and the window procedure's changes. */
@@ -913,6 +947,10 @@ static uint64_t rt_wnd_destroy(uint64_t hwnd) {
     if (w->destroying) return 1;
     if (rt_hook_cbt(4, hwnd, 0)) return 0; /* HCBT_DESTROYWND */
     w->destroying = true;
+    if (w->exstyle & WS_EX_MDICHILD) {
+        rt_mdi_child_destroying(hwnd);
+        if (!rt_wnd(hwnd)) return 1;
+    }
     /* Owned windows go first. */
     for (;;) {
         uint64_t owned = 0;
@@ -1029,6 +1067,12 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
     }
     if (flags & SWP_HIDEWINDOW) rt_wnd_focus_after_hide(w);
     if ((flags & SWP_SHOWWINDOW) && !rt_wnd_is_child(w) && !(flags & SWP_NOACTIVATE)) rt_wnd_activate(hwnd, false);
+    /* A child "activated" by SetWindowPos gets WM_CHILDACTIVATE, which DefMDIChildProc acts on. */
+    if (rt_wnd_is_child(w) && !(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW))) {
+        rt_msg_send(hwnd, WM_CHILDACTIVATE, 0, 0, true);
+        w = rt_wnd(hwnd);
+        if (!w) return;
+    }
     /* WM_WINDOWPOSCHANGED; its default sends WM_MOVE and WM_SIZE */
     v[0] = w->wr.l; v[1] = w->wr.t; v[2] = w->wr.r - w->wr.l; v[3] = w->wr.b - w->wr.t;
     uint32_t nf = flags;
@@ -1074,6 +1118,57 @@ static bool rt_wnd_set_minimized(RtWnd *w, bool on) {
     return true;
 }
 
+/* ---- maximized and minimized child windows ----
+   A maximized child fills its parent's client area with its borders outside it, or what
+   WM_GETMINMAXINFO makes of that (DefMDIChildProc keeps the default); a minimized one is a
+   small bar at the bottom of the parent. Both remember the rectangle to restore. */
+static void rt_wnd_child_maximize(RtWnd *w, bool show) {
+    uint64_t hwnd = w->hwnd;
+    RtWnd *p = rt_wnd(w->parent);
+    int pw = p ? p->cr.r - p->cr.l : 0, ph = p ? p->cr.b - p->cr.t : 0;
+    int b = rt_wnd_border(w->style, w->exstyle);
+    /* MINMAXINFO: ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptMaxTrackSize */
+    int32_t mmi[10] = { 0, 0, pw + 2 * b, ph + 2 * b, -b, -b, 0, 0, pw + 2 * b, ph + 2 * b };
+    rt_msg_send(hwnd, WM_GETMINMAXINFO, 0, (uint64_t)(uintptr_t)mmi, true);
+    w = rt_wnd(hwnd);
+    if (!w) return;
+    if (!w->maximized && !w->minimized) w->normal_rect = w->wr;
+    w->maximized = true; w->minimized = false;
+    w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
+    /* Showing maximized activates a child (WM_CHILDACTIVATE), unlike a plain SW_SHOW. */
+    uint32_t fl = SWP_NOZORDER | SWP_FRAMECHANGED | SWP_STATECHANGED | (show ? SWP_SHOWWINDOW : SWP_NOACTIVATE);
+    rt_wnd_set_pos(w, 0, mmi[4], mmi[5], mmi[2], mmi[3], fl);
+}
+static void rt_wnd_child_minimize(RtWnd *w) {
+    uint64_t hwnd = w->hwnd;
+    if (!w->maximized && !w->minimized) w->normal_rect = w->wr;
+    w->minimized = true; w->maximized = false;
+    w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
+    /* the first free place along the parent's bottom edge, left to right */
+    RtWnd *p = rt_wnd(w->parent);
+    int pw = p ? p->cr.r - p->cr.l : 0, ph = p ? p->cr.b - p->cr.t : 0;
+    const int iw = 160, ih = 24; /* SM_CXMINIMIZED, SM_CYMINIMIZED */
+    int per_row = RT_MAX(1, pw / iw), slot = 0;
+    for (bool taken = true; taken && slot < 256; ) {
+        taken = false;
+        RtRect r = rt_rect((slot % per_row) * iw, ph - (slot / per_row + 1) * ih, 0, 0);
+        rt_wnd_lock();
+        for (int c = p ? p->first_child : -1; c >= 0; c = g_wnds[c].next_sibling)
+            if (g_wnds[c].hwnd != hwnd && g_wnds[c].minimized && g_wnds[c].wr.l == r.l && g_wnds[c].wr.t == r.t) taken = true;
+        rt_wnd_unlock();
+        if (taken) slot++;
+    }
+    rt_wnd_set_pos(w, 0, (slot % per_row) * iw, ph - (slot / per_row + 1) * ih, iw, ih,
+                   SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_STATECHANGED);
+}
+static void rt_wnd_child_restore(RtWnd *w, bool activate) {
+    w->maximized = w->minimized = false;
+    w->style &= ~(uint32_t)(WS_MAXIMIZE | WS_MINIMIZE);
+    RtRect n = rt_rect_empty(w->normal_rect) ? w->wr : w->normal_rect;
+    rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t,
+                   SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_STATECHANGED | (activate ? 0 : SWP_NOACTIVATE));
+}
+
 static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
     if (!w) return false;
     uint64_t hwnd = w->hwnd;
@@ -1084,15 +1179,23 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
         w = rt_wnd(hwnd);
         if (!w) return was;
     }
+    if (rt_wnd_is_child(w)) {
+        switch (cmd) {
+        case 2: case 6: case 7: rt_wnd_child_minimize(w); return was;
+        case 3:
+            if (!(w->maximized && was)) rt_wnd_child_maximize(w, true);
+            return was;
+        case 1: case 4: case 9: /* SW_SHOWNORMAL, SW_SHOWNOACTIVATE and SW_RESTORE restore it */
+            if (w->maximized || w->minimized) { rt_wnd_child_restore(w, cmd != 4); return was; }
+            break;
+        default: break;
+        }
+    }
     uint32_t flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER;
     switch (cmd) {
     case 0: flags |= SWP_HIDEWINDOW | SWP_NOACTIVATE; break;
     case 2: case 6: case 7: /* minimize */
         flags |= SWP_SHOWWINDOW | SWP_NOACTIVATE;
-        if (rt_wnd_is_child(w)) {
-            w->minimized = true; w->maximized = false; w->style |= WS_MINIMIZE; w->style &= ~WS_MAXIMIZE;
-            break;
-        }
         rt_wnd_set_minimized(w, true);
         w = rt_wnd(hwnd);
         if (!w) return was;
@@ -1116,8 +1219,7 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
             RtRect n = w->normal_rect;
             if (!rt_rect_empty(n)) { rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t, SWP_NOZORDER | SWP_SHOWWINDOW); return was; }
         }
-        if (rt_wnd_is_child(w)) { w->minimized = false; w->style &= ~WS_MINIMIZE; }
-        else {
+        if (!rt_wnd_is_child(w)) {
             rt_wnd_set_minimized(w, false);
             w = rt_wnd(hwnd);
             if (!w) return was;

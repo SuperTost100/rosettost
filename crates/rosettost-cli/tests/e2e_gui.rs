@@ -156,6 +156,28 @@ fn x86_windows_dialogs_text_and_pixels_behave_like_win32() {
 }
 
 #[test]
+fn mdi_frames_clients_and_children_behave_like_win32() {
+    let tmp = fresh_dir("mdi");
+    let Some(bin) = build_fixture(&tmp, "gui_mdi_win64", &[]) else {
+        return;
+    };
+    assert_all_checks_passed(&run_headless(&bin), "gui_mdi=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The same MDI checks through the x86 adapters: MDICREATESTRUCT, CLIENTCREATESTRUCT and
+/// WM_MDIGETACTIVE's flag in their 32-bit layouts.
+#[test]
+fn x86_mdi_frames_clients_and_children_behave_like_win32() {
+    let tmp = fresh_dir("mdi_x86");
+    let Some(bin) = build_fixture_for("i686", &tmp, "gui_mdi_win64", &["-lmsvcrt"]) else {
+        return;
+    };
+    assert_all_checks_passed(&run_headless(&bin), "gui_mdi=ok");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn gdiplus_draws_measures_and_codes_like_win32() {
     let tmp = fresh_dir("gdiplus");
     let Some(bin) = build_fixture(&tmp, "gui_gdiplus_win64", &["-lgdiplus"]) else {
