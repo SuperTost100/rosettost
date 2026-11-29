@@ -168,19 +168,7 @@ impl Lifter for Arm64Lifter {
             }
             // Catch continuations: the function holding one resumes there, so decode it again
             // with the continuation as a start when normal control flow does not reach it.
-            let mut redo: BTreeSet<u32> = BTreeSet::new();
-            for &r in &interior {
-                let Some(lo) = eh_tables.handler_function_around(r) else {
-                    continue;
-                };
-                resume.entry(lo).or_default().insert(r);
-                if decoded_funcs
-                    .get(&lo)
-                    .is_some_and(|d| !d.insns.contains_key(&r))
-                {
-                    redo.insert(lo);
-                }
-            }
+            let redo = continuation_redos(&eh_tables, &interior, &mut resume, &decoded_funcs);
             interior.clear();
             if redo.is_empty() {
                 break;
@@ -251,6 +239,32 @@ impl Lifter for Arm64Lifter {
 
 /// Sends a decoded function's address references on: an address inside a function with a
 /// language handler is a catch continuation, anything else a weak function candidate.
+/// The functions to decode again for the catch continuations in `interior` (which are added to
+/// `resume`): those holding a new one they haven't decoded. A continuation asked for before and
+/// still missing (the function reached the instruction cap first) asks for nothing, or the
+/// same decode would be scheduled forever.
+fn continuation_redos(
+    eh_tables: &eh::EhTables,
+    interior: &BTreeSet<u32>,
+    resume: &mut BTreeMap<u32, BTreeSet<u32>>,
+    decoded_funcs: &BTreeMap<u32, DecodedFunction>,
+) -> BTreeSet<u32> {
+    let mut redo = BTreeSet::new();
+    for &r in interior {
+        let Some(lo) = eh_tables.handler_function_around(r) else {
+            continue;
+        };
+        if resume.entry(lo).or_default().insert(r)
+            && decoded_funcs
+                .get(&lo)
+                .is_some_and(|d| !d.insns.contains_key(&r))
+        {
+            redo.insert(lo);
+        }
+    }
+    redo
+}
+
 fn split_code_refs(
     eh_tables: &eh::EhTables,
     decoded: &DecodedFunction,
@@ -2811,6 +2825,32 @@ mod tests {
         let mut out = Vec::new();
         lift_arm64_word(&ctx, rva, insns[&rva], &mut out);
         out.join("\n")
+    }
+
+    /// A continuation the function's decode can't reach (it hit the instruction cap) asks for
+    /// one more decode, not one per pass.
+    #[test]
+    fn a_missing_continuation_is_retried_once() {
+        let eh_tables = eh::EhTables {
+            ranges: BTreeMap::from([(0x1000, 0x2000)]),
+            with_handler: BTreeSet::from([0x1000]),
+            ..Default::default()
+        };
+        let decoded = DecodedFunction {
+            insns: BTreeMap::from([(0x1000, 0xD65F_03C0)]),
+            jump_tables: BTreeMap::new(),
+            callees: Vec::new(),
+            code_refs: Vec::new(),
+            implausible: false,
+            data_refs: Vec::new(),
+        };
+        let decoded_funcs = BTreeMap::from([(0x1000, decoded)]);
+        let interior = BTreeSet::from([0x1100]);
+        let mut resume = BTreeMap::new();
+        let first = continuation_redos(&eh_tables, &interior, &mut resume, &decoded_funcs);
+        assert_eq!(first, BTreeSet::from([0x1000]));
+        let again = continuation_redos(&eh_tables, &interior, &mut resume, &decoded_funcs);
+        assert!(again.is_empty(), "{again:x?}");
     }
 
     /// The guest-setjmp record changes after `_setjmp` (a second setjmp in the function adds an
