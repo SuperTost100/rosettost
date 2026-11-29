@@ -152,17 +152,13 @@ static void rt_crt_install_stream(int idx, FILE *fp, int flag) {
     pthread_mutex_unlock(&g_crt_streams_mu);
 }
 
-/* fflush(NULL): every output stream; EOF and errno if any of them failed. */
+/* fflush(NULL): every output stream; EOF and errno if any of them failed. Every guest stream is
+   a host FILE, so the host's own fflush(NULL) reaches them all, under the host's lock of its
+   stream list, which keeps a stream another thread is closing from being flushed after it is
+   gone. */
 static int rt_crt_flush_all(void) {
-    int rc = 0;
-    for (int i = 0; i < RT_CRT_MAX_FILES; i++) {
-        if (g_crt_streams[i].in_use && g_crt_streams[i].fp && fflush(g_crt_streams[i].fp) != 0) {
-            rt_crt_fail_host(errno);
-            rc = -1;
-        }
-    }
-    if (fflush(NULL) != 0) { rt_crt_fail_host(errno); rc = -1; }
-    return rc;
+    if (fflush(NULL) != 0) { rt_crt_fail_host(errno); return -1; }
+    return 0;
 }
 
 /* Seeking drops what ungetwc pushed back and a half-written surrogate pair. */
@@ -369,6 +365,20 @@ static void rt_crt_share_forget(int fd) {
     pthread_mutex_lock(&g_open_files_mu);
     for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
         if (g_open_files[i].in_use && g_open_files[i].fd == fd) { g_open_files[i].in_use = false; break; }
+    }
+    pthread_mutex_unlock(&g_open_files_mu);
+}
+/* _dup2(a, b) closed b's file and made b another descriptor of a's: b's record goes, and b gets
+   a copy of a's, as DuplicateHandle gives a duplicate. */
+static void rt_crt_share_dup(int a, int b) {
+    pthread_mutex_lock(&g_open_files_mu);
+    int src = -1;
+    for (int i = 0; i < RT_MAX_OPEN_FILES; i++) {
+        if (g_open_files[i].in_use && g_open_files[i].fd == b) g_open_files[i].in_use = false;
+        else if (g_open_files[i].in_use && g_open_files[i].fd == a && src < 0) src = i;
+    }
+    for (int j = 0; src >= 0 && j < RT_MAX_OPEN_FILES; j++) {
+        if (!g_open_files[j].in_use) { g_open_files[j] = g_open_files[src]; g_open_files[j].fd = b; break; }
     }
     pthread_mutex_unlock(&g_open_files_mu);
 }
@@ -633,8 +643,10 @@ static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
     }
     char host[2048];
     if (!rt_crt_map_path(path, host, sizeof(host))) return 0;
+    /* The host freopen creates and truncates itself, so "w+" stays "w+" here (fopen opens the
+       descriptor first and wraps it in "r+"). */
     char hm[4];
-    snprintf(hm, sizeof(hm), "%s", rt_crt_host_mode(md));
+    snprintf(hm, sizeof(hm), "%s", (md.read && md.write && (md.wflags & RT_O_TRUNC)) ? "w+" : rt_crt_host_mode(md));
     if (md.wflags & RT_O_EXCL) strcat(hm, "x");
     uint32_t access = rt_crt_share_access(md.wflags), share = rt_crt_share_mode(RT_SH_DENYNO);
     int old_fd = fileno(fp);
@@ -643,6 +655,8 @@ static uint64_t rt_crt_freopen(const char *path, const char *mode, uint64_t g) {
     pthread_mutex_lock(&g_open_files_mu);
     if (rt_crt_share_conflict_locked(host, access, share)) {
         pthread_mutex_unlock(&g_open_files_mu);
+        /* The original stream is closed even when the new file can't be opened. */
+        rt_crt_fclose(g);
         rt_crt_fail(RT_WEACCES);
         return 0;
     }
