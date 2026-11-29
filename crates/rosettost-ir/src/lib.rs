@@ -261,7 +261,6 @@ fn crt_starts_processes(name: &str) -> bool {
 pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
     dll_lower.starts_with("api-ms-win-crt-")
         || dll_lower == "ucrtbase.dll"
-        || dll_lower == "ucrtbased.dll"
         || dll_lower == "crtdll.dll"
         || is_msvcrt_dll(dll_lower)
         || is_vcruntime_dll(dll_lower)
@@ -1571,6 +1570,10 @@ mod tests {
         ] {
             assert!(!is_crt_dll(other), "{other}");
         }
+        // The debug UCRT is not the UCRT: its imports must not reach the msvcrt-style entries
+        // (two-argument wcstok) that the catalog picks for non-UCRT names.
+        assert!(!is_crt_dll("ucrtbased.dll"));
+        assert!(lookup_api("ucrtbased.dll", &ImportSymbol::ByName("wcstok".into())).is_none());
         // A companion named like a CRT no longer takes the host's strlen.
         let strlen = ImportSymbol::ByName("strlen".into());
         assert!(lookup_api("msvcr_helper.dll", &strlen).is_none());
