@@ -249,6 +249,134 @@ static int fileop(UINT func, const WCHAR *from, const WCHAR *to, FILEOP_FLAGS fl
     return SHFileOperationW(&op);
 }
 
+/* Draws image i of il at (0, 0) of the 32x32 DIB px selected into dc, over a fill color. */
+static void draw_cell(HIMAGELIST il, int i, HDC dc, DWORD *px) {
+    for (int k = 0; k < 32 * 32; k++) px[k] = 0x00123456u;
+    ImageList_Draw(il, i, dc, 0, 0, ILD_NORMAL);
+    GdiFlush();
+}
+static HDC new_dib_dc(DWORD **px, HBITMAP *bm) {
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi;
+    zero(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = 32;
+    bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    *px = NULL;
+    *bm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)px, NULL, 0);
+    SelectObject(dc, *bm);
+    return dc;
+}
+static DWORD sysil_attr_index(const WCHAR *name, UINT flags) {
+    SHFILEINFOW f;
+    zero(&f, sizeof f);
+    if (!SHGetFileInfoW(name, FILE_ATTRIBUTE_NORMAL, &f, sizeof f, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | flags)) return (DWORD)-1;
+    return (DWORD)f.iIcon;
+}
+/* Looks up file types the list hasn't seen yet, which appends to both lists. */
+static volatile LONG g_sysil_adding;
+static DWORD WINAPI sysil_adder(void *arg) {
+    (void)arg;
+    WCHAR name[32];
+    for (int k = 0; k < 600; k++) {
+        wsprintfW(name, L"f.grow%d", k);
+        sysil_attr_index(name, 0);
+    }
+    InterlockedExchange(&g_sysil_adding, 0);
+    return 0;
+}
+
+/* The system image list: SHGetFileInfo(SHGFI_SYSICONINDEX) returns the process's small or large
+   list and the item's index in it, the same in both and the same for items of one kind, as file
+   managers such as 7-Zip's use it for their list views. */
+static void test_system_image_list(void) {
+    make_file(L"sysil_a.txt", "a");
+    make_file(L"sysil_b.txt", "b");
+    static WCHAR a[MAX_PATH], b[MAX_PATH];
+    in_dir(a, L"sysil_a.txt");
+    in_dir(b, L"sysil_b.txt");
+    /* the first lookup finds one image-list slot free, too few for both lists; once more are free,
+       lookups work */
+    static HIMAGELIST fill[1100];
+    int nfill = 0;
+    while (nfill < 1100 && (fill[nfill] = ImageList_Create(1, 1, ILC_COLOR32, 1, 1))) nfill++;
+    if (nfill) ImageList_Destroy(fill[--nfill]);
+    static SHFILEINFOW fp, fi;
+    zero(&fp, sizeof fp);
+    SHGetFileInfoW(a, 0, &fp, sizeof fp, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    while (nfill) ImageList_Destroy(fill[--nfill]);
+    static SHFILEINFOW fa, fb, fd, fl, fv;
+    zero(&fa, sizeof fa); zero(&fb, sizeof fb); zero(&fd, sizeof fd); zero(&fl, sizeof fl); zero(&fv, sizeof fv);
+    HIMAGELIST small = (HIMAGELIST)SHGetFileInfoW(a, 0, &fa, sizeof fa, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST small2 = (HIMAGELIST)SHGetFileInfoW(b, 0, &fb, sizeof fb, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST small3 = (HIMAGELIST)SHGetFileInfoW(g_dir, 0, &fd, sizeof fd, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST large = (HIMAGELIST)SHGetFileInfoW(a, 0, &fl, sizeof fl, SHGFI_SYSICONINDEX);
+    HIMAGELIST virt = (HIMAGELIST)SHGetFileInfoW(L"nowhere.txt", FILE_ATTRIBUTE_NORMAL, &fv, sizeof fv,
+                                                SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    check("sysil_small", small != NULL && small2 == small && small3 == small && virt == small && large != NULL && large != small);
+    int cx = 0, cy = 0, lx = 0, ly = 0;
+    check("sysil_sizes", ImageList_GetIconSize(small, &cx, &cy) && cx == GetSystemMetrics(SM_CXSMICON) && cy == GetSystemMetrics(SM_CYSMICON) &&
+                             ImageList_GetIconSize(large, &lx, &ly) && lx == GetSystemMetrics(SM_CXICON));
+    check("sysil_same_kind_same_index", fa.iIcon == fb.iIcon && fv.iIcon == fa.iIcon && fl.iIcon == fa.iIcon);
+    check("sysil_folder_differs", fd.iIcon != fa.iIcon);
+    check_num("sysil_indexes_in_list", ImageList_GetImageCount(small) > fa.iIcon && ImageList_GetImageCount(small) > fd.iIcon &&
+              ImageList_GetImageCount(large) == ImageList_GetImageCount(small), (unsigned)ImageList_GetImageCount(small));
+    /* asking for the icon too keeps the index */
+    zero(&fi, sizeof fi);
+    SHGetFileInfoW(g_dir, 0, &fi, sizeof fi, SHGFI_SYSICONINDEX | SHGFI_ICON | SHGFI_SMALLICON);
+    check_num("sysil_icon_keeps_index", fi.iIcon == fd.iIcon && fi.hIcon != NULL, (unsigned)fi.iIcon);
+    if (fi.hIcon) DestroyIcon(fi.hIcon);
+    /* the type comes from the last path component, whichever slash ends the folder */
+    DWORD s1 = sysil_attr_index(L"more.files\\noext", SHGFI_SMALLICON), s2 = sysil_attr_index(L"more.files/noext", SHGFI_SMALLICON);
+    check_num("sysil_last_component", s1 != (DWORD)-1 && s1 == s2 && s2 == sysil_attr_index(L"plain", SHGFI_SMALLICON), s2);
+    /* the icon draws */
+    static DWORD ref[32 * 32];
+    DWORD *px;
+    HBITMAP bm;
+    HDC dc = new_dib_dc(&px, &bm);
+    draw_cell(small, fd.iIcon, dc, px);
+    int changed = 0;
+    for (int i = 0; i < 32 * 32; i++) if ((px[i] & 0xFFFFFFu) != 0x00123456u) changed++;
+    check_num("sysil_icon_draws", changed > 20, (unsigned)changed);
+    /* attribute-only lookups (7-Zip's) show the type's icon, where the host has file types */
+    if (!GetEnvironmentVariableW(L"ROSETTOST_TEST_NO_ASSOC", NULL, 0)) {
+        draw_cell(small, (int)sysil_attr_index(L"pic.png", SHGFI_SMALLICON), dc, px);
+        for (int i = 0; i < 32 * 32; i++) ref[i] = px[i];
+        draw_cell(small, (int)sysil_attr_index(L"doc.rtf", SHGFI_SMALLICON), dc, px);
+        check("sysil_type_icons_by_extension", bytes_differ(ref, px, sizeof ref));
+    }
+    /* a type whose icon can't be made in one size is added to neither list, and the next ones
+       still get the same index in both */
+    static HICON icons[8300];
+    BYTE andb[4] = {0xFF, 0xFF, 0xFF, 0xFF}, xorb[4] = {0, 0, 0, 0};
+    int nic = 0;
+    while (nic < 8300 && (icons[nic] = CreateIcon(NULL, 1, 1, 1, 1, andb, xorb))) nic++;
+    if (nic) DestroyIcon(icons[--nic]);
+    sysil_attr_index(L"x.sysilfull", SHGFI_SMALLICON);
+    while (nic) DestroyIcon(icons[--nic]);
+    DWORD next = sysil_attr_index(L"x.sysilnext", SHGFI_SMALLICON);
+    check_num("sysil_counts_stay_equal", next != (DWORD)-1 && ImageList_GetImageCount(small) == ImageList_GetImageCount(large) &&
+              (int)next < ImageList_GetImageCount(small), next);
+    /* drawing from the list while another thread grows it */
+    draw_cell(large, fd.iIcon, dc, px);
+    for (int i = 0; i < 32 * 32; i++) ref[i] = px[i];
+    g_sysil_adding = 1;
+    HANDLE t = CreateThread(NULL, 0, sysil_adder, NULL, 0, NULL);
+    int draws = 0, wrong = 0;
+    while (g_sysil_adding) {
+        draw_cell(large, fd.iIcon, dc, px);
+        draws++;
+        if (bytes_differ(ref, px, sizeof ref)) wrong++;
+    }
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    check_num("sysil_draws_while_growing", t && draws > 0 && wrong == 0, (unsigned)wrong);
+    DeleteDC(dc);
+    DeleteObject(bm);
+}
+
 static void test_file_operations(void) {
     make_file(L"a.txt", "hello");
     { WCHAR p[MAX_PATH]; in_dir(p, L"sub"); CreateDirectoryW(p, NULL); }
@@ -968,6 +1096,7 @@ void entry(void) {
     test_windows(main);
     test_drag_drop(main);
     test_system();
+    test_system_image_list();
     DestroyWindow(main);
     finish("gui_shell_ole");
 }
