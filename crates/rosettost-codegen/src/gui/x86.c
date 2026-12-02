@@ -475,6 +475,8 @@ static RtX86MsgLay rt_x86_msg_layout(uint64_t hwnd, uint32_t msg, uint64_t wp, b
     case WM_GETDLGCODE: l = RT_XLS(RT_X86_D_MSG, RT_X86_IN); break;
     case 0x004Au /* WM_COPYDATA */: l = RT_XLS("zdp", RT_X86_IN); break;
     case WM_NOTIFY: l = RT_XLS(RT_X86_D_NMHDR, RT_X86_INOUT); break;
+    case 0x0220u: l = RT_XLS("otmd5l", RT_X86_IN); break; /* WM_MDICREATE: MDICREATESTRUCT */
+    case 0x0229u: l = RT_XLR(4, RT_X86_OUT); break; /* WM_MDIGETACTIVE: BOOL *maximized */
     /* edit controls */
     case 0x00B0u: case 0x0140u: case 0x00E3u: l = RT_XLR(4, RT_X86_OUT); break; /* EM_GETSEL, CB_GETEDITSEL, SBM_GETRANGE: *end */
     case 0x00B2u: l = RT_XLR(16, RT_X86_OUT); break; /* EM_GETRECT */

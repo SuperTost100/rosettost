@@ -13,7 +13,7 @@
      wnd.c      classes, windows, positions, styles, properties, enumeration
      msg.c      message queues, sending and posting, painting, timers, hooks, input state
      cocoa.c    NSApplication, NSWindow and event translation (macOS only)
-     ...        menus, resources, dialogs, controls, comctl32, common dialogs, shell, imm32
+     ...        menus, resources, dialogs, MDI, controls, comctl32, common dialogs, shell, imm32
 
    Lowerings are defined with the RT_GUI_API macro below; the code generator only emits
    bodies for symbols the GUI glue does not define. Logical units are pixels at 96 DPI, which

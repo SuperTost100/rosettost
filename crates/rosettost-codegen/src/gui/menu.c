@@ -243,6 +243,12 @@ static uint64_t rt_sysmenu_of(uint64_t hwnd) {
     for (int i = 0; i < RT_MAX_SYSMENUS; i++) if (g_sysmenus[i].hwnd == hwnd) return g_sysmenus[i].menu;
     return 0;
 }
+/* Whether system command `sc` is enabled in `hwnd`'s system menu: true unless the app took
+   the menu with GetSystemMenu and grayed or disabled that item. */
+static bool rt_sysmenu_item_enabled(uint64_t hwnd, uint32_t sc) {
+    RtMenuItem *it = rt_menu_find(rt_menu(rt_sysmenu_of(hwnd)), sc, false, NULL, NULL);
+    return !it || !(it->state & (MF_GRAYED | MF_DISABLED));
+}
 static void rt_menu_window_gone(uint64_t hwnd) {
     for (int i = 0; i < RT_MAX_SYSMENUS; i++) if (g_sysmenus[i].hwnd == hwnd) { rt_menu_destroy(g_sysmenus[i].menu); g_sysmenus[i].hwnd = 0; }
 }

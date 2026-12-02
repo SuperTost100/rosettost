@@ -49,6 +49,7 @@ pub const GUI_SOURCES: &[(&str, &str)] = &[
     ("edit.c", include_str!("gui/edit.c")),
     ("listbox.c", include_str!("gui/listbox.c")),
     ("dialog.c", include_str!("gui/dialog.c")),
+    ("mdi.c", include_str!("gui/mdi.c")),
     ("msgbox.c", include_str!("gui/msgbox.c")),
     ("stubs.c", include_str!("gui/stubs.c")),
     ("api.c", include_str!("gui/api.c")),
