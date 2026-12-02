@@ -313,6 +313,54 @@ static uint32_t rt_co_create_instance(uint64_t ppv) {
     return RT_REGDB_E_CLASSNOTREG;
 }
 
+/* CoLockObjectExternal(punk, fLock, fLastUnlockReleases): a lock holds a strong reference on the
+   object until the matching unlock; an unlock without a lock changes nothing. The last unlock
+   gives back the last reference held, as fLastUnlockReleases asks. An object is known by its COM
+   identity, the IUnknown pointer that QueryInterface returns for every interface on the same
+   object (Microsoft's "Rules for Implementing QueryInterface"), so a lock taken through one
+   interface is undone through another. The reference that QueryInterface takes is the lock's
+   own, held before the count says the object is locked.
+   shortcut: locks are counted for up to 256 objects at once. */
+typedef struct { uint64_t obj; uint32_t locks; } RtComLock;
+static RtComLock g_com_locks[256];
+static pthread_mutex_t g_com_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static const uint8_t k_iid_iunknown[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
+/* The object's IUnknown identity, with a reference taken on it; the pointer itself (with a
+   reference taken) when QueryInterface refuses IUnknown, which a COM object never should. */
+static uint64_t rt_com_identity(CpuState *c, uint64_t obj) {
+    uint64_t out = 0;
+    uint64_t qi = RT_OLE_RDP(RT_OLE_RDP(obj));
+    uint32_t hr = (uint32_t)rt_guest_call4(c, qi, obj, (uint64_t)(uintptr_t)k_iid_iunknown, (uint64_t)(uintptr_t)&out, 0);
+    if ((hr & 0x80000000u) || !out) {
+        rt_com_call(c, obj, 1);
+        return obj;
+    }
+    return out;
+}
+static uint32_t rt_co_lock_object_external(CpuState *c, uint64_t obj, bool lock) {
+    if (!obj) return RT_OLE_E_INVALIDARG;
+    uint64_t id = rt_com_identity(c, obj);
+    pthread_mutex_lock(&g_com_lock_mu);
+    RtComLock *e = NULL, *free_slot = NULL;
+    for (int i = 0; i < 256 && !e; i++) {
+        if (g_com_locks[i].obj == id) e = &g_com_locks[i];
+        else if (!g_com_locks[i].obj && !free_slot) free_slot = &g_com_locks[i];
+    }
+    if (lock) {
+        if (!e) e = free_slot;
+        if (e) { e->obj = id; e->locks++; }
+        pthread_mutex_unlock(&g_com_lock_mu);
+        if (!e) { rt_com_call(c, id, 2); return RT_OLE_E_OUTOFMEMORY; }
+        return RT_S_OK; /* the identity's reference is the lock's */
+    }
+    bool held = e && e->locks;
+    if (held && --e->locks == 0) e->obj = 0;
+    pthread_mutex_unlock(&g_com_lock_mu);
+    rt_com_call(c, id, 2); /* the reference rt_com_identity took */
+    if (held) rt_com_call(c, id, 2); /* the lock's */
+    return RT_S_OK;
+}
+
 /* StringFromGUID2(rguid, buf, cch): "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}", 39 units with the
    NUL, or 0 when the buffer is smaller. */
 static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cch) {
@@ -687,6 +735,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         // OleInitialize lives in the GUI glue. CLSIDFromProgID(progid, clsid),
         // StringFromGUID2(rguid, lpsz, cchMax), CoCreateGuid(pguid).
+        "rt_api_co_lock_object_external" => {
+            "c->rax = rt_co_lock_object_external(c, c->rcx, (uint32_t)c->rdx != 0);"
+        }
         "rt_api_clsid_from_prog_id" => {
             "c->rax = rt_clsid_from_progid(c->rcx, (uint8_t*)(uintptr_t)c->rdx);"
         }
