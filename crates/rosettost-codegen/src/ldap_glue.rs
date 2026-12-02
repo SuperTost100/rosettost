@@ -99,43 +99,157 @@ typedef struct {
 } RtLdapBer;
 
 /* --- Errors --- */
-/* LdapMapErrorToWin32: the closest Win32 error for each LDAP code (the table of Wine's
-   wldap32); codes past the table map to ERROR_DS_GENERIC_ERROR. */
-static const uint16_t g_ldap_win32[98] = {
-    0, 110, 124, 1460, 234, 8341, 8341, 5, 5, 234, 234, 1816, 1003, 8341, 8341, 8341,
-    87, 8341, 87, 87, 183, 123, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341,
-    2, 8341, 87, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341,
-    5, 1323, 5, 170, 55, 1003, 8341, 8341, 8341, 8341, 8341, 8341, 8261, 8262, 8341, 8341,
-    87, 87, 1003, 5, 183, 5, 122, 1003, 8341, 8341, 8341, 8341, 8341, 8341, 8341, 8341,
-    8341, 58, 8341, 59, 59, 1053, 1323, 87, 1223, 87, 8, 1225, 1003, 1168, 234, 234,
-    8341, 8341,
-};
-static uint32_t rt_ldap_map_win32(uint32_t e) { return e < 98u ? g_ldap_win32[e] : 8341u; }
+/* LdapMapErrorToWin32 returns "the closest Win32 error code" for an LDAP code (Microsoft's
+   LdapMapErrorToWin32 page). The pairs are the ones Microsoft documents for the ADSI LDAP
+   provider, which maps every LDAP code to a Win32 error ("Win32 Error Codes",
+   learn.microsoft.com/windows/win32/adsi/win32-error-codes): eleven codes take a general
+   Win32 error and the others the ERROR_DS_* error named after the same LDAP result. Four
+   codes are not on that page: the sort and offset errors take the winerror.h ERROR_DS_*
+   code of the same name, and LDAP_SASL_BIND_IN_PROGRESS and LDAP_VIRTUAL_LIST_VIEW_ERROR,
+   which have none, give ERROR_DS_GENERIC_ERROR like every code without a meaning. */
+static uint32_t rt_ldap_map_win32(uint32_t e) {
+    switch (e) {
+    /* General Win32 errors. */
+    case 0x00: return 0;     /* LDAP_SUCCESS: NO_ERROR */
+    case 0x09: return 234;   /* LDAP_PARTIAL_RESULTS: ERROR_MORE_DATA */
+    case 0x31: return 1326;  /* LDAP_INVALID_CREDENTIALS: ERROR_LOGON_FAILURE */
+    case 0x32: return 5;     /* LDAP_INSUFFICIENT_RIGHTS: ERROR_ACCESS_DENIED */
+    case 0x44: return 5010;  /* LDAP_ALREADY_EXISTS: ERROR_OBJECT_ALREADY_EXISTS */
+    case 0x50: return 31;    /* LDAP_OTHER: ERROR_GEN_FAILURE */
+    case 0x55: return 1460;  /* LDAP_TIMEOUT: ERROR_TIMEOUT */
+    case 0x58: return 1223;  /* LDAP_USER_CANCELLED: ERROR_CANCELLED */
+    case 0x5a: return 8;     /* LDAP_NO_MEMORY: ERROR_NOT_ENOUGH_MEMORY */
+    case 0x5b: return 1225;  /* LDAP_CONNECT_ERROR: ERROR_CONNECTION_REFUSED */
+    case 0x5f: return 234;   /* LDAP_MORE_RESULTS_TO_RETURN: ERROR_MORE_DATA */
+    /* Directory service errors, ERROR_DS_<name>. */
+    case 0x01: return 8224;  /* LDAP_OPERATIONS_ERROR: OPERATIONS_ERROR */
+    case 0x02: return 8225;  /* LDAP_PROTOCOL_ERROR: PROTOCOL_ERROR */
+    case 0x03: return 8226;  /* LDAP_TIMELIMIT_EXCEEDED: TIMELIMIT_EXCEEDED */
+    case 0x04: return 8227;  /* LDAP_SIZELIMIT_EXCEEDED: SIZELIMIT_EXCEEDED */
+    case 0x05: return 8229;  /* LDAP_COMPARE_FALSE: COMPARE_FALSE */
+    case 0x06: return 8230;  /* LDAP_COMPARE_TRUE: COMPARE_TRUE */
+    case 0x07: return 8231;  /* LDAP_AUTH_METHOD_NOT_SUPPORTED: AUTH_METHOD_NOT_SUPPORTED */
+    case 0x08: return 8232;  /* LDAP_STRONG_AUTH_REQUIRED: STRONG_AUTH_REQUIRED */
+    case 0x0a: return 8235;  /* LDAP_REFERRAL: REFERRAL */
+    case 0x0b: return 8228;  /* LDAP_ADMIN_LIMIT_EXCEEDED: ADMIN_LIMIT_EXCEEDED */
+    case 0x0c: return 8236;  /* LDAP_UNAVAILABLE_CRIT_EXTENSION: UNAVAILABLE_CRIT_EXTENSION */
+    case 0x0d: return 8237;  /* LDAP_CONFIDENTIALITY_REQUIRED: CONFIDENTIALITY_REQUIRED */
+    case 0x10: return 8202;  /* LDAP_NO_SUCH_ATTRIBUTE: NO_ATTRIBUTE_OR_VALUE */
+    case 0x11: return 8204;  /* LDAP_UNDEFINED_TYPE: ATTRIBUTE_TYPE_UNDEFINED */
+    case 0x12: return 8238;  /* LDAP_INAPPROPRIATE_MATCHING: INAPPROPRIATE_MATCHING */
+    case 0x13: return 8239;  /* LDAP_CONSTRAINT_VIOLATION: CONSTRAINT_VIOLATION */
+    case 0x14: return 8205;  /* LDAP_ATTRIBUTE_OR_VALUE_EXISTS: ATTRIBUTE_OR_VALUE_EXISTS */
+    case 0x15: return 8203;  /* LDAP_INVALID_SYNTAX: INVALID_ATTRIBUTE_SYNTAX */
+    case 0x20: return 8240;  /* LDAP_NO_SUCH_OBJECT: NO_SUCH_OBJECT */
+    case 0x21: return 8241;  /* LDAP_ALIAS_PROBLEM: ALIAS_PROBLEM */
+    case 0x22: return 8242;  /* LDAP_INVALID_DN_SYNTAX: INVALID_DN_SYNTAX */
+    case 0x23: return 8243;  /* LDAP_IS_LEAF: IS_LEAF */
+    case 0x24: return 8244;  /* LDAP_ALIAS_DEREF_PROBLEM: ALIAS_DEREF_PROBLEM */
+    case 0x30: return 8233;  /* LDAP_INAPPROPRIATE_AUTH: INAPPROPRIATE_AUTH */
+    case 0x33: return 8206;  /* LDAP_BUSY: BUSY */
+    case 0x34: return 8207;  /* LDAP_UNAVAILABLE: UNAVAILABLE */
+    case 0x35: return 8245;  /* LDAP_UNWILLING_TO_PERFORM: UNWILLING_TO_PERFORM */
+    case 0x36: return 8246;  /* LDAP_LOOP_DETECT: LOOP_DETECT */
+    case 0x3c: return 8261;  /* LDAP_SORT_CONTROL_MISSING: SORT_CONTROL_MISSING (not on the page) */
+    case 0x3d: return 8262;  /* LDAP_OFFSET_RANGE_ERROR: OFFSET_RANGE_ERROR (not on the page) */
+    case 0x40: return 8247;  /* LDAP_NAMING_VIOLATION: NAMING_VIOLATION */
+    case 0x41: return 8212;  /* LDAP_OBJECT_CLASS_VIOLATION: OBJ_CLASS_VIOLATION */
+    case 0x42: return 8213;  /* LDAP_NOT_ALLOWED_ON_NONLEAF: CANT_ON_NON_LEAF */
+    case 0x43: return 8214;  /* LDAP_NOT_ALLOWED_ON_RDN: CANT_ON_RDN */
+    case 0x45: return 8215;  /* LDAP_NO_OBJECT_CLASS_MODS: CANT_MOD_OBJ_CLASS */
+    case 0x46: return 8248;  /* LDAP_RESULTS_TOO_LARGE: OBJECT_RESULTS_TOO_LARGE */
+    case 0x47: return 8249;  /* LDAP_AFFECTS_MULTIPLE_DSAS: AFFECTS_MULTIPLE_DSAS */
+    case 0x51: return 8250;  /* LDAP_SERVER_DOWN: SERVER_DOWN */
+    case 0x52: return 8251;  /* LDAP_LOCAL_ERROR: LOCAL_ERROR */
+    case 0x53: return 8252;  /* LDAP_ENCODING_ERROR: ENCODING_ERROR */
+    case 0x54: return 8253;  /* LDAP_DECODING_ERROR: DECODING_ERROR */
+    case 0x56: return 8234;  /* LDAP_AUTH_UNKNOWN: AUTH_UNKNOWN */
+    case 0x57: return 8254;  /* LDAP_FILTER_ERROR: FILTER_UNKNOWN */
+    case 0x59: return 8255;  /* LDAP_PARAM_ERROR: PARAM_ERROR */
+    case 0x5c: return 8256;  /* LDAP_NOT_SUPPORTED: NOT_SUPPORTED */
+    case 0x5d: return 8258;  /* LDAP_CONTROL_NOT_FOUND: CONTROL_NOT_FOUND */
+    case 0x5e: return 8257;  /* LDAP_NO_RESULTS_RETURNED: NO_RESULTS_RETURNED */
+    case 0x60: return 8259;  /* LDAP_CLIENT_LOOP: CLIENT_LOOP */
+    case 0x61: return 8260;  /* LDAP_REFERRAL_LIMIT_EXCEEDED: REFERRAL_LIMIT_EXCEEDED */
+    /* LDAP_SASL_BIND_IN_PROGRESS, LDAP_VIRTUAL_LIST_VIEW_ERROR and unknown codes. */
+    default: return 8341;    /* ERROR_DS_GENERIC_ERROR */
+    }
+}
 
-/* ldap_err2string texts; codes without one give an empty string, codes past the table
-   "Local Error". */
-static const char *const g_ldap_err_text[98] = {
-    "Success", "Operations Error", "Protocol Error", "Time Limit Exceeded", "Size Limit Exceeded",
-    "Compare False", "Compare True", "Authentication Method Not Supported",
-    "Strong Authentication Required", "Referral (v2)", "Referral", "Administration Limit Exceeded",
-    "Unavailable Critical Extension", "Confidentiality Required", "SASL Bind in Progress", "",
-    "No Such Attribute", "Undefined Type", "Inappropriate Matching", "Constraint Violation",
-    "Attribute Or Value Exists", "Invalid Syntax", "", "", "", "", "", "", "", "", "", "",
-    "No Such Object", "Alias Problem", "Invalid DN Syntax", "Is Leaf", "Alias Dereference Problem",
-    "", "", "", "", "", "", "", "", "", "", "",
-    "Inappropriate Authentication", "Invalid Credentials", "Insufficient Rights", "Busy",
-    "Unavailable", "Unwilling To Perform", "Loop Detected", "", "", "", "", "",
-    "Sort Control Missing", "Index range error", "", "",
-    "Naming Violation", "Object Class Violation", "Not allowed on Non-leaf", "Not allowed on RDN",
-    "Already Exists", "No Object Class Mods", "Results Too Large", "Affects Multiple DSAs",
-    "", "", "", "", "", "", "", "",
-    "Other", "Server Down", "Local Error", "Encoding Error", "Decoding Error", "Timeout",
-    "Auth Unknown", "Filter Error", "User Canceled", "Parameter Error", "No Memory",
-    "Can't connect to the LDAP server", "Operation not supported by this version of the LDAP protocol",
-    "Specified control was not found in message", "No result present in message",
-    "More results returned", "Loop while handling referrals", "Referral hop limit exceeded",
-};
-static const char *rt_ldap_err2string(uint32_t e) { return e < 98u ? g_ldap_err_text[e] : "Local Error"; }
+/* ldap_err2string texts, written from the result descriptions in RFC 4511 (section 4.1.9 and
+   appendix A) and, for the client's own errors (0x51 and up) and the codes RFC 4511 doesn't
+   define, from Microsoft's LDAP "Return Values" list. A code without a meaning gets
+   "Unknown LDAP error" rather than NULL or an empty string: Microsoft's ldap_err2string page
+   says to pass it any LDAP code, and callers often print the result without checking it. */
+static const char *rt_ldap_err2string(uint32_t e) {
+    switch (e) {
+    /* Server results (RFC 4511). */
+    case 0x00: return "Success";
+    case 0x01: return "Operations error: the request is out of sequence";
+    case 0x02: return "Protocol error: the server could not parse the request";
+    case 0x03: return "The time limit for the operation was exceeded";
+    case 0x04: return "The size limit for the operation was exceeded";
+    case 0x05: return "The compared value does not match";
+    case 0x06: return "The compared value matches";
+    case 0x07: return "The authentication method is not supported";
+    case 0x08: return "A stronger authentication method is required";
+    case 0x09: return "Partial results and referrals were returned";
+    case 0x0a: return "The server returned a referral to another server";
+    case 0x0b: return "An administrative limit on the server was exceeded";
+    case 0x0c: return "A critical control is not available on the server";
+    case 0x0d: return "The server requires a confidential connection";
+    case 0x0e: return "The SASL bind needs another step";
+    case 0x10: return "The attribute does not exist in the entry";
+    case 0x11: return "The attribute type is not defined";
+    case 0x12: return "The matching rule does not apply to the attribute";
+    case 0x13: return "A constraint on an attribute value was violated";
+    case 0x14: return "The attribute or value already exists";
+    case 0x15: return "The attribute value has an invalid syntax";
+    case 0x20: return "The object does not exist";
+    case 0x21: return "An alias is not valid";
+    case 0x22: return "The distinguished name has an invalid syntax";
+    case 0x23: return "The object is a leaf";
+    case 0x24: return "An alias could not be dereferenced";
+    case 0x30: return "The authentication is not appropriate for the request";
+    case 0x31: return "The credentials are not valid";
+    case 0x32: return "The caller has insufficient access rights";
+    case 0x33: return "The server is busy";
+    case 0x34: return "The server is unavailable";
+    case 0x35: return "The server is unwilling to perform the operation";
+    case 0x36: return "The server detected a loop";
+    case 0x3c: return "The server requires a sort control for this search";
+    case 0x3d: return "The requested offset is out of range";
+    case 0x40: return "The name violates the naming rules";
+    case 0x41: return "The change violates the object class rules";
+    case 0x42: return "The operation is not allowed on an object that has children";
+    case 0x43: return "The operation is not allowed on the relative distinguished name";
+    case 0x44: return "The object already exists";
+    case 0x45: return "The object class of the entry cannot be changed";
+    case 0x46: return "The results are too large";
+    case 0x47: return "The operation would affect more than one directory server";
+    case 0x4c: return "The virtual list view operation failed";
+    case 0x50: return "Other error";
+    /* Errors the client itself returns. */
+    case 0x51: return "The LDAP server cannot be reached";
+    case 0x52: return "A local error occurred in the client";
+    case 0x53: return "The request could not be encoded";
+    case 0x54: return "The response could not be decoded";
+    case 0x55: return "The operation timed out";
+    case 0x56: return "An unknown authentication error occurred";
+    case 0x57: return "The search filter is not valid";
+    case 0x58: return "The operation was canceled";
+    case 0x59: return "A parameter is not valid";
+    case 0x5a: return "Out of memory";
+    case 0x5b: return "The connection to the server could not be made";
+    case 0x5c: return "The operation is not supported";
+    case 0x5d: return "The control was not found";
+    case 0x5e: return "No results were returned";
+    case 0x5f: return "More results are to come";
+    case 0x60: return "A loop was detected while following referrals";
+    case 0x61: return "The referral hop limit was exceeded";
+    default: return "Unknown LDAP error";
+    }
+}
 static const uint16_t *rt_ldap_err2string_w(uint32_t e) {
     static _Thread_local uint16_t buf[96];
     rt_utf8_to_utf16_n(rt_ldap_err2string(e), -1, buf, 96);
