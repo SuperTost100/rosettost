@@ -73,7 +73,7 @@ Go programs are translated resumable and get a few environment defaults, which [
 
 Notepad++ reads its XML configuration from the folder of its `.exe`, and `convert` doesn't copy those files into the bundle yet. Copy them next to the binary in `Contents/MacOS/` by hand.
 
-Rosettost draws these apps' windows, dialogs and controls the Windows way inside AppKit windows, and puts their menus in the Mac menu bar.
+Rosettost draws these apps' windows, resource dialogs and controls the Windows way inside AppKit windows, shows their file dialogs as Mac open and save panels, and puts their menus in the Mac menu bar.
 
 <table>
   <tr>
