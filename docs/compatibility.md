@@ -73,6 +73,26 @@ Go programs are translated resumable and get a few environment defaults, which [
 
 Notepad++ reads its XML configuration from the folder of its `.exe`, and `convert` doesn't copy those files into the bundle yet. Copy them next to the binary in `Contents/MacOS/` by hand.
 
+Rosettost draws these apps' windows, dialogs and controls the Windows way inside AppKit windows, and puts their menus in the Mac menu bar.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img alt="PuTTYgen running as a native Mac app, right after generating a 2048-bit RSA key with the comment demo-key and its SHA256 fingerprint." src="screenshots/puttygen-light.png">
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="screenshots/notepad2-dark.png">
+        <img alt="Notepad2 running as a native Mac app, editing a hello.c file with C syntax highlighting, the toolbar and the status bar." src="screenshots/notepad2-light.png">
+      </picture>
+    </td>
+  </tr>
+  <tr>
+    <td>PuTTYgen after generating an RSA key.</td>
+    <td>Notepad2 editing a C file.</td>
+  </tr>
+</table>
+
 ## Architectures
 
 Windows x64 (AMD64) is the main target. Windows ARM64 (AArch64) and Windows x86 (32-bit) work for the apps above and are less complete.
