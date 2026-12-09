@@ -1205,6 +1205,34 @@ static uint32_t rt_nt_status_to_dos(uint32_t st) {
     }
 }
 
+/* FILE_WRITE_TO_END_OF_FILE: the end is found and written in one step, so two handles appending
+   at once both keep their data. The write goes through a second descriptor of the same file
+   opened with O_APPEND, which leaves the handle's own flags (and its offset writes) alone; the
+   handle's position then moves to the end, as after any synchronous write. A file that can't be
+   reopened (a pipe, or one renamed in the meantime) falls back to seeking to the end. */
+static ssize_t rt_nt_append(int fd, const void *buf, uint32_t len) {
+    struct stat sb, ab;
+    int afd = -1;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) {
+#ifdef __APPLE__
+        char p[MAXPATHLEN];
+        if (fcntl(fd, F_GETPATH, p) != -1) afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#else
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#endif
+        if (afd >= 0 && (fstat(afd, &ab) != 0 || ab.st_dev != sb.st_dev || ab.st_ino != sb.st_ino)) { close(afd); afd = -1; }
+    }
+    if (afd < 0) return (lseek(fd, 0, SEEK_END) < 0 && errno != ESPIPE) ? -1 : write(fd, buf, len);
+    ssize_t n = write(afd, buf, len);
+    int e = errno;
+    close(afd);
+    if (n >= 0) lseek(fd, 0, SEEK_END);
+    errno = e;
+    return n;
+}
+
 /* NtReadFile / NtWriteFile, completed synchronously: IO_STATUS_BLOCK {status, information}. */
 static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint32_t len, const int64_t *off, bool is_write) {
     int fd = rt_handle_to_fd(h);
@@ -1212,7 +1240,7 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     ssize_t n;
     bool use_off = off && *off >= 0;
     if (is_write) {
-        if (off && *off == -1) n = write(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
+        if (off && *off == -1) n = rt_nt_append(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
         else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
     } else {
         n = use_off ? pread(fd, buf, len, (off_t)*off) : read(fd, buf, len);
@@ -1231,6 +1259,19 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     }
     if (ev) rt_win_event_op(ev, 0);
     return st;
+}
+
+/* NtQueryInformationFile. Only FileModeInformation (16): FILE_SYNCHRONOUS_IO_NONALERT for a
+   handle opened without FILE_FLAG_OVERLAPPED. Other classes fail with STATUS_INVALID_INFO_CLASS. */
+static uint32_t rt_nt_query_information_file(uint64_t h, uint8_t *iosb, uint8_t *buf, uint32_t len, uint32_t cls) {
+    if (cls != 16u) return 0xC0000003u;
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) return 0xC0000008u; /* STATUS_INVALID_HANDLE */
+    if (!buf || len < 4) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    uint32_t mode = g_rt_fd_async_hook && g_rt_fd_async_hook(fd) ? 0u : 0x20u;
+    memcpy(buf, &mode, 4);
+    if (iosb) { uint64_t st = 0, info = 4; memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8); }
+    return 0;
 }
 
 static uint32_t g_wer_flags = 0, g_priority_boost_off = 0;
@@ -1821,6 +1862,8 @@ static uint64_t rt_win_set_buffer_size(uint64_t h, uint32_t coord) {
 typedef struct { uint16_t vk; uint16_t ch; uint32_t ctrl; } RtKey;
 static RtKey g_key_queue[256];
 static size_t g_key_head = 0, g_key_count = 0;
+/* The head key's key-down record was read and its key-up record is still queued. */
+static bool g_key_head_up_only = false;
 static pthread_mutex_t g_key_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void rt_key_push(uint16_t vk, uint16_t ch, uint32_t ctrl) {
@@ -1912,9 +1955,11 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
     else rt_fill_keys(fd, false);
     uint32_t n = 0;
     size_t idx = 0;
-    while (n + 1 < len + 1 && idx < g_key_count && recs && n < len) {
+    bool half = false; /* stopped after a key-down record */
+    while (idx < g_key_count && recs && n < len) {
         RtKey k = g_key_queue[(g_key_head + idx) % 256];
-        for (int down = 1; down >= 0 && n < len; down--) {
+        int down = (idx == 0 && g_key_head_up_only) ? 0 : 1;
+        for (; down >= 0 && n < len; down--) {
             uint8_t *r = recs + 20 * n;
             memset(r, 0, 20);
             uint16_t type = 1; uint32_t bdown = (uint32_t)down; uint16_t rep = 1;
@@ -1924,9 +1969,13 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
             memcpy(r + 16, &k.ctrl, 4);
             n++;
         }
+        if (down >= 0) { half = true; break; } /* the key-up did not fit */
         idx++;
     }
-    if (!peek) { g_key_head = (g_key_head + idx) % 256; g_key_count -= idx; }
+    if (!peek) {
+        g_key_head = (g_key_head + idx) % 256; g_key_count -= idx;
+        if (idx > 0 || half) g_key_head_up_only = half;
+    }
     pthread_mutex_unlock(&g_key_mu);
     if (got) *got = n;
     return 1;
@@ -1937,7 +1986,7 @@ static uint64_t rt_win_console_input_count(uint64_t h, uint32_t *count) {
     if (fd < 0 || !isatty(fd) || !count) { g_last_error = 6; return 0; }
     pthread_mutex_lock(&g_key_mu);
     rt_fill_keys(fd, false);
-    *count = (uint32_t)(g_key_count * 2);
+    *count = (uint32_t)(g_key_count * 2 - (g_key_count && g_key_head_up_only ? 1 : 0));
     pthread_mutex_unlock(&g_key_mu);
     return 1;
 }
@@ -1966,6 +2015,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_get_version_ex((uint8_t*)(uintptr_t)c->rcx, true);"
         }
         "rt_api_rtl_get_current_peb" => "rt_teb_base(); c->rax = (uint64_t)(uintptr_t)g_peb_buf;",
+        // The build number has the high nibble 0xF of a free (release) build.
+        "rt_api_rtl_get_nt_version_numbers" => {
+            "if (c->rcx) wr32(c->rcx, RT_WIN_MAJOR); if (c->rdx) wr32(c->rdx, RT_WIN_MINOR); if (c->r8) wr32(c->r8, 0xF0000000u | RT_WIN_BUILD);"
+        }
         "rt_api_rtl_get_version" => {
             "uint8_t *_i = (uint8_t*)(uintptr_t)c->rcx; uint32_t _sz = _i ? rd32(c->rcx) : 0; if (!_i) c->rax = 0xC000000Du; else { uint32_t _keep = _sz; if (_sz != 276u && _sz != 284u) { _sz = 276u; } memcpy(_i, &_sz, 4); rt_win_get_version_ex(_i, true); memcpy(_i, &_keep, 4); c->rax = 0; }"
         }
@@ -2245,6 +2298,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_nt_rw(c->rcx, c->rdx, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (void*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (const int64_t*)(uintptr_t)rd64(c->rsp + 0x38), true);"
         }
         "rt_api_rtl_nt_status_to_dos_error" => "c->rax = rt_nt_status_to_dos((uint32_t)c->rcx);",
+        "rt_api_nt_query_information_file" => {
+            "c->rax = rt_nt_query_information_file(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         // --- Code pages and locale ---
         "rt_api_mb_to_wc" => {
             "c->rax = rt_win_mb_to_wc_cp((uint32_t)c->rcx, (uint32_t)c->rdx, (const char*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"
@@ -2386,7 +2442,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_console_input(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, false, true);"
         }
         "rt_api_flush_console_input_buffer" => {
-            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
+            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; g_key_head_up_only = false; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
         }
         "rt_api_beep" => "c->rax = rt_win_beep((uint32_t)c->rdx);",
         _ => return None,

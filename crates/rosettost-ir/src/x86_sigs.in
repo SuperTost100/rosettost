@@ -873,7 +873,7 @@
     ("rt_api_generate_console_ctrl_event", "u,u>u"),
     ("rt_api_get_active_processor_count", "u>u"),
     ("rt_api_get_active_processor_group_count", ">u"),
-    ("rt_api_get_application_restart_settings", "h,b2x2,p4,p4>u"),
+    ("rt_api_get_application_restart_settings", "h,r2x2,p4,p4>u"),
     ("rt_api_get_atom_name_a", "u,b2,i>u"),
     ("rt_api_get_atom_name_w", "u,b2x2,i>u"),
     ("rt_api_get_comm_modem_status", "h,p4>u"),

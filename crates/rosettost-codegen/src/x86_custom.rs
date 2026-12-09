@@ -147,6 +147,9 @@ pub fn custom_adapter(sym: &str) -> Option<String> {
         "rt_api_crt___current_exception_context" => {
             "    c->rax = rt_x86_cur_exc_slot() + 4u;\n".into()
         }
+        "rt_api_crt___uncaught_exception" | "rt_api_crt___uncaught_exceptions" => {
+            "    c->rax = (uint32_t)g_x86_cxx_uncaught;\n".into()
+        }
         // type_info::~type_info (thiscall, ECX = this) frees the cached undecorated name at +4.
         "rt_api_crt_type_info_dtor" => {
             "    uint32_t self = (uint32_t)c->rcx;\n    if (self) { uint32_t name = rd32_x86(self + 4u); if (name) { rt_x86_free(name); wr32_x86(self + 4u, 0); } }\n".into()

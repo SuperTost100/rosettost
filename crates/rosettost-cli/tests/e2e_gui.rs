@@ -194,8 +194,11 @@ fn shell_ole_and_user32_extras_behave_like_win32() {
     };
     let work = tmp.join("work");
     let trash = tmp.join("trash");
+    // The fixture's own home, so the Desktop path it checks doesn't depend on the runner's.
+    let home = tmp.join("home");
     fs::create_dir_all(&work).unwrap();
     fs::create_dir_all(&trash).unwrap();
+    fs::create_dir_all(&home).unwrap();
     // A folder the fixture can't change, for a move that has to fail.
     let ro = work.join("ops").join("ro");
     fs::create_dir_all(&ro).unwrap();
@@ -209,6 +212,7 @@ fn shell_ole_and_user32_extras_behave_like_win32() {
         .current_dir(&work)
         .env("ROSETTOST_HEADLESS_GUI", "1")
         .env("ROSETTOST_TEST_TRASH_DIR", &trash)
+        .env("HOME", &home)
         .output()
         .unwrap();
     set_writable(&ro, true);

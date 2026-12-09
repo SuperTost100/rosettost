@@ -155,6 +155,32 @@ static void test_crack_url(void) {
 }
 
 /* ---- GUIDs ---- */
+/* The desktop is the root of the shell namespace: its location is the empty item ID list, whose
+   path is the desktop folder. */
+static void test_desktop_location(void) {
+    LPITEMIDLIST desk = NULL;
+    check_hr("folderlocation_desktop", SHGetFolderLocation(NULL, CSIDL_DESKTOP, NULL, 0, &desk), S_OK);
+    check("desktop_is_empty_id_list", desk && desk->mkid.cb == 0);
+    /* The test sets HOME; its Desktop is HOME's Windows path plus \Desktop, C:\Desktop for "/" */
+    static WCHAR from_pidl[MAX_PATH], want[MAX_PATH];
+    static char home[MAX_PATH];
+    DWORD hn = GetEnvironmentVariableA("HOME", home, MAX_PATH);
+    while (hn && home[hn - 1] == '/') hn--;
+    int i = 0;
+    want[i++] = 'C'; want[i++] = ':';
+    for (DWORD k = 0; k < hn; k++) want[i++] = home[k] == '/' ? '\\' : (WCHAR)home[k];
+    want[i] = 0;
+    wcat(want, L"\\Desktop");
+    from_pidl[0] = 0;
+    if (desk) SHGetPathFromIDListW(desk, from_pidl);
+    check_w("desktop_id_list_path", from_pidl, want);
+    CoTaskMemFree(desk);
+    desk = NULL;
+    check_hr("special_folderlocation_desktop", SHGetSpecialFolderLocation(NULL, CSIDL_DESKTOP, &desk), S_OK);
+    check("special_desktop_is_empty", desk && desk->mkid.cb == 0);
+    CoTaskMemFree(desk);
+}
+
 static void test_guids(void) {
     static const GUID g = { 0x6B29FC40, 0xCA47, 0x1067, { 0xB3, 0x1D, 0x00, 0xDD, 0x01, 0x06, 0x62, 0xDA } };
     WCHAR b[64];
@@ -932,6 +958,7 @@ void entry(void) {
     GetCurrentDirectoryW(MAX_PATH, g_dir);
     test_wsprintf();
     test_crack_url();
+    test_desktop_location();
     test_guids();
     test_file_operations();
     test_shell_folder();
