@@ -40,6 +40,13 @@ void entry(void) {
     check_num("get_version", (v & 0xFF) == 10 && ((v >> 16) & 0xFFFF) == 19045, v);
     RTL_OSVERSIONINFOW rv; zero(&rv, sizeof(rv)); rv.dwOSVersionInfoSize = sizeof(rv);
     check("rtl_get_version", RtlGetVersion(&rv) == 0 && rv.dwMajorVersion == 10 && rv.dwBuildNumber == 19045);
+    /* The thread locale: SetThreadLocale changes what GetThreadLocale returns on this thread;
+       LOCALE_USER_DEFAULT is the user's locale, and an LCID without a language is refused. */
+    check_num("thread_locale_default", GetThreadLocale() == 0x0409, GetThreadLocale());
+    check_num("set_thread_locale", SetThreadLocale(0x0407) && GetThreadLocale() == 0x0407, GetThreadLocale());
+    SetLastError(0);
+    check_num("set_thread_locale_invalid", !SetThreadLocale(0) && GetLastError() == ERROR_INVALID_PARAMETER && GetThreadLocale() == 0x0407, GetLastError());
+    check_num("set_thread_locale_user_default", SetThreadLocale(LOCALE_USER_DEFAULT) && GetThreadLocale() == 0x0409, GetThreadLocale());
     OSVERSIONINFOEXW want; zero(&want, sizeof(want)); want.dwOSVersionInfoSize = sizeof(want);
     want.dwMajorVersion = 6; want.dwMinorVersion = 1;
     DWORDLONG mask = VerSetConditionMask(VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL), VER_MINORVERSION, VER_GREATER_EQUAL);

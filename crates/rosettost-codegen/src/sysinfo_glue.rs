@@ -155,6 +155,18 @@ static uint64_t rt_win_memory_status(uint8_t *m, bool ex) {
     return 1;
 }
 
+/* SetThreadLocale and GetThreadLocale: the calling thread's LCID, the user's (0x0409) until it is
+   set. LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT stand for it.
+   shortcut: any LCID with a primary language and a sort ID up to 5 is accepted; check it
+   against the locale table once there is one. */
+static _Thread_local uint32_t g_thread_lcid = 0;
+static bool rt_set_thread_locale(uint32_t lcid) {
+    if (lcid == 0x0400u || lcid == 0x0800u) lcid = 0x0409u; /* LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT */
+    if ((lcid & 0x3FFu) == 0 || ((lcid >> 16) & 0xFu) > 5u || (lcid >> 20) != 0) { g_last_error = 87; return false; }
+    g_thread_lcid = lcid;
+    return true;
+}
+
 /* --- Names and folders --- */
 static void rt_host_name(char *out, size_t cap, int part) {
     char h[256] = "localhost";
@@ -2050,6 +2062,8 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "uint32_t _g = (uint32_t)(uint16_t)c->rcx; long _n = sysconf(_SC_NPROCESSORS_ONLN); if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)(_n > 0 ? _n : 1);"
         }
         "rt_api_get_active_processor_group_count" => "c->rax = 1;",
+        "rt_api_get_thread_locale" => "c->rax = g_thread_lcid ? g_thread_lcid : 0x0409u;",
+        "rt_api_set_thread_locale" => "c->rax = rt_set_thread_locale((uint32_t)c->rcx);",
         "rt_api_get_computer_name_a" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, false);"
         }

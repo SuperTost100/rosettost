@@ -178,6 +178,38 @@ static void com_checks(void) {
     CoTaskMemFree(m);
 }
 
+/* CoLockObjectExternal holds a strong reference while locked: the lock takes one and the unlock
+   gives it back; an unlock without a lock changes nothing. An object is known by its COM
+   identity, the IUnknown pointer QueryInterface gives for every interface on it, so a lock
+   through one interface is undone through another. */
+typedef struct { const void *vtbl; const void *vtbl2; LONG refs; } LockObj;
+static const IID k_iid_unknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+static LockObj *lock_obj2(void *self) { return (LockObj *)((char *)self - offsetof(LockObj, vtbl2)); }
+static HRESULT STDMETHODCALLTYPE lock_qi(LockObj *o, REFIID iid, void **out) {
+    if (!IsEqualIID(iid, &k_iid_unknown)) { *out = NULL; return E_NOINTERFACE; }
+    ++o->refs;
+    *out = o;
+    return S_OK;
+}
+static ULONG STDMETHODCALLTYPE lock_addref(LockObj *o) { return (ULONG)++o->refs; }
+static ULONG STDMETHODCALLTYPE lock_release(LockObj *o) { return (ULONG)--o->refs; }
+static HRESULT STDMETHODCALLTYPE lock_qi2(void *self, REFIID iid, void **out) { return lock_qi(lock_obj2(self), iid, out); }
+static ULONG STDMETHODCALLTYPE lock_addref2(void *self) { return lock_addref(lock_obj2(self)); }
+static ULONG STDMETHODCALLTYPE lock_release2(void *self) { return lock_release(lock_obj2(self)); }
+static const void *const g_lock_vtbl[3] = { (const void *)lock_qi, (const void *)lock_addref, (const void *)lock_release };
+static const void *const g_lock_vtbl2[3] = { (const void *)lock_qi2, (const void *)lock_addref2, (const void *)lock_release2 };
+static void lock_checks(void) {
+    LockObj o = { g_lock_vtbl, g_lock_vtbl2, 1 };
+    check("lock_external", CoLockObjectExternal((IUnknown *)&o, TRUE, FALSE) == S_OK && o.refs == 2);
+    check("unlock_external", CoLockObjectExternal((IUnknown *)&o, FALSE, TRUE) == S_OK && o.refs == 1);
+    check("unlock_without_lock", CoLockObjectExternal((IUnknown *)&o, FALSE, TRUE) == S_OK && o.refs == 1);
+    /* locked through the second interface, unlocked through the first */
+    IUnknown *second = (IUnknown *)&o.vtbl2;
+    check_num("lock_other_interface", CoLockObjectExternal(second, TRUE, FALSE) == S_OK && o.refs == 2, (unsigned long long)o.refs);
+    check_num("unlock_by_identity", CoLockObjectExternal((IUnknown *)&o, FALSE, TRUE) == S_OK && o.refs == 1, (unsigned long long)o.refs);
+    check("lock_null", CoLockObjectExternal(NULL, TRUE, FALSE) == E_INVALIDARG);
+}
+
 static void loader_checks(void) {
     HMODULE k = LoadLibraryA("kernel32.dll");
     check("plain_load", k != NULL);
@@ -244,6 +276,7 @@ void entry(void) {
     bstr_checks();
     variant_checks();
     com_checks();
+    lock_checks();
     loader_checks();
     shell_checks();
     char_checks();
