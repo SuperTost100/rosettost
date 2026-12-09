@@ -182,6 +182,7 @@ fn shell_ole_and_user32_extras_behave_like_win32() {
         &tmp,
         "gui_shell_ole_win64",
         &[
+            "-lcomctl32",
             "-lole32",
             "-lshell32",
             "-lshlwapi",

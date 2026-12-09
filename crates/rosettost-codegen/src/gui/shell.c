@@ -14,6 +14,10 @@
    on them; the content view registers for file URLs. In tests, ROSETTOST_TEST_DROP_FILES (host
    paths separated by '|') makes DragAcceptFiles post one such drop at client point (10, 20). */
 
+#if defined(__APPLE__) && defined(__OBJC__)
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#endif
+
 #define RT_S_OK_HR 0x00000000u
 #define RT_S_FALSE_HR 0x00000001u
 #define RT_E_FAIL_HR 0x80004005u
@@ -468,19 +472,23 @@ static uint32_t rt_drag_query_file(uint64_t hdrop, uint32_t idx, void *buf, uint
 #define RT_SHGFI_PIDL 0x8u
 #define RT_SHGFI_USEFILEATTRIBUTES 0x10u
 
-/* The generic icon for a file or folder, at size s. */
-static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, int s) {
+/* The icon for a file or folder at size s: the file's own when it exists, else its type's from
+   the extension of `name`, else the generic one. */
+static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, const char *name, int s) {
     RtIcon *ic = NULL;
 #ifdef __APPLE__
     @autoreleasepool {
         NSImage *im = nil;
+        const char *dot = dir ? NULL : strrchr(name, '.');
+        UTType *ut = (dot && dot[1]) ? [UTType typeWithFilenameExtension:[NSString stringWithUTF8String:dot + 1]] : nil;
         if (exists) im = [[NSWorkspace sharedWorkspace] iconForFile:[NSString stringWithUTF8String:host]];
         else if (dir) im = [NSImage imageNamed:NSImageNameFolder];
+        else if (ut && ![ut isDynamic]) im = [[NSWorkspace sharedWorkspace] iconForContentType:ut];
         else im = [[NSImage alloc] initWithContentsOfFile:@"/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericDocumentIcon.icns"];
         ic = rt_icon_from_nsimage(im, s, s);
     }
 #else
-    (void)host; (void)exists;
+    (void)host; (void)exists; (void)name;
 #endif
     if (!ic) {
         /* a page or a folder in plain colors */
@@ -498,12 +506,13 @@ static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, int s) {
     return rt_icon_register(ic);
 }
 
+static int rt_sys_image_index(const char *host, bool exists, bool dir, const char *name, uint64_t *small, uint64_t *large);
+
 static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sfi, uint32_t cb, uint32_t flags, bool wide) {
     uint16_t *wpath = (flags & RT_SHGFI_PIDL) ? rt_pidl_dup_path((const uint8_t *)(uintptr_t)path_p) : (path_p ? rt_arg_wstr(path_p, wide) : NULL);
     if (!wpath) { g_last_error = 87; return 0; }
-    if (flags & (RT_SHGFI_SYSICONINDEX | RT_SHGFI_EXETYPE)) {
-        /* shortcut: there is no system image list (comctl32 image lists of shell icons) and no
-           executable-type probe; both requests fail until an app needs them */
+    if (flags & RT_SHGFI_EXETYPE) {
+        /* shortcut: no executable-type probe; the request fails until an app needs it */
         free(wpath);
         g_last_error = 50; /* ERROR_NOT_SUPPORTED */
         return 0;
@@ -520,14 +529,27 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
     bool exists = mapped && !use_attrs && stat(host, &st) == 0;
     if (!this_pc && !use_attrs && !exists) { free(p8); g_last_error = 2; return 0; }
     bool dir = this_pc || (use_attrs ? (attrs & 0x10u) != 0 : S_ISDIR(st.st_mode));
-    const char *base = strrchr(p8, '\\');
-    base = this_pc ? "This PC" : (base && base[1]) ? base + 1 : p8;
+    /* the last component, after either slash as PathFindFileName finds it */
+    const char *base = p8;
+    for (const char *q = p8; *q; q++)
+        if ((*q == '\\' || *q == '/') && q[1]) base = q + 1;
+    if (this_pc) base = "This PC";
+    uint64_t result = 1;
+    if (flags & RT_SHGFI_SYSICONINDEX) {
+        /* the system image list's handle, small or large, and the item's index in it */
+        uint64_t small = 0, large = 0;
+        int32_t idx = rt_sys_image_index(host, exists, dir, base, &small, &large);
+        if (idx < 0) { free(p8); return 0; }
+        result = (flags & RT_SHGFI_SMALLICON) ? small : large;
+        if (sfi) memcpy(sfi + 8, &idx, 4);
+    }
     if (sfi) {
         if (flags & RT_SHGFI_ICON) {
             int s = (flags & RT_SHGFI_SMALLICON) ? rt_sys_metric(49) : rt_sys_metric(11);
-            uint64_t hi = rt_shell_icon(host, exists, dir, s);
+            uint64_t hi = rt_shell_icon(host, exists, dir, base, s);
             int32_t zero = 0;
-            memcpy(sfi, &hi, 8); memcpy(sfi + 8, &zero, 4);
+            memcpy(sfi, &hi, 8);
+            if (!(flags & RT_SHGFI_SYSICONINDEX)) memcpy(sfi + 8, &zero, 4);
         }
         if (flags & RT_SHGFI_DISPLAYNAME) {
             char disp[1024];
@@ -577,7 +599,7 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
         }
     }
     free(p8);
-    return 1;
+    return result;
 }
 
 /* SHCreateDirectoryEx: the folder and the ones above it. Returns a Win32 error code. */
