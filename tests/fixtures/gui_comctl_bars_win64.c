@@ -216,7 +216,7 @@ static void test_trackbar(void) {
     SendMessageW(tb, WM_KEYDOWN, VK_NEXT, 0);
     CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 21 && g_nev == 1 && g_ev[0].code == TB_PAGEDOWN);
     SendMessageW(tb, WM_KEYDOWN, VK_END, 0);
-    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 50 && g_ev[g_nev - 1].code == TB_BOTTOM);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 50 && g_nev > 0 && g_ev[g_nev - 1].code == TB_BOTTOM);
     /* the thumb follows the position */
     RECT t0, t50, ch;
     SendMessageW(tb, TBM_GETTHUMBRECT, 0, (LPARAM)&t50);
@@ -377,6 +377,38 @@ static void test_draglist(void) {
     DestroyWindow(lb);
 }
 
+/* An up-down control without a buddy steps from its own position, TBM_SETPOSNOTIFY tells the
+   parent, an owner-drawn status part has no text length, and a progress bar over the whole int
+   range draws its fill. */
+static void test_bar_edges(void) {
+    HWND ud = CreateWindowExW(0, UPDOWN_CLASSW, L"", WS_CHILD | UDS_ARROWKEYS, 0, 0, 16, 20, g_parent, (HMENU)303, g_hinst, NULL);
+    SendMessageW(ud, UDM_SETRANGE32, 0, 100);
+    SendMessageW(ud, UDM_SETPOS32, 0, 50);
+    SendMessageW(ud, WM_KEYDOWN, VK_UP, 0);
+    CHECK(SendMessageW(ud, UDM_GETPOS32, 0, 0) == 51);
+    DestroyWindow(ud);
+    HWND tb = CreateWindowExW(0, TRACKBAR_CLASSW, L"", WS_CHILD | WS_VISIBLE, 10, 70, 220, 40, g_parent, (HMENU)221, g_hinst, NULL);
+    ev_clear();
+    SendMessageW(tb, WM_USER + 34, 0, 25); /* TBM_SETPOSNOTIFY, missing from the mingw headers */
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 25 && g_nev == 1 && g_ev[0].msg == WM_HSCROLL && g_ev[0].code == TB_THUMBPOSITION && g_ev[0].a == 25);
+    DestroyWindow(tb);
+    HWND sb = CreateStatusWindowW(WS_CHILD | WS_VISIBLE, L"", g_parent, 201);
+    SendMessageW(sb, SB_SETTEXTW, SBT_OWNERDRAW, 0x1234);
+    LRESULT len = SendMessageW(sb, SB_GETTEXTLENGTHW, 0, 0);
+    CHECK(LOWORD(len) == 0 && HIWORD(len) == SBT_OWNERDRAW && SendMessageW(sb, SB_GETTEXTW, 0, 0) == 0x1234);
+    DestroyWindow(sb);
+    HWND pb = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 10, 10, 204, 20, g_parent, (HMENU)212, g_hinst, NULL);
+    SendMessageW(pb, PBM_SETRANGE32, (WPARAM)-2000000000, 2000000000);
+    SendMessageW(pb, PBM_SETPOS, 0, 0);
+    UpdateWindow(g_parent);
+    HDC dc = GetDC(pb);
+    CHECK(GetPixel(dc, 20, 10) == GetSysColor(COLOR_HIGHLIGHT) && GetPixel(dc, 190, 10) == GetSysColor(COLOR_BTNFACE));
+    ReleaseDC(pb, dc);
+    SendMessageW(pb, PBM_DELTAPOS, 2000000000, 0);
+    CHECK(SendMessageW(pb, PBM_GETPOS, 0, 0) == 2000000000);
+    DestroyWindow(pb);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_hinst = GetModuleHandleW(NULL);
@@ -398,6 +430,7 @@ void entry(void) {
         test_progress();
         test_trackbar();
         test_updown();
+        test_bar_edges();
         test_draglist();
         DestroyWindow(g_parent);
     }

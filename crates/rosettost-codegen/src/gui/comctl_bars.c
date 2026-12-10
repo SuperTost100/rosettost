@@ -125,7 +125,7 @@ static uint64_t rt_sb_get_text(RtStatus *s, uint64_t wp, uint64_t lp, bool wide,
     int i = (int)(wp & 0xFFu);
     RtSbPart *p = i == RT_SB_SIMPLEID ? &s->simple : (i < s->nparts ? &s->parts[i] : NULL);
     if (!p) return 0;
-    if (p->type & RT_SBT_OWNERDRAW) return p->raw; /* the owner-draw data itself */
+    if (p->type & RT_SBT_OWNERDRAW) return len_only ? RT_MAKELONG(0, p->type) : p->raw; /* SB_GETTEXT: the owner-draw data itself */
     int n;
     if (wide) n = (int)rt_wcslen16(p->text);
     else { char *a = rt_gui_w2a(p->text ? p->text : (const uint16_t *)u"", -1); n = (int)strlen(a); free(a); }
@@ -348,8 +348,8 @@ static void rt_pb_paint(RtProgress *p, uint64_t hdc) {
         from = p->marquee_pos % (len + block) - block;
         to = from + block;
     } else {
-        int range = p->hi - p->lo;
-        to = range > 0 ? (int)((int64_t)(p->pos - p->lo) * len / range) : 0;
+        int64_t range = (int64_t)p->hi - p->lo; /* PBM_SETRANGE32 takes the whole int range */
+        to = range > 0 ? (int)(((int64_t)p->pos - p->lo) * len / range) : 0;
     }
     from = RT_MAX(from, 0);
     to = RT_MIN(to, len);
@@ -417,14 +417,14 @@ static uint64_t rt_pb_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         return old;
     }
     case 0x402u: { int old = p->pos; p->pos = rt_pb_clamp(p, (int)wp); if (p->pos != old) rt_cc_invalidate(hwnd); return (uint64_t)(uint32_t)old; } /* PBM_SETPOS */
-    case 0x403u: { int old = p->pos; p->pos = rt_pb_clamp(p, p->pos + (int)wp); rt_cc_invalidate(hwnd); return (uint64_t)(uint32_t)old; } /* PBM_DELTAPOS */
+    case 0x403u: { int old = p->pos; int64_t np = (int64_t)p->pos + (int)wp; p->pos = np < p->lo ? p->lo : np > p->hi ? p->hi : (int)np; rt_cc_invalidate(hwnd); return (uint64_t)(uint32_t)old; } /* PBM_DELTAPOS */
     case 0x404u: { int old = p->step; p->step = (int)wp; return (uint64_t)(uint32_t)old; } /* PBM_SETSTEP */
     case 0x405u: { /* PBM_STEPIT: past the end starts over from the beginning */
         int old = p->pos;
-        int np = p->pos + p->step;
-        if (np > p->hi) np = p->lo + (np - p->hi) % RT_MAX(p->hi - p->lo, 1);
-        else if (np < p->lo) np = p->hi - (p->lo - np) % RT_MAX(p->hi - p->lo, 1);
-        p->pos = np;
+        int64_t np = (int64_t)p->pos + p->step, span = RT_MAX((int64_t)p->hi - p->lo, 1);
+        if (np > p->hi) np = p->lo + (np - p->hi) % span;
+        else if (np < p->lo) np = p->hi - (p->lo - np) % span;
+        p->pos = (int)np;
         rt_cc_invalidate(hwnd);
         return (uint64_t)(uint32_t)old;
     }
@@ -719,7 +719,7 @@ static uint64_t rt_trk_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t l
         return 1;
     }
     case 0x405u: rt_trk_set_pos(t, (int)lp); return 0; /* TBM_SETPOS */
-    case 0x422u: rt_trk_set_pos(t, (int)lp); return 0; /* TBM_SETPOSNOTIFY: the position, no notification here */
+    case 0x422u: rt_trk_set_pos(t, (int)lp); rt_trk_notify(t, RT_TB_THUMBPOSITION, t->pos); return 0; /* TBM_SETPOSNOTIFY */
     case 0x406u: t->lo = (int16_t)RT_LOWORD(lp); t->hi = (int16_t)RT_HIWORD(lp); goto range;   /* TBM_SETRANGE */
     case 0x407u: t->lo = (int)lp; goto range;  /* TBM_SETRANGEMIN */
     case 0x408u: t->hi = (int)lp; goto range;  /* TBM_SETRANGEMAX */
@@ -818,6 +818,7 @@ static void rt_ud_format(RtUpDown *u, int v, uint16_t *out, int cap) {
 /* Read the buddy's number; false when its text is not one. */
 static bool rt_ud_read_buddy(RtUpDown *u, int *v) {
     RtWnd *w = rt_wnd(u->b.hwnd);
+    *v = u->pos; /* no buddy number: the stored position */
     if (!w || !(w->style & RT_UDS_SETBUDDYINT) || !rt_wnd(u->buddy)) return true;
     uint16_t buf[64];
     int n = (int)rt_msg_send(u->buddy, WM_GETTEXT, 64, (uint64_t)(uintptr_t)buf, true);

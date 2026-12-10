@@ -29,6 +29,7 @@ static void check(int ok, const char *what, int line) {
 #define CHECK(c) check((c) ? 1 : 0, #c, __LINE__)
 
 static int wcs_eq(const WCHAR *a, const WCHAR *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
+static WCHAR g_endlabel[32]; /* the text LVN_ENDLABELEDITW reported */
 static int str_eq(const char *a, const char *b) { while (*a && *a == *b) { a++; b++; } return *a == *b; }
 static void wcs_cpy(WCHAR *d, const WCHAR *s, int cap) { int i = 0; while (s[i] && i < cap - 1) { d[i] = s[i]; i++; } d[i] = 0; }
 static void str_cpy(char *d, const char *s, int cap) { int i = 0; while (s[i] && i < cap - 1) { d[i] = s[i]; i++; } d[i] = 0; }
@@ -122,7 +123,12 @@ static LRESULT on_notify(LPARAM lp, int wide) {
         return 0;
     }
     case LVN_ODFINDITEMW: return 7;
-    case LVN_ENDLABELEDITW: case LVN_ENDLABELEDITA: return TRUE;
+    case LVN_ENDLABELEDITW: {
+        const WCHAR *t = ((NMLVDISPINFOW *)lp)->item.pszText;
+        wcs_cpy(g_endlabel, t ? t : L"(null)", 32);
+        return TRUE;
+    }
+    case LVN_ENDLABELEDITA: return TRUE;
     default: return 0;
     }
     (void)wide;
@@ -166,7 +172,8 @@ static int lv_text_is(HWND lv, int i, int sub, const WCHAR *want) {
     WCHAR buf[64];
     LVITEMW it;
     memset(&it, 0, sizeof(it));
-    it.iSubItem = sub; it.pszText = buf; it.cchTextMax = 64; buf[0] = 0;
+    it.iSubItem = sub; it.pszText = buf; it.cchTextMax = 64;
+    buf[0] = L'?'; buf[1] = 0; /* a getter that writes nothing does not match an empty text */
     SendMessageW(lv, LVM_GETITEMTEXTW, i, (LPARAM)&it);
     return wcs_eq(buf, want);
 }
@@ -617,6 +624,10 @@ static void test_list_mode(HWND parent, HINSTANCE hinst) {
     /* the list scrolls by columns */
     CHECK(SendMessageW(lv, LVM_SCROLL, 1, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == per);
     CHECK(lv_rect(lv, per, LVIR_BOUNDS).left == 0);
+    /* dx is in pixels, rounded up to whole 90-pixel columns */
+    CHECK(SendMessageW(lv, LVM_SCROLL, -90, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == 0);
+    CHECK(SendMessageW(lv, LVM_SCROLL, 90, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == per);
+    CHECK(SendMessageW(lv, LVM_SCROLL, -1, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == 0);
     CHECK(!SendMessageW(lv, LVM_SCROLL, 0, 5));
     /* switching to report view shows the header */
     CHECK(SendMessageW(lv, LVM_SETVIEW, LV_VIEW_DETAILS, 0) == 1 && SendMessageW(lv, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS);
@@ -722,12 +733,68 @@ static void test_ansi(HINSTANCE hinst) {
     notes_clear();
     SetFocus(lv);
     HWND edit = (HWND)SendMessageA(lv, LVM_EDITLABELA, 0, 0);
+    CHECK(edit != NULL);
     CHECK(note_count(LVN_BEGINLABELEDITA) == 1 && note_get(LVN_BEGINLABELEDITA)->item == 0);
     CHECK(note_count(LVN_BEGINLABELEDITW) == 0);
     CHECK((HWND)SendMessageA(lv, LVM_GETEDITCONTROL, 0, 0) == edit);
     if (edit) SendMessageA(lv, LVM_CANCELEDITLABEL, 0, 0);
     CHECK(!SendMessageA(lv, LVM_GETEDITCONTROL, 0, 0));
     DestroyWindow(parent);
+}
+
+/* A horizontal scroll moves the report header with the rows, a label edit ends with the text
+   the user typed, and the list view destroys its image lists unless LVS_SHAREIMAGELISTS is set. */
+static void test_list_edges(HWND parent, HINSTANCE hinst) {
+    HWND lv = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_EDITLABELS, 0, 0, 300, 200, parent, (HMENU)14, hinst, NULL);
+    CHECK(lv != NULL);
+    if (!lv) return;
+    LVCOLUMNW col;
+    memset(&col, 0, sizeof(col));
+    col.mask = LVCF_WIDTH | LVCF_TEXT;
+    col.cx = 300;
+    col.pszText = L"Col";
+    for (int i = 0; i < 3; i++) SendMessageW(lv, LVM_INSERTCOLUMNW, i, (LPARAM)&col);
+    lv_insert(lv, 0, L"old", 1);
+    CHECK(SendMessageW(lv, LVM_SCROLL, 40, 0));
+    HWND hd = (HWND)SendMessageW(lv, LVM_GETHEADER, 0, 0);
+    RECT r;
+    GetWindowRect(hd, &r);
+    MapWindowPoints(NULL, lv, (POINT *)&r, 2);
+    CHECK(r.left == -40);
+    SendMessageW(lv, LVM_SCROLL, -40, 0);
+
+    /* a column change the header's parent vetoes leaves the column as it was */
+    LVCOLUMNW fc;
+    memset(&fc, 0, sizeof(fc));
+    fc.mask = LVCF_FMT; fc.fmt = LVCFMT_RIGHT;
+    g_veto_hd = 1;
+    CHECK(!SendMessageW(lv, LVM_SETCOLUMNW, 1, (LPARAM)&fc));
+    g_veto_hd = 0;
+    fc.fmt = -1;
+    CHECK(SendMessageW(lv, LVM_GETCOLUMNW, 1, (LPARAM)&fc) && (fc.fmt & LVCFMT_JUSTIFYMASK) == LVCFMT_LEFT);
+
+    HWND e = (HWND)SendMessageW(lv, LVM_EDITLABELW, 0, 0);
+    CHECK(e != NULL);
+    if (e) {
+        SendMessageW(e, WM_CHAR, 'n', 0);
+        SendMessageW(e, WM_CHAR, 'e', 0);
+        SendMessageW(e, WM_CHAR, 'w', 0);
+        g_endlabel[0] = 0;
+        SendMessageW(e, WM_KEYDOWN, VK_RETURN, 0);
+        CHECK(wcs_eq(g_endlabel, L"new") && lv_text_is(lv, 0, 0, L"new"));
+    }
+
+    HIMAGELIST a = ImageList_Create(16, 16, ILC_COLOR32, 1, 1), b = ImageList_Create(16, 16, ILC_COLOR32, 1, 1);
+    SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_NORMAL, (LPARAM)a);
+    SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)a);
+    SendMessageW(lv, LVM_SETIMAGELIST, LVSIL_STATE, (LPARAM)b);
+    DestroyWindow(lv);
+    CHECK(!ImageList_Destroy(a) && !ImageList_Destroy(b));
+    HWND shared = CreateWindowExW(0, WC_LISTVIEWW, L"", WS_CHILD | LVS_REPORT | LVS_SHAREIMAGELISTS, 0, 0, 300, 200, parent, (HMENU)15, hinst, NULL);
+    HIMAGELIST c = ImageList_Create(16, 16, ILC_COLOR32, 1, 1);
+    SendMessageW(shared, LVM_SETIMAGELIST, LVSIL_SMALL, (LPARAM)c);
+    DestroyWindow(shared);
+    CHECK(ImageList_Destroy(c));
 }
 
 void entry(void) {
@@ -752,6 +819,7 @@ void entry(void) {
         test_report(parent, hinst);
         test_list_mode(parent, hinst);
         test_ownerdata(parent, hinst);
+        test_list_edges(parent, hinst);
         DestroyWindow(parent);
     }
     test_ansi(hinst);

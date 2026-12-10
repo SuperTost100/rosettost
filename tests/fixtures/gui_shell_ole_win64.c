@@ -385,7 +385,7 @@ static void test_system_image_list(void) {
 static void test_file_operations(void) {
     make_file(L"a.txt", "hello");
     { WCHAR p[MAX_PATH]; in_dir(p, L"sub"); CreateDirectoryW(p, NULL); }
-    check_num("fileop_copy", fileop(FO_COPY, L"a.txt", L"b.txt", 0) == 0 && exists(L"b.txt") && exists(L"a.txt"), 0);
+    check_num("fileop_copy", fileop(FO_COPY, L"a.txt", L"b.txt", 0) == 0 && content_is(L"b.txt", "hello") && exists(L"a.txt"), 0);
     check_num("fileop_copy_onto_itself_renames", fileop(FO_COPY, L"a.txt", L"a.txt", FOF_RENAMEONCOLLISION) == 0 && exists(L"a - Copy.txt"), 0);
     check_num("fileop_copy_onto_itself_fails", fileop(FO_COPY, L"a.txt", L"a.txt", 0) == 0x71, 0); /* DE_SAMEFILE */
     check("fileop_move_into_folder", fileop(FO_MOVE, L"b.txt", L"sub", 0) == 0 && !exists(L"b.txt") && exists(L"sub\\b.txt"));
@@ -1023,17 +1023,19 @@ static void test_drag_drop(HWND main) {
     STGMEDIUM sm;
     zero(&sm, sizeof sm);
     sm.tymed = TYMED_HGLOBAL;
-    sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
+    HGLOBAL freed = sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
     ReleaseStgMedium(&sm);
-    check("releasestgmedium_hglobal", sm.tymed == TYMED_NULL && sm.hGlobal == NULL);
+    check("releasestgmedium_hglobal", sm.tymed == TYMED_NULL && sm.hGlobal == NULL && GlobalSize(freed) == 0);
     TestUnk owner;
     owner.u.lpVtbl = &g_tu_vtbl;
     owner.refs = 2;
     sm.tymed = TYMED_HGLOBAL;
-    sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
+    HGLOBAL kept = sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
     sm.pUnkForRelease = &owner.u;
     ReleaseStgMedium(&sm);
-    check("releasestgmedium_unk_for_release", owner.refs == 1 && sm.pUnkForRelease == NULL);
+    /* the owner frees the block, so it is still there */
+    check("releasestgmedium_unk_for_release", owner.refs == 1 && sm.pUnkForRelease == NULL && GlobalSize(kept) == 16);
+    GlobalFree(kept);
     /* a stream is released even when pUnkForRelease is set */
     TestUnk stream;
     stream.u.lpVtbl = &g_tu_vtbl;
@@ -1059,6 +1061,22 @@ static void test_drag_drop(HWND main) {
 }
 
 /* ---- network, trust and ShellExecuteEx ---- */
+/* GetCharABCWidthsI takes a count of glyphs, from an index array or a first index. */
+static void test_glyph_widths(void) {
+    HDC dc = GetDC(NULL);
+    ABC abc[3], want[2];
+    for (int i = 0; i < 3; i++) { abc[i].abcA = 0x55; abc[i].abcB = 0x55; abc[i].abcC = 0x55; }
+    BOOL one = GetCharABCWidthsI(dc, 'A', 1, NULL, abc);
+    check("abc_widths_i_count", one && abc[1].abcA == 0x55 && abc[1].abcB == 0x55 && abc[1].abcC == 0x55);
+    WORD idx[2] = { 'W', 'i' };
+    BOOL listed = GetCharABCWidthsI(dc, 0, 2, idx, abc);
+    GetCharABCWidthsW(dc, 'W', 'W', &want[0]);
+    GetCharABCWidthsW(dc, 'i', 'i', &want[1]);
+    check_num("abc_widths_i_indices", listed && abc[0].abcB == want[0].abcB && abc[1].abcB == want[1].abcB && abc[2].abcB == 0x55,
+              abc[1].abcB);
+    ReleaseDC(NULL, dc);
+}
+
 static void test_system(void) {
     DWORD flags = 0xFF;
     SetLastError(5);
@@ -1147,6 +1165,27 @@ static void test_system(void) {
 
 static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
+/* CreateStreamOnHGlobal: a zero-byte write past the end leaves the size alone, and a write
+   ending past what the stream can hold fails. */
+static void test_hglobal_stream(void) {
+    IStream *st = NULL;
+    check("hgstream_create", CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK && st);
+    if (!st) return;
+    LARGE_INTEGER mv;
+    ULARGE_INTEGER np;
+    ULONG n = 7;
+    BYTE b[2] = { 1, 2 };
+    mv.QuadPart = 100;
+    check("hgstream_seek_past_end", IStream_Seek(st, mv, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 100);
+    check("hgstream_write_nothing", IStream_Write(st, b, 0, &n) == S_OK && n == 0);
+    mv.QuadPart = 0;
+    check_num("hgstream_size_unchanged", IStream_Seek(st, mv, STREAM_SEEK_END, &np) == S_OK && np.QuadPart == 0, np.QuadPart);
+    mv.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+    IStream_Seek(st, mv, STREAM_SEEK_SET, &np);
+    check_hr("hgstream_write_too_far", IStream_Write(st, b, 2, &n), STG_E_MEDIUMFULL);
+    IStream_Release(st);
+}
+
 void entry(void) {
     /* the child that ShellExecuteEx starts */
     const WCHAR *cl = GetCommandLineW();
@@ -1163,11 +1202,13 @@ void entry(void) {
     test_shell_folder();
     test_this_pc();
     test_frame_controls();
+    test_glyph_widths();
     HWND main = make_window(L"RtMain", main_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL, 100);
     test_windows(main);
     test_enum_props(main);
     test_drag_drop(main);
     test_system();
+    test_hglobal_stream();
     test_system_image_list();
     DestroyWindow(main);
     finish("gui_shell_ole");

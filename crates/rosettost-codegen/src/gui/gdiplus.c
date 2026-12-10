@@ -402,7 +402,8 @@ RT_GUI_API(rt_api_gdip_clone_bitmap_area_i) {
     int x = GI(0), y = GI(1), w = GI(2), h = GI(3);
     uint32_t fmt = GU(4);
     GpImage *s = (GpImage *)rt_gp_check(GA(5), GP_MAGIC_IMAGE);
-    if (!s || !GP(6) || x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > s->w || y + h > s->h) { GP_RET(GP_INVALID_PARAMETER); return; }
+    /* the extent is compared with the room left, so x + w cannot wrap */
+    if (!s || !GP(6) || x < 0 || y < 0 || w <= 0 || h <= 0 || x >= s->w || y >= s->h || w > s->w - x || h > s->h - y) { GP_RET(GP_INVALID_PARAMETER); return; }
     if (!rt_gp_format_ok(fmt)) { GP_RET(GP_NOT_IMPLEMENTED); return; }
     GpImage *d = rt_gp_image_copy_area(s, x, y, w, h, fmt);
     if (!d) { GP_RET(GP_OUT_OF_MEMORY); return; }
@@ -421,7 +422,7 @@ RT_GUI_API(rt_api_gdip_bitmap_lock_bits) {
     if (!rt_gp_format_ok(fmt)) { GP_RET(GP_NOT_IMPLEMENTED); return; }
     int x = 0, y = 0, w = im->w, h = im->h;
     if (rc) { x = rc[0]; y = rc[1]; w = rc[2]; h = rc[3]; }
-    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > im->w || y + h > im->h) { GP_RET(GP_INVALID_PARAMETER); return; }
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x >= im->w || y >= im->h || w > im->w - x || h > im->h - y) { GP_RET(GP_INVALID_PARAMETER); return; }
     int bp = rt_gp_format_bytes(fmt);
     uint8_t *buf;
     int stride;
@@ -468,6 +469,7 @@ RT_GUI_API(rt_api_gdip_image_rotate_flip) {
     uint32_t t = GU(1);
     if (!im || t > 7) { GP_RET(GP_INVALID_PARAMETER); return; }
     if (t == 0) { GP_RET(GP_OK); return; }
+    if (im->locked) { GP_RET(GP_WRONG_STATE); return; } /* UnlockBits writes back with the locked layout */
     int rot = (int)(t & 3), w = im->w, h = im->h;
     bool flip_x = (t & 4) != 0;
     int nw = (rot & 1) ? h : w, nh = (rot & 1) ? w : h;

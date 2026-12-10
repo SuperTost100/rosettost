@@ -196,6 +196,7 @@ RT_GUI_API(rt_api_internet_open_url_w) {
 RT_GUI_API(rt_api_internet_read_file) {
     RtInet *r = rt_inet(GA(0), 3);
     uint8_t *got = (uint8_t *)GP(3);
+    if (got) memset(got, 0, 4); /* cleared on failure too */
     if (!r || !got) { if (r) g_last_error = 87; GRET(0); return; }
     if (!r->done) { g_last_error = 12019; GRET(0); return; } /* ERROR_INTERNET_INCORRECT_HANDLE_STATE */
     size_t n = RT_MIN((size_t)GU(2), r->len - r->pos);
@@ -220,7 +221,7 @@ RT_GUI_API(rt_api_http_query_info_w) {
     else {
         static const struct { uint32_t id; const char *name; } k[] = {
             { 1, "Content-Type" }, { 5, "Content-Length" }, { 9, "Date" }, { 11, "Last-Modified" },
-            { 29, "Content-Encoding" }, { 33, "Location" }, { 38, "Server" }, { 61, "Set-Cookie" },
+            { 29, "Content-Encoding" }, { 33, "Location" }, { 37, "Server" }, { 43, "Set-Cookie" },
         };
         for (size_t i = 0; i < sizeof(k) / sizeof(k[0]) && !text; i++) {
             if (k[i].id != what || !r->headers) continue;
@@ -250,7 +251,19 @@ RT_GUI_API(rt_api_http_query_info_w) {
     }
     uint16_t *w = rt_gui_a2w(text, -1);
     free(found);
-    uint32_t units = (uint32_t)rt_wcslen16(w), need = (units + 1) * 2;
+    uint32_t units = (uint32_t)rt_wcslen16(w);
+    if (what == 21) {
+        /* HTTP_QUERY_RAW_HEADERS: each CRLF becomes a NUL, so the blank line that ends the
+           headers is the list's extra NUL; the length leaves out that last one */
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < units; i++) {
+            if (w[i] == '\r' && i + 1 < units && w[i + 1] == '\n') { w[k++] = 0; i++; }
+            else w[k++] = w[i];
+        }
+        units = k ? k - 1 : 0;
+        w[units] = 0;
+    }
+    uint32_t need = (units + 1) * 2;
     if (!GP(2) || cap < need) { memcpy(lenp, &need, 4); free(w); g_last_error = 122; GRET(0); return; } /* ERROR_INSUFFICIENT_BUFFER */
     memcpy(GP(2), w, need);
     uint32_t got = units * 2; memcpy(lenp, &got, 4);

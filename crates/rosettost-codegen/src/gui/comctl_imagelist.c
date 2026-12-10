@@ -121,8 +121,8 @@ static uint32_t *rt_il_bitmap_pixels(uint64_t hbm, int *w, int *h, bool *has_alp
 }
 
 /* Store cell `idx` from source pixels at column `sx` of a source `sw` wide. `msk` (may be
-   NULL) has 0xFFFFFF where the mask is set. */
-static void rt_il_store(RtImageList *il, int idx, const uint32_t *src, int sw, int sh, int sx, const uint32_t *msk, bool use_key, uint32_t key) {
+   NULL, `msw` wide) has 0xFFFFFF where the mask is set. `key` is in pixel order. */
+static void rt_il_store(RtImageList *il, int idx, const uint32_t *src, int sw, int sh, int sx, const uint32_t *msk, int msw, bool use_key, uint32_t key) {
     size_t cell = (size_t)il->cx * (size_t)il->cy;
     uint32_t *dp = il->px + cell * (size_t)idx;
     uint8_t *dm = il->mask + cell * (size_t)idx;
@@ -133,7 +133,7 @@ static void rt_il_store(RtImageList *il, int idx, const uint32_t *src, int sw, i
             if (y >= sh || sx + x >= sw) { dp[o] = 0; dm[o] = 1; continue; }
             uint32_t v = src[(size_t)y * sw + sx + x];
             bool transparent = false;
-            if (msk) transparent = (msk[(size_t)y * sw + sx + x] & 0xFFFFFFu) != 0;
+            if (msk) transparent = (msk[(size_t)y * msw + sx + x] & 0xFFFFFFu) != 0;
             if (use_key && (v & 0xFFFFFFu) == key) transparent = true;
             if (!keep_alpha) v |= 0xFF000000u;
             dp[o] = v;
@@ -150,18 +150,20 @@ static int rt_il_add_bitmap(uint64_t himl, uint64_t hbm, uint64_t hmask, bool us
     uint32_t *src = rt_il_bitmap_pixels(hbm, &w, &h, &alpha);
     if (!src) { g_last_error = 6; return -1; }
     uint32_t *msk = NULL;
+    int mw = 0;
     if (hmask) {
-        int mw, mh; bool ma;
+        int mh; bool ma;
         msk = rt_il_bitmap_pixels(hmask, &mw, &mh, &ma);
         if (msk && (mw < w || mh < h)) { free(msk); msk = NULL; }
     }
-    if (use_key && key == RT_CLR_DEFAULT) key = src[0] & 0xFFFFFFu; /* the top-left pixel */
+    /* the top-left pixel, or the COLORREF turned into pixel order */
+    if (use_key) key = key == RT_CLR_DEFAULT ? src[0] & 0xFFFFFFu : rt_cr_to_px(key) & 0xFFFFFFu;
     int count = replace >= 0 ? 1 : w / il->cx;
     if (count <= 0) { free(src); free(msk); g_last_error = 87; return -1; }
     pthread_mutex_lock(&g_il_mu);
     int first = replace >= 0 ? replace : il->n;
     if (replace < 0 && !rt_il_reserve(il, il->n + count)) { pthread_mutex_unlock(&g_il_mu); free(src); free(msk); g_last_error = 8; return -1; }
-    for (int i = 0; i < count; i++) rt_il_store(il, first + i, src, w, h, i * il->cx, msk, use_key, key & 0xFFFFFFu);
+    for (int i = 0; i < count; i++) rt_il_store(il, first + i, src, w, h, i * il->cx, msk, mw, use_key, key);
     if (replace < 0) il->n += count;
     rt_il_drop_bitmaps(il);
     pthread_mutex_unlock(&g_il_mu);
@@ -170,7 +172,8 @@ static int rt_il_add_bitmap(uint64_t himl, uint64_t hbm, uint64_t hmask, bool us
 }
 
 /* Draw image `i` (the ILD_* style in `style`) at (x, y), cropped to dx x dy when nonzero. */
-static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx, int dy, uint32_t bk, uint32_t fg, uint32_t style) {
+/* Draw image `i`, starting `sx`,`sy` into its cell (ImageList_DrawIndirect's xBitmap and yBitmap). */
+static bool rt_il_draw_from(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx, int dy, int sx, int sy, uint32_t bk, uint32_t fg, uint32_t style) {
     if (fg == RT_CLR_DEFAULT || fg == RT_CLR_NONE) fg = rt_sys_color(RT_COLOR_HIGHLIGHT);
     /* the list's pixels are read under its lock, which growth takes too (the shell grows the
        system image list from any thread), and drawn from a copy after */
@@ -178,7 +181,10 @@ static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx,
     RtImageList *il = rt_il(himl);
     if (!il || i < 0 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; return false; }
     if (!rt_dc_get(hdc)) { pthread_mutex_unlock(&g_il_mu); g_last_error = 6; return false; }
-    int w = dx > 0 ? RT_MIN(dx, il->cx) : il->cx, h = dy > 0 ? RT_MIN(dy, il->cy) : il->cy;
+    sx = RT_MAX(sx, 0);
+    sy = RT_MAX(sy, 0);
+    int w = dx > 0 ? RT_MIN(dx, il->cx - sx) : il->cx - sx, h = dy > 0 ? RT_MIN(dy, il->cy - sy) : il->cy - sy;
+    if (w <= 0 || h <= 0) { pthread_mutex_unlock(&g_il_mu); return true; }
     if (bk == RT_CLR_DEFAULT) bk = il->bk;
     if (style & RT_ILD_TRANSPARENT) bk = RT_CLR_NONE;
     int blend = (style & RT_ILD_BLEND50) ? 128 : (style & RT_ILD_BLEND25) ? 64 : 0;
@@ -197,7 +203,7 @@ static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx,
         const uint8_t *m = il->mask + cell * (size_t)idx;
         for (int yy = 0; yy < h; yy++) {
             for (int xx = 0; xx < w; xx++) {
-                size_t o = (size_t)yy * il->cx + xx;
+                size_t o = (size_t)(yy + sy) * il->cx + xx + sx;
                 uint32_t v = src[o];
                 uint32_t outv;
                 bool transparent = m[o] || (v >> 24) == 0;
@@ -232,6 +238,9 @@ static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx,
     for (int layer = 0; layer < layers; layer++) rt_cc_blend(hdc, x, y, out + (size_t)layer * w * h, w, h);
     free(out);
     return true;
+}
+static bool rt_il_draw(uint64_t himl, int i, uint64_t hdc, int x, int y, int dx, int dy, uint32_t bk, uint32_t fg, uint32_t style) {
+    return rt_il_draw_from(himl, i, hdc, x, y, dx, dy, 0, 0, bk, fg, style);
 }
 
 /* ---- the API ---- */
@@ -271,7 +280,7 @@ static int rt_il_replace_icon(uint64_t himl, int i, uint64_t hicon) {
     uint32_t *msk = (uint32_t *)rt_gui_xalloc((size_t)il->cx * (size_t)il->cy * 4);
     for (size_t k = 0; k < (size_t)il->cx * (size_t)il->cy; k++) msk[k] = (px[k] >> 24) ? 0 : 0xFFFFFFu;
     il->flags = flags | RT_ILC_COLOR32;
-    rt_il_store(il, i, px, il->cx, il->cy, 0, (flags & RT_ILC_MASK) ? msk : NULL, false, 0);
+    rt_il_store(il, i, px, il->cx, il->cy, 0, (flags & RT_ILC_MASK) ? msk : NULL, il->cx, false, 0);
     il->flags = flags;
     rt_il_drop_bitmaps(il);
     pthread_mutex_unlock(&g_il_mu);
@@ -287,11 +296,10 @@ static void rt_il_truncate(uint64_t himl, int n) {
     pthread_mutex_unlock(&g_il_mu);
 }
 /* ImageList_Remove(himl, i): -1 removes all. */
-RT_GUI_API(rt_api_imagelist_remove) {
+static bool rt_il_remove(uint64_t himl, int i) {
     pthread_mutex_lock(&g_il_mu);
-    RtImageList *il = rt_il(GA(0));
-    int i = GI(1);
-    if (!il || i < -1 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; GRET(0); return; }
+    RtImageList *il = rt_il(himl);
+    if (!il || i < -1 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; return false; }
     if (i == -1) il->n = 0;
     else {
         size_t cell = (size_t)il->cx * (size_t)il->cy;
@@ -301,8 +309,9 @@ RT_GUI_API(rt_api_imagelist_remove) {
     }
     rt_il_drop_bitmaps(il);
     pthread_mutex_unlock(&g_il_mu);
-    GRET(1);
+    return true;
 }
+RT_GUI_API(rt_api_imagelist_remove) { GRET(rt_il_remove(GA(0), GI(1))); }
 RT_GUI_API(rt_api_imagelist_get_image_count) { RtImageList *il = rt_il(GA(0)); GRETI(il ? il->n : 0); }
 /* ImageList_SetImageCount(himl, n): new images are blank. */
 RT_GUI_API(rt_api_imagelist_set_image_count) {
@@ -361,8 +370,8 @@ RT_GUI_API(rt_api_imagelist_draw_ex) { GRET(rt_il_draw(GA(0), GI(1), GA(2), GI(3
 RT_GUI_API(rt_api_imagelist_draw_indirect) {
     const uint8_t *p = GP(0);
     if (!p || rt_cc_u32(p, 0) < 68) { g_last_error = 87; GRET(0); return; }
-    GRET(rt_il_draw(rt_cc_u64(p, 8), rt_cc_i32(p, 16), rt_cc_u64(p, 24), rt_cc_i32(p, 32), rt_cc_i32(p, 36), rt_cc_i32(p, 40),
-                    rt_cc_i32(p, 44), rt_cc_u32(p, 56), rt_cc_u32(p, 60), rt_cc_u32(p, 64)));
+    GRET(rt_il_draw_from(rt_cc_u64(p, 8), rt_cc_i32(p, 16), rt_cc_u64(p, 24), rt_cc_i32(p, 32), rt_cc_i32(p, 36), rt_cc_i32(p, 40),
+                         rt_cc_i32(p, 44), rt_cc_i32(p, 48), rt_cc_i32(p, 52), rt_cc_u32(p, 56), rt_cc_u32(p, 60), rt_cc_u32(p, 64)));
 }
 
 /* Rebuild the GDI bitmaps that show the whole list as one row of cells. */
@@ -417,7 +426,14 @@ RT_GUI_API(rt_api_imagelist_get_icon) {
     int cx = il->cx, cy = il->cy;
     size_t cell = (size_t)cx * (size_t)cy;
     uint32_t *px = (uint32_t *)rt_gui_xalloc(cell * 4);
-    for (size_t k = 0; k < cell; k++) px[k] = il->mask[cell * (size_t)i + k] ? 0 : (il->px[cell * (size_t)i + k] | 0xFF000000u);
+    /* keep the cell's alpha; a cell with none (an image stored without alpha) is opaque */
+    bool any_alpha = false;
+    for (size_t k = 0; k < cell; k++) {
+        px[k] = il->mask[cell * (size_t)i + k] ? 0 : il->px[cell * (size_t)i + k];
+        if (px[k] >> 24) any_alpha = true;
+    }
+    if (!any_alpha)
+        for (size_t k = 0; k < cell; k++) if (!il->mask[cell * (size_t)i + k]) px[k] |= 0xFF000000u;
     pthread_mutex_unlock(&g_il_mu);
     uint64_t h = rt_icon_from_pixels(px, cx, cy);
     free(px);
@@ -497,9 +513,9 @@ static uint64_t rt_il_load_image(CpuState *c, bool wide) {
         }
     }
     if (!any_alpha) for (size_t k = 0; k < (size_t)di.w * (size_t)di.h; k++) px[k] |= 0xFF000000u;
-    uint32_t key = mask == RT_CLR_DEFAULT ? (px[0] & 0xFFFFFFu) : (mask & 0xFFFFFFu);
+    uint32_t key = mask == RT_CLR_DEFAULT ? (px[0] & 0xFFFFFFu) : (rt_cr_to_px(mask) & 0xFFFFFFu);
     pthread_mutex_lock(&g_il_mu);
-    for (int i = 0; i < count; i++) rt_il_store(il, i, px, di.w, di.h, i * cx, NULL, mask != RT_CLR_NONE, key);
+    for (int i = 0; i < count; i++) rt_il_store(il, i, px, di.w, di.h, i * cx, NULL, 0, mask != RT_CLR_NONE, key);
     il->n = count;
     pthread_mutex_unlock(&g_il_mu);
     free(px);

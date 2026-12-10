@@ -9,6 +9,7 @@
 #include <imm.h>
 #include <uxtheme.h>
 #include <dwmapi.h>
+#include <wininet.h>
 
 #ifndef DWM_E_COMPOSITIONDISABLED
 #define DWM_E_COMPOSITIONDISABLED ((HRESULT)0x80263001L)
@@ -173,6 +174,13 @@ static void icons(void) {
     check_color("mask_opaque", draw_and_read(m, 0, 0, DI_NORMAL, RGB(0x20, 0x40, 0x80), 20, 4), 255, 255, 0);
     check_color("mask_invert", draw_and_read(m, 0, 0, DI_NORMAL, RGB(0x20, 0x40, 0x80), 20, 20), 0xDF, 0xBF, 0x7F);
     check_color("di_mask_only", draw_and_read(m, 0, 0, DI_MASK, RGB(0x20, 0x40, 0x80), 20, 4), 0, 0, 0);
+    /* DI_MASK alone copies the mask: white where the icon is transparent */
+    check_color("di_mask_only_white", draw_and_read(m, 0, 0, DI_MASK, RGB(0x20, 0x40, 0x80), 4, 4), 255, 255, 255);
+    {
+        HBITMAP wb; HDC wdc = canvas(RGB(0, 0, 0), &wb);
+        check("draw_icon_too_wide", !DrawIconEx(wdc, 0, 0, m, 2049, 32, 0, NULL, DI_NORMAL));
+        drop_canvas(wdc, wb);
+    }
     ICONINFO mi;
     check("mask_info", icon_size(m, &w, &h, &mi) && w == 32 && mi.hbmColor != NULL && mi.fIcon);
     HDC md = CreateCompatibleDC(NULL);
@@ -380,6 +388,10 @@ static void dialogs(void) {
     abuf[0] = 0;
     ok = GetOpenFileNameA(&oa);
     check("open_file_a", ok && seq(abuf + oa.nFileOffset, "report.txt") && seq(abuf + oa.nFileExtension, "txt"));
+    /* a one-byte ANSI buffer gets no two-byte required size */
+    char tiny[4] = { 'x', 'y', 'z', 0 };
+    oa.lpstrFile = tiny; oa.nMaxFile = 1;
+    check("open_file_a_one_byte", !GetOpenFileNameA(&oa) && CommDlgExtendedError() == FNERR_BUFFERTOOSMALL && tiny[1] == 'y');
 
     /* save: "new report" gets lpstrDefExt, since the chosen filter (*.*) names no extension */
     o = ofn_w(buf, MAX_PATH, OFN_OVERWRITEPROMPT | OFN_EXPLORER);
@@ -402,6 +414,9 @@ static void dialogs(void) {
     CHOOSEFONTW cf; zero(&cf, sizeof(cf));
     cf.lStructSize = sizeof(cf); cf.lpLogFont = &lf; cf.Flags = CF_SCREENFONTS;
     check("choose_font", ChooseFontW(&cf) && wseq(lf.lfFaceName, L"Menlo") && lf.lfWeight == 700 && lf.lfHeight == -17 && cf.iPointSize == 130);
+    cf.Flags = CF_SCREENFONTS | CF_LIMITSIZE;
+    cf.nSizeMin = 20; cf.nSizeMax = 10;
+    check("choose_font_inverted_limits", !ChooseFontW(&cf) && CommDlgExtendedError() == CFERR_MAXLESSTHANMIN);
 
     PRINTDLGW pd; zero(&pd, sizeof(pd));
     pd.lStructSize = sizeof(pd);
@@ -547,6 +562,20 @@ static void windowed(void) {
     nid.uVersion = NOTIFYICON_VERSION_4;
     check("tray_modify", Shell_NotifyIconW(NIM_MODIFY, &nid) && Shell_NotifyIconW(NIM_SETVERSION, &nid));
     check("tray_delete", Shell_NotifyIconW(NIM_DELETE, &nid) && !Shell_NotifyIconW(NIM_DELETE, &nid));
+    /* a first-layout NOTIFYICONDATAW (64-character tip) ending at an inaccessible page: only
+       its own tip is read */
+    BYTE *pages = (BYTE *)VirtualAlloc(NULL, 0x8000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD oldp;
+    /* 16 KiB: the host page size on Apple silicon */
+    check("tray_v1_pages", pages && VirtualProtect(pages + 0x4000, 0x4000, PAGE_NOACCESS, &oldp));
+    if (pages) {
+        NOTIFYICONDATAW *v1 = (NOTIFYICONDATAW *)(pages + 0x4000 - NOTIFYICONDATAW_V1_SIZE);
+        zero(v1, NOTIFYICONDATAW_V1_SIZE);
+        v1->cbSize = NOTIFYICONDATAW_V1_SIZE; v1->hWnd = hwnd; v1->uID = 8; v1->uFlags = NIF_TIP;
+        for (int k = 0; k < 63; k++) v1->szTip[k] = 'a';
+        check("tray_v1_tip", Shell_NotifyIconW(NIM_ADD, v1) && Shell_NotifyIconW(NIM_DELETE, v1));
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
     DestroyWindow(hwnd);
 }
 
@@ -620,6 +649,53 @@ static void icon_files(void) {
           && ExtractIconW(g_inst, L"C:\\no\\such\\file.exe", (UINT)-1) == NULL);
 }
 
+/* WinINet: a read before the request was sent clears the byte count, and HttpQueryInfo answers
+   with the documented ids and the NUL-separated raw headers. RT_FIXTURE_HTTP_URL is a local
+   responder the test runner starts. WinINet runs on NSURLSession, so off macOS every call
+   fails and the test runner sets ROSETTOST_TEST_NO_INET there. */
+static void inet(void) {
+    HINTERNET s = InternetOpenW(L"rt-fixture", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    DWORD e = GetLastError();
+    if (GetEnvironmentVariableW(L"ROSETTOST_TEST_NO_INET", NULL, 0)) {
+        check_num("inet_open_refused", s == NULL && e == ERROR_INTERNET_INTERNAL_ERROR, e);
+        put("skip inet_read_unsent inet_open_url: no WinINet on this host\n");
+        return;
+    }
+    HINTERNET c = s ? InternetConnectW(s, L"127.0.0.1", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0) : NULL;
+    HINTERNET r = c ? HttpOpenRequestW(c, L"GET", L"/", NULL, NULL, NULL, 0, 0) : NULL;
+    char b[8];
+    DWORD n = 77;
+    check("inet_read_unsent", r && !InternetReadFile(r, b, sizeof(b), &n) && n == 0);
+    if (r) InternetCloseHandle(r);
+    if (c) InternetCloseHandle(c);
+    WCHAR url[128];
+    DWORD k = GetEnvironmentVariableW(L"RT_FIXTURE_HTTP_URL", url, 128);
+    HINTERNET u = s && k && k < 128 ? InternetOpenUrlW(s, url, NULL, 0, INTERNET_FLAG_RELOAD, 0) : NULL;
+    check("inet_open_url", u != NULL);
+    if (u) {
+        WCHAR v[64];
+        DWORD len = sizeof(v);
+        check("inet_server", HttpQueryInfoW(u, HTTP_QUERY_SERVER, v, &len, NULL) && wseq(v, L"rt-test"));
+        len = sizeof(v);
+        check("inet_set_cookie", HttpQueryInfoW(u, HTTP_QUERY_SET_COOKIE, v, &len, NULL) && wseq(v, L"a=b"));
+        static WCHAR raw[512];
+        len = sizeof(raw);
+        BOOL ok = HttpQueryInfoW(u, HTTP_QUERY_RAW_HEADERS, raw, &len, NULL);
+        /* entries end with a NUL each, and the list with one more */
+        int entries = 0, cookie = 0;
+        DWORD i = 0, units = len / 2;
+        while (ok && i < units && raw[i]) {
+            if (wseq(raw + i, L"Set-Cookie: a=b")) cookie = 1;
+            while (i < units && raw[i]) i++;
+            i++;
+            entries++;
+        }
+        check("inet_raw_headers", ok && entries >= 3 && cookie && i == units && raw[units] == 0 && raw[units - 1] == 0);
+        InternetCloseHandle(u);
+    }
+    if (s) InternetCloseHandle(s);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_inst = GetModuleHandleW(NULL);
@@ -635,5 +711,6 @@ void entry(void) {
     clip_regions();
     shell();
     windowed();
+    inet();
     finish("gui_res");
 }

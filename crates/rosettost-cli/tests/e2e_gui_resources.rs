@@ -9,6 +9,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -383,6 +384,7 @@ fn resources_dialogs_and_shell_folders() {
             "-limm32",
             "-luxtheme",
             "-ldwmapi",
+            "-lwininet",
             "-lole32",
             "-lcomctl32",
             "-lkernel32",
@@ -416,9 +418,26 @@ fn resources_dialogs_and_shell_folders() {
     fs::write(dir.join("icons_bad_data.exe"), bad_data).unwrap();
     let report = docs.join("report.txt");
     let notes = docs.join("notes.md");
+    // A local HTTP responder for the fixture's WinINet checks.
+    let http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_url = format!("http://{}/", http.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut s in http.incoming().flatten() {
+            let mut req = [0u8; 4096];
+            let _ = s.read(&mut req);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nServer: rt-test\r\nSet-Cookie: a=b\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+            );
+        }
+    });
     let mut run = Command::new(&bin);
-    if !cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") {
+        // An inherited setting would skip the PNG and WinINet checks the Mac can run.
+        run.env_remove("ROSETTOST_TEST_NO_PNG");
+        run.env_remove("ROSETTOST_TEST_NO_INET");
+    } else {
         run.env("ROSETTOST_TEST_NO_PNG", "1");
+        run.env("ROSETTOST_TEST_NO_INET", "1");
     }
     let out = run
         .current_dir(&dir)
@@ -433,6 +452,7 @@ fn resources_dialogs_and_shell_folders() {
         .env("ROSETTOST_TEST_CHOOSE_FONT", "Menlo,13,bold")
         .env("ROSETTOST_TEST_PICK_FOLDER", &docs)
         .env("ROSETTOST_TEST_DROP_FILES", &report)
+        .env("RT_FIXTURE_HTTP_URL", &http_url)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);

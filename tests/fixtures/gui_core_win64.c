@@ -4,6 +4,7 @@
 #include <winsock2.h>
 #include "glue_common.h"
 #include <shlobj.h>
+#include <commctrl.h>
 
 #define IDD_FORM 100
 #define IDC_NAME 101
@@ -532,6 +533,7 @@ static void test_pixels(void) {
                                       bits[6 * 8 + 6] == 0 && bits[1 * 8 + 1] == 0 && bits[2 * 8 + 6] == 0);
     check("get_pixel", GetPixel(dc, 3, 3) == RGB(255, 0, 0) && GetPixel(dc, 0, 0) == RGB(0, 0, 0));
     check("get_pixel_outside", GetPixel(dc, 8, 0) == CLR_INVALID);
+    check("set_pixel_outside", SetPixel(dc, 8, 0, RGB(1, 2, 3)) == (COLORREF)-1);
     SetPixel(dc, 0, 7, RGB(0, 0, 255));
     GdiFlush();
     check("set_pixel_bits", bits[7 * 8 + 0] == 0x000000FFu);
@@ -725,6 +727,81 @@ static void test_default_paint(void) {
     DestroyWindow(h);
 }
 
+/* GetUpdateRect(bErase) sends WM_ERASEBKGND; an erase the handler asks for then (outside the
+   erased area) still comes with the next paint. */
+static int g_erase_reqs;
+static LRESULT CALLBACK erase_again_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) {
+        RECT away = { 60, 40, 70, 50 };
+        if (++g_erase_reqs == 1) InvalidateRect(h, &away, TRUE);
+        return 1;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void test_erase_requests(void) {
+    WNDCLASSW wc;
+    zero(&wc, sizeof wc);
+    wc.lpfnWndProc = erase_again_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"RtEraseAgain";
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(0, L"RtEraseAgain", L"", WS_POPUP | WS_VISIBLE, 30, 30, 100, 80, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    UpdateWindow(h);
+    RECT r = { 0, 0, 10, 10 }, u;
+    InvalidateRect(h, &r, TRUE);
+    g_erase_reqs = 0;
+    GetUpdateRect(h, &u, TRUE);
+    int first = g_erase_reqs;
+    UpdateWindow(h);
+    check_num("erase_asked_during_erase_kept", first == 1 && g_erase_reqs == 2, (unsigned long long)g_erase_reqs);
+    DestroyWindow(h);
+}
+
+/* Toolbar buttons and tree-view item rectangles, which cross the x86 adapters as arrays and as
+   a handle in a RECT. */
+static void test_common_controls(void) {
+    InitCommonControls();
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND parent = CreateWindowExW(0, L"RtEraseAgain", L"", WS_POPUP, 0, 0, 300, 200, NULL, NULL, hi, NULL);
+    HWND tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 300, 30, parent, (HMENU)1, hi, NULL);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    TBBUTTON b[20];
+    zero(b, sizeof b);
+    for (int i = 0; i < 20; i++) {
+        b[i].iBitmap = I_IMAGENONE; b[i].idCommand = 100 + i; b[i].fsState = TBSTATE_ENABLED;
+        b[i].fsStyle = BTNS_BUTTON; b[i].dwData = 0x5000 + i; b[i].iString = -1;
+    }
+    SendMessageW(tb, TB_ADDBUTTONSW, 20, (LPARAM)b);
+    TBBUTTON one = b[0];
+    one.idCommand = 99; one.dwData = 0x4999;
+    SendMessageW(tb, TB_INSERTBUTTONW, 1, (LPARAM)&one);
+    int bad = -1;
+    for (int i = 0; i < 21 && bad < 0; i++) {
+        TBBUTTON got;
+        zero(&got, sizeof got);
+        SendMessageW(tb, TB_GETBUTTON, i, (LPARAM)&got);
+        int want = i == 1 ? 99 : 100 + (i ? i - 1 : 0);
+        if (got.idCommand != want || got.dwData != (DWORD_PTR)(i == 1 ? 0x4999 : 0x5000 + (i ? i - 1 : 0))) bad = i;
+    }
+    check_num("toolbar_buttons_cross", SendMessageW(tb, TB_BUTTONCOUNT, 0, 0) == 21 && bad < 0, (unsigned long long)bad);
+
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 0, 40, 150, 100, parent, (HMENU)2, hi, NULL);
+    TVINSERTSTRUCTW is;
+    zero(&is, sizeof is);
+    is.hParent = TVI_ROOT; is.hInsertAfter = TVI_LAST; is.item.mask = TVIF_TEXT;
+    is.item.pszText = (WCHAR *)L"one";
+    SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&is);
+    is.item.pszText = (WCHAR *)L"two";
+    HTREEITEM second = (HTREEITEM)SendMessageW(tv, TVM_INSERTITEMW, 0, (LPARAM)&is);
+    RECT r = { 0x7777, 0x7777, 0x7777, 0x7777 };
+    *(HTREEITEM *)&r = second;
+    LRESULT ok = SendMessageW(tv, TVM_GETITEMRECT, FALSE, (LPARAM)&r);
+    int ih = (int)SendMessageW(tv, TVM_GETITEMHEIGHT, 0, 0);
+    check_num("tree_item_rect", ok && ih > 0 && r.left == 0 && r.top == ih && r.bottom == 2 * ih && r.right > 0 && r.right < 0x7777,
+              (unsigned long long)r.bottom);
+    DestroyWindow(parent);
+}
+
 /* Pump messages for `ms` and report whether the pixel at (x, y) ever stopped being white. */
 static int caret_changes_pixel(HWND h, int x, int y, DWORD ms) {
     int changed = 0;
@@ -733,7 +810,8 @@ static int caret_changes_pixel(HWND h, int x, int y, DWORD ms) {
         MSG m;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
         HDC dc = GetDC(h);
-        if (GetPixel(dc, x, y) != RGB(255, 255, 255)) changed = 1;
+        COLORREF c = GetPixel(dc, x, y);
+        if (c != CLR_INVALID && c != RGB(255, 255, 255)) changed = 1; /* a failed read is no blink */
         ReleaseDC(h, dc);
         Sleep(10);
     }
@@ -1013,6 +1091,242 @@ static void test_console_imports(void) {
     ReleaseDC(NULL, dc);
 }
 
+/* GetCharacterPlacementW fills the caller's GCP_RESULTS, and ExtTextOutA with ETO_PDY takes
+   one (x, y) advance pair per character. */
+static void test_gdi_text_calls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    int dxw[4] = { -1, -1, -1, -1 };
+    GCP_RESULTSW rw; zero(&rw, sizeof rw); rw.lStructSize = sizeof rw; rw.lpDx = dxw; rw.nGlyphs = 4;
+    DWORD ew = GetCharacterPlacementW(dc, L"abc", 3, 0, &rw, 0);
+    check_num("char_placement_w_results", ew && dxw[0] > 0 && dxw[2] > 0 && dxw[3] == -1 && rw.nGlyphs == 3, (unsigned long long)(unsigned)dxw[0]);
+    DWORD *px = NULL;
+    HBITMAP t = make_dib(120, -20, &px);
+    HGDIOBJ old = SelectObject(dc, t);
+    RECT tr = { 0, 0, 120, 20 };
+    FillRect(dc, &tr, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    SetBkMode(dc, TRANSPARENT);
+    /* The underline spans the advances the x halves of the pairs give, six times 15 pixels, and
+       draws on every host, unlike the glyphs, which the Linux build doesn't render. */
+    HFONT ulf = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, TRUE, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+    HGDIOBJ oldf = SelectObject(dc, ulf);
+    INT pairs[12] = { 15, 0, 15, 0, 15, 0, 15, 0, 15, 0, 15, 0 };
+    ExtTextOutA(dc, 0, 0, ETO_PDY, NULL, "ooooox", 6, pairs);
+    GdiFlush();
+    int right = -1;
+    for (int y = 0; y < 20; y++) for (int x = 0; x < 120; x++) if ((px[y * 120 + x] & 0xFFFFFF) != 0xFFFFFF && x > right) right = x;
+    check_num("ext_text_out_a_pdy_pairs", right == 89, (unsigned long long)(unsigned)right);
+    SelectObject(dc, oldf);
+    DeleteObject(ulf);
+    SelectObject(dc, old);
+    DeleteObject(t);
+
+    /* DrawText's mnemonic underline reaches the bits of a 24-bit DIB section */
+    BITMAPINFO b24; zero(&b24, sizeof b24);
+    b24.bmiHeader.biSize = sizeof b24.bmiHeader; b24.bmiHeader.biWidth = 40; b24.bmiHeader.biHeight = -30;
+    b24.bmiHeader.biPlanes = 1; b24.bmiHeader.biBitCount = 24; b24.bmiHeader.biCompression = BI_RGB;
+    BYTE *d24 = NULL;
+    HBITMAP h24 = CreateDIBSection(NULL, &b24, DIB_RGB_COLORS, (void **)&d24, NULL, 0);
+    old = SelectObject(dc, h24);
+    RECT ur = { 0, 0, 40, 30 };
+    FillRect(dc, &ur, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
+    DrawTextW(dc, L"&W", -1, &ur, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    GdiFlush();
+    int ul = 0, row = tm.tmAscent + 1; /* the underline row, below the glyph */
+    for (int x = 0; x < 10 && row < 30; x++) if (d24[row * 120 + 3 * x] != 0xFF) ul++;
+    check_num("draw_text_underline_dib24", ul > 0, (unsigned long long)row);
+    SelectObject(dc, old);
+    DeleteObject(h24);
+    DeleteDC(dc);
+}
+
+static HWND g_find; static int g_found;
+static BOOL CALLBACK enum_top(HWND h, LPARAM l) { (void)l; if (h == g_find) g_found = 1; return TRUE; }
+/* SetWindowPos keeps a message-only window out of the z-order, a window created with
+   WS_MINIMIZE is iconic, and SetWindowPlacement keeps its normal rectangle when it maximizes. */
+static void test_window_state(void) {
+    HWND mo = CreateWindowExW(0, L"STATIC", L"mo", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+    SetWindowPos(mo, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_find = mo; g_found = 0;
+    EnumWindows(enum_top, 0);
+    check("message_only_stays_out_of_zorder", mo && !g_found);
+    DestroyWindow(mo);
+    HWND mn = CreateWindowExW(0, L"STATIC", L"mn", WS_OVERLAPPEDWINDOW | WS_MINIMIZE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    check("created_minimized_is_iconic", mn && IsIconic(mn));
+    DestroyWindow(mn);
+    HWND pw = CreateWindowExW(0, L"STATIC", L"pw", WS_OVERLAPPEDWINDOW, 10, 10, 100, 100, NULL, NULL, NULL, NULL);
+    WINDOWPLACEMENT wp; zero(&wp, sizeof wp); wp.length = sizeof wp; wp.showCmd = SW_SHOWMAXIMIZED;
+    wp.rcNormalPosition.left = 50; wp.rcNormalPosition.top = 60; wp.rcNormalPosition.right = 250; wp.rcNormalPosition.bottom = 160;
+    SetWindowPlacement(pw, &wp);
+    ShowWindow(pw, SW_RESTORE);
+    RECT r; GetWindowRect(pw, &r);
+    check_num("placement_restore_rect", r.left == 50 && r.top == 60 && r.right == 250 && r.bottom == 160, (unsigned long long)r.left);
+    DestroyWindow(pw);
+}
+#ifdef _WIN64
+/* SetParent refuses the window itself and its descendants, and takes the desktop for none. */
+static void test_set_parent(void) {
+    HWND top = CreateWindowExW(0, L"STATIC", L"t", WS_OVERLAPPED, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    HWND kid = CreateWindowExW(0, L"STATIC", L"k", WS_CHILD, 0, 0, 10, 10, top, NULL, NULL, NULL);
+    HWND other = CreateWindowExW(0, L"STATIC", L"o", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    check("set_parent_self_refused", SetParent(top, top) == NULL && GetParent(top) == NULL);
+    check("set_parent_descendant_refused", SetParent(top, kid) == NULL && GetParent(kid) == top);
+    check("set_parent_other", SetParent(kid, other) == top && GetParent(kid) == other);
+    HWND old = SetParent(kid, GetDesktopWindow());
+    check_num("set_parent_desktop", old == other && !(GetWindowLongW(kid, GWL_STYLE) & WS_CHILD), GetLastError());
+    DestroyWindow(kid);
+    DestroyWindow(other);
+    DestroyWindow(top);
+}
+
+/* SetPaletteEntries writes only entries the palette has and never grows it. */
+static void test_palette_entries(void) {
+    struct { WORD ver, n; PALETTEENTRY e[4]; } lp = { 0x300, 4, { { 1, 2, 3, 0 }, { 4, 5, 6, 0 }, { 7, 8, 9, 0 }, { 10, 11, 12, 0 } } };
+    HPALETTE p = CreatePalette((LOGPALETTE *)&lp);
+    PALETTEENTRY pe[4]; zero(pe, sizeof pe);
+    UINT past = SetPaletteEntries(p, 1000, 1, pe);
+    UINT size = GetPaletteEntries(p, 0, 0, NULL);
+    check_num("palette_set_past_end", past == 0 && size == 4, size);
+    UINT tail = SetPaletteEntries(p, 2, 4, pe);
+    size = GetPaletteEntries(p, 0, 0, NULL);
+    check_num("palette_set_clipped", tail == 2 && size == 4, tail * 100 + size);
+    DeleteObject(p);
+}
+
+static WORD g_esc_tmpl[64];
+static volatile LONG g_cancels;
+static INT_PTR CALLBACK esc_proc(HWND h, UINT m, WPARAM w, LPARAM l) { (void)h; (void)l; if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) g_cancels++; return m == WM_INITDIALOG; }
+/* SetWindowRgn on a bad window, GetKeyNameTextA for a scan code with no name, and Escape in a
+   dialog whose Cancel button is disabled. */
+static void test_user_calls(void) {
+    /* SetWindowRgn on a bad window leaves the region with the caller */
+    HRGN rg = CreateRectRgn(0, 0, 10, 10);
+    RECT box; zero(&box, sizeof box);
+    int set = SetWindowRgn((HWND)(ULONG_PTR)0x1234560, rg, FALSE);
+    check("set_window_rgn_bad_window_keeps_region", !set && GetRgnBox(rg, &box) == SIMPLEREGION && box.right == 10);
+    DeleteObject(rg);
+    /* GetKeyNameText for a scan code with no name */
+    char kn[64]; for (int i = 0; i < 64; i++) kn[i] = 'x';
+    int kl = GetKeyNameTextA(0x7F << 16, kn, 64);
+    check_num("key_name_unknown_empty", kl == 0 && kn[0] == 0, (unsigned long long)kl);
+    /* Escape doesn't press a disabled Cancel button */
+    zero(g_esc_tmpl, sizeof g_esc_tmpl);
+    DLGTEMPLATE *t = (DLGTEMPLATE *)g_esc_tmpl;
+    t->style = WS_POPUP; t->cdit = 1; t->cx = 100; t->cy = 50;
+    WORD *p = (WORD *)(t + 1);
+    *p++ = 0; *p++ = 0; *p++ = 0;
+    p = (WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+    DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+    it->style = WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON; it->x = 1; it->y = 1; it->cx = 40; it->cy = 12; it->id = IDCANCEL;
+    p = (WORD *)(it + 1);
+    *p++ = 0xFFFF; *p++ = 0x0080; /* Button */
+    *p++ = 0; *p++ = 0;
+    g_cancels = 0;
+    HWND d = CreateDialogIndirectParamW(GetModuleHandleW(NULL), t, NULL, esc_proc, 0);
+    MSG m; zero(&m, sizeof m); m.hwnd = d; m.message = WM_KEYDOWN; m.wParam = VK_ESCAPE; m.lParam = 1;
+    BOOL handled = IsDialogMessageW(d, &m);
+    check_num("escape_disabled_cancel", d && handled && g_cancels == 0, (unsigned long long)g_cancels);
+    DestroyWindow(d);
+}
+/* GDI calls that x86 guests have no adapter for yet: GetCharacterPlacementA, SetDIBitsToDevice
+   with a band (into a 24-bit DIB section, which FillRect also has to reach), a pattern brush
+   from a BITMAPCOREHEADER DIB, SetBitmapDimensionEx and DPtoLP with a world transform. */
+static void test_gdi_calls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    int dxw[4] = { -1, -1, -1, -1 }, dxa[4] = { -1, -1, -1, -1 };
+    GCP_RESULTSW rw; zero(&rw, sizeof rw); rw.lStructSize = sizeof rw; rw.lpDx = dxw; rw.nGlyphs = 4;
+    GetCharacterPlacementW(dc, L"abc", 3, 0, &rw, 0);
+    char outa[4] = { 0 };
+    GCP_RESULTSA ra; zero(&ra, sizeof ra); ra.lStructSize = sizeof ra; ra.lpDx = dxa; ra.lpOutString = outa; ra.nGlyphs = 4;
+    DWORD ea = GetCharacterPlacementA(dc, "abc", 3, 0, &ra, 0);
+    check_num("char_placement_a_results", ea && dxa[0] == dxw[0] && dxa[2] == dxw[2] && outa[0] == 'a' && outa[2] == 'c' && outa[3] == 0, (unsigned long long)(unsigned)dxa[0]);
+
+    BITMAPINFO b24; zero(&b24, sizeof b24);
+    b24.bmiHeader.biSize = sizeof b24.bmiHeader; b24.bmiHeader.biWidth = 4; b24.bmiHeader.biHeight = -4;
+    b24.bmiHeader.biPlanes = 1; b24.bmiHeader.biBitCount = 24; b24.bmiHeader.biCompression = BI_RGB;
+    BYTE *d24 = NULL;
+    HBITMAP h24 = CreateDIBSection(NULL, &b24, DIB_RGB_COLORS, (void **)&d24, NULL, 0);
+    HGDIOBJ old = SelectObject(dc, h24);
+    RECT all = { 0, 0, 4, 4 };
+    HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(dc, &all, red);
+    GdiFlush();
+    check_num("fill_rect_dib24", d24[2] == 0xFF && d24[0] == 0 && d24[3 * 12 + 2] == 0xFF, d24[2]);
+    BITMAPINFO src; zero(&src, sizeof src);
+    src.bmiHeader.biSize = sizeof src.bmiHeader; src.bmiHeader.biWidth = 4; src.bmiHeader.biHeight = 4;
+    src.bmiHeader.biPlanes = 1; src.bmiHeader.biBitCount = 32; src.bmiHeader.biCompression = BI_RGB;
+    DWORD blue_row[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+    int lines = SetDIBitsToDevice(dc, 0, 0, 4, 4, 0, 0, 1, 1, blue_row, &src, DIB_RGB_COLORS);
+    GdiFlush();
+    int band_ok = lines == 1; /* bottom-up scan line 1 is the third row from the top */
+    for (int y = 0; y < 4; y++) {
+        BYTE *p = d24 + y * 12;
+        band_ok = band_ok && (y == 2 ? (p[0] == 0xFF && p[2] == 0) : (p[0] == 0 && p[2] == 0xFF));
+    }
+    check("dibits_to_device_band_only", band_ok);
+    SelectObject(dc, old);
+    DeleteObject(h24);
+    DeleteObject(red);
+
+    struct { BITMAPCOREHEADER h; RGBTRIPLE pal[2]; BYTE bits[8][4]; } core;
+    zero(&core, sizeof core);
+    core.h.bcSize = sizeof core.h; core.h.bcWidth = 8; core.h.bcHeight = 8; core.h.bcPlanes = 1; core.h.bcBitCount = 1;
+    core.pal[0].rgbtRed = 0xFF; core.pal[1].rgbtGreen = 0xFF;
+    core.bits[0][0] = 0xFF; /* the bottom row uses entry 1 (green), the others entry 0 (red) */
+    HBRUSH pb = CreateDIBPatternBrushPt(&core, DIB_RGB_COLORS);
+    DWORD *pp = NULL;
+    HBITMAP pbm = make_dib(8, -8, &pp);
+    old = SelectObject(dc, pbm);
+    RECT r8 = { 0, 0, 8, 8 };
+    FillRect(dc, &r8, pb);
+    GdiFlush();
+    check_num("core_header_pattern_brush", pb && pp[7 * 8] == 0x0000FF00u && pp[0] == 0x00FF0000u, pp[7 * 8]);
+    SelectObject(dc, old);
+    DeleteObject(pb);
+
+    SIZE prev = { -1, -1 }, got = { 0, 0 };
+    SetBitmapDimensionEx(pbm, 200, 100, NULL);
+    SetBitmapDimensionEx(pbm, 30, 40, &prev);
+    GetBitmapDimensionEx(pbm, &got);
+    check("bitmap_dimension_kept", prev.cx == 200 && prev.cy == 100 && got.cx == 30 && got.cy == 40);
+    DeleteObject(pbm);
+
+    SetGraphicsMode(dc, GM_ADVANCED);
+    XFORM xf = { 2, 0, 0, 2, 10, 20 };
+    SetWorldTransform(dc, &xf);
+    POINT p = { 1, 2 };
+    LPtoDP(dc, &p, 1);
+    POINT q = p;
+    DPtoLP(dc, &q, 1);
+    check_num("dp_to_lp_world_transform", p.x == 12 && p.y == 24 && q.x == 1 && q.y == 2, (unsigned long long)q.x);
+    DeleteDC(dc);
+}
+#endif
+
+/* An ANSI caller reads list and combo text as bytes that fit the length it was told:
+   LB_GETTEXTLEN and CB_GETLBTEXTLEN count UTF-8 bytes, and the text never runs past them. */
+static void test_list_text_ansi(void) {
+    HWND p = CreateWindowExA(0, "STATIC", "p", WS_POPUP, 0, 0, 100, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    HWND lb = CreateWindowExA(0, "LISTBOX", "", WS_CHILD, 0, 0, 80, 80, p, (HMENU)1, GetModuleHandleA(NULL), NULL);
+    HWND cb = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 80, 80, p, (HMENU)2, GetModuleHandleA(NULL), NULL);
+    static const char e_acute[] = "\xC3\xA9"; /* U+00E9 in UTF-8, the ANSI code page here */
+    SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)"AB");
+    SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)e_acute);
+    SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"AB");
+    char buf[8];
+    for (int i = 0; i < 8; i++) buf[i] = 'X';
+    LRESULT n = SendMessageA(lb, LB_GETTEXT, 0, (LPARAM)buf);
+    check_num("lb_gettext_ansi_fits", n == 2 && buf[0] == 'A' && buf[1] == 'B' && buf[2] == 0 && buf[3] == 'X', (unsigned long long)n);
+    LRESULT len = SendMessageA(lb, LB_GETTEXTLEN, 1, 0);
+    for (int i = 0; i < 8; i++) buf[i] = 'X';
+    n = SendMessageA(lb, LB_GETTEXT, 1, (LPARAM)buf);
+    check_num("lb_gettext_ansi_utf8", len == 2 && n == 2 && (unsigned char)buf[0] == 0xC3 && buf[2] == 0 && buf[3] == 'X', (unsigned long long)len);
+    for (int i = 0; i < 8; i++) buf[i] = 'X';
+    n = SendMessageA(cb, CB_GETLBTEXT, 0, (LPARAM)buf);
+    check_num("cb_getlbtext_ansi_fits", n == 2 && SendMessageA(cb, CB_GETLBTEXTLEN, 0, 0) == 2 && buf[2] == 0 && buf[3] == 'X', (unsigned long long)n);
+    DestroyWindow(p);
+}
+
 /* MessageBoxIndirect's help callback reads a HELPINFO in the program's own layout. A thread
    timer presses Help, then OK. */
 static int g_help_cb;
@@ -1046,6 +1360,8 @@ void entry(void) {
     test_message_only();
     test_queue();
     test_default_paint();
+    test_erase_requests();
+    test_common_controls();
     test_async_select();
     test_caret();
     test_dialog();
@@ -1060,5 +1376,15 @@ void entry(void) {
     test_msgbox_help_callback();
     test_console_imports();
     test_desktop_dc();
+    test_gdi_text_calls();
+    test_window_state();
+    test_list_text_ansi();
+#ifdef _WIN64
+    /* x86 has no adapter yet for SetParent, GetPaletteEntries and the calls in test_gdi_calls and test_user_calls */
+    test_set_parent();
+    test_palette_entries();
+    test_gdi_calls();
+    test_user_calls();
+#endif
     finish("gui_core");
 }

@@ -26,6 +26,7 @@ RT_GUI_API(rt_api_register_class_ex_w) { GRET(rt_register_class_mem(GP(0), true,
 
 static bool rt_unregister_class(uint64_t name, uint64_t hinst, bool wide) {
     uint16_t *w = rt_arg_wstr(name, wide);
+    rt_builtin_classes_ready();
     rt_wnd_lock();
     RtClass *k = rt_class_find(w ? w : (const uint16_t *)u"", w ? 0 : (uint16_t)name, hinst);
     free(w);
@@ -126,10 +127,14 @@ RT_GUI_API(rt_api_show_window) {
     if (!w) { g_last_error = 1400; GRET(0); return; }
     GRET(rt_wnd_show(w, GI(1)));
 }
+/* ShowWindowAsync: another thread's window gets the command as a private sent message, so
+   this thread doesn't wait for that thread to read its queue. */
 RT_GUI_API(rt_api_show_window_async) {
     RtWnd *w = rt_wnd(GA(0));
     if (!w) { g_last_error = 1400; GRET(0); return; }
-    GRET(rt_wnd_show(w, GI(1)) || true);
+    if (w->tid != rt_myq()->tid) { GRET(rt_msg_send_notify(GA(0), RT_WM_SHOW_ASYNC, (uint64_t)(uint32_t)GI(1), 0, true, 0, 0)); return; }
+    rt_wnd_show(w, GI(1));
+    GRET(1);
 }
 RT_GUI_API(rt_api_update_window) {
     RtWnd *w = rt_wnd(GA(0));
@@ -160,7 +165,12 @@ RT_GUI_API(rt_api_begin_defer_window_pos) {
 RT_GUI_API(rt_api_defer_window_pos) {
     RtDefer *d = (RtDefer *)GP(0);
     if (!d || !rt_wnd(GA(1))) { g_last_error = 1400; GRET(0); return; }
-    if (d->n == d->cap) { d->cap *= 2; d->e = realloc(d->e, sizeof(*d->e) * (size_t)d->cap); }
+    if (d->n == d->cap) {
+        /* Windows frees the batch when it can't grow it; the caller then drops it. */
+        void *e = d->cap <= INT32_MAX / 2 ? realloc(d->e, sizeof(*d->e) * (size_t)d->cap * 2) : NULL;
+        if (!e) { free(d->e); free(d); g_last_error = 8; GRET(0); return; } /* ERROR_NOT_ENOUGH_MEMORY */
+        d->e = e; d->cap *= 2;
+    }
     d->e[d->n].hwnd = GA(1); d->e[d->n].after = GA(2); d->e[d->n].x = GI(3); d->e[d->n].y = GI(4);
     d->e[d->n].cx = GI(5); d->e[d->n].cy = GI(6); d->e[d->n].flags = GU(7);
     d->n++;
@@ -270,7 +280,10 @@ static uint64_t rt_wnd_set_parent(RtWnd *w, uint64_t np) {
 RT_GUI_API(rt_api_set_parent) {
     RtWnd *w = rt_wnd(GA(0));
     uint64_t np = GA(1);
-    if (!w || (np && !rt_wnd(np))) { g_last_error = 1400; GRET(0); return; }
+    if (!w || (np && np != g_desktop_hwnd && !rt_wnd(np))) { g_last_error = 1400; GRET(0); return; }
+    /* the window can't become a child of itself or of one of its descendants */
+    for (RtWnd *p = rt_wnd(np); p; p = rt_wnd_is_child(p) ? rt_wnd(p->parent) : NULL)
+        if (p == w) { g_last_error = 87; GRET(0); return; }
     GRET(rt_wnd_set_parent(w, np));
 }
 RT_GUI_API(rt_api_get_window) { GRET(rt_wnd_get_rel(GA(0), GI(1))); }
@@ -283,7 +296,8 @@ RT_GUI_API(rt_api_get_desktop_window) { GRET(g_desktop_hwnd); }
 RT_GUI_API(rt_api_get_shell_window) { GRET(0); }
 RT_GUI_API(rt_api_is_window) { GRET(rt_wnd(GA(0)) != NULL || (GA(0) && GA(0) == g_desktop_hwnd)); }
 RT_GUI_API(rt_api_is_window_visible) { RtWnd *w = rt_wnd(GA(0)); GRET(w && rt_wnd_visible(w) ? 1 : (w && (w->style & WS_VISIBLE) && w->minimized && !rt_wnd_is_child(w))); }
-RT_GUI_API(rt_api_is_iconic) { RtWnd *w = rt_wnd(GA(0)); GRET(w && w->minimized); }
+/* the style too: a window created with WS_MINIMIZE is iconic before it is first shown */
+RT_GUI_API(rt_api_is_iconic) { RtWnd *w = rt_wnd(GA(0)); GRET(w && (w->minimized || (w->style & WS_MINIMIZE))); }
 RT_GUI_API(rt_api_is_zoomed) { RtWnd *w = rt_wnd(GA(0)); GRET(w && w->maximized); }
 RT_GUI_API(rt_api_is_window_enabled) { RtWnd *w = rt_wnd(GA(0)); GRET(w && !(w->style & WS_DISABLED)); }
 RT_GUI_API(rt_api_is_window_unicode) { RtWnd *w = rt_wnd(GA(0)); GRET(w && w->unicode); }
@@ -473,6 +487,8 @@ RT_GUI_API(rt_api_set_window_placement) {
     w->normal_rect = n;
     if (show != 3) rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t, SWP_NOZORDER | SWP_NOACTIVATE);
     if (show) rt_wnd_show(w, (int)show);
+    /* maximizing saved the current rectangle as the one to restore; the placement's wins */
+    if (show == 3 && (w = rt_wnd(GA(0))) != NULL) w->normal_rect = n;
     GRET(1);
 }
 
@@ -537,8 +553,10 @@ RT_GUI_API(rt_api_lock_window_update) { GRET(1); }
 RT_GUI_API(rt_api_set_window_rgn) {
     /* shortcut: window shapes are not applied; the window stays rectangular. Upgrade with an
        NSWindow mask when an app depends on its shape. */
+    /* the system owns the region only when the call succeeds */
+    if (!rt_wnd(GA(0))) { g_last_error = 1400; GRET(0); return; }
     if (GA(1)) rt_gdi_delete(GA(1));
-    GRET(rt_wnd(GA(0)) != NULL);
+    GRET(1);
 }
 RT_GUI_API(rt_api_get_window_rgn) { GRET(0); /* ERROR: no region set */ }
 RT_GUI_API(rt_api_set_layered_window_attributes) {
@@ -573,7 +591,7 @@ RT_GUI_API(rt_api_send_message_w) { GRET(rt_msg_send(GA(0), GU(1), GA(2), GA(3),
 static uint64_t rt_send_timeout(CpuState *c, bool wide) {
     bool to = false;
     uint32_t ms = GU(5);
-    uint64_t r = rt_msg_send_ex(GA(0), GU(1), GA(2), GA(3), wide, ms ? ms : 1, &to);
+    uint64_t r = rt_msg_send_ex(GA(0), GU(1), GA(2), GA(3), wide, ms ? ms : 1, &to, (GU(4) & 0x1u) != 0); /* SMTO_BLOCK */
     if (GP(6)) memcpy(GP(6), &r, 8);
     return (to || (!rt_wnd(GA(0)) && GA(0) != 0xFFFFu)) ? 0 : 1;
 }
@@ -929,7 +947,16 @@ RT_GUI_API(rt_api_get_update_rect) {
         /* erase now, as Windows does for bErase */
         if (w->upd_erase) {
             uint64_t hdc = rt_wnd_get_dc(GA(0), false, &w->upd, false);
-            if (hdc) { if (rt_msg_send(GA(0), WM_ERASEBKGND, hdc, 0, true)) w->upd_erase = false; rt_wnd_release_dc(GA(0), hdc); }
+            if (hdc) {
+                /* Cleared first, so an erase the handler asks for (outside this DC's clip)
+                   stays pending; put back when the handler didn't erase. */
+                w->upd_erase = false;
+                bool erased = rt_msg_send(GA(0), WM_ERASEBKGND, hdc, 0, true) != 0;
+                w = rt_wnd(GA(0));
+                if (w && !erased) w->upd_erase = true;
+                rt_wnd_release_dc(GA(0), hdc);
+                if (!w) { GRET(0); return; }
+            }
         }
     }
     GRET(w->upd.n > 0);
@@ -1345,7 +1372,7 @@ static int rt_key_name(uint32_t lp, uint16_t *buf, int cap) {
 RT_GUI_API(rt_api_get_key_name_text_w) { GRET(rt_key_name(GU(0), (uint16_t *)GP(1), GI(2))); }
 RT_GUI_API(rt_api_get_key_name_text_a) {
     uint16_t w[64]; int n = rt_key_name(GU(0), w, 64);
-    (void)n;
+    if (n <= 0) { if (GP(1) && GI(2) > 0) *(char *)GP(1) = 0; GRET(0); return; } /* no name: w is unset */
     GRET(rt_gui_copy_a((char *)GP(1), GI(2), w));
 }
 

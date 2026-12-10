@@ -39,6 +39,8 @@ static int g_nnotes;
 static int g_veto_select;
 static const WCHAR *g_expect_text_w;
 static const char *g_expect_text_a;
+static int g_probe_visible;          /* TVN_DELETEITEM asks for TVGN_FIRSTVISIBLE */
+static HTREEITEM g_probe_result;
 
 static void notes_clear(void) { g_nnotes = 0; }
 static int note_count(UINT code) { int n = 0; for (int i = 0; i < g_nnotes; i++) if (g_notes[i].code == code) n++; return n; }
@@ -59,6 +61,8 @@ static LRESULT record_tree(LPARAM lp, int wide) {
             n->old_item = tv->itemOld.hItem;
             n->new_item = tv->itemNew.hItem;
             n->new_param = tv->itemNew.lParam;
+            if (g_probe_visible && h->code == TVN_DELETEITEMW && tv->itemOld.lParam == 2)
+                g_probe_result = (HTREEITEM)SendMessageW(h->hwndFrom, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE, 0);
             if ((tv->itemNew.mask & TVIF_TEXT) && tv->itemNew.pszText) {
                 if (wide && g_expect_text_w) n->text_ok = wcs_eq(tv->itemNew.pszText, g_expect_text_w);
                 if (!wide && g_expect_text_a) n->text_ok = str_eq((const char *)tv->itemNew.pszText, g_expect_text_a);
@@ -115,6 +119,32 @@ static int item_rect(HWND tv, HTREEITEM h, BOOL text_only, RECT *r) { *(HTREEITE
 static UINT item_state(HWND tv, HTREEITEM h, UINT mask) { return (UINT)SendMessageW(tv, TVM_GETITEMSTATE, (WPARAM)h, mask); }
 
 /* ---- the checks ---- */
+
+/* A TVN_DELETEITEM handler that asks for the first visible item while the root's children
+   are deleted one by one gets the item being deleted, not the one freed just before it. */
+static void test_tree_delete_notify(HWND parent) {
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 200, 220, parent, (HMENU)102, GetModuleHandleW(NULL), NULL);
+    CHECK(tv != NULL);
+    if (!tv) return;
+    insert_w(tv, TVI_ROOT, TVI_LAST, L"First", 1);
+    HTREEITEM second = insert_w(tv, TVI_ROOT, TVI_LAST, L"Second", 2);
+    CHECK(next_item(tv, NULL, TVGN_FIRSTVISIBLE) != NULL);
+    g_probe_visible = 1;
+    g_probe_result = NULL;
+    CHECK(SendMessageW(tv, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT));
+    g_probe_visible = 0;
+    CHECK(g_probe_result == second);
+    DestroyWindow(tv);
+
+    /* Page Down with no selection in a one-row tree selects the first row */
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 200, 20, parent, (HMENU)103, GetModuleHandleW(NULL), NULL);
+    HTREEITEM first = insert_w(tv, TVI_ROOT, TVI_LAST, L"First", 1);
+    insert_w(tv, TVI_ROOT, TVI_LAST, L"Second", 2);
+    CHECK(SendMessageW(tv, TVM_GETVISIBLECOUNT, 0, 0) == 1 && next_item(tv, NULL, TVGN_CARET) == NULL);
+    SendMessageW(tv, WM_KEYDOWN, VK_NEXT, 0);
+    CHECK(next_item(tv, NULL, TVGN_CARET) == first);
+    DestroyWindow(tv);
+}
 static void test_init(void) {
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
@@ -486,11 +516,82 @@ static void test_tree_ansi(HINSTANCE hinst) {
     DestroyWindow(parent);
 }
 
+/* A 32-bit top-down DIB section of w x h filled from `px` (0x00RRGGBB, alpha in the top byte). */
+static HBITMAP make_dib(int w, int h, const DWORD *px) {
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void *bits = NULL;
+    HBITMAP b = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (b && bits) memcpy(bits, px, (size_t)w * h * 4);
+    return b;
+}
+
+/* A mask color in COLORREF order, a mask bitmap wider than the image, the source offset of
+   ImageList_DrawIndirect, and the alpha of an icon taken from a 32-bit list. */
+static void test_imagelist_edges(void) {
+    HDC mdc = CreateCompatibleDC(NULL);
+    static const DWORD white[16 * 16] = {0};
+    HBITMAP canvas = make_dib(16, 16, white);
+    HGDIOBJ old = SelectObject(mdc, canvas);
+
+    DWORD rb[16 * 16];
+    for (int i = 0; i < 16 * 16; i++) rb[i] = (i % 16) < 8 ? 0x00FF0000u : 0x000000FFu; /* red, then blue */
+    HBITMAP b1 = make_dib(16, 16, rb);
+    HIMAGELIST il = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 1, 1);
+    CHECK(ImageList_AddMasked(il, b1, RGB(255, 0, 0)) == 0);
+    PatBlt(mdc, 0, 0, 16, 16, WHITENESS);
+    CHECK(ImageList_Draw(il, 0, mdc, 0, 0, ILD_TRANSPARENT));
+    CHECK(GetPixel(mdc, 2, 2) == RGB(255, 255, 255) && GetPixel(mdc, 12, 2) == RGB(0, 0, 255));
+    ImageList_Destroy(il);
+
+    static const DWORD green[4] = { 0x0000FF00u, 0x0000FF00u, 0x0000FF00u, 0x0000FF00u };
+    static const DWORD wide_mask[6] = { 0, 0, 0x00FFFFFFu, 0, 0, 0 }; /* 3 x 2: only the column outside the image is set */
+    HBITMAP img = make_dib(2, 2, green), msk = make_dib(3, 2, wide_mask);
+    il = ImageList_Create(2, 2, ILC_COLOR32 | ILC_MASK, 1, 1);
+    CHECK(ImageList_Add(il, img, msk) == 0);
+    PatBlt(mdc, 0, 0, 16, 16, WHITENESS);
+    CHECK(ImageList_Draw(il, 0, mdc, 0, 0, ILD_TRANSPARENT));
+    CHECK(GetPixel(mdc, 0, 1) == RGB(0, 255, 0));
+    ImageList_Destroy(il);
+
+    static const DWORD two[4] = { 0x00FF0000u, 0x000000FFu, 0x00FF0000u, 0x000000FFu }; /* red, blue */
+    HBITMAP b2 = make_dib(2, 2, two);
+    il = ImageList_Create(2, 2, ILC_COLOR32, 1, 1);
+    CHECK(ImageList_Add(il, b2, NULL) == 0);
+    IMAGELISTDRAWPARAMS dp;
+    memset(&dp, 0, sizeof(dp));
+    dp.cbSize = sizeof(dp); dp.himl = il; dp.i = 0; dp.hdcDst = mdc; dp.x = 5; dp.y = 5; dp.cx = 1; dp.cy = 1; dp.xBitmap = 1;
+    dp.rgbBk = CLR_NONE; dp.rgbFg = CLR_DEFAULT; dp.fStyle = ILD_NORMAL;
+    PatBlt(mdc, 0, 0, 16, 16, WHITENESS);
+    CHECK(ImageList_DrawIndirect(&dp));
+    CHECK(GetPixel(mdc, 5, 5) == RGB(0, 0, 255) && GetPixel(mdc, 6, 5) == RGB(255, 255, 255));
+    ImageList_Destroy(il);
+
+    static const DWORD alpha[4] = { 0x00FF0000u, 0xFF0000FFu, 0xFF0000FFu, 0xFF0000FFu }; /* a clear pixel, then opaque blue */
+    HBITMAP b3 = make_dib(2, 2, alpha);
+    il = ImageList_Create(2, 2, ILC_COLOR32, 1, 1);
+    CHECK(ImageList_Add(il, b3, NULL) == 0);
+    HICON icon = ImageList_GetIcon(il, 0, ILD_NORMAL);
+    CHECK(icon != NULL);
+    PatBlt(mdc, 0, 0, 16, 16, WHITENESS);
+    CHECK(icon && DrawIconEx(mdc, 0, 0, icon, 2, 2, 0, NULL, DI_NORMAL));
+    CHECK(GetPixel(mdc, 0, 0) == RGB(255, 255, 255) && GetPixel(mdc, 1, 0) == RGB(0, 0, 255));
+    if (icon) DestroyIcon(icon);
+    ImageList_Destroy(il);
+
+    SelectObject(mdc, old);
+    DeleteObject(canvas); DeleteObject(b1); DeleteObject(img); DeleteObject(msk); DeleteObject(b2); DeleteObject(b3);
+    DeleteDC(mdc);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     HINSTANCE hinst = GetModuleHandleW(NULL);
     test_init();
     test_imagelist();
+    test_imagelist_edges();
 
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
@@ -504,6 +605,7 @@ void entry(void) {
     if (parent) {
         CHECK(SendMessageW(parent, WM_NOTIFYFORMAT, (WPARAM)parent, NF_QUERY) == NFR_UNICODE);
         test_tree(parent);
+        test_tree_delete_notify(parent);
         DestroyWindow(parent);
     }
     test_tree_ansi(hinst);

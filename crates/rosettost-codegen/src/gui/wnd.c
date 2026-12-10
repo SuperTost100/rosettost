@@ -209,10 +209,11 @@ static RtWndProcC rt_builtin_proc_fn(uint64_t addr) {
 }
 
 /* ---- classes ---- */
+#define RT_CLASS_NAME_MAX 256 /* WNDCLASS: lpszClassName is at most 256 characters */
 typedef struct {
     bool used;
     uint16_t atom;
-    uint16_t name[80];
+    uint16_t name[RT_CLASS_NAME_MAX + 1];
     uint32_t style;
     uint64_t proc;
     bool unicode;
@@ -245,10 +246,14 @@ static void rt_wnd_unlock(void) { pthread_mutex_unlock(&g_wnd_mu); }
 
 static void rt_builtin_classes_init(void); /* controls.c */
 static pthread_once_t g_builtin_once = PTHREAD_ONCE_INIT;
+/* Registers the built-in classes once. The registration takes the window lock, so callers that
+   hold the lock call this before taking it: another thread may be running the registration
+   and waiting for that lock. */
+static void rt_builtin_classes_ready(void) { pthread_once(&g_builtin_once, rt_builtin_classes_init); }
 
 /* Find a class by name (UTF-16) or atom; `hinst` 0 matches any instance. */
 static RtClass *rt_class_find(const uint16_t *name, uint16_t atom, uint64_t hinst) {
-    pthread_once(&g_builtin_once, rt_builtin_classes_init);
+    rt_builtin_classes_ready();
     RtClass *any = NULL;
     for (int i = 0; i < RT_MAX_CLASSES; i++) {
         RtClass *k = &g_classes[i];
@@ -266,6 +271,7 @@ static RtClass *rt_class_find(const uint16_t *name, uint16_t atom, uint64_t hins
 static uint16_t rt_class_register(const uint16_t *name, uint16_t int_atom, uint32_t style, uint64_t proc, bool unicode,
                                   int cls_extra, int wnd_extra, uint64_t hinst, uint64_t icon, uint64_t cursor, uint64_t brush,
                                   uint64_t menu_name, const uint16_t *menu_name_w, uint64_t icon_sm, bool builtin) {
+    if (!int_atom && rt_wcslen16(name) > RT_CLASS_NAME_MAX) { g_last_error = 87; return 0; } /* ERROR_INVALID_PARAMETER */
     rt_wnd_lock();
     for (int i = 0; i < RT_MAX_CLASSES; i++) {
         RtClass *k = &g_classes[i];
@@ -282,9 +288,7 @@ static uint16_t rt_class_register(const uint16_t *name, uint16_t int_atom, uint3
         k->used = true;
         if (int_atom) k->atom = int_atom;
         else {
-            size_t n = rt_wcslen16(name);
-            if (n > 79) n = 79;
-            memcpy(k->name, name, n * 2);
+            memcpy(k->name, name, rt_wcslen16(name) * 2);
             k->atom = g_next_atom++;
         }
         k->style = style; k->proc = proc; k->unicode = unicode;
@@ -527,6 +531,19 @@ static uint64_t rt_call_proc_raw(uint64_t proc, uint64_t hwnd, uint32_t msg, uin
 static void rt_hook_callwndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode);
 static void rt_hook_callwndprocret(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t res, bool unicode);
 
+/* Whether `msg` reads the text of a built-in list box or combo box that keeps strings. */
+static bool rt_wnd_string_list(RtWnd *w, uint32_t msg) {
+    if (!w) return false;
+    const RtClass *k = &g_classes[w->cls];
+    if (!k->builtin) return false;
+    if (msg == 0x0189 || msg == 0x018A) {
+        if (rt_wcsicmp16(k->name, (const uint16_t *)u"ListBox") && rt_wcsicmp16(k->name, (const uint16_t *)u"ComboLBox")) return false;
+        return !((w->style & 0x30u) && !(w->style & 0x40u)); /* LBS_OWNERDRAW* without LBS_HASSTRINGS: item data */
+    }
+    if (rt_wcsicmp16(k->name, (const uint16_t *)u"ComboBox")) return false;
+    return !((w->style & 0x30u) && !(w->style & 0x200u)); /* CBS_OWNERDRAW* without CBS_HASSTRINGS */
+}
+
 /* Call procedure `proc` (whose character set is `proc_unicode`) with a message in the
    `msg_unicode` form. */
 static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
@@ -595,6 +612,23 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
         free(tmp);
         return (uint64_t)n;
     }
+    case 0x0189: case 0x018A: case 0x0148: case 0x0149: { /* LB_GETTEXT, LB_GETTEXTLEN, CB_GETLBTEXT, CB_GETLBTEXTLEN */
+        if (msg_unicode || !proc_unicode || !rt_wnd_string_list(w, msg)) break;
+        /* an ANSI caller of a UTF-16 list: the text comes back as UTF-8, its length in bytes */
+        bool lb = msg == 0x0189 || msg == 0x018A;
+        uint32_t lenmsg = lb ? 0x018Au : 0x0149u, getmsg = lb ? 0x0189u : 0x0148u;
+        int64_t n = (int64_t)rt_call_proc_raw(proc, hwnd, lenmsg, wp, 0, proc_unicode);
+        if (n < 0) return (uint64_t)n; /* LB_ERR / CB_ERR */
+        uint16_t *tmp = (uint16_t *)rt_gui_xalloc(((size_t)n + 1) * 2);
+        int64_t got = (int64_t)rt_call_proc_raw(proc, hwnd, getmsg, wp, (uint64_t)(uintptr_t)tmp, proc_unicode);
+        if (got < 0) { free(tmp); return (uint64_t)got; }
+        tmp[RT_MIN(got, n)] = 0;
+        char *a = rt_gui_w2a(tmp, -1);
+        size_t an = strlen(a);
+        if (msg == getmsg && lp) memcpy((void *)(uintptr_t)lp, a, an + 1);
+        free(a); free(tmp);
+        return (uint64_t)an;
+    }
     case WM_GETTEXTLENGTH: {
         uint64_t n = rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
         /* lengths may differ between the two forms; Windows allows overestimates here */
@@ -661,12 +695,15 @@ static bool rt_msg_has_text_lp(RtWnd *w, uint32_t msg) { return rt_ctl_string_ms
 #define RT_WM_PRIVATE_FIRST 0x7FFE0000u
 #define RT_WM_PRIVATE_LAST 0x7FFEFFFFu
 static bool rt_platform_private_msg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp); /* cocoa.c */
+#define RT_WM_SHOW_ASYNC 0x7FFE0011u /* ShowWindowAsync for another thread's window: wp is the command */
+static bool rt_wnd_show(RtWnd *w, int cmd);
 static void rt_wnd_update_now(uint64_t hwnd, bool children); /* msg.c */
 
 static uint64_t rt_wnd_deliver(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
     RtWnd *w = rt_wnd(hwnd);
     if (!w) return 0;
     if (msg == 0x7FFE0010u) { rt_wnd_update_now(hwnd, wp != 0); return 0; } /* RT_WM_UPDATE_NOW (msg.c) */
+    if (msg == RT_WM_SHOW_ASYNC) return rt_wnd_show(w, (int)wp);
     if (msg >= RT_WM_PRIVATE_FIRST && msg <= RT_WM_PRIVATE_LAST) return rt_platform_private_msg(hwnd, msg, wp, lp);
     uint64_t proc = w->proc;
     bool pu = w->unicode;
@@ -808,6 +845,7 @@ static void rt_mdi_child_shown(uint64_t hwnd);
 static uint64_t rt_wnd_create_one(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
                                   uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
                                   uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
+    rt_builtin_classes_ready();
     rt_wnd_lock();
     rt_wnd_tables_init();
     RtClass *k = rt_class_find(cls_name, cls_atom, hinst);
@@ -892,7 +930,7 @@ static uint64_t rt_wnd_create_one(uint32_t exstyle, const uint16_t *cls_name, ui
     memcpy(cs + 72, &exstyle, 4);
     uint8_t cbt[16]; uint64_t csp = (uint64_t)(uintptr_t)cs; memcpy(cbt, &csp, 8); memset(cbt + 8, 0, 8);
     if (rt_hook_cbt(3, hwnd, (uint64_t)(uintptr_t)cbt)) { /* HCBT_CREATEWND vetoed */
-        rt_wnd_lock(); w = rt_wnd(hwnd); if (w) { rt_wnd_unlink(w); w->used = false; } rt_wnd_unlock();
+        rt_wnd_lock(); w = rt_wnd(hwnd); if (w) { rt_wnd_unlink(w); rt_wnd_free_slot(w); } rt_wnd_unlock();
         return 0;
     }
 
@@ -1041,7 +1079,13 @@ static uint64_t rt_wnd_destroy(uint64_t hwnd) {
         for (int i = 0; i < RT_MAX_WINDOWS && !owned; i++) if (g_wnds[i].used && g_wnds[i].owner == hwnd && !g_wnds[i].destroying) owned = g_wnds[i].hwnd;
         rt_wnd_unlock();
         if (!owned) break;
-        rt_wnd_destroy(owned);
+        if (!rt_wnd_destroy(owned) && rt_wnd(owned)) {
+            /* A WH_CBT hook kept the owned window: the owner stays too, and may be destroyed
+               again later. */
+            w = rt_wnd(hwnd);
+            if (w) { w->destroying = false; return 0; }
+            return 1;
+        }
     }
     w = rt_wnd(hwnd);
     if (!w) return 1;
@@ -1106,7 +1150,7 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
         int dx = w->wr.l - old_wr.l, dy = w->wr.t - old_wr.t;
         w->cr = rt_rect_offset(old_cr, dx, dy);
     }
-    if (!(flags & SWP_NOZORDER)) {
+    if (!(flags & SWP_NOZORDER) && !w->message_only) { /* message-only windows stay out of the z-order */
         /* HWND_TOP 0, HWND_BOTTOM 1, HWND_TOPMOST -1, HWND_NOTOPMOST -2 */
         if (after == (uint64_t)-1) w->exstyle |= WS_EX_TOPMOST;
         else if (after == (uint64_t)-2) w->exstyle &= ~WS_EX_TOPMOST;
@@ -1131,7 +1175,9 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
     }
     if (!rt_wnd_is_child(w)) {
         rt_platform_set_frame(w);
-        if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) rt_platform_show(w, (flags & SWP_SHOWWINDOW) != 0, !(flags & SWP_NOACTIVATE));
+        /* SWP_STATECHANGED: minimized or restored, which AppKit has to follow even when the
+           window was visible before and stays visible */
+        if (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW | SWP_STATECHANGED)) rt_platform_show(w, (w->style & WS_VISIBLE) != 0, !(flags & SWP_NOACTIVATE));
     }
     /* repaint */
     if (!(flags & SWP_NOREDRAW)) {
@@ -1285,7 +1331,7 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
     case 0: flags |= SWP_HIDEWINDOW | SWP_NOACTIVATE; break;
     case 2: case 6: case 7: /* minimize */
         flags |= SWP_SHOWWINDOW | SWP_NOACTIVATE;
-        rt_wnd_set_minimized(w, true);
+        if (rt_wnd_set_minimized(w, true)) flags |= SWP_STATECHANGED;
         w = rt_wnd(hwnd);
         if (!w) return was;
         break;
@@ -1309,7 +1355,7 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
             if (!rt_rect_empty(n)) { rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t, SWP_NOZORDER | SWP_SHOWWINDOW); return was; }
         }
         if (!rt_wnd_is_child(w)) {
-            rt_wnd_set_minimized(w, false);
+            if (rt_wnd_set_minimized(w, false)) flags |= SWP_STATECHANGED;
             w = rt_wnd(hwnd);
             if (!w) return was;
         }

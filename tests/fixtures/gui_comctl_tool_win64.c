@@ -311,7 +311,8 @@ static void test_toolbar(HWND parent, HINSTANCE hinst) {
     CHECK(GetPixel(dc, (r2.left + r2.right) / 2 + 1, (r2.top + r2.bottom) / 2 + 1) == RGB(0, 255, 0));
     COLORREF d1 = GetPixel(dc, r2.left + 2, r2.top + 2), d2 = GetPixel(dc, r2.left + 3, r2.top + 2);
     CHECK(d1 != d2 && (d1 == GetSysColor(COLOR_BTNHIGHLIGHT) || d2 == GetSysColor(COLOR_BTNHIGHLIGHT)));
-    CHECK(GetPixel(dc, (r7.left + r7.right) / 2, (r7.top + r7.bottom) / 2) != RGB(255, 255, 0));
+    COLORREF dis = GetPixel(dc, (r7.left + r7.right) / 2, (r7.top + r7.bottom) / 2);
+    CHECK(dis != CLR_INVALID && dis != RGB(255, 255, 0));
     ReleaseDC(tb, dc);
 
     /* hiding a button moves the ones after it */
@@ -675,6 +676,15 @@ static void test_rebar(HWND parent, HINSTANCE hinst) {
     CHECK(SendMessageW(rb, RB_GETBARHEIGHT, 0, 0) == 40);
     CHECK(SendMessageW(rb, RB_SHOWBAND, 3, TRUE));
     CHECK(SendMessageW(rb, RB_GETROWCOUNT, 0, 0) == 2 && IsWindowVisible(c[2]));
+    /* the same through the band's style */
+    REBARBANDINFOW st;
+    memset(&st, 0, sizeof(st));
+    st.cbSize = sizeof(st); st.fMask = RBBIM_STYLE;
+    CHECK(SendMessageW(rb, RB_GETBANDINFOW, 3, (LPARAM)&st));
+    st.fStyle |= RBBS_HIDDEN;
+    CHECK(SendMessageW(rb, RB_SETBANDINFOW, 3, (LPARAM)&st) && !IsWindowVisible(c[2]));
+    st.fStyle &= ~RBBS_HIDDEN;
+    CHECK(SendMessageW(rb, RB_SETBANDINFOW, 3, (LPARAM)&st) && IsWindowVisible(c[2]));
     CHECK(SendMessageW(rb, RB_DELETEBAND, 0, 0));
     CHECK(!SendMessageW(rb, RB_DELETEBAND, 7, 0));
     CHECK(SendMessageW(rb, RB_GETBANDCOUNT, 0, 0) == 3 && SendMessageW(rb, RB_IDTOINDEX, 11, 0) == 0);
@@ -704,6 +714,78 @@ static void test_rebar(HWND parent, HINSTANCE hinst) {
     DestroyWindow(rb);
 }
 
+/* The tooltip a TBSTYLE_TOOLTIPS toolbar makes for itself shows when the mouse rests on a button. */
+static void test_toolbar_tips(HWND parent, HINSTANCE hinst) {
+    HWND tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD | WS_VISIBLE | TBSTYLE_TOOLTIPS | CCS_NODIVIDER, 0, 0, 0, 0,
+                              parent, (HMENU)210, hinst, NULL);
+    CHECK(tb != NULL);
+    if (!tb) return;
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    TBBUTTON b;
+    set_btn(&b, 0, 102, TBSTATE_ENABLED, BTNS_BUTTON, -1);
+    CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 1, (LPARAM)&b));
+    HWND tip = (HWND)SendMessageW(tb, TB_GETTOOLTIPS, 0, 0);
+    RECT r;
+    CHECK(tip != NULL && SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r));
+    if (tip) {
+        SendMessageW(tb, WM_MOUSEMOVE, 0, MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+        DWORD start = GetTickCount();
+        MSG m;
+        while (!IsWindowVisible(tip) && GetTickCount() - start < 3000) {
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            Sleep(5);
+        }
+        CHECK(IsWindowVisible(tip));
+        /* a new command id moves the button's tool to that id */
+        CHECK(SendMessageW(tb, TB_SETCMDID, 0, 120));
+        TTTOOLINFOW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.cbSize = sizeof(ti); ti.hwnd = tb; ti.uId = 120;
+        CHECK(SendMessageW(tip, TTM_GETTOOLINFOW, 0, (LPARAM)&ti));
+        ti.uId = 102;
+        CHECK(!SendMessageW(tip, TTM_GETTOOLINFOW, 0, (LPARAM)&ti));
+        CHECK(SendMessageW(tip, TTM_GETTOOLCOUNT, 0, 0) == 1);
+    }
+    DestroyWindow(tb);
+
+    /* TB_ADDBITMAP adds the same bitmap again after TB_SETIMAGELIST replaced list 0 */
+    tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD | CCS_NODIVIDER, 0, 0, 0, 0, parent, (HMENU)211, hinst, NULL);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    static const DWORD red[1] = { 0x00FF0000u };
+    HBITMAP strip = make_strip(16, 16, red, NULL);
+    TBADDBITMAP ab = { NULL, (UINT_PTR)strip };
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 1, (LPARAM)&ab) == 0);
+    HIMAGELIST fresh = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 1, 1);
+    SendMessageW(tb, TB_SETIMAGELIST, 0, (LPARAM)fresh);
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 1, (LPARAM)&ab) == 0 && ImageList_GetImageCount(fresh) == 1);
+    DestroyWindow(tb);
+    ImageList_Destroy(fresh);
+    DeleteObject(strip);
+}
+
+/* A narrow row shrinks the resizable band before a fixed-size one. */
+static void test_rebar_fixed(HWND parent, HINSTANCE hinst) {
+    HWND rb = CreateWindowExW(0, REBARCLASSNAMEW, NULL, WS_CHILD | WS_VISIBLE | CCS_NORESIZE | CCS_NODIVIDER, 0, 200, 400, 30,
+                              parent, (HMENU)310, hinst, NULL);
+    CHECK(rb != NULL);
+    if (!rb) return;
+    REBARBANDINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.cbSize = sizeof(bi);
+    bi.fMask = RBBIM_SIZE | RBBIM_CHILDSIZE | RBBIM_STYLE;
+    bi.cxMinChild = 30; bi.cyMinChild = 20;
+    bi.fStyle = RBBS_NOGRIPPER; bi.cx = 100;
+    CHECK(SendMessageW(rb, RB_INSERTBANDW, -1, (LPARAM)&bi));
+    bi.fStyle = RBBS_NOGRIPPER | RBBS_FIXEDSIZE; bi.cx = 150;
+    CHECK(SendMessageW(rb, RB_INSERTBANDW, -1, (LPARAM)&bi));
+    RECT wide, narrow;
+    SendMessageW(rb, RB_GETRECT, 1, (LPARAM)&wide);
+    SetWindowPos(rb, NULL, 0, 0, 200, 30, SWP_NOMOVE | SWP_NOZORDER);
+    SendMessageW(rb, RB_GETRECT, 1, (LPARAM)&narrow);
+    CHECK(SendMessageW(rb, RB_GETROWCOUNT, 0, 0) == 1 && narrow.right - narrow.left == wide.right - wide.left);
+    DestroyWindow(rb);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     HINSTANCE hinst = GetModuleHandleW(NULL);
@@ -727,9 +809,11 @@ void entry(void) {
     CHECK(parent != NULL);
     if (parent) {
         test_toolbar(parent, hinst);
+        test_toolbar_tips(parent, hinst);
         test_text_toolbar(parent, hinst);
         test_bitmaps(parent, hinst);
         test_rebar(parent, hinst);
+        test_rebar_fixed(parent, hinst);
         DestroyWindow(parent);
     }
     test_ansi(hinst);

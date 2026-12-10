@@ -26,6 +26,7 @@ static _Thread_local uint32_t g_cdlg_error = 0;
 #define RT_FNERR_INVALIDFILENAME 0x3002u
 #define RT_FNERR_BUFFERTOOSMALL 0x3003u
 
+#define RT_OFN_OVERWRITEPROMPT 0x00000002u
 #define RT_OFN_ALLOWMULTISELECT 0x00000200u
 #define RT_OFN_FILEMUSTEXIST 0x00001000u
 #define RT_OFN_EXPLORER 0x00080000u
@@ -107,6 +108,8 @@ static uint16_t *rt_ofn_str(const uint8_t *ofn, int off, bool wide) {
     return p ? rt_arg_wstr(p, wide) : NULL;
 }
 
+static char *rt_default_ext(const RtFileDlg *d);
+
 #ifdef __APPLE__
 @interface RtFileDlgDelegate : NSObject <NSOpenSavePanelDelegate>
 @property (nonatomic, assign) RtFileDlg *dlg;
@@ -187,6 +190,22 @@ static void rt_file_dlg_panel(RtFileDlg *d) {
                 for (NSURL *u in urls) {
                     const char *fs = [u fileSystemRepresentation];
                     if (fs) d->chosen[d->nchosen++] = strdup(fs);
+                }
+            }
+            /* The panel confirmed overwriting the name the user typed, but the default extension
+               is added after it returns: ask again when that longer name is an existing file. */
+            if (d->save && d->nchosen == 1 && (d->flags & RT_OFN_OVERWRITEPROMPT)) {
+                const char *base = strrchr(d->chosen[0], '/');
+                base = base ? base + 1 : d->chosen[0];
+                char *ext = strchr(base, '.') ? NULL : rt_default_ext(d);
+                NSString *full = ext ? [NSString stringWithFormat:@"%s.%s", d->chosen[0], ext] : nil;
+                free(ext);
+                if (full && [[NSFileManager defaultManager] fileExistsAtPath:full]) {
+                    NSAlert *a = [[NSAlert alloc] init];
+                    [a setMessageText:[NSString stringWithFormat:@"\u201C%@\u201D already exists. Do you want to replace it?", [full lastPathComponent]]];
+                    [a addButtonWithTitle:@"Replace"];
+                    [a addButtonWithTitle:@"Cancel"];
+                    if ([a runModal] != NSAlertFirstButtonReturn) { free(d->chosen[0]); d->chosen[0] = NULL; d->nchosen = 0; }
                 }
             }
             [p setDelegate:nil];
@@ -398,7 +417,7 @@ static bool rt_file_dlg(uint8_t *ofn, bool wide, bool save) {
                 if (units > max_file) {
                     g_cdlg_error = RT_FNERR_BUFFERTOOSMALL;
                     uint16_t need = (uint16_t)RT_MIN(units, 0xFFFFu);
-                    memcpy((void *)(uintptr_t)file_p, &need, 2);
+                    if (max_file >= 2) memcpy((void *)(uintptr_t)file_p, &need, 2); /* the required size, when it fits */
                 } else {
                     memcpy((void *)(uintptr_t)file_p, list, units);
                     ok = true;
@@ -519,6 +538,10 @@ static bool rt_choose_font(uint8_t *cf, bool wide) {
     uint64_t lfp; memcpy(&lfp, cf + 24, 8);
     uint8_t *lf = (uint8_t *)(uintptr_t)lfp;
     if (!lf) { g_cdlg_error = RT_CDERR_INITIALIZATION; return false; }
+    if (flags & 0x2000u) { /* CF_LIMITSIZE with the maximum below the minimum */
+        int32_t mn, mx; memcpy(&mn, cf + 92, 4); memcpy(&mx, cf + 96, 4);
+        if (mn > 0 && mx > 0 && mx < mn) { g_cdlg_error = 0x2002u; /* CFERR_MAXLESSTHANMIN */ return false; }
+    }
     /* the starting font */
     char family_buf[256] = "Helvetica";
     char *family = family_buf; /* blocks capture the pointer and write through it */

@@ -679,6 +679,7 @@ static void rt_cc_register_header(void) {
 #define RT_LVS_SHOWSELALWAYS 0x8u
 #define RT_LVS_SORTASCENDING 0x10u
 #define RT_LVS_SORTDESCENDING 0x20u
+#define RT_LVS_SHAREIMAGELISTS 0x40u
 #define RT_LVS_EDITLABELS 0x200u
 #define RT_LVS_OWNERDRAWFIXED 0x400u
 #define RT_LVS_OWNERDATA 0x1000u
@@ -1139,6 +1140,7 @@ static void rt_lv_scroll_to(RtList *l, int top, int xoff) {
     l->top = top;
     l->xoff = xoff;
     rt_lv_update_scroll(l);
+    if (l->xoff != ox) rt_lv_layout_header(l); /* rt_lv_update_scroll compares against the offset already stored */
     if (l->top != ot || l->xoff != ox) rt_cc_invalidate(l->b.hwnd);
 }
 static void rt_lv_ensure_visible(RtList *l, int i, bool partial) {
@@ -1611,14 +1613,18 @@ static bool rt_lv_set_col(RtList *l, int idx, const uint8_t *col, bool wide) {
     RtHeader *h = rt_hd_get(l->header);
     if (!h || !col || idx < 0 || idx >= rt_lv_ncols(l)) return false;
     uint32_t mask = rt_cc_u32(col, 0);
-    if (mask & RT_LVCF_FMT) l->cols[idx].fmt = rt_cc_u32(col, 4);
-    if (mask & RT_LVCF_MINWIDTH) l->cols[idx].cxmin = rt_cc_i32(col, 40);
     RtHdSpec s;
     rt_lv_col_spec(col, wide, idx, h->items[idx].fmt & (RT_HDF_SORTUP | RT_HDF_SORTDOWN | RT_HDF_OWNERDRAW | RT_HDF_BITMAP), &s);
     bool ok = s.mask ? rt_hd_set(h, idx, &s) : true;
     free(s.text);
-    RtList *again = rt_lv_get(l->b.hwnd);
-    if (again == l) { rt_lv_update_scroll(l); rt_cc_invalidate(l->b.hwnd); }
+    if (rt_lv_get(l->b.hwnd) != l) return ok;
+    /* the list's own copy changes only when the header took the change */
+    if (ok && idx < rt_lv_ncols(l)) {
+        if (mask & RT_LVCF_FMT) l->cols[idx].fmt = rt_cc_u32(col, 4);
+        if (mask & RT_LVCF_MINWIDTH) l->cols[idx].cxmin = rt_cc_i32(col, 40);
+    }
+    rt_lv_update_scroll(l);
+    rt_cc_invalidate(l->b.hwnd);
     return ok;
 }
 /* The width LVSCW_AUTOSIZE gives column `col`: its widest text; with `header`, at least
@@ -2098,14 +2104,16 @@ static bool rt_lv_end_edit(RtList *l, bool cancel) {
     uint64_t e = l->edit, hwnd = l->b.hwnd;
     if (!e) return false;
     int i = l->edit_item;
-    l->edit = 0;
-    l->edit_item = -1;
     uint16_t *s = NULL;
     if (rt_wnd(e) && !cancel) {
+        /* read while the editor is still attached, so the wrapper passes the read to the EDIT control */
         int n = (int)rt_msg_send(e, WM_GETTEXTLENGTH, 0, 0, true);
         s = (uint16_t *)rt_gui_xalloc((size_t)(n + 2) * 2);
         rt_msg_send(e, WM_GETTEXT, (uint64_t)(n + 1), (uint64_t)(uintptr_t)s, true);
     }
+    if (rt_lv_get(hwnd) != l || l->edit != e) { free(s); return false; }
+    l->edit = 0;
+    l->edit_item = -1;
     bool ok = false;
     if (rt_lv_get(hwnd) == l && i >= 0 && i < l->count) {
         RtLvItem *it = l->items ? l->items[i] : NULL;
@@ -2325,9 +2333,17 @@ static uint64_t rt_lv_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         rt_lv_update_scroll(l);
         return 0;
     }
-    case WM_DESTROY:
+    case WM_DESTROY: {
         rt_lv_delete_all(l, true);
+        l = rt_lv_get(hwnd);
+        if (!l || (rt_lv_style(l) & RT_LVS_SHAREIMAGELISTS)) return 0;
+        /* the list view owns its image lists unless LVS_SHAREIMAGELISTS is set */
+        uint64_t h[3] = {l->himl_normal, l->himl_small, l->himl_state};
+        l->himl_normal = l->himl_small = l->himl_state = 0;
+        for (int k = 0; k < 3; k++)
+            if (h[k] && (k == 0 || h[k] != h[0]) && (k < 2 || h[k] != h[1])) rt_il_destroy(h[k]);
         return 0;
+    }
     case WM_SIZE:
         rt_lv_layout_header(l);
         rt_lv_update_scroll(l);
@@ -2542,7 +2558,10 @@ static uint64_t rt_lv_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
             rt_lv_scroll_to(l, l->top + rows, l->xoff + dx);
         } else {
             if (dy) return 0;
-            rt_lv_scroll_to(l, l->top + dx, 0); /* list view scrolls by columns */
+            /* list view scrolls by whole columns: dx pixels rounded up to columns */
+            int cx = RT_MAX(rt_lv_list_cx(l), 1);
+            int cols = dx > 0 ? (dx + cx - 1) / cx : dx < 0 ? -((-dx + cx - 1) / cx) : 0;
+            rt_lv_scroll_to(l, l->top + cols, 0);
         }
         return 1;
     }

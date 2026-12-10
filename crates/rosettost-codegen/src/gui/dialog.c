@@ -238,6 +238,8 @@ static uint64_t rt_defdlg(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp,
         if (!dl) return 0;
         uint64_t old = rt_dlg_item(hwnd, (int)dl->defid);
         if (old) { RtWnd *ow = rt_wnd(old); if (ow && (ow->style & BS_TYPEMASK) == BS_DEFPUSHBUTTON) rt_msg_send(old, BM_SETSTYLE, BS_PUSHBUTTON, 1, true); }
+        /* the button's procedure may have destroyed the dialog */
+        if (!(w = rt_wnd(hwnd)) || !(dl = rt_dlg(w))) return 0;
         dl->defid = (uint32_t)wp;
         uint64_t nw = rt_dlg_item(hwnd, (int)wp);
         if (nw) { RtWnd *nn = rt_wnd(nw); if (nn && (nn->style & BS_TYPEMASK) == BS_PUSHBUTTON) rt_msg_send(nw, BM_SETSTYLE, BS_DEFPUSHBUTTON, 1, true); }
@@ -373,7 +375,9 @@ static uint64_t rt_dlg_create(uint64_t hinst, const uint8_t *tmpl, uint64_t owne
         p = rt_dlg_sz_or_ord(p, &t_ord, &t_s);
         uint16_t extra; memcpy(&extra, p, 2); p += 2;
         const uint8_t *data = extra ? p : NULL;
-        p += extra;
+        /* DLGITEMTEMPLATEEX counts the bytes after the size word; DLGITEMTEMPLATE counts the
+           size word too */
+        p += ex ? extra : (extra > 2 ? extra - 2 : 0);
         static const char *atoms[6] = { "Button", "Edit", "Static", "ListBox", "ScrollBar", "ComboBox" };
         uint16_t cname[64];
         const uint16_t *cls = c_s;
@@ -386,9 +390,11 @@ static uint64_t rt_dlg_create(uint64_t hinst, const uint8_t *tmpl, uint64_t owne
         /* an ordinal title is a resource ID (icons, bitmaps): pass it as "\xFFFF" + ID */
         uint16_t ord_title[3] = { 0xFFFF, t_ord, 0 };
         const uint16_t *ctitle = t_s ? t_s : (t_ord ? ord_title : NULL);
+        /* WM_NCCREATE and WM_CREATE get the class and title in CREATESTRUCT */
+        uint64_t raw_cls = cls ? (uint64_t)(uintptr_t)cls : c_ord;
         uint64_t hctl = rt_wnd_create(cex | WS_EX_NOPARENTNOTIFY, cls ? cls : (const uint16_t *)u"", cls ? 0 : c_ord, ctitle, cs | WS_CHILD,
                                       RT_DLU_X(ix), RT_DLU_Y(iy), RT_DLU_X(icx), RT_DLU_Y(icy), hdlg, id, hinst,
-                                      (uint64_t)(uintptr_t)data, true, 0, 0);
+                                      (uint64_t)(uintptr_t)data, true, raw_cls, (uint64_t)(uintptr_t)ctitle);
         if (!hctl) {
             if (style & DS_NOFAILCREATE) continue;
             /* without DS_NOFAILCREATE the whole dialog fails, as on Windows */
@@ -473,6 +479,8 @@ static bool rt_is_dialog_message(uint64_t hdlg, const uint8_t *m) {
         case 0x1B: { /* VK_ESCAPE */
             if (code & (DLGC_WANTALLKEYS | DLGC_WANTMESSAGE)) break;
             uint64_t btn = rt_dlg_item(hdlg, IDCANCEL);
+            RtWnd *bw = rt_wnd(btn);
+            if (bw && (bw->style & WS_DISABLED)) { rt_platform_beep(); return true; } /* as Enter on a disabled button */
             rt_msg_send(hdlg, WM_COMMAND, RT_MAKELONG(IDCANCEL, 0), btn, true);
             return true;
         }

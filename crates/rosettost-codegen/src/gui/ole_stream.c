@@ -58,8 +58,10 @@ RT_GUI_API(rt_hgstream_write) {
     RtHgStream *s = GP(0);
     uint32_t cb = GU(2);
     if (!GP(1) && cb) { GRET(RT_E_POINTER_HR); return; }
-    if (cb && !rt_hgstream_reserve(s, s->pos + cb)) { GRET(RT_STG_E_MEDIUMFULL); return; }
-    if (cb) memcpy(s->mem + s->pos, GP(1), cb);
+    if (!cb) { if (GP(3)) memset(GP(3), 0, 4); GRET(RT_S_OK_HR); return; } /* nothing written: size and position stay */
+    /* the same limit as SetSize, which also keeps the capacity doubling from wrapping */
+    if (s->pos > 0x7FFFFFFFu - cb || !rt_hgstream_reserve(s, s->pos + cb)) { GRET(RT_STG_E_MEDIUMFULL); return; }
+    memcpy(s->mem + s->pos, GP(1), cb);
     s->pos += cb;
     if (s->pos > s->size) s->size = s->pos;
     if (GP(3)) memcpy(GP(3), &cb, 4);

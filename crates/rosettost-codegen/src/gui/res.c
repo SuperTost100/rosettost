@@ -579,8 +579,11 @@ static bool rt_icon_draw(uint64_t hdc, int32_t x, int32_t y, uint64_t hicon, int
     if (my) { int32_t t = dev.t; dev.t = dev.b; dev.b = t; }
     RtRect pxr = rt_dc_dev_to_px(dc, dev);
     int pw = pxr.r - pxr.l, ph = pxr.b - pxr.t;
-    if (pw > 0 && ph > 0 && pw <= 4096 && ph <= 4096) {
-        RtIcon *img = (pw == ic->w && ph == ic->h) ? ic : rt_icon_scaled(ic, pw, ph);
+    bool drawn = true;
+    if (pw > 0 && ph > 0) {
+        /* rt_icon_scaled refuses sizes past what rt_icon_alloc holds: report that, not success */
+        RtIcon *img = (pw == ic->w && ph == ic->h) ? ic : (pw <= 4096 && ph <= 4096 ? rt_icon_scaled(ic, pw, ph) : NULL);
+        if (!img) { drawn = false; g_last_error = 87; }
         if (img) {
             const RtRgn *eff = rt_dc_eff(dc);
             bool mono = rt_dc_is_mono(dc);
@@ -606,7 +609,8 @@ static bool rt_icon_draw(uint64_t hdc, int32_t x, int32_t y, uint64_t hicon, int
                             da = RT_MIN(oa, 255u) << 24;
                         } else {
                             out = d & 0xFFFFFFu;
-                            if (flags & RT_DI_MASK) out = img->mask[k] ? out : 0;
+                            /* the mask ANDs with both planes and is copied (SRCCOPY) on its own */
+                            if (flags & RT_DI_MASK) out = img->mask[k] ? ((flags & RT_DI_IMAGE) ? out : 0xFFFFFFu) : 0;
                             if (flags & RT_DI_IMAGE) out = (flags & RT_DI_MASK) ? (out ^ (sp & 0xFFFFFFu)) : (sp & 0xFFFFFFu);
                         }
                         if (mono) out = ((((out >> 16) & 255) + ((out >> 8) & 255) + (out & 255)) >= 384) ? 0xFFFFFFu : 0;
@@ -622,7 +626,7 @@ static bool rt_icon_draw(uint64_t hdc, int32_t x, int32_t y, uint64_t hicon, int
     rt_dc_dib_end(bd);
     rt_gdi_unlock();
     rt_icon_unlock();
-    return true;
+    return drawn;
 }
 
 /* ---- icons and bitmaps ---- */
