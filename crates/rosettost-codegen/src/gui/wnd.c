@@ -519,6 +519,19 @@ static uint64_t rt_call_proc_raw(uint64_t proc, uint64_t hwnd, uint32_t msg, uin
 static void rt_hook_callwndproc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode);
 static void rt_hook_callwndprocret(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, uint64_t res, bool unicode);
 
+/* Whether `msg` reads the text of a built-in list box or combo box that keeps strings. */
+static bool rt_wnd_string_list(RtWnd *w, uint32_t msg) {
+    if (!w) return false;
+    const RtClass *k = &g_classes[w->cls];
+    if (!k->builtin) return false;
+    if (msg == 0x0189 || msg == 0x018A) {
+        if (rt_wcsicmp16(k->name, (const uint16_t *)u"ListBox") && rt_wcsicmp16(k->name, (const uint16_t *)u"ComboLBox")) return false;
+        return !((w->style & 0x30u) && !(w->style & 0x40u)); /* LBS_OWNERDRAW* without LBS_HASSTRINGS: item data */
+    }
+    if (rt_wcsicmp16(k->name, (const uint16_t *)u"ComboBox")) return false;
+    return !((w->style & 0x30u) && !(w->style & 0x200u)); /* CBS_OWNERDRAW* without CBS_HASSTRINGS */
+}
+
 /* Call procedure `proc` (whose character set is `proc_unicode`) with a message in the
    `msg_unicode` form. */
 static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool msg_unicode) {
@@ -586,6 +599,23 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
         int n = rt_gui_copy_a((char *)(uintptr_t)lp, cap, tmp);
         free(tmp);
         return (uint64_t)n;
+    }
+    case 0x0189: case 0x018A: case 0x0148: case 0x0149: { /* LB_GETTEXT, LB_GETTEXTLEN, CB_GETLBTEXT, CB_GETLBTEXTLEN */
+        if (msg_unicode || !proc_unicode || !rt_wnd_string_list(w, msg)) break;
+        /* an ANSI caller of a UTF-16 list: the text comes back as UTF-8, its length in bytes */
+        bool lb = msg == 0x0189 || msg == 0x018A;
+        uint32_t lenmsg = lb ? 0x018Au : 0x0149u, getmsg = lb ? 0x0189u : 0x0148u;
+        int64_t n = (int64_t)rt_call_proc_raw(proc, hwnd, lenmsg, wp, 0, proc_unicode);
+        if (n < 0) return (uint64_t)n; /* LB_ERR / CB_ERR */
+        uint16_t *tmp = (uint16_t *)rt_gui_xalloc(((size_t)n + 1) * 2);
+        int64_t got = (int64_t)rt_call_proc_raw(proc, hwnd, getmsg, wp, (uint64_t)(uintptr_t)tmp, proc_unicode);
+        if (got < 0) { free(tmp); return (uint64_t)got; }
+        tmp[RT_MIN(got, n)] = 0;
+        char *a = rt_gui_w2a(tmp, -1);
+        size_t an = strlen(a);
+        if (msg == getmsg && lp) memcpy((void *)(uintptr_t)lp, a, an + 1);
+        free(a); free(tmp);
+        return (uint64_t)an;
     }
     case WM_GETTEXTLENGTH: {
         uint64_t n = rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);

@@ -1267,6 +1267,30 @@ static void test_gdi_calls(void) {
 }
 #endif
 
+/* An ANSI caller reads list and combo text as bytes that fit the length it was told:
+   LB_GETTEXTLEN and CB_GETLBTEXTLEN count UTF-8 bytes, and the text never runs past them. */
+static void test_list_text_ansi(void) {
+    HWND p = CreateWindowExA(0, "STATIC", "p", WS_POPUP, 0, 0, 100, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    HWND lb = CreateWindowExA(0, "LISTBOX", "", WS_CHILD, 0, 0, 80, 80, p, (HMENU)1, GetModuleHandleA(NULL), NULL);
+    HWND cb = CreateWindowExA(0, "COMBOBOX", "", WS_CHILD | CBS_DROPDOWNLIST, 0, 0, 80, 80, p, (HMENU)2, GetModuleHandleA(NULL), NULL);
+    static const char e_acute[] = "\xC3\xA9"; /* U+00E9 in UTF-8, the ANSI code page here */
+    SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)"AB");
+    SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)e_acute);
+    SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"AB");
+    char buf[8];
+    for (int i = 0; i < 8; i++) buf[i] = 'X';
+    LRESULT n = SendMessageA(lb, LB_GETTEXT, 0, (LPARAM)buf);
+    check_num("lb_gettext_ansi_fits", n == 2 && buf[0] == 'A' && buf[1] == 'B' && buf[2] == 0 && buf[3] == 'X', (unsigned long long)n);
+    LRESULT len = SendMessageA(lb, LB_GETTEXTLEN, 1, 0);
+    for (int i = 0; i < 8; i++) buf[i] = 'X';
+    n = SendMessageA(lb, LB_GETTEXT, 1, (LPARAM)buf);
+    check_num("lb_gettext_ansi_utf8", len == 2 && n == 2 && (unsigned char)buf[0] == 0xC3 && buf[2] == 0 && buf[3] == 'X', (unsigned long long)len);
+    for (int i = 0; i < 8; i++) buf[i] = 'X';
+    n = SendMessageA(cb, CB_GETLBTEXT, 0, (LPARAM)buf);
+    check_num("cb_getlbtext_ansi_fits", n == 2 && SendMessageA(cb, CB_GETLBTEXTLEN, 0, 0) == 2 && buf[2] == 0 && buf[3] == 'X', (unsigned long long)n);
+    DestroyWindow(p);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
@@ -1290,6 +1314,7 @@ void entry(void) {
     test_console_imports();
     test_gdi_text_calls();
     test_window_state();
+    test_list_text_ansi();
 #ifdef _WIN64
     /* x86 has no adapter yet for SetParent, GetPaletteEntries and the calls in test_gdi_calls and test_user_calls */
     test_set_parent();
