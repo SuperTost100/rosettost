@@ -1078,3 +1078,42 @@ RT_GUI_API(rt_api_drag_query_point) {
     GRET(!nc);
 }
 RT_GUI_API(rt_api_drag_finish) { rt_gui_global_free(GA(0)); }
+
+/* ---- the process's AppUserModelID ----
+   SetCurrentProcessExplicitAppUserModelID keeps the ID, and GetCurrent... returns a
+   CoTaskMemAlloc'd copy (E_FAIL before one is set, as on Windows). */
+static uint16_t *g_app_user_model_id;
+static uint32_t rt_set_app_user_model_id(const uint16_t *id) {
+    if (!id || !id[0] || rt_wcslen16(id) > 128) return RT_E_INVALIDARG_HR;
+    uint16_t *copy = rt_gui_wdup(id, -1);
+    if (!copy) return RT_E_OUTOFMEMORY_HR;
+    rt_wnd_lock();
+    uint16_t *old = g_app_user_model_id;
+    g_app_user_model_id = copy;
+    rt_wnd_unlock();
+    free(old);
+    return RT_S_OK_HR;
+}
+static uint32_t rt_get_app_user_model_id(uint64_t *out) {
+    if (!out) return RT_E_INVALIDARG_HR;
+    *out = 0;
+    rt_wnd_lock();
+    uint32_t hr = RT_E_FAIL_HR;
+    if (g_app_user_model_id) {
+        size_t n = rt_wcslen16(g_app_user_model_id);
+        uint16_t *r = (uint16_t *)(uintptr_t)rt_win_heap_alloc(0, (n + 1) * 2);
+        if (r) { memcpy(r, g_app_user_model_id, (n + 1) * 2); *out = (uint64_t)(uintptr_t)r; hr = RT_S_OK_HR; }
+        else hr = RT_E_OUTOFMEMORY_HR;
+    }
+    rt_wnd_unlock();
+    return hr;
+}
+
+RT_GUI_API(rt_api_set_current_process_explicit_app_user_model_id) { GRET(rt_set_app_user_model_id((const uint16_t *)GP(0))); }
+RT_GUI_API(rt_api_get_current_process_explicit_app_user_model_id) { GRET(rt_get_app_user_model_id((uint64_t *)GP(0))); }
+/* SHGetPropertyStoreForWindow(hwnd, riid, ppv): the taskbar reads a window's relaunch and
+   grouping properties from this store. The Dock has no such properties, so there is no store. */
+RT_GUI_API(rt_api_sh_get_property_store_for_window) {
+    if (GP(2)) memset(GP(2), 0, 8);
+    GRET(rt_wnd(GA(0)) ? RT_E_NOINTERFACE_HR : RT_E_INVALIDARG_HR);
+}

@@ -141,6 +141,8 @@
 #define WS_GROUP 0x00020000u
 #define WS_THICKFRAME 0x00040000u
 #define WS_SYSMENU 0x00080000u
+#define WS_MINIMIZEBOX 0x00020000u
+#define WS_MAXIMIZEBOX 0x00010000u
 #define WS_HSCROLL 0x00100000u
 #define WS_VSCROLL 0x00200000u
 #define WS_DLGFRAME 0x00400000u
@@ -348,6 +350,7 @@ typedef struct RtWnd {
     uint64_t context_help;
     int show_cmd;
     bool minimized, maximized;
+    bool nc_active;         /* WM_NCACTIVATE's default: a child's title bar is drawn active */
     bool message_only;      /* created with HWND_MESSAGE: never shown, not a top-level window */
     RtRect normal_rect;
     bool redraw_off;        /* WM_SETREDRAW FALSE */
@@ -365,13 +368,14 @@ typedef struct RtWnd {
 #endif
     uint32_t ui_state;      /* UISF_HIDEFOCUS 1, UISF_HIDEACCEL 2 */
     uint64_t capture_tag;
+    bool dark_allowed;      /* AllowDarkModeForWindow */
 } RtWnd;
 
 #define RT_HWND_BASE 0x01000000ULL
 #define RT_MAX_WINDOWS 8192
 static RtWnd *g_wnds; /* RT_MAX_WINDOWS slots */
 static int g_first_top = -1; /* z-order of top-level windows */
-static uint64_t g_desktop_hwnd = 0;
+static const uint64_t g_desktop_hwnd = 0x00010010ULL; /* GetDesktopWindow: a handle no real window has */
 
 static void rt_wnd_tables_init(void) {
     if (!g_wnds) g_wnds = (RtWnd *)rt_gui_xalloc(sizeof(RtWnd) * RT_MAX_WINDOWS);
@@ -406,8 +410,16 @@ static void rt_wnd_unlink(RtWnd *w) {
     if (w->next_sibling >= 0) g_wnds[w->next_sibling].prev_sibling = w->prev_sibling;
     w->prev_sibling = w->next_sibling = -1;
 }
-/* Insert `w` after sibling `after` (-1: at the top; -2: at the bottom). */
+/* Whether `w` is in its sibling list. Caller holds the lock. */
+static bool rt_wnd_linked(RtWnd *w) {
+    RtWnd *p = rt_wnd(w->parent);
+    int *head = (p && rt_wnd_is_child(w)) ? &p->first_child : &g_first_top;
+    return w->prev_sibling >= 0 || *head == rt_wnd_index(w);
+}
+/* Insert `w` after sibling `after` (-1: at the top; -2: at the bottom), taking it out of the
+   list first when it is in it already. */
 static void rt_wnd_link(RtWnd *w, int after) {
+    if (rt_wnd_linked(w)) rt_wnd_unlink(w);
     int i = rt_wnd_index(w);
     RtWnd *p = rt_wnd(w->parent);
     int *head = (p && rt_wnd_is_child(w)) ? &p->first_child : &g_first_top;
@@ -622,6 +634,21 @@ static uint64_t rt_call_proc_conv(uint64_t proc, bool proc_unicode, uint64_t hwn
         /* lengths may differ between the two forms; Windows allows overestimates here */
         return msg_unicode ? n : n * 3;
     }
+    case 0x0220u: { /* WM_MDICREATE: MDICREATESTRUCT szClass at 0, szTitle at 8 */
+        if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
+        uint8_t mc[56];
+        memcpy(mc, (const void *)(uintptr_t)lp, 56);
+        void *conv[2] = { NULL, NULL };
+        for (int i = 0; i < 2; i++) {
+            uint64_t v; memcpy(&v, mc + 8 * i, 8);
+            if (!v || RT_IS_INTRES(v)) continue;
+            conv[i] = msg_unicode ? (void *)rt_gui_w2a((const uint16_t *)(uintptr_t)v, -1) : (void *)rt_gui_a2w((const char *)(uintptr_t)v, -1);
+            v = (uint64_t)(uintptr_t)conv[i]; memcpy(mc + 8 * i, &v, 8);
+        }
+        uint64_t r = rt_call_proc_raw(proc, hwnd, msg, wp, (uint64_t)(uintptr_t)mc, proc_unicode);
+        free(conv[0]); free(conv[1]);
+        return r;
+    }
     case WM_NCCREATE: case WM_CREATE: {
         /* CREATESTRUCT: lpszName at 56, lpszClass at 64 */
         if (!lp) return rt_call_proc_raw(proc, hwnd, msg, wp, lp, proc_unicode);
@@ -731,6 +758,66 @@ static int rt_wnd_border(uint32_t style, uint32_t exstyle) {
     return b;
 }
 
+/* ---- title bars of child windows ----
+   A top-level window's title bar is the NSWindow's. A child with WS_CAPTION (an MDI document)
+   draws its own inside its non-client area, below the top border and as tall as SM_CYCAPTION:
+   the title on the left, then from the right the close button (with WS_SYSMENU), maximize and
+   minimize (with WS_MINIMIZEBOX or WS_MAXIMIZEBOX; the one whose style is missing is drawn
+   disabled). DefWindowProc's WM_NCHITTEST uses rt_wnd_child_nc_hit below; controls.c paints
+   the bar and runs its mouse handling.
+   shortcut: no system-menu icon at the left of the bar (HTSYSMENU) and no gradient; draw them
+   when an app's documents need that menu from the mouse.
+   shortcut: a minimized document keeps its SM_CYMINIMIZED height, so its bar and buttons are
+   shorter than SM_CYCAPTION; make icons the caption's height plus the borders when those
+   buttons prove too small to hit. */
+static int rt_wnd_child_caption(uint32_t style, uint32_t exstyle) {
+    if ((style & WS_CAPTION) != WS_CAPTION || !(style & WS_CHILD)) return 0;
+    return (exstyle & WS_EX_TOOLWINDOW) ? 20 : rt_gui_caption_height(WS_CAPTION, 0); /* SM_CYSMCAPTION, SM_CYCAPTION */
+}
+/* The bar and its parts in window coordinates (the window's top-left is 0,0). */
+typedef struct { RtRect bar, text, close, max, min; bool has_close, has_boxes; } RtCaption;
+static bool rt_wnd_caption_geom(const RtWnd *w, RtCaption *g) {
+    memset(g, 0, sizeof *g);
+    int cap = rt_wnd_is_child(w) ? rt_wnd_child_caption(w->style, w->exstyle) : 0;
+    if (!cap) return false;
+    int b = rt_wnd_border(w->style, w->exstyle), ww = w->wr.r - w->wr.l, wh = w->wr.b - w->wr.t;
+    g->bar = rt_rect(b, b, ww - b, RT_MIN(b + cap, wh - b));
+    if (rt_rect_empty(g->bar)) return false;
+    /* buttons two pixels inside the bar, a little wider than tall; minimize touches maximize */
+    int bh = RT_MAX(0, g->bar.b - g->bar.t - 4), bw = bh + 2, t = g->bar.t + 2, right = g->bar.r - 2;
+    g->has_close = (w->style & WS_SYSMENU) != 0;
+    g->has_boxes = g->has_close && (w->style & (WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) && !(w->exstyle & WS_EX_TOOLWINDOW);
+    if (g->has_close) { g->close = rt_rect(right - bw, t, right, t + bh); right = g->close.l - 2; }
+    if (g->has_boxes) {
+        g->max = rt_rect(right - bw, t, right, t + bh);
+        g->min = rt_rect(g->max.l - bw, t, g->max.l, t + bh);
+        right = g->min.l - 2;
+    }
+    g->text = rt_rect(g->bar.l + 2, g->bar.t, RT_MAX(g->bar.l + 2, right), g->bar.b);
+    return true;
+}
+/* The hit-test code at (x, y), window coordinates, in a child's title bar or sizing border:
+   HTCAPTION, HTMINBUTTON, HTMAXBUTTON, HTCLOSE, HTLEFT ... HTBOTTOMRIGHT; 0 elsewhere. The
+   corners take the border's first 16 pixels past the frame along each edge. */
+static int rt_wnd_child_nc_hit(const RtWnd *w, int x, int y) {
+    RtCaption g;
+    if (rt_wnd_caption_geom(w, &g)) {
+        if (g.has_close && rt_rect_has(g.close, x, y)) return 20;  /* HTCLOSE */
+        if (g.has_boxes && rt_rect_has(g.max, x, y)) return 9;     /* HTMAXBUTTON */
+        if (g.has_boxes && rt_rect_has(g.min, x, y)) return 8;     /* HTMINBUTTON */
+        if (rt_rect_has(g.bar, x, y)) return 2;                    /* HTCAPTION */
+    }
+    if (!rt_wnd_is_child(w) || !(w->style & WS_THICKFRAME) || w->minimized || w->maximized) return 0;
+    int b = rt_wnd_border(w->style, w->exstyle), ww = w->wr.r - w->wr.l, wh = w->wr.b - w->wr.t, corner = b + 16;
+    bool l = x < b, r = x >= ww - b, t = y < b, bo = y >= wh - b;
+    if (!l && !r && !t && !bo) return 0;
+    if (l || r) { if (y < corner) t = true; else if (y >= wh - corner) bo = true; }
+    if (t || bo) { if (x < corner) l = true; else if (x >= ww - corner) r = true; }
+    if (t) return l ? 13 : r ? 14 : 12;  /* HTTOPLEFT, HTTOPRIGHT, HTTOP */
+    if (bo) return l ? 16 : r ? 17 : 15; /* HTBOTTOMLEFT, HTBOTTOMRIGHT, HTBOTTOM */
+    return l ? 10 : 11;                  /* HTLEFT, HTRIGHT */
+}
+
 /* Recompute the client rectangle from the window rectangle, as WM_NCCALCSIZE's default does:
    borders, the title bar (top-level: outside the surface) and the scroll bars. */
 static void rt_wnd_default_client(RtWnd *w, RtRect *cr) {
@@ -739,7 +826,7 @@ static void rt_wnd_default_client(RtWnd *w, RtRect *cr) {
         int b = rt_wnd_is_child(w) ? rt_wnd_border(w->style, w->exstyle) : 0;
         r = rt_rect(r.l + b, r.t + b, r.r - b, r.b - b);
     }
-    r.t += w->caption_h;
+    r.t += rt_wnd_is_child(w) ? rt_wnd_child_caption(w->style, w->exstyle) : w->caption_h;
     if ((w->style & WS_VSCROLL)) r.r -= 17;
     if ((w->style & WS_HSCROLL)) r.b -= 17;
     if (r.r < r.l) r.r = r.l;
@@ -747,9 +834,17 @@ static void rt_wnd_default_client(RtWnd *w, RtRect *cr) {
     *cr = r;
 }
 
-static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
-                              uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
-                              uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
+static void rt_wnd_child_maximize(RtWnd *w, bool show);
+/* MDI children (mdi.c): created through their client, told before DestroyWindow takes them. */
+static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
+                                    uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t client, uint64_t menu,
+                                    uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title);
+static void rt_mdi_child_destroying(uint64_t hwnd);
+static void rt_mdi_child_shown(uint64_t hwnd);
+
+static uint64_t rt_wnd_create_one(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
+                                  uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
+                                  uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
     rt_builtin_classes_ready();
     rt_wnd_lock();
     rt_wnd_tables_init();
@@ -815,9 +910,12 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     if (cy < 0) cy = 0;
     w->wr = rt_rect(x, y, x + cx, y + cy);
     rt_wnd_default_client(w, &w->cr);
-    /* A new top-level window goes on top; a new child at the bottom, so siblings stay in
-       creation order, which is the tab order of a dialog. */
-    if (!msg_only) rt_wnd_link(w, (style & WS_CHILD) ? -2 : -1); /* message-only windows aren't in the z-order */
+    /* A new top-level window goes on top. A new child goes at the bottom, so siblings stay in
+       creation order, which is the tab order of a dialog, and only once WM_NCCREATE succeeded,
+       as on Windows: until then its parent's child list doesn't show it (MFC's frames lay out
+       their children from WM_SIZE, which a splitter's WM_NCCREATE causes). Message-only
+       windows aren't in the z-order. */
+    if (!msg_only && !(style & WS_CHILD)) rt_wnd_link(w, -1);
     uint64_t hwnd = w->hwnd;
     rt_wnd_unlock();
 
@@ -859,6 +957,13 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
         g_last_error = 1400;
         return 0;
     }
+    if (!msg_only && (style & WS_CHILD)) {
+        rt_wnd_lock();
+        w = rt_wnd(hwnd);
+        /* unless its WM_NCCREATE put it in already (SetWindowPos with a z-order, SetParent) */
+        if (w && !w->destroying && !rt_wnd_linked(w)) rt_wnd_link(w, -2);
+        rt_wnd_unlock();
+    }
     w = rt_wnd(hwnd);
     rt_wnd_ncalc(w);
     if (!rt_wnd(hwnd)) return 0;
@@ -887,11 +992,23 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     }
     w = rt_wnd(hwnd);
     if (!w) return 0;
-    if (style & WS_VISIBLE) {
+    if (rt_wnd_is_child(w) && (style & WS_MAXIMIZE)) {
+        /* a child created maximized fills its parent's client area, shown or not */
+        rt_wnd_child_maximize(w, (style & WS_VISIBLE) != 0);
+    } else if (style & WS_VISIBLE) {
         int cmd = (style & WS_MAXIMIZE) ? 3 : (style & WS_MINIMIZE) ? 6 : 1;
         rt_wnd_show(w, rt_wnd_is_child(w) ? 5 : cmd);
     }
     return hwnd;
+}
+
+/* CreateWindowEx: windows with WS_EX_MDICHILD are made by their MDI client. */
+static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16_t cls_atom, const uint16_t *title,
+                              uint32_t style, int32_t x, int32_t y, int32_t cx, int32_t cy, uint64_t parent, uint64_t menu,
+                              uint64_t hinst, uint64_t param, bool unicode, uint64_t raw_cls, uint64_t raw_title) {
+    if (exstyle & WS_EX_MDICHILD)
+        return rt_mdi_create_child(exstyle, cls_name, cls_atom, title, style, x, y, cx, cy, parent, menu, hinst, param, unicode, raw_cls, raw_title);
+    return rt_wnd_create_one(exstyle, cls_name, cls_atom, title, style, x, y, cx, cy, parent, menu, hinst, param, unicode, raw_cls, raw_title);
 }
 
 /* WM_NCCALCSIZE with the default computation and the window procedure's changes. */
@@ -951,6 +1068,10 @@ static uint64_t rt_wnd_destroy(uint64_t hwnd) {
     if (w->destroying) return 1;
     if (rt_hook_cbt(4, hwnd, 0)) return 0; /* HCBT_DESTROYWND */
     w->destroying = true;
+    if (w->exstyle & WS_EX_MDICHILD) {
+        rt_mdi_child_destroying(hwnd);
+        if (!rt_wnd(hwnd)) return 1;
+    }
     /* Owned windows go first. */
     for (;;) {
         uint64_t owned = 0;
@@ -1047,6 +1168,11 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
     }
     if (flags & SWP_SHOWWINDOW) w->style |= WS_VISIBLE;
     if (flags & SWP_HIDEWINDOW) w->style &= ~WS_VISIBLE;
+    if ((flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) && (w->exstyle & WS_EX_MDICHILD)) {
+        rt_mdi_child_shown(hwnd); /* the window menu lists visible documents */
+        w = rt_wnd(hwnd);
+        if (!w) return;
+    }
     if (!rt_wnd_is_child(w)) {
         rt_platform_set_frame(w);
         /* SWP_STATECHANGED: minimized or restored, which AppKit has to follow even when the
@@ -1075,6 +1201,12 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
     }
     if (flags & SWP_HIDEWINDOW) rt_wnd_focus_after_hide(w);
     if ((flags & SWP_SHOWWINDOW) && !rt_wnd_is_child(w) && !(flags & SWP_NOACTIVATE)) rt_wnd_activate(hwnd, false);
+    /* A child "activated" by SetWindowPos gets WM_CHILDACTIVATE, which DefMDIChildProc acts on. */
+    if (rt_wnd_is_child(w) && !(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW))) {
+        rt_msg_send(hwnd, WM_CHILDACTIVATE, 0, 0, true);
+        w = rt_wnd(hwnd);
+        if (!w) return;
+    }
     /* WM_WINDOWPOSCHANGED; its default sends WM_MOVE and WM_SIZE */
     v[0] = w->wr.l; v[1] = w->wr.t; v[2] = w->wr.r - w->wr.l; v[3] = w->wr.b - w->wr.t;
     uint32_t nf = flags;
@@ -1120,6 +1252,58 @@ static bool rt_wnd_set_minimized(RtWnd *w, bool on) {
     return true;
 }
 
+/* ---- maximized and minimized child windows ----
+   A maximized child fills its parent's client area with its borders outside it, or what
+   WM_GETMINMAXINFO makes of that (DefMDIChildProc keeps the default); a minimized one is a
+   small bar at the bottom of the parent. Both remember the rectangle to restore. */
+static void rt_wnd_child_maximize(RtWnd *w, bool show) {
+    uint64_t hwnd = w->hwnd;
+    RtWnd *p = rt_wnd(w->parent);
+    int pw = p ? p->cr.r - p->cr.l : 0, ph = p ? p->cr.b - p->cr.t : 0;
+    int b = rt_wnd_border(w->style, w->exstyle), cap = rt_wnd_child_caption(w->style, w->exstyle);
+    /* MINMAXINFO: ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptMaxTrackSize; the
+       borders and the title bar go outside the parent's client area */
+    int32_t mmi[10] = { 0, 0, pw + 2 * b, ph + 2 * b + cap, -b, -b - cap, 0, 0, pw + 2 * b, ph + 2 * b + cap };
+    rt_msg_send(hwnd, WM_GETMINMAXINFO, 0, (uint64_t)(uintptr_t)mmi, true);
+    w = rt_wnd(hwnd);
+    if (!w) return;
+    if (!w->maximized && !w->minimized) w->normal_rect = w->wr;
+    w->maximized = true; w->minimized = false;
+    w->style = (w->style | WS_MAXIMIZE) & ~WS_MINIMIZE;
+    /* Showing maximized activates a child (WM_CHILDACTIVATE), unlike a plain SW_SHOW. */
+    uint32_t fl = SWP_NOZORDER | SWP_FRAMECHANGED | SWP_STATECHANGED | (show ? SWP_SHOWWINDOW : SWP_NOACTIVATE);
+    rt_wnd_set_pos(w, 0, mmi[4], mmi[5], mmi[2], mmi[3], fl);
+}
+static void rt_wnd_child_minimize(RtWnd *w) {
+    uint64_t hwnd = w->hwnd;
+    if (!w->maximized && !w->minimized) w->normal_rect = w->wr;
+    w->minimized = true; w->maximized = false;
+    w->style = (w->style | WS_MINIMIZE) & ~WS_MAXIMIZE;
+    /* the first free place along the parent's bottom edge, left to right */
+    RtWnd *p = rt_wnd(w->parent);
+    int pw = p ? p->cr.r - p->cr.l : 0, ph = p ? p->cr.b - p->cr.t : 0;
+    const int iw = 160, ih = 24; /* SM_CXMINIMIZED, SM_CYMINIMIZED */
+    int per_row = RT_MAX(1, pw / iw), slot = 0;
+    for (bool taken = true; taken && slot < 256; ) {
+        taken = false;
+        RtRect r = rt_rect((slot % per_row) * iw, ph - (slot / per_row + 1) * ih, 0, 0);
+        rt_wnd_lock();
+        for (int c = p ? p->first_child : -1; c >= 0; c = g_wnds[c].next_sibling)
+            if (g_wnds[c].hwnd != hwnd && g_wnds[c].minimized && g_wnds[c].wr.l == r.l && g_wnds[c].wr.t == r.t) taken = true;
+        rt_wnd_unlock();
+        if (taken) slot++;
+    }
+    rt_wnd_set_pos(w, 0, (slot % per_row) * iw, ph - (slot / per_row + 1) * ih, iw, ih,
+                   SWP_NOZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_STATECHANGED);
+}
+static void rt_wnd_child_restore(RtWnd *w, bool activate) {
+    w->maximized = w->minimized = false;
+    w->style &= ~(uint32_t)(WS_MAXIMIZE | WS_MINIMIZE);
+    RtRect n = rt_rect_empty(w->normal_rect) ? w->wr : w->normal_rect;
+    rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t,
+                   SWP_NOZORDER | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_STATECHANGED | (activate ? 0 : SWP_NOACTIVATE));
+}
+
 static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
     if (!w) return false;
     uint64_t hwnd = w->hwnd;
@@ -1130,15 +1314,23 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
         w = rt_wnd(hwnd);
         if (!w) return was;
     }
+    if (rt_wnd_is_child(w)) {
+        switch (cmd) {
+        case 2: case 6: case 7: rt_wnd_child_minimize(w); return was;
+        case 3:
+            if (!(w->maximized && was)) rt_wnd_child_maximize(w, true);
+            return was;
+        case 1: case 4: case 9: /* SW_SHOWNORMAL, SW_SHOWNOACTIVATE and SW_RESTORE restore it */
+            if (w->maximized || w->minimized) { rt_wnd_child_restore(w, cmd != 4); return was; }
+            break;
+        default: break;
+        }
+    }
     uint32_t flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER;
     switch (cmd) {
     case 0: flags |= SWP_HIDEWINDOW | SWP_NOACTIVATE; break;
     case 2: case 6: case 7: /* minimize */
         flags |= SWP_SHOWWINDOW | SWP_NOACTIVATE;
-        if (rt_wnd_is_child(w)) {
-            w->minimized = true; w->maximized = false; w->style |= WS_MINIMIZE; w->style &= ~WS_MAXIMIZE;
-            break;
-        }
         if (rt_wnd_set_minimized(w, true)) flags |= SWP_STATECHANGED;
         w = rt_wnd(hwnd);
         if (!w) return was;
@@ -1162,8 +1354,7 @@ static bool rt_wnd_show_cmd(RtWnd *w, int cmd) {
             RtRect n = w->normal_rect;
             if (!rt_rect_empty(n)) { rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t, SWP_NOZORDER | SWP_SHOWWINDOW); return was; }
         }
-        if (rt_wnd_is_child(w)) { w->minimized = false; w->style &= ~WS_MINIMIZE; }
-        else {
+        if (!rt_wnd_is_child(w)) {
             if (rt_wnd_set_minimized(w, false)) flags |= SWP_STATECHANGED;
             w = rt_wnd(hwnd);
             if (!w) return was;
@@ -1235,7 +1426,11 @@ static uint64_t rt_def_window_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uin
     case WM_NCPAINT:
         rt_def_scroll_paint(w);
         return 0;
-    case WM_NCACTIVATE: return 1;
+    case WM_NCACTIVATE:
+        /* a child's own title bar changes color now (a top-level one is AppKit's) */
+        w->nc_active = wp != 0;
+        if (rt_wnd_is_child(w) && rt_wnd_child_caption(w->style, w->exstyle) && rt_wnd_visible(w)) rt_def_scroll_paint(w);
+        return 1;
     case WM_WINDOWPOSCHANGED: {
         const uint8_t *p = (const uint8_t *)(uintptr_t)lp;
         uint32_t fl = 0; if (p) memcpy(&fl, p + 32, 4);

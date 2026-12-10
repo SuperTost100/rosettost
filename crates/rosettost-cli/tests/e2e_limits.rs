@@ -32,11 +32,15 @@ fn build_exe(dir: &Path, fixture: &str) -> Option<PathBuf> {
 
 /// Compiles a fixture with extra gcc arguments into `dir/out`.
 fn build(dir: &Path, fixture: &str, out: &str, args: &[&str]) -> Option<PathBuf> {
-    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+    build_with("x86_64-w64-mingw32-gcc", dir, fixture, out, args)
+}
+
+fn build_with(cc: &str, dir: &Path, fixture: &str, out: &str, args: &[&str]) -> Option<PathBuf> {
+    if !common::require_tool(cc) {
         return None;
     }
     let path = dir.join(out);
-    let status = Command::new("x86_64-w64-mingw32-gcc")
+    let status = Command::new(cc)
         .args(["-O2", "-nostdlib"])
         .args(args)
         .arg(repo_root().join(format!("tests/fixtures/{fixture}.c")))
@@ -82,19 +86,34 @@ fn code_generated_at_run_time_stops_with_an_explanation() {
     let bin = tmp.join("jit");
     let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
     assert!(conv.status.success(), "convert failed: {}", text(&conv));
-    // Code in memory from VirtualAlloc, then in a buffer of the program's own data.
-    for args in [&[][..], &["static"][..]] {
+    // The dynamic code policy refuses executable memory from VirtualProtect and VirtualAlloc
+    // (exit 3 is ERROR_DYNAMIC_CODE_BLOCKED), with one note on stderr.
+    for args in [&[][..], &["alloc"][..]] {
         let run = Command::new(&bin).args(args).output().unwrap();
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(
-            run.status.code() == Some(125)
-                && stderr.contains("wrote into executable memory while running"),
+            run.status.code() == Some(3)
+                && stderr
+                    .matches("dynamic code policy (ProhibitDynamicCode)")
+                    .count()
+                    == 1,
             "{args:?}: exit {:?}, stderr: {stderr}",
             run.status.code()
         );
     }
+    // Code written into an executable file mapping, which the policy leaves alone, still stops
+    // with the explanation.
+    let run = Command::new(&bin).arg("mapping").output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.code() == Some(125)
+            && stderr.contains("wrote into executable memory while running"),
+        "mapping: exit {:?}, stderr: {stderr}",
+        run.status.code()
+    );
     // The explanation goes through the same trap as others, so the backtrace still comes.
     let run = Command::new(&bin)
+        .arg("mapping")
         .env("ROSETTOST_TRACE_CRASH", "1")
         .output()
         .unwrap();
@@ -102,6 +121,45 @@ fn code_generated_at_run_time_stops_with_an_explanation() {
     assert!(
         stderr.contains("wrote into executable memory") && stderr.lines().count() > 2,
         "{stderr}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn code_generated_at_run_time_stops_with_an_explanation_on_x86() {
+    let tmp = fresh_dir("jit_x86");
+    let Some(exe) = build_with(
+        "i686-w64-mingw32-gcc",
+        &tmp,
+        "limit_jit_win64",
+        "jit.exe",
+        &["-e", "_entry"],
+    ) else {
+        return;
+    };
+    let bin = tmp.join("jit");
+    let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
+    assert!(conv.status.success(), "convert failed: {}", text(&conv));
+    for args in [&[][..], &["alloc"][..]] {
+        let run = Command::new(&bin).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.code() == Some(3)
+                && stderr
+                    .matches("dynamic code policy (ProhibitDynamicCode)")
+                    .count()
+                    == 1,
+            "{args:?}: exit {:?}, stderr: {stderr}",
+            run.status.code()
+        );
+    }
+    let run = Command::new(&bin).arg("mapping").output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.code() == Some(125)
+            && stderr.contains("wrote into executable memory while running"),
+        "mapping: exit {:?}, stderr: {stderr}",
+        run.status.code()
     );
     let _ = fs::remove_dir_all(&tmp);
 }

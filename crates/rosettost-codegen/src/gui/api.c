@@ -215,7 +215,7 @@ static bool rt_adjust_window_rect(uint8_t *rc, uint32_t style, bool menu, uint32
     RtRect r = rt_rect_read(rc);
     if (style & WS_CHILD) {
         int b = rt_wnd_border(style, ex);
-        r = rt_rect(r.l - b, r.t - b, r.r + b, r.b + b);
+        r = rt_rect(r.l - b, r.t - b - rt_wnd_child_caption(style, ex), r.r + b, r.b + b);
     } else {
         r.t -= rt_gui_caption_height(style | ((style & WS_POPUP) ? 0 : WS_CAPTION), ex);
     }
@@ -292,10 +292,7 @@ RT_GUI_API(rt_api_get_top_window) {
     GRET(rt_wnd_get_rel(GA(0), 5));
 }
 RT_GUI_API(rt_api_get_next_window) { GRET(rt_wnd_get_rel(GA(0), GU(1) == 2 ? 2 : 3)); }
-RT_GUI_API(rt_api_get_desktop_window) {
-    if (!g_desktop_hwnd) g_desktop_hwnd = 0x00010010ULL; /* a handle no real window has */
-    GRET(g_desktop_hwnd);
-}
+RT_GUI_API(rt_api_get_desktop_window) { GRET(g_desktop_hwnd); }
 RT_GUI_API(rt_api_get_shell_window) { GRET(0); }
 RT_GUI_API(rt_api_is_window) { GRET(rt_wnd(GA(0)) != NULL || (GA(0) && GA(0) == g_desktop_hwnd)); }
 RT_GUI_API(rt_api_is_window_visible) { RtWnd *w = rt_wnd(GA(0)); GRET(w && rt_wnd_visible(w) ? 1 : (w && (w->style & WS_VISIBLE) && w->minimized && !rt_wnd_is_child(w))); }
@@ -607,6 +604,26 @@ RT_GUI_API(rt_api_send_message_callback_w) { GRET(rt_msg_send_notify(GA(0), GU(1
 RT_GUI_API(rt_api_post_message) {
     uint32_t m = GU(1);
     GRET(rt_msg_post(GA(0), m, GA(2), GA(3)));
+}
+/* SetWindowCompositionAttribute(hwnd, WINDOWCOMPOSITIONATTRIBDATA *): { Attrib, pvData, cbData }.
+   Windows draw the classic light way, so asking for light colours (WCA_USEDARKMODECOLORS 26 with
+   FALSE) is what happens already; anything else fails with ERROR_NOT_SUPPORTED. */
+RT_GUI_API(rt_api_set_window_composition_attribute) {
+    uint8_t *d = GP(1);
+    if (!rt_wnd(GA(0))) { g_last_error = 1400; GRET(0); return; }
+    if (!d) { g_last_error = 87; GRET(0); return; }
+    uint32_t attr, cb; uint64_t pv;
+    memcpy(&attr, d, 4); memcpy(&pv, d + 8, 8); memcpy(&cb, d + 16, 4);
+    uint32_t on = 0;
+    if (pv && cb >= 4) memcpy(&on, (void *)(uintptr_t)pv, 4);
+    if (attr == 26 && pv && cb >= 4 && !on) { GRET(1); return; }
+    g_last_error = 50; GRET(0);
+}
+/* LockSetForegroundWindow(uLockCode): LSFW_LOCK 1 or LSFW_UNLOCK 2. No other process can take the
+   foreground from a converted app, so there is nothing to lock out. */
+RT_GUI_API(rt_api_lock_set_foreground_window) {
+    if (GU(0) != 1u && GU(0) != 2u) { g_last_error = 87; GRET(0); return; }
+    GRET(1);
 }
 RT_GUI_API(rt_api_post_thread_message) {
     RtQueue *q = rt_queue_of(GU(0), false);

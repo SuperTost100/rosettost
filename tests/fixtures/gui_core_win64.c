@@ -922,6 +922,36 @@ static void test_async_select(void) {
 /* Character stepping, class removal and a known folder: as an x86 build, these go through
    adapters that translate the pointers, the module handle and the PWSTR output slot. */
 static LRESULT CALLBACK plain_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
+/* The desktop window's DC is the screen's, as GetDC(NULL) is: the LCL reads the screen's DPI
+   and color depth from GetDC(GetDesktopWindow()), and sizes every image list by that DPI.
+   Both DCs belong to the desktop window, even before the program first asks for its handle:
+   entry() reads the screen DC's window before any other call. */
+static HWND g_screen_dc_window;
+static void test_desktop_dc(void) {
+    HWND desk = GetDesktopWindow();
+    HDC dc = GetDC(desk);
+    check_num("desktop_dc", dc != NULL && GetDeviceCaps(dc, LOGPIXELSX) == 96 && GetDeviceCaps(dc, LOGPIXELSY) == 96 &&
+              GetDeviceCaps(dc, BITSPIXEL) == 32, (unsigned long long)(ULONG_PTR)dc);
+    check_num("desktop_dc_window", desk && WindowFromDC(dc) == desk, (unsigned long long)(ULONG_PTR)WindowFromDC(dc));
+    check_num("screen_dc_window", g_screen_dc_window == desk, (unsigned long long)(ULONG_PTR)g_screen_dc_window);
+    /* its system region is the whole screen, as GetRandomRgn(SYSRGN) reports on Windows */
+    HRGN sys = CreateRectRgn(0, 0, 1, 1);
+    RECT box = {0, 0, 0, 0};
+    int got = GetRandomRgn(dc, sys, SYSRGN);
+    GetRgnBox(sys, &box);
+    check_num("desktop_dc_system_region", got == 1 && box.right - box.left == GetSystemMetrics(SM_CXSCREEN) &&
+              box.bottom - box.top == GetSystemMetrics(SM_CYSCREEN), (unsigned)(box.right - box.left));
+    DeleteObject(sys);
+    check("desktop_dc_release", dc && ReleaseDC(desk, dc) == 1);
+    /* a display DC from CreateDC was not obtained for a window, so it has none */
+    HDC ddc = CreateDCA("DISPLAY", NULL, NULL, NULL);
+    check_num("display_dc_window", ddc != NULL && WindowFromDC(ddc) == NULL, (unsigned long long)(ULONG_PTR)WindowFromDC(ddc));
+    if (ddc) DeleteDC(ddc);
+    HDC wdc = GetWindowDC(desk);
+    check("desktop_window_dc", wdc != NULL && GetDeviceCaps(wdc, LOGPIXELSX) == 96);
+    if (wdc) ReleaseDC(desk, wdc);
+}
+
 static void test_helpers(void) {
     char a[] = "ab";
     WCHAR wz[] = L"xy";
@@ -1293,6 +1323,9 @@ static void test_list_text_ansi(void) {
 
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HDC screen = GetDC(NULL);
+    g_screen_dc_window = WindowFromDC(screen);
+    ReleaseDC(NULL, screen);
     test_message_order();
     test_minimize();
     test_message_only();
@@ -1312,6 +1345,7 @@ void entry(void) {
 #endif
     test_helpers();
     test_console_imports();
+    test_desktop_dc();
     test_gdi_text_calls();
     test_window_state();
     test_list_text_ansi();

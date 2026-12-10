@@ -1,0 +1,11 @@
+; uxtheme's dark-mode exports, which exist by ordinal only (Windows 10 1809 and later).
+LIBRARY uxtheme.dll
+EXPORTS
+OpenNcThemeData @49 NONAME
+RefreshImmersiveColorPolicyState @104 NONAME
+GetIsImmersiveColorUsingHighContrast @106 NONAME
+ShouldAppsUseDarkMode @132 NONAME
+AllowDarkModeForWindow @133 NONAME
+SetPreferredAppMode @135 NONAME
+FlushMenuThemes @136 NONAME
+IsDarkModeAllowedForWindow @137 NONAME

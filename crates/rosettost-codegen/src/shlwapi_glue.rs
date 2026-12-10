@@ -16,7 +16,10 @@ extern char **environ;
 /* LocalAlloc'd results (StrDup, PathAlloc*), so LocalFree releases them. */
 #define RT_SHL_ALLOC(n) ((void*)(uintptr_t)rt_win_heap_alloc(8u, (n)))
 #define RT_SHL_FREE(p) rt_win_heap_free(p)
+/* CoTaskMemAlloc'd results (SHStrDup), so CoTaskMemFree releases them. */
+#define RT_SHL_TASK_ALLOC(n) ((void*)(uintptr_t)rt_win_heap_alloc(0, (n)))
 #else
+#define RT_SHL_TASK_ALLOC(n) calloc(1, (n))
 /* Without the heap glue the app imports no LocalFree, so plain calloc is enough. */
 #define RT_SHL_ALLOC(n) calloc(1, (n))
 #define RT_SHL_FREE(p) free(p)
@@ -755,7 +758,11 @@ static uint64_t rt_shl_rchr(const void *s, const void *end, uint32_t ch, bool w)
 
 /* StrFormatByteSize: "532 bytes", then three significant digits truncated, not rounded, as
    Explorer shows them ("1.20 KB" for 1234 bytes, "999 KB", "0.97 MB"). */
-static void rt_shl_byte_size(int64_t v, char *out, size_t cap) {
+static void rt_shl_byte_size_ex(int64_t v, bool round, char *out, size_t cap);
+static void rt_shl_byte_size(int64_t v, char *out, size_t cap) { rt_shl_byte_size_ex(v, false, out, cap); }
+/* StrFormatByteSize's layout with the digits it drops truncated or, with `round`, rounded to the
+   last digit shown (StrFormatByteSizeEx's SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT). */
+static void rt_shl_byte_size_ex(int64_t v, bool round, char *out, size_t cap) {
     if (v < 1024) { snprintf(out, cap, "%lld bytes", (long long)v); return; }
     static const char units[] = "KMGTPE";
     uint64_t b = (uint64_t)v;
@@ -768,7 +775,9 @@ static void rt_shl_byte_size(int64_t v, char *out, size_t cap) {
         if (b < 1000 * unit) { dec = 0; break; }
     }
     uint64_t scale = dec == 2 ? 100u : dec == 1 ? 10u : 1u;
-    uint64_t q = (uint64_t)(((unsigned __int128)b * scale) >> (10 * (u + 1)));
+    unsigned __int128 scaled = (unsigned __int128)b * scale;
+    if (round) scaled += (unsigned __int128)1 << (10 * (u + 1) - 1);
+    uint64_t q = (uint64_t)(scaled >> (10 * (u + 1)));
     if (dec) snprintf(out, cap, "%llu.%0*llu %cB", (unsigned long long)(q / scale), dec, (unsigned long long)(q % scale), units[u]);
     else snprintf(out, cap, "%llu %cB", (unsigned long long)q, units[u]);
 }
@@ -1232,6 +1241,180 @@ static uint32_t rt_pcc_append_ex(uint16_t *path, size_t size, const uint16_t *mo
     free(result);
     return hr;
 }
+
+/* --- StrToIntEx, StrSpn, StrCSpn, StrCmpLogicalW, StrCmpIC --- */
+/* StrToIntEx(pszString, dwFlags, piRet): leading spaces, a sign, then decimal digits, or with
+   STIF_SUPPORT_HEX (1) "0x" and hex digits, where the sign is ignored. FALSE (and 0) when no
+   digit follows. */
+static uint64_t rt_shl_str_to_int_ex(const void *s, uint32_t flags, int32_t *out, bool w) {
+    if (out) *out = 0;
+    if (!s || !out) return 0;
+    size_t i = 0;
+    while (RT_CU(s, i) == ' ' || RT_CU(s, i) == '\t') i++;
+    bool neg = false;
+    if (RT_CU(s, i) == '-' || RT_CU(s, i) == '+') { neg = RT_CU(s, i) == '-'; i++; }
+    uint32_t v = 0;
+    bool any = false;
+    bool hex = (flags & 1u) && RT_CU(s, i) == '0' && (RT_CU(s, i + 1) == 'x' || RT_CU(s, i + 1) == 'X');
+    if (hex) {
+        for (i += 2;; i++) {
+            uint32_t c = RT_CU(s, i), d;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else break;
+            v = v * 16u + d; any = true;
+        }
+    } else {
+        for (; RT_CU(s, i) >= '0' && RT_CU(s, i) <= '9'; i++) { v = v * 10u + (RT_CU(s, i) - '0'); any = true; }
+    }
+    if (!any) return 0;
+    *out = (int32_t)(neg && !hex ? 0u - v : v); /* the sign is ignored for hexadecimal */
+    return 1;
+}
+/* StrSpn / StrCSpn: the length of the prefix made of (or free of) the characters in `set`. */
+static uint64_t rt_shl_span(const void *s, const void *set, bool in, bool w) {
+    if (!s || !set) return 0;
+    size_t n = 0, sl = rt_shl_len(set, w);
+    for (; RT_CU(s, n); n++) {
+        bool hit = false;
+        for (size_t k = 0; k < sl && !hit; k++) hit = RT_CU(set, k) == RT_CU(s, n);
+        if (hit != in) break;
+    }
+    return n;
+}
+/* StrCmpLogicalW: digit runs compare by value (shorter numbers first, then more leading zeros
+   last), the rest without case, as Explorer sorts names. */
+static int32_t rt_shl_cmp_logical(const uint16_t *a, const uint16_t *b) {
+    static const uint16_t empty = 0;
+    if (!a) a = &empty;
+    if (!b) b = &empty;
+    while (*a && *b) {
+        bool da = *a >= '0' && *a <= '9', db = *b >= '0' && *b <= '9';
+        if (da && db) {
+            const uint16_t *sa = a, *sb = b;
+            while (*sa == '0') sa++;
+            while (*sb == '0') sb++;
+            const uint16_t *ea = sa, *eb = sb;
+            while (*ea >= '0' && *ea <= '9') ea++;
+            while (*eb >= '0' && *eb <= '9') eb++;
+            if (ea - sa != eb - sb) return ea - sa < eb - sb ? -1 : 1;
+            for (; sa < ea; sa++, sb++) if (*sa != *sb) return *sa < *sb ? -1 : 1;
+            a = ea; b = eb;
+            continue;
+        }
+        uint32_t ca = rt_shl_lower(*a, true), cb = rt_shl_lower(*b, true);
+        if (ca != cb) return ca < cb ? -1 : 1;
+        a++; b++;
+    }
+    return *a ? 1 : *b ? -1 : 0;
+}
+/* StrCmpICA/W: an ordinal comparison without case, folded by rt_shl_lower (ASCII letters for
+   StrCmpICA, also Latin-1, Latin Extended-A, Greek and Cyrillic for StrCmpICW); no locale. */
+static int32_t rt_shl_cmp_ic(const void *a, const void *b, bool w) {
+    static const uint16_t empty = 0;
+    if (!a) a = &empty;
+    if (!b) b = &empty;
+    for (size_t i = 0;; i++) {
+        uint32_t ca = rt_shl_lower(RT_CU(a, i), w), cb = rt_shl_lower(RT_CU(b, i), w);
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (!ca) return 0;
+    }
+}
+
+/* --- SHStrDup, UrlCreateFromPath, UrlIs --- */
+/* SHStrDup(psz, ppwsz): a CoTaskMemAlloc'd UTF-16 copy. */
+static uint32_t rt_shl_sh_str_dup(const void *s, uint64_t *out, bool w) {
+    if (!out) return RT_E_INVALIDARG;
+    *out = 0;
+    if (!s) return RT_E_INVALIDARG;
+    size_t n;
+    uint16_t *src16 = NULL;
+    if (w) n = rt_shl_len(s, true);
+    else {
+        n = rt_utf8_to_utf16_n((const char*)s, -1, NULL, 0);
+        src16 = (uint16_t*)calloc(n + 1, 2);
+        if (!src16) return RT_E_OUTOFMEMORY;
+        rt_utf8_to_utf16_n((const char*)s, -1, src16, n + 1);
+        n = n ? n - 1 : 0;
+    }
+    uint16_t *d = (uint16_t*)RT_SHL_TASK_ALLOC((n + 1) * 2);
+    if (!d) { free(src16); return RT_E_OUTOFMEMORY; }
+    memcpy(d, w ? s : (const void*)src16, n * 2);
+    d[n] = 0;
+    free(src16);
+    *out = (uint64_t)(uintptr_t)d;
+    return 0;
+}
+/* UrlCreateFromPath(pszPath, pszUrl, pcchUrl, dwFlags): "file:", then "///" before a drive
+   letter, then the path, all through UrlEscape with URL_ESCAPE_PERCENT. So
+   "C:\a b\c" becomes "file:///C:/a%20b/c", "\a" becomes "file:///a", the relative "a\b" becomes
+   "file:a/b" and "\\host\share" becomes "file://host/share". Characters above U+00FF stay as
+   they are. A path that already is a URL comes back as it is, with S_FALSE. *pcchUrl takes the
+   length without the NUL, or the size needed with E_POINTER when the buffer is too small. The
+   ANSI form escapes the UTF-16 text and converts the URL back to UTF-8. */
+static uint32_t rt_shl_url_from_path(const void *path, void *url, uint32_t *cch, bool w) {
+    if (!path || !url || !cch) return RT_E_INVALIDARG;
+    size_t n = rt_shl_len(path, w);
+    size_t colon = 0;
+    while (colon < n && RT_CU(path, colon) != ':' && RT_CU(path, colon) != '\\' && RT_CU(path, colon) != '/') colon++;
+    if (colon >= 2 && colon < n && RT_CU(path, colon) == ':') { /* already a URL (scheme:) */
+        if (*cch <= n) { *cch = (uint32_t)n + 1; return RT_E_POINTER; }
+        memcpy(url, path, (n + 1) * (w ? 2u : 1u));
+        *cch = (uint32_t)n;
+        return 1;
+    }
+    size_t wn = w ? n : rt_utf8_to_utf16_n((const char*)path, (int)n, NULL, 0);
+    uint16_t *src = (uint16_t*)malloc((wn + 9) * 2);
+    if (!src) return RT_E_OUTOFMEMORY;
+    static const char file[] = "file:///";
+    uint32_t c0 = rt_shl_lower(RT_CU(path, 0), false);
+    size_t o = (c0 - 'a' < 26u && RT_CU(path, 1) == ':') ? 8 : 5;
+    for (size_t k = 0; k < o; k++) src[k] = (uint16_t)file[k];
+    if (w) memcpy(src + o, path, n * 2);
+    else rt_utf8_to_utf16_n((const char*)path, (int)n, src + o, wn);
+    src[o + wn] = 0;
+    uint32_t hr;
+    if (w) hr = rt_shl_url_escape(src, (uint16_t*)url, cch, 0x1000u); /* URL_ESCAPE_PERCENT */
+    else {
+        uint32_t cap = (uint32_t)((o + wn) * 9 + 4); /* what UrlEscape can write, at most 9 units per unit */
+        uint16_t *esc = (uint16_t*)malloc((size_t)cap * 2);
+        char *u8 = (char*)malloc((size_t)cap * 3 + 1);
+        size_t len = 0;
+        hr = (esc && u8) ? rt_shl_url_escape(src, esc, &cap, 0x1000u) : RT_E_OUTOFMEMORY;
+        if (!(hr & 0x80000000u)) {
+            rt_utf16_to_utf8_n(esc, -1, u8, (size_t)cap * 3 + 1, &len);
+            if (*cch <= len) { *cch = (uint32_t)len + 1; hr = RT_E_POINTER; }
+            else { memcpy(url, u8, len + 1); *cch = (uint32_t)len; }
+        }
+        free(esc);
+        free(u8);
+    }
+    free(src);
+    return hr;
+}
+/* UrlIs(pszUrl, UrlIs): URLIS_URL 0 (has a scheme), URLIS_OPAQUE 1 (a scheme without "//", such
+   as mailto:), URLIS_NOHISTORY 2, URLIS_FILEURL 3, URLIS_APPLIABLE 4, URLIS_DIRECTORY 5 (ends with
+   a slash), URLIS_HASQUERY 6. */
+static uint64_t rt_shl_url_is(const void *u, uint32_t what, bool w) {
+    if (!u) return 0;
+    size_t n = rt_shl_len(u, w), colon = 0;
+    while (colon < n && RT_CU(u, colon) != ':') {
+        uint32_t c = RT_CU(u, colon);
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.')) break;
+        colon++;
+    }
+    bool scheme = colon >= 2 && colon < n && RT_CU(u, colon) == ':';
+    switch (what) {
+    case 0: return scheme;
+    case 1: return scheme && !(RT_CU(u, colon + 1) == '/' && RT_CU(u, colon + 2) == '/');
+    case 3: return scheme && colon == 4 && rt_shl_lower(RT_CU(u, 0), w) == 'f' && rt_shl_lower(RT_CU(u, 1), w) == 'i'
+                && rt_shl_lower(RT_CU(u, 2), w) == 'l' && rt_shl_lower(RT_CU(u, 3), w) == 'e';
+    case 5: return n && (RT_CU(u, n - 1) == '/' || RT_CU(u, n - 1) == '\\');
+    case 6: for (size_t i = 0; i < n; i++) if (RT_CU(u, i) == '?') return 1; return 0;
+    default: return 0;
+    }
+}
 "##;
 
 /// The C body of each shlwapi and PathCch lowering.
@@ -1471,6 +1654,64 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_str_dup_a" => "c->rax = rt_shl_dup((const void*)(uintptr_t)c->rcx, false);",
         "rt_api_str_dup_w" => "c->rax = rt_shl_dup((const void*)(uintptr_t)c->rcx, true);",
+        // StrToIntExA/W(pszString, dwFlags, piRet), StrToIntA/W(lpSrc)
+        "rt_api_str_to_int_ex_a" => {
+            "c->rax = rt_shl_str_to_int_ex((const void*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (int32_t*)(uintptr_t)c->r8, false);"
+        }
+        "rt_api_str_to_int_ex_w" => {
+            "c->rax = rt_shl_str_to_int_ex((const void*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (int32_t*)(uintptr_t)c->r8, true);"
+        }
+        "rt_api_str_to_int_a" => {
+            "int32_t _v = 0; rt_shl_str_to_int_ex((const void*)(uintptr_t)c->rcx, 0, &_v, false); c->rax = (uint32_t)_v;"
+        }
+        "rt_api_str_to_int_w" => {
+            "int32_t _v = 0; rt_shl_str_to_int_ex((const void*)(uintptr_t)c->rcx, 0, &_v, true); c->rax = (uint32_t)_v;"
+        }
+        "rt_api_str_spn_a" => {
+            "c->rax = rt_shl_span((const void*)(uintptr_t)c->rcx, (const void*)(uintptr_t)c->rdx, true, false);"
+        }
+        "rt_api_str_spn_w" => {
+            "c->rax = rt_shl_span((const void*)(uintptr_t)c->rcx, (const void*)(uintptr_t)c->rdx, true, true);"
+        }
+        "rt_api_str_cspn_a" => {
+            "c->rax = rt_shl_span((const void*)(uintptr_t)c->rcx, (const void*)(uintptr_t)c->rdx, false, false);"
+        }
+        "rt_api_str_cspn_w" => {
+            "c->rax = rt_shl_span((const void*)(uintptr_t)c->rcx, (const void*)(uintptr_t)c->rdx, false, true);"
+        }
+        "rt_api_str_cmp_logical_w" => {
+            "c->rax = (uint32_t)rt_shl_cmp_logical((const uint16_t*)(uintptr_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx);"
+        }
+        "rt_api_str_cmp_ic_a" => {
+            "c->rax = (uint32_t)rt_shl_cmp_ic((const void*)(uintptr_t)c->rcx, (const void*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_str_cmp_ic_w" => {
+            "c->rax = (uint32_t)rt_shl_cmp_ic((const void*)(uintptr_t)c->rcx, (const void*)(uintptr_t)c->rdx, true);"
+        }
+        "rt_api_sh_str_dup_a" => {
+            "c->rax = rt_shl_sh_str_dup((const void*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_sh_str_dup_w" => {
+            "c->rax = rt_shl_sh_str_dup((const void*)(uintptr_t)c->rcx, (uint64_t*)(uintptr_t)c->rdx, true);"
+        }
+        // UrlCreateFromPathA/W(pszPath, pszUrl, pcchUrl, dwFlags), UrlIsA/W(pszUrl, UrlIs)
+        "rt_api_url_create_from_path_a" => {
+            "c->rax = rt_shl_url_from_path((const void*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, false);"
+        }
+        "rt_api_url_create_from_path_w" => {
+            "c->rax = rt_shl_url_from_path((const void*)(uintptr_t)c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, true);"
+        }
+        "rt_api_url_is_a" => {
+            "c->rax = rt_shl_url_is((const void*)(uintptr_t)c->rcx, (uint32_t)c->rdx, false);"
+        }
+        "rt_api_url_is_w" => {
+            "c->rax = rt_shl_url_is((const void*)(uintptr_t)c->rcx, (uint32_t)c->rdx, true);"
+        }
+        // StrFormatByteSizeEx(ull, flags, pszBuf, cchBuf): SFBS_FLAGS_ROUND_TO_NEAREST_DISPLAYED_DIGIT 1,
+        // SFBS_FLAGS_TRUNCATE_UNDISPLAYED_DECIMAL_DIGITS 2.
+        "rt_api_str_format_byte_size_ex" => {
+            "uint32_t _f = (uint32_t)c->rdx; uint16_t *_b = (uint16_t*)(uintptr_t)c->r8; uint32_t _cap = (uint32_t)c->r9; if ((_f != 1u && _f != 2u) || !_b || !_cap) { c->rax = RT_E_INVALIDARG; return; } char _s[64]; rt_shl_byte_size_ex((int64_t)c->rcx, _f == 1u, _s, sizeof(_s)); size_t _n = strlen(_s); if (_n + 1 > _cap) { _b[0] = 0; c->rax = RT_E_INSUFFICIENT; return; } for (size_t _i = 0; _i <= _n; _i++) _b[_i] = (uint8_t)_s[_i]; c->rax = 0;"
+        }
         "rt_api_str_cpy_w" => {
             "uint16_t *_d = (uint16_t*)(uintptr_t)c->rcx; const uint16_t *_s = (const uint16_t*)(uintptr_t)c->rdx; if (_d && _s) memmove(_d, _s, (rt_shl_len(_s, true) + 1) * 2); c->rax = (uint64_t)(uintptr_t)_d;"
         }

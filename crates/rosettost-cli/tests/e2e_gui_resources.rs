@@ -346,6 +346,16 @@ fn resources_dialogs_and_shell_folders() {
         .status()
         .unwrap();
     assert!(st.success(), "windres failed");
+    // uxtheme's dark-mode exports exist by ordinal only.
+    let uxtheme_ord = dir.join("libuxtheme_ord.a");
+    let st = Command::new("x86_64-w64-mingw32-dlltool")
+        .arg("-d")
+        .arg(repo_root().join("tests/fixtures/gui_uxtheme_ordinals.def"))
+        .arg("-l")
+        .arg(&uxtheme_ord)
+        .status()
+        .unwrap();
+    assert!(st.success(), "dlltool failed");
     // A DLL the program loads, so ExtractIconEx meets a loaded module with a file's name.
     let implib = dir.join("libmath_helper.a");
     let st = Command::new("x86_64-w64-mingw32-gcc")
@@ -365,6 +375,7 @@ fn resources_dialogs_and_shell_folders() {
         .arg(&implib)
         .arg("-o")
         .arg(&exe)
+        .arg(&uxtheme_ord)
         .args([
             "-luser32",
             "-lgdi32",
@@ -374,6 +385,8 @@ fn resources_dialogs_and_shell_folders() {
             "-luxtheme",
             "-ldwmapi",
             "-lwininet",
+            "-lole32",
+            "-lcomctl32",
             "-lkernel32",
         ])
         .status()

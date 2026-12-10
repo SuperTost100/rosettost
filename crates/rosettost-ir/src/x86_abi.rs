@@ -331,6 +331,7 @@ pub fn x86_signature(sym: &str) -> Option<X86Sig> {
 /// because they manage guest memory, guest threads or data with pointer-sized fields.
 pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
     "rt_api_virtual_alloc",
+    "rt_api_virtual_alloc_ex",
     "rt_api_virtual_free",
     "rt_api_virtual_protect",
     "rt_api_virtual_query",

@@ -872,7 +872,9 @@ fn jump_table_entry_count(
 /// ```
 ///
 /// The bounds check counts the byte table; the target table has one entry more than the
-/// largest byte in it.
+/// largest byte in it. The byte load may also read `[rax + r10*1 + bytes]`: with a scale of 1
+/// its two registers are interchangeable, and the bounded index is the one that isn't the image
+/// base the target load adds.
 fn two_level_table_count(
     pe: &PeFile,
     insns: &BTreeMap<u32, Instruction>,
@@ -887,6 +889,7 @@ fn two_level_table_count(
     };
     let mut cur = jmp_rva;
     let mut case_reg = None;
+    let mut base_reg = Register::None;
     for _ in 0..8 {
         let (rva, prev) = prev_of(cur)?;
         if prev.flow_control() != FlowControl::Next {
@@ -895,6 +898,7 @@ fn two_level_table_count(
         match case_reg {
             None if prev.memory_index_scale() == 4 && prev.memory_index() != Register::None => {
                 case_reg = Some(prev.memory_index().full_register());
+                base_reg = prev.memory_base().full_register();
             }
             Some(reg)
                 if prev.op_count() >= 1
@@ -912,8 +916,14 @@ fn two_level_table_count(
                     return None;
                 }
                 let bytes_rva = u32::try_from(prev.memory_displacement64()).ok()?;
-                let n =
-                    entry_count_from(insns, rva, vec![prev.memory_index().full_register()], false)?;
+                let index = if prev.memory_index().full_register() == base_reg
+                    && prev.memory_base() != Register::None
+                {
+                    prev.memory_base().full_register()
+                } else {
+                    prev.memory_index().full_register()
+                };
+                let n = entry_count_from(insns, rva, vec![index], false)?;
                 let off = pe.rva_to_offset(bytes_rva)?;
                 let bytes = pe.raw.get(off..off.checked_add(n)?)?;
                 return bytes.iter().max().map(|&m| usize::from(m) + 1);
