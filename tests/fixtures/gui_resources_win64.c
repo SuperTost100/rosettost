@@ -9,6 +9,7 @@
 #include <imm.h>
 #include <uxtheme.h>
 #include <dwmapi.h>
+#include <wininet.h>
 
 #ifndef DWM_E_COMPOSITIONDISABLED
 #define DWM_E_COMPOSITIONDISABLED ((HRESULT)0x80263001L)
@@ -331,6 +332,10 @@ static void dialogs(void) {
     abuf[0] = 0;
     ok = GetOpenFileNameA(&oa);
     check("open_file_a", ok && seq(abuf + oa.nFileOffset, "report.txt") && seq(abuf + oa.nFileExtension, "txt"));
+    /* a one-byte ANSI buffer gets no two-byte required size */
+    char tiny[4] = { 'x', 'y', 'z', 0 };
+    oa.lpstrFile = tiny; oa.nMaxFile = 1;
+    check("open_file_a_one_byte", !GetOpenFileNameA(&oa) && CommDlgExtendedError() == FNERR_BUFFERTOOSMALL && tiny[1] == 'y');
 
     /* save: "new report" gets lpstrDefExt, since the chosen filter (*.*) names no extension */
     o = ofn_w(buf, MAX_PATH, OFN_OVERWRITEPROMPT | OFN_EXPLORER);
@@ -588,6 +593,46 @@ static void icon_files(void) {
           && ExtractIconW(g_inst, L"C:\\no\\such\\file.exe", (UINT)-1) == NULL);
 }
 
+/* WinINet: a read before the request was sent clears the byte count, and HttpQueryInfo answers
+   with the documented ids and the NUL-separated raw headers. RT_FIXTURE_HTTP_URL is a local
+   responder the test runner starts. */
+static void inet(void) {
+    HINTERNET s = InternetOpenW(L"rt-fixture", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    HINTERNET c = s ? InternetConnectW(s, L"127.0.0.1", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0) : NULL;
+    HINTERNET r = c ? HttpOpenRequestW(c, L"GET", L"/", NULL, NULL, NULL, 0, 0) : NULL;
+    char b[8];
+    DWORD n = 77;
+    check("inet_read_unsent", r && !InternetReadFile(r, b, sizeof(b), &n) && n == 0);
+    if (r) InternetCloseHandle(r);
+    if (c) InternetCloseHandle(c);
+    WCHAR url[128];
+    DWORD k = GetEnvironmentVariableW(L"RT_FIXTURE_HTTP_URL", url, 128);
+    HINTERNET u = s && k && k < 128 ? InternetOpenUrlW(s, url, NULL, 0, INTERNET_FLAG_RELOAD, 0) : NULL;
+    check("inet_open_url", u != NULL);
+    if (u) {
+        WCHAR v[64];
+        DWORD len = sizeof(v);
+        check("inet_server", HttpQueryInfoW(u, HTTP_QUERY_SERVER, v, &len, NULL) && wseq(v, L"rt-test"));
+        len = sizeof(v);
+        check("inet_set_cookie", HttpQueryInfoW(u, HTTP_QUERY_SET_COOKIE, v, &len, NULL) && wseq(v, L"a=b"));
+        static WCHAR raw[512];
+        len = sizeof(raw);
+        BOOL ok = HttpQueryInfoW(u, HTTP_QUERY_RAW_HEADERS, raw, &len, NULL);
+        /* entries end with a NUL each, and the list with one more */
+        int entries = 0, cookie = 0;
+        DWORD i = 0, units = len / 2;
+        while (ok && i < units && raw[i]) {
+            if (wseq(raw + i, L"Set-Cookie: a=b")) cookie = 1;
+            while (i < units && raw[i]) i++;
+            i++;
+            entries++;
+        }
+        check("inet_raw_headers", ok && entries >= 3 && cookie && i == units && raw[units] == 0 && raw[units - 1] == 0);
+        InternetCloseHandle(u);
+    }
+    if (s) InternetCloseHandle(s);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     g_inst = GetModuleHandleW(NULL);
@@ -602,5 +647,6 @@ void entry(void) {
     clip_regions();
     shell();
     windowed();
+    inet();
     finish("gui_res");
 }

@@ -417,7 +417,7 @@ static bool rt_file_dlg(uint8_t *ofn, bool wide, bool save) {
                 if (units > max_file) {
                     g_cdlg_error = RT_FNERR_BUFFERTOOSMALL;
                     uint16_t need = (uint16_t)RT_MIN(units, 0xFFFFu);
-                    memcpy((void *)(uintptr_t)file_p, &need, 2);
+                    if (max_file >= 2) memcpy((void *)(uintptr_t)file_p, &need, 2); /* the required size, when it fits */
                 } else {
                     memcpy((void *)(uintptr_t)file_p, list, units);
                     ok = true;
