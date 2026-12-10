@@ -252,8 +252,9 @@ static void rt_logfont_w2a(const uint8_t *lfw, uint8_t *lfa) {
 }
 
 /* Stock fonts: SYSTEM_FONT, DEFAULT_GUI_FONT and the fixed ones. */
+/* Guarded by the GDI lock, which font creation takes too: a lock of its own deadlocked with a
+   thread that held the GDI lock (CreateCompatibleDC) and asked for a stock font. */
 static uint64_t g_font_stock[8];
-static pthread_mutex_t g_font_stock_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t rt_font_make(int height, int weight, int pitch_family, const char *face) {
     uint8_t lf[92]; memset(lf, 0, sizeof(lf));
     int32_t h = height;
@@ -267,7 +268,7 @@ static uint64_t rt_font_make(int height, int weight, int pitch_family, const cha
 static uint64_t rt_font_stock(int which) {
     if (which < 10 || which > 17) return 0;
     int k = which - 10;
-    pthread_mutex_lock(&g_font_stock_mu);
+    rt_gdi_lock();
     if (!g_font_stock[k]) {
         uint64_t h;
         switch (which) {
@@ -277,14 +278,12 @@ static uint64_t rt_font_stock(int which) {
         case 14: h = rt_font_make(16, 400, 2 | 0x20, "System"); break;                          /* DEVICE_DEFAULT_FONT */
         default: h = rt_font_make(-11, 400, 2 | 0x20, "MS Shell Dlg"); break;                   /* DEFAULT_GUI_FONT */
         }
-        rt_gdi_lock();
         RtGdiObj *o = rt_gdi_get(h, RT_GO_FONT);
         if (o) o->stock = true;
-        rt_gdi_unlock();
         g_font_stock[k] = h;
     }
     uint64_t r = g_font_stock[k];
-    pthread_mutex_unlock(&g_font_stock_mu);
+    rt_gdi_unlock();
     return r;
 }
 
