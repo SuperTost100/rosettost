@@ -36,6 +36,7 @@
 
 _Thread_local RtEhFrame *rt_eh_top = NULL;
 _Thread_local uint64_t rt_eh_ret = 0;
+_Thread_local uint64_t rt_eh_resume_pc = 0;
 
 /* ROSETTOST_TRACE_EH=1 prints every frame the dispatcher and the unwinder walk, and every resume. */
 static int g_eh_trace = -1;

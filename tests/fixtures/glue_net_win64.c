@@ -1,9 +1,10 @@
 /* Winsock: TCP over 127.0.0.1 with getaddrinfo, non-blocking connect and select, refused
-   connects in exceptfds, WSAEventSelect, WSAPoll, UDP, socket options, name and address
-   helpers, and WSA error codes. */
+   connects in exceptfds, WSAEventSelect, WSAPoll, UDP, socket options, overlapped AcceptEx and
+   WSARecv with CancelIoEx, name and address helpers, and WSA error codes. */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mswsock.h>
 #include "glue_common.h"
 
 ULONG WINAPI if_nametoindex(PCSTR name);
@@ -211,6 +212,57 @@ void entry(void) {
         WSAEventSelect(u2, uev, 0);
         WSACloseEvent(uev);
         closesocket(u1); closesocket(u2);
+    }
+
+    /* Overlapped calls, as Go's network poller makes them. */
+    {
+        unsigned short oport = 0;
+        SOCKET ol = tcp_listener(&oport);
+        SOCKET oa = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_OVERLAPPED);
+        /* Go finds them by name in mswsock.dll. */
+        HMODULE mswsock = LoadLibraryA("mswsock.dll");
+        LPFN_ACCEPTEX accept_ex = mswsock ? (LPFN_ACCEPTEX)(void *)GetProcAddress(mswsock, "AcceptEx") : NULL;
+        LPFN_GETACCEPTEXSOCKADDRS get_addrs = mswsock ? (LPFN_GETACCEPTEXSOCKADDRS)(void *)GetProcAddress(mswsock, "GetAcceptExSockaddrs") : NULL;
+        check("accept_ex_pointers", accept_ex && get_addrs);
+        /* A local address block larger than the remote one: GetAcceptExSockaddrs finds both
+           where AcceptEx put them. */
+        enum { LOCAL = sizeof(struct sockaddr_in6) + 16, REMOTE = sizeof(struct sockaddr_in) + 16 };
+        static char abuf[LOCAL + REMOTE];
+        OVERLAPPED aov; zero(&aov, sizeof(aov));
+        aov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        DWORD ab = 0, aflags = 0;
+        BOOL started = accept_ex && accept_ex(ol, oa, abuf, 0, LOCAL, REMOTE, &ab, &aov);
+        check_num("accept_ex_pending", !started && WSAGetLastError() == WSA_IO_PENDING, (unsigned)WSAGetLastError());
+        SOCKET oc = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        connect_to(oc, oport);
+        check("accept_ex_completes", WaitForSingleObject(aov.hEvent, 5000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(ol, &aov, &ab, FALSE, &aflags));
+        struct sockaddr *la = NULL, *ra = NULL;
+        int lal = 0, ral = 0;
+        if (get_addrs) get_addrs(abuf, 0, LOCAL, REMOTE, &la, &lal, &ra, &ral);
+        check_num("accept_ex_addresses", la && ra && la->sa_family == AF_INET && ra->sa_family == AF_INET
+                  && ntohs(((struct sockaddr_in *)la)->sin_port) == oport && ntohs(((struct sockaddr_in *)ra)->sin_port) == port_of(oc), (unsigned)ral);
+        /* CancelIoEx ends a pending WSARecv, also once an overlapped pipe exists. */
+        static char rb[16];
+        WSABUF rwb; rwb.buf = rb; rwb.len = sizeof(rb);
+        OVERLAPPED rov; zero(&rov, sizeof(rov));
+        rov.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL);
+        DWORD rgot = 0, rfl = 0;
+        r = WSARecv(oa, &rwb, 1, &rgot, &rfl, &rov, NULL);
+        check_num("wsarecv_pending", r == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING, (unsigned)WSAGetLastError());
+        HANDLE pipe = CreateNamedPipeA("\\\\.\\pipe\\rosettost-net-cancel", PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE, 1, 512, 512, 0, NULL);
+        check("overlapped_pipe", pipe != INVALID_HANDLE_VALUE);
+        check_num("cancel_io_ex_socket", CancelIoEx((HANDLE)oa, &rov), GetLastError());
+        DWORD cgot = 0, cfl = 0;
+        BOOL ended = WaitForSingleObject(rov.hEvent, 5000) == WAIT_OBJECT_0;
+        BOOL cok = ended && WSAGetOverlappedResult(oa, &rov, &cgot, FALSE, &cfl);
+        check_num("wsarecv_cancelled", ended && !cok && WSAGetLastError() == WSA_OPERATION_ABORTED, (unsigned)WSAGetLastError());
+        /* Nothing is sent, so the connection must not wait for the cancelled receive. */
+        closesocket(oc);
+        oc = INVALID_SOCKET;
+        CloseHandle(pipe);
+        CloseHandle(aov.hEvent);
+        CloseHandle(rov.hEvent);
+        closesocket(oa); closesocket(ol);
     }
 
     /* Names and addresses. */

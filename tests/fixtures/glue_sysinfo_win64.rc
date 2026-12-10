@@ -24,3 +24,9 @@ END
 BEGIN
   "fixture-data\0"
 END
+
+/* ISOLATIONAWARE_MANIFEST_RESOURCE_ID, for CreateActCtxW from a module resource */
+2 24
+BEGIN
+  "<assembly xmlns='urn:schemas-microsoft-com:asm.v1' manifestVersion='1.0'/>"
+END

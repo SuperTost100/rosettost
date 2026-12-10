@@ -66,6 +66,8 @@ IMP double _jn(int n, double x);
 IMP void qsort(void *base, size_t n, size_t size, int (*cmp)(const void *, const void *));
 IMP char *setlocale(int cat, const char *name);
 IMP size_t mbstowcs(wchar_t *dst, const char *src, size_t n);
+IMP size_t mbsrtowcs(wchar_t *dst, const char **src, size_t n, void *state);
+IMP size_t wcsrtombs(char *dst, const wchar_t **src, size_t n, void *state);
 IMP int ___mb_cur_max_func(void);
 IMP long long _time64(long long *t);
 IMP int _gmtime64_s(int *tm, const long long *t);
@@ -212,6 +214,8 @@ int entry(void) {
           same(b, "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32"));
     check("positional length query", vscp_p("%2$s-%1$s", "ab", "cde") == 6);
     check("positional printf", vsp_p(b, sizeof(b), "%2$s-%1$s", "ab", "cde") == 6 && same(b, "cde-ab"));
+    memset(b, 'X', sizeof(b));
+    check("positional printf rejects a zero count", vsp_p(b, 0, "%1$s", "hello") == -1 && b[0] == 'X' && b[1] == 'X');
 
     /* Wide: the legacy option makes %s wide, the ISO rule makes it narrow. */
     check("wide legacy %s", vswp(LEGACY_WIDE, w, 64, L"%s=%d", L"wide", 5) == 6 && wsame(w, L"wide=5"));
@@ -281,6 +285,22 @@ int entry(void) {
     }
     check("UTF-8 locale", setlocale(0, ".UTF8") != 0 && ___mb_cur_max_func() == 4);
     check("UTF-8 mbstowcs", mbstowcs(w, "\xc3\xa9t\xc3\xa9", 64) == 3 && w[0] == 0xE9);
+    {
+        /* The restartable forms stop before a character that does not fit and leave the source
+           pointing at it; only reaching the terminator clears it. */
+        static const wchar_t ws[] = { 'A', 0x20AC, 0 };
+        const wchar_t *wp = ws;
+        char nb[4] = { 'X', 'X', 'X', 'X' };
+        check("wcsrtombs stops before a character that does not fit", wcsrtombs(nb, &wp, 2, 0) == 1 && nb[0] == 'A' && wp == ws + 1);
+        check("wcsrtombs resumes", wcsrtombs(nb, &wp, 4, 0) == 3 && wp == 0 && (unsigned char)nb[0] == 0xE2);
+        static const char ms[] = "A\xf0\x9f\x98\x80";
+        const char *mp = ms;
+        wchar_t wb[3] = { 1, 1, 1 };
+        check("mbsrtowcs stops before a surrogate pair that does not fit", mbsrtowcs(wb, &mp, 2, 0) == 1 && wb[0] == 'A' && mp == ms + 1);
+        check("mbsrtowcs resumes", mbsrtowcs(wb, &mp, 3, 0) == 2 && mp == 0 && wb[0] == 0xD83D && wb[1] == 0xDE00);
+        mp = "AB";
+        check("mbsrtowcs fills the buffer", mbsrtowcs(wb, &mp, 1, 0) == 1 && wb[0] == 'A' && mp != 0 && *mp == 'B');
+    }
     {
         size_t got = 0;
         check("mbstowcs_s rejects a zero-size buffer", mbstowcs_s(&got, w, 0, "abc", (size_t)-1) == 22);

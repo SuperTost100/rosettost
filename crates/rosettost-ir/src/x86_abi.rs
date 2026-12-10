@@ -393,6 +393,8 @@ pub const X86_CUSTOM_ADAPTERS: &[&str] = &[
     "rt_api_crt___current_exception",
     "rt_api_crt_longjmp",
     "rt_api_crt___current_exception_context",
+    "rt_api_crt___uncaught_exception",
+    "rt_api_crt___uncaught_exceptions",
     "rt_api_crt_type_info_dtor",
     // The exception APIs, on the x86 SEH runtime (eh/seh_x86.c in codegen).
     "rt_api_eh_raise_exception",
@@ -476,7 +478,7 @@ fn x86_data_supported(sym: &str) -> bool {
 /// msvcrt.dll exports whose x86 version uses 32-bit `time_t` (and the 32-bit stat and find
 /// structures), unlike the x64 DLL, mapped to the lowering of the explicit 32-bit name.
 pub fn x86_crt_override(dll_lower: &str, name: &str) -> Option<&'static str> {
-    let msvcrt = dll_lower.starts_with("msvcr") || dll_lower == "crtdll.dll";
+    let msvcrt = crate::is_msvcrt_dll(dll_lower) || dll_lower == "crtdll.dll";
     if !msvcrt {
         return None;
     }
@@ -568,11 +570,7 @@ pub fn lookup_x86_api(
 /// arguments on the stack, and when such an import is a stdcall API its caller pops them.
 /// `None` means a stdcall import whose argument count is unknown.
 pub fn x86_import_extra_pop(dll: &str, symbol: &str, lowering: &str, is_stub: bool) -> Option<u32> {
-    let dll = dll.to_ascii_lowercase();
-    let cdecl_dll = dll.starts_with("api-ms-win-crt-")
-        || dll.starts_with("msvcr")
-        || dll.starts_with("ucrtbase")
-        || dll.starts_with("vcruntime");
+    let cdecl_dll = crate::is_crt_dll(&dll.to_ascii_lowercase());
     let caller_pops = is_stub || !x86_adapter_pops(lowering);
     if !caller_pops || cdecl_dll || x86_adapter_is_cdecl(lowering) || is_cdecl_mangled_name(symbol)
     {
@@ -923,5 +921,25 @@ mod tests {
             Some("rt_api_crt__time32")
         );
         assert_eq!(x86_crt_override("ucrtbase.dll", "time"), None);
+    }
+
+    /// crtdll.dll is a C runtime like msvcrt.dll: its cdecl imports leave their arguments to
+    /// the caller, so a direct call to `time` needs no stdcall argument count.
+    #[test]
+    fn crtdll_imports_are_cdecl() {
+        for dll in ["msvcrt.dll", "crtdll.dll"] {
+            let spec = crate::lookup_api_for_arch(
+                rosettost_pe::Architecture::X86,
+                dll,
+                &rosettost_pe::ImportSymbol::ByName("time".into()),
+            )
+            .unwrap();
+            assert_eq!(spec.lowering_symbol, "rt_api_crt__time32");
+            assert_eq!(
+                x86_import_extra_pop(dll, "time", spec.lowering_symbol, false),
+                Some(0),
+                "{dll}"
+            );
+        }
     }
 }

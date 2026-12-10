@@ -1042,6 +1042,7 @@ static int rt_clip_rect_op(CpuState *c, int mode) {
     if (d.l > d.r) { int32_t t = d.l; d.l = d.r; d.r = t; }
     if (d.t > d.b) { int32_t t = d.t; d.t = d.b; d.b = t; }
     RtRgn r; rt_rgn_init(&r); rt_rgn_set_rect(&r, d);
+    if (mode == 1 && !dc->st.has_clip) mode = 5; /* IntersectClipRect without a clip takes the rectangle */
     int k = rt_gdi_combine_clip(dc, &r, mode);
     rt_rgn_free(&r);
     rt_gdi_unlock();
@@ -1079,14 +1080,17 @@ RT_GUI_API(rt_api_get_clip_rgn) {
 }
 RT_GUI_API(rt_api_get_random_rgn) {
     /* SYSRGN (4): the DC's visible region, in screen coordinates for window DCs as on Windows
-       NT; CLIPRGN (1) and the others stay in device units */
+       NT. CLIPRGN (1): the clip region the app selected, as GetClipRgn gives it, or 0 when there
+       is none. The others stay in device units. */
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(GA(0));
     RtGdiObj *o = rt_gdi_get(GA(1), RT_GO_REGION);
     int r = -1;
-    if (dc && o) {
+    if (dc && o && GI(2) == 1) {
+        r = dc->st.has_clip ? 1 : 0;
+        if (r) rt_rgn_copy(&o->rgn, &dc->st.clip);
+    } else if (dc && o) {
         rt_rgn_copy(&o->rgn, &dc->vis);
-        if (GI(2) == 1 && dc->st.has_clip) rt_rgn_and(&o->rgn, &dc->st.clip);
         RtWnd *w = dc->hwnd ? rt_wnd(dc->hwnd) : NULL;
         if (GI(2) == 4 && w) {
             /* the device origin on screen: the client area's, or the window's for GetWindowDC */

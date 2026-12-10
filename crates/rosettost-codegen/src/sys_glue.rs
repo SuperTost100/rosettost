@@ -70,6 +70,10 @@ pub fn emit_late(out: &mut String, f: &BTreeSet<Feature>) {
         out.push_str(ole_shell_glue::GLUE_SHELL_EXECUTE_EX_C);
     }
     if f.contains(&Feature::Sockets) {
+        // WSAIoctl hands out the call sentinels of the extension functions.
+        if f.contains(&Feature::DynamicLoader) {
+            out.push_str("#define RT_HAVE_API_NAMES 1\n");
+        }
         out.push_str(net_glue::GLUE_NET_C);
         out.push_str(ldap_glue::GLUE_LDAP_C);
         out.push_str(iphlp_rpc_glue::GLUE_IPHLP_C);
@@ -217,6 +221,8 @@ mod tests {
                 packed_module: None,
                 is_go: false,
                 go_module: None,
+                go_without_table: false,
+                go_without_table_module: None,
                 relocs_stripped: false,
                 relocs_stripped_unsupported: false,
                 has_tls: false,

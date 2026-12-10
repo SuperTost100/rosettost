@@ -274,9 +274,12 @@ static void rt_es_unregister(int fd) {
 }
 
 /* CloseHandle on a socket: drop its registration, then let the descriptor close as usual. */
+static bool rt_sock_cancel(int fd, const uint8_t *ov, uint64_t tid);
 static bool rt_net_close_hook(uint64_t h) {
     int fd = rt_handle_to_fd(h);
     if (fd >= 0 && fd < RT_NET_MAX_FD) { rt_es_unregister(fd); g_net_connecting[fd] = 0; g_net_saved_err[fd] = 0; g_net_listening[fd] = 0; }
+    /* Closing a socket ends its pending overlapped calls with STATUS_CANCELLED. */
+    if (fd >= 0) rt_sock_cancel(fd, NULL, 0);
     return false;
 }
 
@@ -537,6 +540,36 @@ static uint32_t rt_wsc_enum_protocols(const int32_t *filter, uint8_t *buf, uint3
     return (uint32_t)n;
 }
 
+/* WSAEnumProtocols: the providers WSCEnumProtocols reports, as WSAPROTOCOL_INFOW (628 bytes) or
+   WSAPROTOCOL_INFOA (372 bytes: the same first 116 bytes, then the name as 256 chars). */
+static uint32_t rt_wsa_enum_protocols(const int32_t *protos, uint8_t *buf, uint32_t *len, bool wide) {
+    if (wide) {
+        int32_t err = 0;
+        uint32_t r = rt_wsc_enum_protocols(protos, buf, len, &err);
+        g_last_error = r == RT_SOCKET_ERROR ? (uint32_t)err : 0;
+        return r;
+    }
+    if (!len) { g_last_error = 10014; return RT_SOCKET_ERROR; } /* WSAEFAULT */
+    size_t picked[RT_WS_PROTO_COUNT], n = 0;
+    for (size_t i = 0; i < RT_WS_PROTO_COUNT; i++) {
+        bool want = !protos;
+        for (const int32_t *f = protos; f && *f; f++) if (*f == g_ws_protocols[i].proto) want = true;
+        if (want) picked[n++] = i;
+    }
+    uint32_t need = (uint32_t)n * 372u;
+    if (!buf || *len < need) { *len = need; g_last_error = 10055; return RT_SOCKET_ERROR; } /* WSAENOBUFS */
+    for (size_t k = 0; k < n; k++) {
+        uint8_t w[RT_WSAPROTOCOL_INFOW_SIZE], *e = buf + k * 372u;
+        rt_ws_fill_protocol(w, picked[k]);
+        memcpy(e, w, 116);
+        memset(e + 116, 0, 256);
+        for (size_t c = 0; c < 255; c++) { uint16_t ch; memcpy(&ch, w + 116 + 2 * c, 2); if (!ch) break; e[116 + c] = (uint8_t)ch; }
+    }
+    *len = need;
+    g_last_error = 0;
+    return (uint32_t)n;
+}
+
 /* WSASocket with a WSAPROTOCOL_INFO from WSCEnumProtocols: FROM_PROTOCOL_INFO (-1) arguments
    take the provider's values. An info that names no provider of ours is WSAEINVAL. */
 static uint64_t rt_wsa_socket_ex(int32_t af, int32_t type, int32_t proto, uint64_t info, uint32_t group, uint32_t flags) {
@@ -683,8 +716,371 @@ static int rt_wsa_iov(const uint8_t *bufs, uint32_t count, struct iovec *iov) {
     return 0;
 }
 
+/* --- Overlapped socket I/O ---
+   An overlapped call is tried at once without blocking. When it completes, it completes the way
+   a synchronous call on an overlapped handle does: the OVERLAPPED gets the result, its event is
+   set and a completion packet is queued unless FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is set.
+   When it can't complete yet, the call fails with WSA_IO_PENDING and a poller thread finishes it
+   once the socket is ready: the OVERLAPPED, its event (hEvent without its low bit) and, unless
+   that low bit is set, a packet for the completion port the socket is associated with.
+   CancelIo(Ex) and closing the socket finish queued calls with STATUS_CANCELLED. */
+enum { RT_SOP_RECV, RT_SOP_SEND, RT_SOP_ACCEPT, RT_SOP_CONNECT };
+typedef struct RtSockOp {
+    struct RtSockOp *next;
+    int kind, fd;
+    uint8_t *ov;
+    uint64_t tid;
+    struct iovec *iov;      /* the buffers left to send or receive into */
+    struct iovec *iov_mem;
+    int niov;
+    uint32_t done;
+    int hflags;
+    uint8_t *from;
+    int32_t *fromlen;
+    struct sockaddr_storage to;
+    socklen_t tolen;
+    uint32_t *flags_out;
+    int accept_fd;          /* AcceptEx: the socket that becomes the connection */
+    uint8_t *abuf;          /* AcceptEx: where the two addresses go */
+    uint32_t alocal, aremote; /* AcceptEx: the sizes of the local and the remote address blocks */
+} RtSockOp;
+static RtSockOp *g_sock_ops = NULL;
+static pthread_mutex_t g_sock_ops_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_sock_ops_cv = PTHREAD_COND_INITIALIZER;
+static int g_sock_ops_pipe[2] = { -1, -1 };
+static pthread_once_t g_sock_ops_once = PTHREAD_ONCE_INIT;
+
+/* The NTSTATUS an overlapped socket call ends with for errno `e`, and the Winsock error
+   WSAGetOverlappedResult gives for it. */
+static const struct { int e; uint32_t st; uint32_t wsa; } g_sock_status[] = {
+    { ECONNRESET, 0xC000020Du, 10054 }, { EPIPE, 0xC000020Du, 10054 },
+    { ECONNREFUSED, 0xC0000236u, 10061 }, { ECONNABORTED, 0xC0000241u, 10053 },
+    { ETIMEDOUT, 0xC00000B5u, 10060 }, { ENETUNREACH, 0xC000023Cu, 10051 },
+    { EHOSTUNREACH, 0xC000023Du, 10065 }, { EADDRINUSE, 0xC000020Au, 10048 },
+    { ENOTCONN, 0xC0000140u, 10057 }, { EMSGSIZE, 0x80000005u, 10040 },
+    { ECANCELED, 0xC0000120u, 995 }, { ENOBUFS, 0xC000009Au, 10055 },
+};
+static uint32_t rt_sock_errno_status(int e) {
+    for (size_t i = 0; i < sizeof(g_sock_status) / sizeof(g_sock_status[0]); i++) if (g_sock_status[i].e == e) return g_sock_status[i].st;
+    return 0xC0000001u; /* STATUS_UNSUCCESSFUL */
+}
+static uint32_t rt_sock_status_wsa(uint32_t st) {
+    for (size_t i = 0; i < sizeof(g_sock_status) / sizeof(g_sock_status[0]); i++) if (g_sock_status[i].st == st) return g_sock_status[i].wsa;
+    return 10022; /* WSAEINVAL */
+}
+
+static void rt_sock_op_free(RtSockOp *op) { free(op->iov_mem); free(op); }
+
+static void rt_sock_ops_wake(void) { if (g_sock_ops_pipe[1] >= 0) { char b = 1; ssize_t n = write(g_sock_ops_pipe[1], &b, 1); (void)n; } }
+
+/* Writes the result into the OVERLAPPED and, for an operation that went pending, sets its event
+   and queues its packet. Called with g_sock_ops_mu held. */
+static void rt_sock_op_finish_locked(RtSockOp *op, uint32_t status, uint32_t bytes) {
+    uint64_t st = status, n = bytes, ev = 0;
+    memcpy(op->ov + 8, &n, 8);
+    memcpy(&ev, op->ov + 24, 8);
+    __atomic_store_n((uint64_t*)(void*)op->ov, st, __ATOMIC_RELEASE);
+    if (ev & ~1ULL) rt_win_event_op(ev & ~1ULL, 0);
+    if (!(ev & 1ULL)) rt_iocp_post_for_fd(op->fd, op->ov, status, bytes);
+    pthread_cond_broadcast(&g_sock_ops_cv);
+}
+
+/* Tries the operation without blocking: 1 when it ended (with *status and *bytes), 0 when it
+   has to wait for the socket. */
+static int rt_sock_op_try(RtSockOp *op, uint32_t *status, uint32_t *bytes) {
+    *status = 0; *bytes = 0;
+    switch (op->kind) {
+    case RT_SOP_RECV: {
+        struct sockaddr_storage hs;
+        struct msghdr m; memset(&m, 0, sizeof(m));
+        m.msg_iov = op->iov; m.msg_iovlen = op->niov;
+        if (op->from) { m.msg_name = &hs; m.msg_namelen = sizeof(hs); }
+        ssize_t n;
+        do n = recvmsg(op->fd, &m, op->hflags | MSG_DONTWAIT); while (n < 0 && errno == EINTR);
+        if (n < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) return 0; *status = rt_sock_errno_status(errno); return 1; }
+        if (op->from && m.msg_namelen > 0) rt_sa_to_win((struct sockaddr*)&hs, op->from, op->fromlen);
+        if (op->flags_out) *op->flags_out = 0;
+        *bytes = (uint32_t)n;
+        if (m.msg_flags & MSG_TRUNC) *status = 0x80000005u; /* STATUS_BUFFER_OVERFLOW: WSAEMSGSIZE */
+        return 1;
+    }
+    case RT_SOP_SEND: {
+        /* Windows finishes an overlapped send when all of it is sent. */
+        for (;;) {
+            struct msghdr m; memset(&m, 0, sizeof(m));
+            m.msg_iov = op->iov; m.msg_iovlen = op->niov;
+            if (op->tolen) { m.msg_name = &op->to; m.msg_namelen = op->tolen; }
+            ssize_t n;
+            do n = sendmsg(op->fd, &m, op->hflags | MSG_DONTWAIT | RT_SEND_FLAGS); while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+                *status = rt_sock_errno_status(errno); *bytes = op->done; return 1;
+            }
+            op->done += (uint32_t)n;
+            size_t left = (size_t)n;
+            while (op->niov > 0 && left >= op->iov[0].iov_len) { left -= op->iov[0].iov_len; op->iov++; op->niov--; }
+            if (op->niov == 0) { *bytes = op->done; return 1; }
+            op->iov[0].iov_base = (uint8_t*)op->iov[0].iov_base + left;
+            op->iov[0].iov_len -= left;
+        }
+    }
+    case RT_SOP_ACCEPT: {
+        struct pollfd pf = { op->fd, POLLIN, 0 };
+        if (poll(&pf, 1, 0) <= 0) return 0;
+        struct sockaddr_storage peer; socklen_t pl = sizeof(peer);
+        int nfd;
+        /* The poller holds g_sock_ops_mu, so the accept must not wait: the connection poll saw
+           can be gone (reset, or taken by another thread). The listener is non-blocking for it. */
+        int lfl = fcntl(op->fd, F_GETFL);
+        bool toggle = lfl >= 0 && !(lfl & O_NONBLOCK);
+        if (toggle) fcntl(op->fd, F_SETFL, lfl | O_NONBLOCK);
+        do nfd = accept(op->fd, (struct sockaddr*)&peer, &pl); while (nfd < 0 && errno == EINTR);
+        int aerr = errno;
+        if (toggle) fcntl(op->fd, F_SETFL, lfl);
+        if (nfd < 0) { if (aerr == EAGAIN || aerr == EWOULDBLOCK || aerr == ECONNABORTED) return 0; *status = rt_sock_errno_status(aerr); return 1; }
+        /* The connection takes the place of the socket the caller made for it, which keeps its
+           blocking mode (BSD gives an accepted socket the listener's O_NONBLOCK). */
+        int afl = fcntl(op->accept_fd, F_GETFL);
+        if (dup2(nfd, op->accept_fd) < 0) { *status = rt_sock_errno_status(errno); close(nfd); return 1; }
+        close(nfd);
+        int nfl = fcntl(op->accept_fd, F_GETFL);
+        if (afl >= 0 && nfl >= 0) fcntl(op->accept_fd, F_SETFL, (nfl & ~O_NONBLOCK) | (afl & O_NONBLOCK));
+        fcntl(op->accept_fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+        int one = 1; setsockopt(op->accept_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        struct sockaddr_storage me; socklen_t ml = sizeof(me);
+        getsockname(op->accept_fd, (struct sockaddr*)&me, &ml);
+        /* Each address block is {int32 length, the Windows sockaddr}, which
+           GetAcceptExSockaddrs reads back. */
+        int32_t ll = (int32_t)op->alocal - 4, rl = (int32_t)op->aremote - 4;
+        if (!rt_sa_to_win((struct sockaddr*)&me, op->abuf + 4, &ll)) ll = 0;
+        if (!rt_sa_to_win((struct sockaddr*)&peer, op->abuf + op->alocal + 4, &rl)) rl = 0;
+        memcpy(op->abuf, &ll, 4);
+        memcpy(op->abuf + op->alocal, &rl, 4);
+        return 1;
+    }
+    case RT_SOP_CONNECT: {
+        struct pollfd pf = { op->fd, POLLOUT, 0 };
+        if (poll(&pf, 1, 0) <= 0) return 0;
+        int err = 0; socklen_t el = sizeof(err);
+        getsockopt(op->fd, SOL_SOCKET, SO_ERROR, &err, &el);
+        int fl = fcntl(op->fd, F_GETFL);
+        if (fl >= 0) fcntl(op->fd, F_SETFL, fl & ~O_NONBLOCK);
+        if (err) *status = rt_sock_errno_status(err);
+        return 1;
+    }
+    }
+    return 1;
+}
+
+static void *rt_sock_poller(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct pollfd pf[RT_NET_MAX_FD + 1];
+        int n = 1;
+        pf[0].fd = g_sock_ops_pipe[0]; pf[0].events = POLLIN; pf[0].revents = 0;
+        pthread_mutex_lock(&g_sock_ops_mu);
+        for (RtSockOp *op = g_sock_ops; op && n <= RT_NET_MAX_FD; op = op->next) {
+            pf[n].fd = op->fd;
+            pf[n].events = (op->kind == RT_SOP_SEND || op->kind == RT_SOP_CONNECT) ? POLLOUT : POLLIN;
+            pf[n].revents = 0;
+            n++;
+        }
+        pthread_mutex_unlock(&g_sock_ops_mu);
+        if (poll(pf, (nfds_t)n, -1) < 0 && errno != EINTR) continue;
+        if (pf[0].revents) { char b[64]; ssize_t r = read(g_sock_ops_pipe[0], b, sizeof(b)); (void)r; }
+        pthread_mutex_lock(&g_sock_ops_mu);
+        for (RtSockOp **pp = &g_sock_ops; *pp;) {
+            RtSockOp *op = *pp;
+            uint32_t st, bytes;
+            if (rt_sock_op_try(op, &st, &bytes)) {
+                *pp = op->next;
+                rt_sock_op_finish_locked(op, st, bytes);
+                rt_sock_op_free(op);
+            } else {
+                pp = &op->next;
+            }
+        }
+        pthread_mutex_unlock(&g_sock_ops_mu);
+    }
+    return NULL;
+}
+
+/* CancelIo(Ex) on a socket: the queued calls on `fd`, only the one using `ov` when it is set,
+   only those of thread `tid` when it is nonzero. Then the hook that was there before. */
+static bool (*g_sock_prev_cancel_hook)(int fd, const uint8_t *ov, uint64_t tid) = NULL;
+static bool rt_sock_cancel(int fd, const uint8_t *ov, uint64_t tid) {
+    bool any = false;
+    pthread_mutex_lock(&g_sock_ops_mu);
+    for (RtSockOp **pp = &g_sock_ops; *pp;) {
+        RtSockOp *op = *pp;
+        if (op->fd == fd && (!ov || op->ov == ov) && (!tid || op->tid == tid)) {
+            *pp = op->next;
+            rt_sock_op_finish_locked(op, 0xC0000120u, 0); /* STATUS_CANCELLED */
+            rt_sock_op_free(op);
+            any = true;
+        } else {
+            pp = &op->next;
+        }
+    }
+    pthread_mutex_unlock(&g_sock_ops_mu);
+    if (any) rt_sock_ops_wake();
+    bool prev = g_sock_prev_cancel_hook && g_sock_prev_cancel_hook(fd, ov, tid);
+    return any || prev;
+}
+
+static void rt_sock_ops_init(void) {
+    if (pipe(g_sock_ops_pipe) != 0) return;
+    fcntl(g_sock_ops_pipe[0], F_SETFD, FD_CLOEXEC); fcntl(g_sock_ops_pipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(g_sock_ops_pipe[0], F_SETFL, O_NONBLOCK);
+    g_sock_prev_cancel_hook = g_rt_cancel_io_hook;
+    g_rt_cancel_io_hook = rt_sock_cancel;
+    pthread_t t;
+    if (pthread_create(&t, NULL, rt_sock_poller, NULL) == 0) pthread_detach(t);
+}
+
+/* Starts an overlapped call: SOCKET_ERROR with WSA_IO_PENDING when it waits for the poller, 0
+   when it completed at once, SOCKET_ERROR with the error when it failed at once. Takes `op`. */
+static uint32_t rt_sock_op_start(RtSockOp *op, uint32_t *bytes_out) {
+    pthread_once(&g_sock_ops_once, rt_sock_ops_init);
+    if (g_sock_ops_pipe[0] < 0) { rt_sock_op_free(op); g_last_error = 10055; return RT_SOCKET_ERROR; }
+    op->tid = rt_thread_id();
+    uint32_t st, bytes;
+    pthread_mutex_lock(&g_sock_ops_mu);
+    /* A call queued before this one on the socket goes first. */
+    bool queued_before = false;
+    for (RtSockOp *o = g_sock_ops; o; o = o->next) if (o->fd == op->fd && o->kind == op->kind) queued_before = true;
+    if (!queued_before && rt_sock_op_try(op, &st, &bytes)) {
+        pthread_mutex_unlock(&g_sock_ops_mu);
+        if (op->kind == RT_SOP_RECV || op->kind == RT_SOP_SEND) rt_es_rearm(op->fd, op->kind == RT_SOP_RECV ? 1u : 2u);
+        if (st != 0 && st != 0x80000005u) {
+            uint32_t e = rt_sock_status_wsa(st);
+            rt_sock_op_free(op);
+            g_last_error = e;
+            return RT_SOCKET_ERROR;
+        }
+        if (bytes_out) *bytes_out = bytes;
+        int fd = op->fd; uint8_t *ov = op->ov;
+        rt_sock_op_free(op);
+        rt_ov_done(fd, ov, st, bytes);
+        if (st) { g_last_error = 10040; return RT_SOCKET_ERROR; }
+        g_last_error = 0;
+        return 0;
+    }
+    uint64_t pending = 0x103, ev = 0; /* STATUS_PENDING */
+    memcpy(op->ov, &pending, 8);
+    memcpy(&ev, op->ov + 24, 8);
+    if (ev & ~1ULL) rt_win_event_op(ev & ~1ULL, 1);
+    op->next = NULL;
+    RtSockOp **tail = &g_sock_ops;
+    while (*tail) tail = &(*tail)->next;
+    *tail = op;
+    pthread_mutex_unlock(&g_sock_ops_mu);
+    rt_sock_ops_wake();
+    g_last_error = 997; /* WSA_IO_PENDING */
+    return RT_SOCKET_ERROR;
+}
+
+static RtSockOp *rt_sock_op_new(int kind, int fd, uint64_t ov) {
+    RtSockOp *op = (RtSockOp*)calloc(1, sizeof(RtSockOp));
+    if (!op) { g_last_error = 10055; return NULL; }
+    op->kind = kind; op->fd = fd; op->ov = (uint8_t*)(uintptr_t)ov;
+    return op;
+}
+
+/* WSARecv / WSARecvFrom / WSASend / WSASendTo with an OVERLAPPED. The buffer list is copied, the
+   buffers themselves have to stay valid until the call completes, as on Windows. */
+static uint32_t rt_sock_ov_io(int fd, bool send, const uint8_t *bufs, uint32_t count, uint32_t *bytes, uint32_t *flags, int hflags,
+                              uint8_t *from, int32_t *fromlen, const struct sockaddr_storage *to, socklen_t tolen, uint64_t ov) {
+    RtSockOp *op = rt_sock_op_new(send ? RT_SOP_SEND : RT_SOP_RECV, fd, ov);
+    if (!op) return RT_SOCKET_ERROR;
+    op->iov = op->iov_mem = (struct iovec*)calloc(count ? count : 1, sizeof(struct iovec));
+    if (!op->iov) { free(op); g_last_error = 10055; return RT_SOCKET_ERROR; }
+    if (rt_wsa_iov(bufs, count, op->iov) < 0) { rt_sock_op_free(op); return RT_SOCKET_ERROR; }
+    op->niov = (int)count; op->hflags = hflags;
+    op->from = from; op->fromlen = fromlen; op->flags_out = flags;
+    if (to && tolen) { op->to = *to; op->tolen = tolen; }
+    return rt_sock_op_start(op, bytes);
+}
+
+/* AcceptEx(listener, accept_socket, buf, 0, local_len, remote_len, &bytes, ov).
+   shortcut: receiving the first data with the connection (dwReceiveDataLength > 0) fails with
+   WSAEOPNOTSUPP; read it with WSARecv after the accept if an app needs it. */
+static uint32_t rt_wsa_accept_ex(uint64_t ls, uint64_t as, uint8_t *buf, uint32_t recv_len, uint32_t local_len, uint32_t remote_len, uint32_t *bytes, uint64_t ov) {
+    int lfd = rt_sock_fd(ls);
+    if (lfd < 0) return 0;
+    int afd = rt_sock_fd(as);
+    if (afd < 0) return 0;
+    if (!buf || !ov || local_len < 20 || remote_len < 20) { g_last_error = 10014; return 0; }
+    if (recv_len) { g_last_error = 10045; return 0; }
+    RtSockOp *op = rt_sock_op_new(RT_SOP_ACCEPT, lfd, ov);
+    if (!op) return 0;
+    op->accept_fd = afd; op->abuf = buf + recv_len; op->alocal = local_len; op->aremote = remote_len;
+    if (bytes) *bytes = 0;
+    return rt_sock_op_start(op, bytes) == 0 ? 1u : 0u;
+}
+
+/* GetAcceptExSockaddrs: the two {length, sockaddr} blocks AcceptEx wrote. */
+static void rt_wsa_get_accept_ex_sockaddrs(uint8_t *buf, uint32_t recv_len, uint32_t local_len, uint64_t *local, int32_t *llen, uint64_t *remote, int32_t *rlen) {
+    if (!buf) return;
+    uint32_t block = local_len;
+    uint8_t *l = buf + recv_len, *r = buf + recv_len + block;
+    if (local) *local = (uint64_t)(uintptr_t)(l + 4);
+    if (llen) memcpy(llen, l, 4);
+    if (remote) *remote = (uint64_t)(uintptr_t)(r + 4);
+    if (rlen) memcpy(rlen, r, 4);
+}
+
+/* ConnectEx(s, name, namelen, send_buf, send_len, &sent, ov) on a bound socket.
+   shortcut: sending data with the connection (send_len > 0) fails with WSAEOPNOTSUPP; send it
+   with WSASend after the connect if an app needs it. */
+static uint32_t rt_wsa_connect_ex(uint64_t s, const uint8_t *sa, int32_t len, const void *send_buf, uint32_t send_len, uint32_t *sent, uint64_t ov) {
+    (void)send_buf;
+    int fd = rt_sock_fd(s);
+    if (fd < 0) return 0;
+    if (!ov) { g_last_error = 10014; return 0; }
+    if (send_len) { g_last_error = 10045; return 0; }
+    struct sockaddr_storage hs;
+    socklen_t hl = rt_sa_from_win(sa, len, &hs);
+    if (!hl) return 0;
+    int fl = fcntl(fd, F_GETFL);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int r;
+    do r = connect(fd, (struct sockaddr*)&hs, hl); while (r != 0 && errno == EINTR);
+    if (r != 0 && errno != EINPROGRESS) {
+        int e = errno;
+        if (fl >= 0) fcntl(fd, F_SETFL, fl);
+        rt_wsa_fail(e);
+        return 0;
+    }
+    if (sent) *sent = 0;
+    RtSockOp *op = rt_sock_op_new(RT_SOP_CONNECT, fd, ov);
+    if (!op) { if (fl >= 0) fcntl(fd, F_SETFL, fl); return 0; }
+    return rt_sock_op_start(op, sent) == 0 ? 1u : 0u;
+}
+
+/* WSAGetOverlappedResult. With fWait it waits until a queued call completes. */
+static uint32_t rt_wsa_overlapped_result(uint64_t s, uint8_t *ov, uint32_t *bytes, bool wait, uint32_t *flags) {
+    if (rt_sock_fd(s) < 0) return 0;
+    if (!ov || !bytes) { g_last_error = 10014; return 0; }
+    uint64_t st = __atomic_load_n((uint64_t*)(void*)ov, __ATOMIC_ACQUIRE);
+    if (st == 0x103u) {
+        if (!wait) { g_last_error = 996; return 0; } /* WSA_IO_INCOMPLETE */
+        pthread_mutex_lock(&g_sock_ops_mu);
+        while ((st = __atomic_load_n((uint64_t*)(void*)ov, __ATOMIC_ACQUIRE)) == 0x103u) pthread_cond_wait(&g_sock_ops_cv, &g_sock_ops_mu);
+        pthread_mutex_unlock(&g_sock_ops_mu);
+    }
+    uint64_t n = 0;
+    memcpy(&n, ov + 8, 8);
+    *bytes = (uint32_t)n;
+    if (flags) *flags = 0;
+    if (st != 0) { g_last_error = rt_sock_status_wsa((uint32_t)st); return 0; }
+    g_last_error = 0;
+    return 1;
+}
+
 static uint32_t rt_wsa_sendmsg(uint64_t s, const uint8_t *bufs, uint32_t count, uint32_t *sent, uint32_t flags, const uint8_t *to, int32_t tolen, uint64_t ov) {
-    if (ov) { g_last_error = 10045; return RT_SOCKET_ERROR; } /* shortcut: overlapped Winsock I/O is not supported yet; complete it synchronously with an event if apps need it */
     int fd = rt_sock_fd(s);
     if (fd < 0) return RT_SOCKET_ERROR;
     static _Thread_local struct iovec iov[1024];
@@ -694,6 +1090,7 @@ static uint32_t rt_wsa_sendmsg(uint64_t s, const uint8_t *bufs, uint32_t count, 
     if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
     struct sockaddr_storage hs; socklen_t hl = 0;
     if (to) { hl = rt_sa_from_win(to, tolen, &hs); if (!hl) return RT_SOCKET_ERROR; }
+    if (ov) return rt_sock_ov_io(fd, true, bufs, count, sent, NULL, hf, NULL, NULL, to ? &hs : NULL, hl, ov);
     struct msghdr m; memset(&m, 0, sizeof(m));
     m.msg_iov = iov; m.msg_iovlen = (int)count;
     if (to) { m.msg_name = &hs; m.msg_namelen = hl; }
@@ -705,7 +1102,6 @@ static uint32_t rt_wsa_sendmsg(uint64_t s, const uint8_t *bufs, uint32_t count, 
 }
 
 static uint32_t rt_wsa_recvmsg(uint64_t s, const uint8_t *bufs, uint32_t count, uint32_t *got, uint32_t *flags, uint8_t *from, int32_t *fromlen, uint64_t ov) {
-    if (ov) { g_last_error = 10045; return RT_SOCKET_ERROR; } /* shortcut: see rt_wsa_sendmsg */
     int fd = rt_sock_fd(s);
     if (fd < 0) return RT_SOCKET_ERROR;
     static _Thread_local struct iovec iov[1024];
@@ -714,6 +1110,7 @@ static uint32_t rt_wsa_recvmsg(uint64_t s, const uint8_t *bufs, uint32_t count, 
     uint32_t wf = flags ? *flags : 0;
     int hf = rt_msg_flags_from_win(wf, &bad);
     if (bad) { g_last_error = 10045; return RT_SOCKET_ERROR; }
+    if (ov) return rt_sock_ov_io(fd, false, bufs, count, got, flags, hf, from, fromlen, NULL, 0, ov);
     struct sockaddr_storage hs;
     struct msghdr m; memset(&m, 0, sizeof(m));
     m.msg_iov = iov; m.msg_iovlen = (int)count;
@@ -974,6 +1371,18 @@ static uint32_t rt_wsa_ioctl_simple(uint64_t s, uint32_t cmd, uint32_t *arg) {
     return RT_SOCKET_ERROR;
 }
 
+/* The call sentinel of the lowering named `name`, for extension function pointers: 0 when the
+   program has no such lowering (its image never names the function). */
+static uint64_t rt_net_api_address(const char *name) {
+#ifdef RT_HAVE_API_NAMES
+    for (size_t i = 0; g_api_name_table[i].name != NULL; i++)
+        if (strcmp(g_api_name_table[i].name, name) == 0) return (uint64_t)(uintptr_t)&g_api_sentinels[g_api_name_table[i].idx];
+#else
+    (void)name;
+#endif
+    return 0;
+}
+
 static uint32_t rt_wsa_ioctl(uint64_t s, uint32_t code, const uint8_t *in, uint32_t in_len, uint8_t *out, uint32_t out_len, uint32_t *ret) {
     int fd = rt_sock_fd(s);
     if (fd < 0) return RT_SOCKET_ERROR;
@@ -1009,7 +1418,25 @@ static uint32_t rt_wsa_ioctl(uint64_t s, uint32_t code, const uint8_t *in, uint3
         }
         return 0;
     }
-    /* Extension functions (AcceptEx, ConnectEx), interface lists and the rest. */
+    if (code == 0xC8000006u) { /* SIO_GET_EXTENSION_FUNCTION_POINTER: a GUID in, a pointer out */
+        static const struct { uint8_t guid[16]; const char *name; } ext[] = {
+            { { 0xf1, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 }, "AcceptEx" },
+            { { 0xf2, 0x7d, 0x36, 0xb5, 0xac, 0xcb, 0xcf, 0x11, 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 }, "GetAcceptExSockaddrs" },
+            { { 0xb9, 0x07, 0xa2, 0x25, 0xf3, 0xdd, 0x60, 0x46, 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e }, "ConnectEx" },
+        };
+        if (!in || in_len < 16 || !out || out_len < 8) { g_last_error = 10014; return RT_SOCKET_ERROR; }
+        for (size_t i = 0; i < sizeof(ext) / sizeof(ext[0]); i++) {
+            if (memcmp(in, ext[i].guid, 16) != 0) continue;
+            uint64_t fn = rt_net_api_address(ext[i].name);
+            if (!fn) break;
+            memcpy(out, &fn, 8);
+            if (ret) *ret = 8;
+            return 0;
+        }
+        g_last_error = 10022; /* WSAEINVAL: an extension this provider doesn't have */
+        return RT_SOCKET_ERROR;
+    }
+    /* Interface lists and the rest. */
     g_last_error = 10045; /* WSAEOPNOTSUPP */
     return RT_SOCKET_ERROR;
 }
@@ -1702,6 +2129,24 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "char _n[1024]; if (!c->rcx || !rt_utf16_to_utf8((const uint16_t*)(uintptr_t)c->rcx, _n, sizeof(_n))) { g_last_error = 87; c->rax = 0; } else c->rax = rt_is_destination_reachable(_n, (uint8_t*)(uintptr_t)c->rdx);"
         }
         "rt_api_ws_get_last_error" => "c->rax = g_last_error;",
+        "rt_api_ws_accept_ex" => {
+            "c->rax = rt_wsa_accept_ex(c->rcx, c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30), rd64(c->rsp + 0x38));"
+        }
+        "rt_api_ws_get_accept_ex_sockaddrs" => {
+            "rt_wsa_get_accept_ex_sockaddrs((uint8_t*)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint64_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint64_t*)(uintptr_t)rd64(c->rsp + 0x30), (int32_t*)(uintptr_t)rd64(c->rsp + 0x38));"
+        }
+        "rt_api_ws_connect_ex" => {
+            "c->rax = rt_wsa_connect_ex(c->rcx, (const uint8_t*)(uintptr_t)c->rdx, (int32_t)c->r8, (const void*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), rd64(c->rsp + 0x30));"
+        }
+        "rt_api_ws_get_overlapped_result" => {
+            "c->rax = rt_wsa_overlapped_result(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, (uint32_t)c->r9 != 0, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+        }
+        "rt_api_ws_enum_protocols_w" => {
+            "c->rax = rt_wsa_enum_protocols((const int32_t*)(uintptr_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, true);"
+        }
+        "rt_api_ws_enum_protocols_a" => {
+            "c->rax = rt_wsa_enum_protocols((const int32_t*)(uintptr_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, false);"
+        }
         "rt_api_ws_set_last_error" => "g_last_error = (uint32_t)c->rcx;",
         "rt_api_ws_socket" => {
             "c->rax = rt_wsa_socket((int32_t)c->rcx, (int32_t)c->rdx, (int32_t)c->r8);"

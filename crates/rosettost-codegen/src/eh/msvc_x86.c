@@ -164,9 +164,10 @@ typedef struct RtX86Catch {
     uint32_t saved_esp;
     uint32_t try_entry;   /* the try block it belongs to */
     RtX86Guard *guard;    /* the guard record linked for it */
-    int keep;             /* an unwind for a catch nested in this block is passing: stay */
 } RtX86Catch;
 static _Thread_local RtX86Catch *g_x86_catches = NULL;
+/* Unwinds running destructors on this thread: std::uncaught_exceptions() during them. */
+static _Thread_local int g_x86_cxx_uncaught = 0;
 
 /* __current_exception and __current_exception_context: a per-thread guest slot pair with the
    EXCEPTION_RECORD and CONTEXT of the running catch block. */
@@ -205,7 +206,6 @@ static void rt_x86_catch_end(RtX86Catch *cc) {
    object is what is thrown on (`throw;`) or another catch still holds it. */
 static void rt_x86_catch_left(CpuState *w, RtX86Guard *g, uint32_t rec) {
     RtX86Catch *cc = (RtX86Catch *)g->arg;
-    if (cc->keep) return;
     rt_x86_catch_end(cc);
     if (rt_x86_is_cxx(rec) && rt_x86_is_cxx(cc->rec) && RT_X86_OBJ(rec) == RT_X86_OBJ(cc->rec)) return;
     if (rt_x86_object_held(cc->rec)) return;
@@ -216,6 +216,7 @@ static void rt_x86_catch_left(CpuState *w, RtX86Guard *g, uint32_t rec) {
 static void rt_x86_unwind_to_state(CpuState *w, uint32_t rn, uint32_t fi, int target) {
     int cur = (int32_t)rd32_x86(rn + 8), max = (int32_t)rd32_x86(fi + 4);
     uint32_t umap = rd32_x86(fi + 8);
+    g_x86_cxx_uncaught++;
     while (cur != -1 && cur > target) {
         if (cur < 0 || cur >= max) {
             fflush(stdout);
@@ -232,6 +233,7 @@ static void rt_x86_unwind_to_state(CpuState *w, uint32_t rn, uint32_t fi, int ta
         }
         cur = next;
     }
+    g_x86_cxx_uncaught--;
     wr32_x86(rn + 8, (uint32_t)cur);
 }
 
@@ -290,25 +292,19 @@ __attribute__((noreturn)) static void rt_x86_catch_it(CpuState *w, uint32_t thro
     if (rt_eh_tracing()) fprintf(stderr, "[eh] catch at registration 0x%08x, handler 0x%08x\n", rn, rd32_x86(ht + 12));
     if (ct) rt_x86_build_catch_object(w, thrown, rn, ht, ct);
     /* A try block inside a running catch block of this frame: that catch block goes on (the
-       continuation is in it), so the unwind must not end it. */
+       continuation is in it), and so do the catch blocks it runs in, so the unwind stops at
+       its guard and leaves the guards below it linked. */
     RtX86Catch *encl = NULL;
     for (RtX86Catch *o = g_x86_catches; o; o = o->outer) {
         if (o->rn != rn) continue;
         int low = (int32_t)rd32_x86(te), high = (int32_t)rd32_x86(te + 4);
         if (low > (int32_t)rd32_x86(o->try_entry + 4) && high <= (int32_t)rd32_x86(o->try_entry + 8)) { encl = o; break; }
     }
-    if (encl) encl->keep = 1;
-    rt_x86_unwind(w, 0, rn, thrown, 0, 0);
-    if (encl) {
-        /* The unwind unlinked the enclosing catch block's guard: link it again, so an
-           exception leaving the nested catch ends the enclosing one too. */
-        encl->keep = 0;
-        rt_x86_set_fs0(encl->guard->va);
-    }
+    rt_x86_unwind(w, 0, encl ? encl->guard->va : rn, thrown, 0, 0);
     rt_x86_unwind_to_state(w, rn, fi, (int32_t)rd32_x86(te));
     wr32_x86(rn + 8, rd32_x86(te + 4) + 1u); /* the catch block's state: past tryHigh */
     uint32_t slot = rt_x86_cur_exc_slot();
-    RtX86Catch cc = { g_x86_catches, rn, thrown, rd32_x86(slot), rd32_x86(slot + 4), rd32_x86(rn - 4), te, NULL, 0 };
+    RtX86Catch cc = { g_x86_catches, rn, thrown, rd32_x86(slot), rd32_x86(slot + 4), rd32_x86(rn - 4), te, NULL };
     g_x86_catches = &cc;
     wr32_x86(slot, thrown);
     wr32_x86(slot + 4, ctx);
