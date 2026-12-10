@@ -7,6 +7,7 @@
    timeout, and waits that block (no busy loop) with a hidden caret or a held scroll thumb.
    Runs headless (ROSETTOST_HEADLESS_GUI=1). */
 #include "glue_common.h"
+#include <ddeml.h>
 
 #define WM_CB (WM_APP + 1)
 #define WM_REPLY (WM_APP + 2)
@@ -735,6 +736,78 @@ static void radio_group(void) {
     DestroyWindow(p);
 }
 
+/* Input and owned popups: SendInput classifies a key by the Alt state earlier in its own batch,
+   an X button over a caption reports which button, and ShowOwnedPopups(TRUE) reopens only the
+   popups ShowOwnedPopups(FALSE) actually hid. */
+static int g_pop_opening;
+static LRESULT CALLBACK pop_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_SHOWWINDOW && l == SW_PARENTCLOSING) return 0; /* declines: stays visible */
+    if (m == WM_SHOWWINDOW && l == SW_PARENTOPENING) g_pop_opening++;
+    return DefWindowProcW(h, m, w, l);
+}
+static void input_edges(void) {
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND h = CreateWindowExW(0, L"RtSbeParent", L"in", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 200, 200, NULL, NULL, hi, NULL);
+    SetForegroundWindow(h);
+    SetFocus(h);
+    MSG m;
+    while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    INPUT in[6]; zero(in, sizeof in);
+    WORD keys[6] = { VK_MENU, 'F', 'F', VK_MENU, 'G', 'G' };
+    DWORD fl[6] = { 0, 0, KEYEVENTF_KEYUP, KEYEVENTF_KEYUP, 0, KEYEVENTF_KEYUP };
+    for (int i = 0; i < 6; i++) { in[i].type = INPUT_KEYBOARD; in[i].ki.wVk = keys[i]; in[i].ki.dwFlags = fl[i]; }
+    SendInput(6, in, sizeof(INPUT));
+    UINT f_down = 0, g_down = 0;
+    while (PeekMessageW(&m, h, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {
+        if (m.wParam == 'F' && (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN)) f_down = m.message;
+        if (m.wParam == 'G' && (m.message == WM_KEYDOWN || m.message == WM_SYSKEYDOWN)) g_down = m.message;
+    }
+    check_num("sendinput_alt_chord_is_syskey", f_down == WM_SYSKEYDOWN && g_down == WM_KEYDOWN, (unsigned long long)f_down);
+
+    /* X button 2 pressed over the caption */
+    RECT wr; GetWindowRect(h, &wr);
+    SetCursorPos(wr.left + 60, wr.top + 8);
+    while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    mouse_event(MOUSEEVENTF_XDOWN, 0, 0, XBUTTON2, 0);
+    WPARAM xw = 0; BOOL nc = FALSE;
+    while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) if (m.message == WM_NCXBUTTONDOWN) { nc = TRUE; xw = m.wParam; }
+    mouse_event(MOUSEEVENTF_XUP, 0, 0, XBUTTON2, 0);
+    while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) {}
+    check_num("nc_xbutton_identity", nc && LOWORD(xw) == HTCAPTION && HIWORD(xw) == XBUTTON2, (unsigned long long)xw);
+
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = pop_proc; wc.hInstance = hi; wc.lpszClassName = L"RtPopDecline";
+    RegisterClassW(&wc);
+    HWND pop = CreateWindowExW(0, L"RtPopDecline", L"pop", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, h, NULL, hi, NULL);
+    ShowOwnedPopups(h, FALSE);
+    BOOL stayed = IsWindowVisible(pop);
+    ShowWindow(pop, SW_HIDE);
+    ShowOwnedPopups(h, TRUE);
+    check_num("owned_popup_declined_close", stayed && !IsWindowVisible(pop) && g_pop_opening == 0, (unsigned long long)g_pop_opening);
+    DestroyWindow(pop);
+    DestroyWindow(h);
+}
+
+/* DDE string handles belong to the instance that made them: another instance can't free one,
+   and DdeUninitialize frees the instance's own. */
+static HDDEDATA CALLBACK dde_cb(UINT t, UINT f, HCONV c, HSZ a, HSZ b, HDDEDATA d, ULONG_PTR x, ULONG_PTR y) {
+    (void)t; (void)f; (void)c; (void)a; (void)b; (void)d; (void)x; (void)y;
+    return NULL;
+}
+static void dde_strings(void) {
+    DWORD ia = 0, ib = 0;
+    DdeInitializeW(&ia, dde_cb, APPCMD_CLIENTONLY, 0);
+    DdeInitializeW(&ib, dde_cb, APPCMD_CLIENTONLY, 0);
+    HSZ h = DdeCreateStringHandleW(ia, L"topic", CP_WINUNICODE);
+    BOOL by_other = DdeFreeStringHandle(ib, h);
+    BOOL by_owner = DdeFreeStringHandle(ia, h);
+    check_num("dde_free_needs_owner", h && !by_other && by_owner, (unsigned long long)(by_other * 2 + by_owner));
+    HSZ h2 = DdeCreateStringHandleW(ia, L"left", CP_WINUNICODE);
+    DdeUninitialize(ia);
+    check("dde_uninit_frees_strings", h2 && !DdeFreeStringHandle(ia, h2));
+    DdeUninitialize(ib);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -797,6 +870,8 @@ void entry(void) {
     clipboard_edges();
     scroll_edges();
     radio_group();
+    input_edges();
+    dde_strings();
     timers();
     dialogs();
     quit_filter();

@@ -315,12 +315,15 @@ RT_GUI_API(rt_api_show_owned_popups) {
             pthread_mutex_unlock(&g_owned_hidden_mu);
             if (was_hidden) rt_msg_send(tops[i], WM_SHOWWINDOW, 1, 3, true); /* SW_PARENTOPENING */
         } else if (rt_wnd_visible(w)) {
+            rt_msg_send(tops[i], WM_SHOWWINDOW, 0, 1, true); /* SW_PARENTCLOSING */
+            /* remember it only if it did hide: a popup may decline */
+            w = rt_wnd(tops[i]);
+            if (!w || rt_wnd_visible(w)) continue;
             pthread_mutex_lock(&g_owned_hidden_mu);
             bool known = false;
             for (int k = 0; k < g_owned_hidden_n; k++) if (g_owned_hidden[k] == tops[i]) known = true;
             if (!known && g_owned_hidden_n < RT_MAX_OWNED_HIDDEN) g_owned_hidden[g_owned_hidden_n++] = tops[i];
             pthread_mutex_unlock(&g_owned_hidden_mu);
-            rt_msg_send(tops[i], WM_SHOWWINDOW, 0, 1, true); /* SW_PARENTCLOSING */
         }
     }
     GRET(1);
@@ -367,7 +370,9 @@ static void rt_synth_mouse_msg(uint32_t msg, uint64_t wp_hi) {
         rt_wnd_client_to_screen(w, &cx, &cy);
         rt_msg_post_input(target, msg, keys | (wp_hi << 16), RT_MAKELONG(x - cx, y - cy));
     } else {
-        rt_msg_post_input(target, msg - WM_MOUSEMOVE + 0x00A0u, (uint64_t)(uint32_t)hit, RT_MAKELONG(x, y)); /* WM_NCMOUSEMOVE.. */
+        /* WM_NCMOUSEMOVE..: the hit-test code, and for the X buttons which one in the high word */
+        uint64_t nwp = (uint64_t)(uint16_t)hit | (msg >= WM_XBUTTONDOWN && msg <= 0x020Du /* WM_XBUTTONDBLCLK */ ? wp_hi << 16 : 0);
+        rt_msg_post_input(target, msg - WM_MOUSEMOVE + 0x00A0u, nwp, RT_MAKELONG(x, y));
     }
 }
 RT_GUI_API(rt_api_mouse_event) {
@@ -465,6 +470,8 @@ RT_GUI_API(rt_api_send_input) {
     const uint8_t *in = (const uint8_t *)GP(1);
     if (!in || cb != 40) { g_last_error = 87; GRET(0); return; }
     uint32_t done = 0;
+    /* Alt as this batch leaves it: g_keys changes only when the app reads the queued keys */
+    bool alt = (g_keys[0x12] & 0x80) != 0;
     for (; done < n; done++) {
         const uint8_t *e = in + 40u * done;
         uint32_t type; memcpy(&type, e, 4);
@@ -479,7 +486,9 @@ RT_GUI_API(rt_api_send_input) {
             continue;
         }
         uint64_t lp = 1u | ((uint64_t)(scan & 0xFFu) << 16) | ((flags & 1u) ? (1u << 24) : 0) | (up ? 0xC0000000u : 0);
-        bool sys = (g_keys[0x12] & 0x80) && vk != 0x12;
+        bool is_alt = vk == 0x12 || vk == 0xA4 || vk == 0xA5; /* VK_MENU, VK_LMENU, VK_RMENU */
+        bool sys = alt && !is_alt;
+        if (is_alt) alt = !up;
         uint32_t msg = up ? (sys ? WM_SYSKEYUP : WM_KEYUP) : (sys ? WM_SYSKEYDOWN : WM_KEYDOWN);
         rt_msg_post_input(target, msg, vk, lp);
     }

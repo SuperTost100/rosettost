@@ -15,7 +15,7 @@
 #define RT_WM_DDE_POKE 0x03E7u
 #define RT_WM_DDE_EXECUTE 0x03E8u
 
-typedef struct RtDdeStr { uint16_t *s; struct RtDdeStr *next; } RtDdeStr;
+typedef struct RtDdeStr { uint16_t *s; uint32_t inst; struct RtDdeStr *next; } RtDdeStr; /* inst: the instance that made it */
 static pthread_mutex_t g_dde_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_dde_next_inst = 0;
 static uint32_t g_dde_insts[16];
@@ -49,7 +49,14 @@ RT_GUI_API(rt_api_dde_uninitialize) {
     bool found = false;
     for (int i = 0; i < g_dde_ninsts; i++)
         if (g_dde_insts[i] == GU(0)) { g_dde_insts[i] = g_dde_insts[--g_dde_ninsts]; found = true; break; }
+    /* the instance's string handles go with it */
+    RtDdeStr *gone = NULL;
+    for (RtDdeStr **pp = &g_dde_strs; found && *pp;) {
+        if ((*pp)->inst == GU(0)) { RtDdeStr *h = *pp; *pp = h->next; h->next = gone; gone = h; }
+        else pp = &(*pp)->next;
+    }
     pthread_mutex_unlock(&g_dde_mu);
+    while (gone) { RtDdeStr *n = gone->next; free(gone->s); free(gone); gone = n; }
     GRET(found);
 }
 /* DdeCreateStringHandleW(idInst, psz, iCodePage): the handle owns a copy of the string */
@@ -58,6 +65,7 @@ RT_GUI_API(rt_api_dde_create_string_handle_w) {
     if (!GP(1)) { g_dde_last_error = RT_DMLERR_INVALIDPARAMETER; GRET(0); return; }
     RtDdeStr *h = (RtDdeStr *)rt_gui_xalloc(sizeof(RtDdeStr));
     h->s = rt_gui_wdup((const uint16_t *)GP(1), -1);
+    h->inst = GU(0);
     pthread_mutex_lock(&g_dde_mu);
     h->next = g_dde_strs; g_dde_strs = h;
     pthread_mutex_unlock(&g_dde_mu);
@@ -66,7 +74,7 @@ RT_GUI_API(rt_api_dde_create_string_handle_w) {
 RT_GUI_API(rt_api_dde_free_string_handle) {
     pthread_mutex_lock(&g_dde_mu);
     RtDdeStr **pp = &g_dde_strs;
-    while (*pp && (uint64_t)(uintptr_t)*pp != GA(1)) pp = &(*pp)->next;
+    while (*pp && ((uint64_t)(uintptr_t)*pp != GA(1) || (*pp)->inst != GU(0))) pp = &(*pp)->next; /* only its own instance frees it */
     RtDdeStr *h = *pp;
     if (h) *pp = h->next;
     pthread_mutex_unlock(&g_dde_mu);
