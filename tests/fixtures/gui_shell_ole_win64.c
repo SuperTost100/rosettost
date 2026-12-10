@@ -1158,6 +1158,27 @@ static void test_system(void) {
 
 static LRESULT CALLBACK main_proc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
+/* CreateStreamOnHGlobal: a zero-byte write past the end leaves the size alone, and a write
+   ending past what the stream can hold fails. */
+static void test_hglobal_stream(void) {
+    IStream *st = NULL;
+    check("hgstream_create", CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK && st);
+    if (!st) return;
+    LARGE_INTEGER mv;
+    ULARGE_INTEGER np;
+    ULONG n = 7;
+    BYTE b[2] = { 1, 2 };
+    mv.QuadPart = 100;
+    check("hgstream_seek_past_end", IStream_Seek(st, mv, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 100);
+    check("hgstream_write_nothing", IStream_Write(st, b, 0, &n) == S_OK && n == 0);
+    mv.QuadPart = 0;
+    check_num("hgstream_size_unchanged", IStream_Seek(st, mv, STREAM_SEEK_END, &np) == S_OK && np.QuadPart == 0, np.QuadPart);
+    mv.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
+    IStream_Seek(st, mv, STREAM_SEEK_SET, &np);
+    check_hr("hgstream_write_too_far", IStream_Write(st, b, 2, &n), STG_E_MEDIUMFULL);
+    IStream_Release(st);
+}
+
 void entry(void) {
     /* the child that ShellExecuteEx starts */
     const WCHAR *cl = GetCommandLineW();
@@ -1180,6 +1201,7 @@ void entry(void) {
     test_enum_props(main);
     test_drag_drop(main);
     test_system();
+    test_hglobal_stream();
     test_system_image_list();
     DestroyWindow(main);
     finish("gui_shell_ole");
