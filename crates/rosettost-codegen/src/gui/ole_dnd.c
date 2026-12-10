@@ -504,6 +504,12 @@ static void rt_ole_drag_end(void) {
    the WM_DROPFILES path handles it. */
 static bool rt_ole_appkit_drag(uint64_t top, int kind, NSPoint p, id<NSDraggingInfo> info, NSDragOperation *op) {
     *op = NSDragOperationNone;
+    /* A new drag starts clean: a window destroyed during the last one may never have seen its
+       exit, which would leave that drag's data and target here. */
+    if (kind == 0 && (g_ole_drag.data || g_ole_drag.target)) {
+        if (g_ole_drag.target) rt_ole_target_leave(g_ole_drag.target);
+        rt_ole_drag_end();
+    }
     RtWnd *t = rt_wnd(top);
     if (!t || t->tid != (uint32_t)rt_thread_id()) return false; /* shortcut: only windows of the main thread take OLE drops */
     int32_t x = t->wr.l + (int32_t)floor(p.x), y = t->wr.t + t->caption_h + (int32_t)floor(p.y);
