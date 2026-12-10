@@ -125,6 +125,13 @@ static void icons(void) {
     check_color("mask_opaque", draw_and_read(m, 0, 0, DI_NORMAL, RGB(0x20, 0x40, 0x80), 20, 4), 255, 255, 0);
     check_color("mask_invert", draw_and_read(m, 0, 0, DI_NORMAL, RGB(0x20, 0x40, 0x80), 20, 20), 0xDF, 0xBF, 0x7F);
     check_color("di_mask_only", draw_and_read(m, 0, 0, DI_MASK, RGB(0x20, 0x40, 0x80), 20, 4), 0, 0, 0);
+    /* DI_MASK alone copies the mask: white where the icon is transparent */
+    check_color("di_mask_only_white", draw_and_read(m, 0, 0, DI_MASK, RGB(0x20, 0x40, 0x80), 4, 4), 255, 255, 255);
+    {
+        HBITMAP wb; HDC wdc = canvas(RGB(0, 0, 0), &wb);
+        check("draw_icon_too_wide", !DrawIconEx(wdc, 0, 0, m, 2049, 32, 0, NULL, DI_NORMAL));
+        drop_canvas(wdc, wb);
+    }
     ICONINFO mi;
     check("mask_info", icon_size(m, &w, &h, &mi) && w == 32 && mi.hbmColor != NULL && mi.fIcon);
     HDC md = CreateCompatibleDC(NULL);
