@@ -457,14 +457,17 @@ static void edit_edges(void) {
     check_num("password_char_sets_style", on && off, (unsigned long long)(on * 2 + off));
     DestroyWindow(e);
 
-    HWND m = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE, 0, 0, 100, 50, p, (HMENU)2, hi, NULL);
+    HWND m = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_NOHIDESEL, 0, 0, 100, 50, p, (HMENU)2, hi, NULL);
     SendMessageW(m, WM_SETTEXT, 0, (LPARAM)L"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10");
     check_num("settext_scroll_at_top", GetScrollPos(m, SB_VERT) == 0 && SendMessageW(m, EM_GETFIRSTVISIBLELINE, 0, 0) == 0, (unsigned long long)GetScrollPos(m, SB_VERT));
 
-    /* a formatting rectangle 10 pixels high shows no second row */
+    /* a formatting rectangle 10 pixels high shows no second row. The text is selected so each
+       row paints its highlight over the same clip as its glyphs: the Linux build draws no glyph
+       shapes, but it fills the highlight like Windows does. */
     RECT fr = { 0, 0, 100, 10 };
     SendMessageW(m, EM_SETRECTNP, 0, (LPARAM)&fr);
     SendMessageW(m, WM_SETTEXT, 0, (LPARAM)L"WWWW\r\nWWWW\r\nWWWW");
+    SendMessageW(m, EM_SETSEL, 0, -1);
     BITMAPINFO bi; zero(&bi, sizeof bi);
     bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 100; bi.bmiHeader.biHeight = -50;
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
@@ -475,11 +478,12 @@ static void edit_edges(void) {
     for (int i = 0; i < 100 * 50; i++) px[i] = 0x00FFFFFF;
     SendMessageW(m, WM_PAINT, (WPARAM)mdc, 0);
     GdiFlush();
-    int dark_top = 0, dark_below = 0;
+    COLORREF hl = GetSysColor(COLOR_HIGHLIGHT);
+    int hl_top = 0, hl_below = 0;
     for (int y = 0; y < 50; y++)
         for (int x = 0; x < 80; x++)
-            if ((px[y * 100 + x] & 0xFF) < 0x80) { if (y < 10) dark_top++; else dark_below++; }
-    check_num("edit_text_inside_format_rect", dark_top > 0 && dark_below == 0, (unsigned long long)dark_below);
+            if (GetPixel(mdc, x, y) == hl) { if (y < 10) hl_top++; else hl_below++; }
+    check_num("edit_text_inside_format_rect", hl_top > 0 && hl_below == 0, (unsigned long long)hl_top * 10000 + hl_below);
     SelectObject(mdc, old); DeleteObject(bmp); DeleteDC(mdc);
     DestroyWindow(m);
 
