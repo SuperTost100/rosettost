@@ -747,7 +747,9 @@ static int rt_gdi_draw_text(uint64_t hdc, const uint16_t *src, int n, RtRect *rc
                     if (!(fmt & RT_DT_NOCLIP)) u = rt_rect_isect(u, clip);
                     if (!rt_rect_empty(u)) {
                         u = rt_rect(rt_dc_lx(dc, u.l), rt_dc_ly(dc, u.t), rt_dc_lx(dc, u.r), rt_dc_ly(dc, u.b));
+                        RtBitmap *dib = rt_dc_dib_begin(dc); /* the glyph run already wrote its bits back */
                         rt_fill_px_color(dc, rt_dc_dev_to_px(dc, u), rt_cr_to_px(dc->st.text_color), 13);
+                        rt_dc_dib_end(dib);
                     }
                 }
                 free(dxs);

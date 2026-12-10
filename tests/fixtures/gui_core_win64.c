@@ -1082,6 +1082,24 @@ static void test_gdi_text_calls(void) {
     check_num("ext_text_out_a_pdy_pairs", ink > 0, ink);
     SelectObject(dc, old);
     DeleteObject(t);
+
+    /* DrawText's mnemonic underline reaches the bits of a 24-bit DIB section */
+    BITMAPINFO b24; zero(&b24, sizeof b24);
+    b24.bmiHeader.biSize = sizeof b24.bmiHeader; b24.bmiHeader.biWidth = 40; b24.bmiHeader.biHeight = -30;
+    b24.bmiHeader.biPlanes = 1; b24.bmiHeader.biBitCount = 24; b24.bmiHeader.biCompression = BI_RGB;
+    BYTE *d24 = NULL;
+    HBITMAP h24 = CreateDIBSection(NULL, &b24, DIB_RGB_COLORS, (void **)&d24, NULL, 0);
+    old = SelectObject(dc, h24);
+    RECT ur = { 0, 0, 40, 30 };
+    FillRect(dc, &ur, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
+    DrawTextW(dc, L"&W", -1, &ur, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    GdiFlush();
+    int ul = 0, row = tm.tmAscent + 1; /* the underline row, below the glyph */
+    for (int x = 0; x < 10 && row < 30; x++) if (d24[row * 120 + 3 * x] != 0xFF) ul++;
+    check_num("draw_text_underline_dib24", ul > 0, (unsigned long long)row);
+    SelectObject(dc, old);
+    DeleteObject(h24);
     DeleteDC(dc);
 }
 
