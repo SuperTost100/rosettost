@@ -159,7 +159,13 @@ static uint64_t rt_create_dc(uint64_t driver, bool wide) {
         else snprintf(d, sizeof(d), "%s", (const char *)(uintptr_t)driver);
     }
     if (strcasecmp(d, "DISPLAY") != 0) { g_last_error = 1801; return 0; } /* ERROR_INVALID_PRINTER_NAME */
-    return rt_wnd_get_dc(0, false, NULL, false);
+    uint64_t h = rt_wnd_get_dc(0, false, NULL, false);
+    /* the screen DC, but not one obtained for a window: WindowFromDC gives NULL */
+    rt_gdi_lock();
+    RtDC *dc = rt_dc_get(h);
+    if (dc) dc->hwnd = 0;
+    rt_gdi_unlock();
+    return h;
 }
 RT_GUI_API(rt_api_create_dc_a) { GRET(rt_create_dc(GA(0), false)); }
 RT_GUI_API(rt_api_create_dc_w) { GRET(rt_create_dc(GA(0), true)); }

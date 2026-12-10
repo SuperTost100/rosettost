@@ -856,7 +856,19 @@ static void test_desktop_dc(void) {
               GetDeviceCaps(dc, BITSPIXEL) == 32, (unsigned long long)(ULONG_PTR)dc);
     check_num("desktop_dc_window", desk && WindowFromDC(dc) == desk, (unsigned long long)(ULONG_PTR)WindowFromDC(dc));
     check_num("screen_dc_window", g_screen_dc_window == desk, (unsigned long long)(ULONG_PTR)g_screen_dc_window);
+    /* its system region is the whole screen, as GetRandomRgn(SYSRGN) reports on Windows */
+    HRGN sys = CreateRectRgn(0, 0, 1, 1);
+    RECT box = {0, 0, 0, 0};
+    int got = GetRandomRgn(dc, sys, SYSRGN);
+    GetRgnBox(sys, &box);
+    check_num("desktop_dc_system_region", got == 1 && box.right - box.left == GetSystemMetrics(SM_CXSCREEN) &&
+              box.bottom - box.top == GetSystemMetrics(SM_CYSCREEN), (unsigned)(box.right - box.left));
+    DeleteObject(sys);
     check("desktop_dc_release", dc && ReleaseDC(desk, dc) == 1);
+    /* a display DC from CreateDC was not obtained for a window, so it has none */
+    HDC ddc = CreateDCA("DISPLAY", NULL, NULL, NULL);
+    check_num("display_dc_window", ddc != NULL && WindowFromDC(ddc) == NULL, (unsigned long long)(ULONG_PTR)WindowFromDC(ddc));
+    if (ddc) DeleteDC(ddc);
     HDC wdc = GetWindowDC(desk);
     check("desktop_window_dc", wdc != NULL && GetDeviceCaps(wdc, LOGPIXELSX) == 96);
     if (wdc) ReleaseDC(desk, wdc);
