@@ -150,6 +150,7 @@ typedef struct { uint8_t level, assoc; uint16_t line; uint32_t size, type; uint6
 typedef struct {
     int ncpu, ncores, npkgs, ncaches;
     uint64_t core_mask[RT_TOPO_MAX], pkg_mask[RT_TOPO_MAX];
+    uint8_t core_class[RT_TOPO_MAX]; /* EfficiencyClass: higher is faster */
     RtTopoCache cache[RT_TOPO_MAX];
 } RtTopo;
 
@@ -197,6 +198,11 @@ static void rt_topo_read(RtTopo *t) {
     /* Apple Silicon has one thread per core. shortcut: the L2 is reported as shared by every
        processor, where each performance level has its own; read hw.perflevelN.* to split it. */
     for (int i = 0; i < t->ncpu; i++) t->core_mask[t->ncores++] = 1ULL << i;
+    /* Hybrid chips: the efficiency cores get EfficiencyClass 0 and the performance cores 1, as
+       Windows ranks hybrid cores. The performance cores come last. */
+    int perf = 0; size_t plen = sizeof(perf);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &perf, &plen, NULL, 0) == 0 && perf > 0 && perf < t->ncores)
+        for (int i = t->ncores - perf; i < t->ncores; i++) t->core_class[i] = 1;
     t->pkg_mask[t->npkgs++] = all;
     int64_t line = 0, l1i = 0, l1d = 0, l2 = 0;
     size_t len = sizeof(int64_t);
@@ -288,6 +294,7 @@ static uint64_t rt_win_get_lpi_ex(uint32_t rel, uint8_t *buf, uint32_t *len) {
         for (int i = 0; i < t.ncores; i++) {
             memset(b, 0, sizeof(b));
             b[0] = rt_popcount64(t.core_mask[i]) > 1 ? 1u : 0u; /* LTP_PC_SMT */
+            b[1] = t.core_class[i];                          /* EfficiencyClass */
             uint16_t one = 1; memcpy(b + 22, &one, 2);      /* GroupCount */
             memcpy(b + 24, &t.core_mask[i], 8);              /* GroupMask[0].Mask, Group 0 */
             rt_slpi_put(buf, cap, &used, 0u, b, 40);
