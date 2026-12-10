@@ -1156,8 +1156,8 @@ RT_GUI_API(rt_api_set_palette_entries) {
     rt_gdi_lock();
     RtGdiObj *o = rt_gdi_get(GA(0), RT_GO_PAL);
     uint32_t start = GU(1), n = GU(2), done = 0;
-    if (o && GP(3)) for (uint32_t i = 0; i < n && start + i < 256; i++, done++) memcpy(&o->u.pal.entries[start + i], (uint8_t *)GP(3) + 4 * i, 4);
-    if (o && (int)(start + done) > o->u.pal.n) o->u.pal.n = (int)(start + done);
+    /* only entries the palette already has: SetPaletteEntries never grows it */
+    if (o && GP(3)) for (uint32_t i = 0; i < n && start + i < (uint32_t)o->u.pal.n; i++, done++) memcpy(&o->u.pal.entries[start + i], (uint8_t *)GP(3) + 4 * i, 4);
     rt_gdi_unlock();
     GRET(done);
 }

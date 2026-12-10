@@ -1074,6 +1074,20 @@ static void test_set_parent(void) {
     DestroyWindow(other);
     DestroyWindow(top);
 }
+
+/* SetPaletteEntries writes only entries the palette has and never grows it. */
+static void test_palette_entries(void) {
+    struct { WORD ver, n; PALETTEENTRY e[4]; } lp = { 0x300, 4, { { 1, 2, 3, 0 }, { 4, 5, 6, 0 }, { 7, 8, 9, 0 }, { 10, 11, 12, 0 } } };
+    HPALETTE p = CreatePalette((LOGPALETTE *)&lp);
+    PALETTEENTRY pe[4]; zero(pe, sizeof pe);
+    UINT past = SetPaletteEntries(p, 1000, 1, pe);
+    UINT size = GetPaletteEntries(p, 0, 0, NULL);
+    check_num("palette_set_past_end", past == 0 && size == 4, size);
+    UINT tail = SetPaletteEntries(p, 2, 4, pe);
+    size = GetPaletteEntries(p, 0, 0, NULL);
+    check_num("palette_set_clipped", tail == 2 && size == 4, tail * 100 + size);
+    DeleteObject(p);
+}
 #endif
 
 void entry(void) {
@@ -1098,7 +1112,9 @@ void entry(void) {
     test_helpers();
     test_console_imports();
 #ifdef _WIN64
-    test_set_parent(); /* x86 has no SetParent adapter yet */
+    /* x86 has no SetParent or GetPaletteEntries adapter yet */
+    test_set_parent();
+    test_palette_entries();
 #endif
     finish("gui_core");
 }
