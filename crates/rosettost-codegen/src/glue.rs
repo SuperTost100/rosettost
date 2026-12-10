@@ -2725,8 +2725,8 @@ static uint64_t rt_win_virtual_alloc(void *addr, size_t size, uint32_t type, uin
         return done ? (uint64_t)base : 0;
     }
     if (!reserve) { g_last_error = 487; return 0; }
+    if (size > SIZE_MAX - granularity - hp) { g_last_error = 8; return 0ULL; } /* ERROR_NOT_ENOUGH_MEMORY */
     size_t len = (size + hp - 1) & ~(size_t)(hp - 1);
-    if (len > SIZE_MAX - granularity) { g_last_error = 8; return 0ULL; } /* ERROR_NOT_ENOUGH_MEMORY */
     /* Like Windows, start every new region on a 64 KB boundary: map extra and trim both ends. */
     void *raw = mmap(NULL, len + granularity, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (raw == MAP_FAILED) { g_last_error = rt_errno_to_win32(errno); return 0ULL; }

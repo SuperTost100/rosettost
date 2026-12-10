@@ -545,8 +545,14 @@ static uint64_t rt_gui_default_erase(uint64_t hwnd, uint64_t hdc) {
 static uint64_t rt_find_paint_rec(int idx, uint32_t tid, uint64_t filter) {
     for (int i = idx; i >= 0; i = g_wnds[i].next_sibling) {
         RtWnd *w = &g_wnds[i];
-        if (!(w->style & WS_VISIBLE) || w->minimized) continue;
+        if (!(w->style & WS_VISIBLE)) continue;
         bool match = !filter || w->hwnd == filter || rt_wnd_is_descendant(w->hwnd, filter);
+        if (w->minimized) {
+            /* A minimized child (an MDI document's icon) still draws its title bar; nothing
+               inside it paints, and a minimized top-level window has no frame to draw. */
+            if (rt_wnd_is_child(w) && w->tid == tid && match && w->upd_frame && !w->redraw_off) return w->hwnd;
+            continue;
+        }
         if (w->tid == tid && match && (w->upd.n || w->internal_paint || w->upd_frame) && !w->redraw_off) return w->hwnd;
         uint64_t c = rt_find_paint_rec(w->first_child, tid, filter);
         if (c) return c;

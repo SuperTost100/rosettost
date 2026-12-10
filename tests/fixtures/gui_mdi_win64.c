@@ -439,6 +439,16 @@ void entry(void) {
     RECT mr = child_rect(m), c2 = client_rect(g_client2);
     check("created_minimized", m && IsIconic(m) && active2() == r && mr.bottom == c2.bottom && mr.bottom - mr.top < 150);
     SendMessageW(g_client2, WM_MDIDESTROY, (WPARAM)m, 0);
+    /* a minimized document draws its title bar at the bottom from the message loop */
+    HWND ic = CreateMDIWindowW(L"RtMdiChild", L"", WS_VISIBLE | WS_OVERLAPPEDWINDOW, 0, 0, 200, 150, g_client2, inst, 'I');
+    ShowWindow(ic, SW_MINIMIZE);
+    MSG pm;
+    for (int i = 0; i < 1000 && PeekMessageW(&pm, NULL, 0, 0, PM_REMOVE); i++) DispatchMessageW(&pm);
+    HDC icd = GetWindowDC(ic);
+    COLORREF icc = GetPixel(icd, 40, 10);
+    ReleaseDC(ic, icd);
+    check_num("minimized_icon_paints", IsIconic(ic) && (icc == GetSysColor(COLOR_INACTIVECAPTION) || icc == GetSysColor(COLOR_ACTIVECAPTION)), icc);
+    SendMessageW(g_client2, WM_MDIDESTROY, (WPARAM)ic, 0);
 
     /* A document's own title bar: SM_CYCAPTION tall, inside the borders, in the non-client
        area that GetClientRect and AdjustWindowRectEx leave out */

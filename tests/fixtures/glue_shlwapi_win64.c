@@ -507,6 +507,9 @@ static void notepad3_checks(void) {
     check("str_cmp_logical", StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file9") > 0
           && StrCmpLogicalW(L"a", L"A") == 0 && StrCmpLogicalW(L"x01", L"x1") >= 0);
     check("str_cmp_ica", StrCmpICA("Hello", "hELLO") == 0 && StrCmpICA("abc", "abd") < 0);
+    /* the difference of the first unequal characters, after lowering (Microsoft's example) */
+    check_num("str_cmp_ic_difference", StrCmpICA("abczb", "ABCDEFG") == 'z' - 'd' && StrCmpICW(L"abczb", L"ABCDEFG") == 'z' - 'd',
+              (unsigned long long)StrCmpICA("abczb", "ABCDEFG"));
     check("str_cmp_icw_accents", StrCmpICW(L"\u00C9t\u00C9 \u0416", L"\u00E9t\u00E9 \u0436") == 0 && StrCmpICW(L"Hello", L"hELLO") == 0
           && StrCmpICW(L"\u00E9a", L"\u00E9b") < 0);
     PWSTR dup = NULL;

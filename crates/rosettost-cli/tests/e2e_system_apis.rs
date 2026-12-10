@@ -78,24 +78,6 @@ fn build_fixture(dir: &Path, fixture: &str, libs: &[&str]) -> Option<PathBuf> {
     Some(bin)
 }
 
-/// Runs `cmd` and returns its output, killing it if it runs longer than `secs` seconds.
-fn output_within(cmd: &mut Command, secs: u64) -> Output {
-    let mut child = cmd
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    child.wait_with_output().unwrap()
-}
-
 fn assert_all_checks_passed(out: &Output, done_marker: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -142,7 +124,7 @@ fn path_search_suspended_children_and_job_objects() {
     let Some(bin) = build_fixture(&tmp, "glue_jobs_win64", &[]) else {
         return;
     };
-    let out = output_within(
+    let out = common::output_within(
         Command::new(&bin)
             .current_dir(&tmp)
             .env("PATH", "/usr/bin:/bin:tools:"),
@@ -154,12 +136,12 @@ fn path_search_suspended_children_and_job_objects() {
     assert_job_child_ended(&out);
 
     // The same when the program returns from its entry point instead of calling ExitProcess.
-    let out = output_within(Command::new(&bin).arg("mode-return").current_dir(&tmp), 60);
+    let out = common::output_within(Command::new(&bin).arg("mode-return").current_dir(&tmp), 60);
     assert!(out.status.success(), "mode-return exit {:?}", out.status);
     assert_job_child_ended(&out);
 
     // Closing the last handle to its own kill-on-close job ends the program itself.
-    let out = output_within(Command::new(&bin).arg("mode-close").current_dir(&tmp), 60);
+    let out = common::output_within(Command::new(&bin).arg("mode-close").current_dir(&tmp), 60);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("closing") && !stdout.contains("survived") && out.status.code() == Some(0),
@@ -234,7 +216,7 @@ fn system_information_messages_locale_and_resources() {
             .unwrap();
         assert!(status.success(), "mkfifo failed");
     }
-    let out = output_within(Command::new(&bin).current_dir(&tmp), 120);
+    let out = common::output_within(Command::new(&bin).current_dir(&tmp), 120);
     assert_all_checks_passed(&out, "glue_sysinfo=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -731,7 +713,7 @@ fn openmp_runtime_runs_teams_of_guest_threads() {
     let Some(bin) = build_fixture(&tmp, "glue_vcomp_win64", &[implib.as_str()]) else {
         return;
     };
-    let out = output_within(
+    let out = common::output_within(
         Command::new(&bin)
             .current_dir(&tmp)
             .env("OMP_NUM_THREADS", "4"),
@@ -750,7 +732,7 @@ fn bcrypt_keys_pbkdf2_and_crypt32_decoding() {
     else {
         return;
     };
-    let out = output_within(Command::new(&bin).current_dir(&tmp), 120);
+    let out = common::output_within(Command::new(&bin).current_dir(&tmp), 120);
     assert_all_checks_passed(&out, "glue_bcrypt_keys=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -767,7 +749,7 @@ fn adapters_topology_thread_pool_and_extras() {
     };
     let work = tmp.join("work");
     fs::create_dir_all(&work).unwrap();
-    let out = output_within(Command::new(&bin).current_dir(&work), 120);
+    let out = common::output_within(Command::new(&bin).current_dir(&work), 120);
     assert_all_checks_passed(&out, "glue_winmisc=ok");
     let _ = fs::remove_dir_all(&tmp);
 }
