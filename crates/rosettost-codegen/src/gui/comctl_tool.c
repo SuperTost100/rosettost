@@ -1376,10 +1376,13 @@ static void rt_rb_layout(RtRebar *r, int width) {
         if (!(st & RT_RBS_VARHEIGHT)) rowh = tallest;
         int avail = width - sep * (cnt - 1), sum = 0, want[256];
         for (int j = 0; j < cnt; j++) { RtRbBand *bd = &r->band[idx[j]]; want[j] = RT_MAX(bd->minw, bd->cx); sum += want[j]; }
-        for (int j = cnt - 1; j >= 0 && sum > avail; j--) {
-            int cut = RT_MIN(sum - avail, want[j] - r->band[idx[j]].minw);
-            want[j] -= cut; sum -= cut;
-        }
+        /* shrink the resizable bands first, and fixed-size ones only if the row still does not fit */
+        for (int pass = 0; pass < 2; pass++)
+            for (int j = cnt - 1; j >= 0 && sum > avail; j--) {
+                if (pass == 0 && (r->band[idx[j]].style & RT_RBBS_FIXEDSIZE)) continue;
+                int cut = RT_MIN(sum - avail, want[j] - r->band[idx[j]].minw);
+                want[j] -= cut; sum -= cut;
+            }
         for (int j = cnt - 1; j >= 0 && sum < avail; j--) {
             if (r->band[idx[j]].style & RT_RBBS_FIXEDSIZE) continue;
             want[j] += avail - sum; sum = avail;

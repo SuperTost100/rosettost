@@ -762,6 +762,29 @@ static void test_toolbar_tips(HWND parent, HINSTANCE hinst) {
     DeleteObject(strip);
 }
 
+/* A narrow row shrinks the resizable band before a fixed-size one. */
+static void test_rebar_fixed(HWND parent, HINSTANCE hinst) {
+    HWND rb = CreateWindowExW(0, REBARCLASSNAMEW, NULL, WS_CHILD | WS_VISIBLE | CCS_NORESIZE | CCS_NODIVIDER, 0, 200, 400, 30,
+                              parent, (HMENU)310, hinst, NULL);
+    CHECK(rb != NULL);
+    if (!rb) return;
+    REBARBANDINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.cbSize = sizeof(bi);
+    bi.fMask = RBBIM_SIZE | RBBIM_CHILDSIZE | RBBIM_STYLE;
+    bi.cxMinChild = 30; bi.cyMinChild = 20;
+    bi.fStyle = RBBS_NOGRIPPER; bi.cx = 100;
+    CHECK(SendMessageW(rb, RB_INSERTBANDW, -1, (LPARAM)&bi));
+    bi.fStyle = RBBS_NOGRIPPER | RBBS_FIXEDSIZE; bi.cx = 150;
+    CHECK(SendMessageW(rb, RB_INSERTBANDW, -1, (LPARAM)&bi));
+    RECT wide, narrow;
+    SendMessageW(rb, RB_GETRECT, 1, (LPARAM)&wide);
+    SetWindowPos(rb, NULL, 0, 0, 200, 30, SWP_NOMOVE | SWP_NOZORDER);
+    SendMessageW(rb, RB_GETRECT, 1, (LPARAM)&narrow);
+    CHECK(SendMessageW(rb, RB_GETROWCOUNT, 0, 0) == 1 && narrow.right - narrow.left == wide.right - wide.left);
+    DestroyWindow(rb);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     HINSTANCE hinst = GetModuleHandleW(NULL);
@@ -789,6 +812,7 @@ void entry(void) {
         test_text_toolbar(parent, hinst);
         test_bitmaps(parent, hinst);
         test_rebar(parent, hinst);
+        test_rebar_fixed(parent, hinst);
         DestroyWindow(parent);
     }
     test_ansi(hinst);
