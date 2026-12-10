@@ -299,7 +299,8 @@ RT_GUI_API(rt_api_get_desktop_window) {
 RT_GUI_API(rt_api_get_shell_window) { GRET(0); }
 RT_GUI_API(rt_api_is_window) { GRET(rt_wnd(GA(0)) != NULL || (GA(0) && GA(0) == g_desktop_hwnd)); }
 RT_GUI_API(rt_api_is_window_visible) { RtWnd *w = rt_wnd(GA(0)); GRET(w && rt_wnd_visible(w) ? 1 : (w && (w->style & WS_VISIBLE) && w->minimized && !rt_wnd_is_child(w))); }
-RT_GUI_API(rt_api_is_iconic) { RtWnd *w = rt_wnd(GA(0)); GRET(w && w->minimized); }
+/* the style too: a window created with WS_MINIMIZE is iconic before it is first shown */
+RT_GUI_API(rt_api_is_iconic) { RtWnd *w = rt_wnd(GA(0)); GRET(w && (w->minimized || (w->style & WS_MINIMIZE))); }
 RT_GUI_API(rt_api_is_zoomed) { RtWnd *w = rt_wnd(GA(0)); GRET(w && w->maximized); }
 RT_GUI_API(rt_api_is_window_enabled) { RtWnd *w = rt_wnd(GA(0)); GRET(w && !(w->style & WS_DISABLED)); }
 RT_GUI_API(rt_api_is_window_unicode) { RtWnd *w = rt_wnd(GA(0)); GRET(w && w->unicode); }
@@ -489,6 +490,8 @@ RT_GUI_API(rt_api_set_window_placement) {
     w->normal_rect = n;
     if (show != 3) rt_wnd_set_pos(w, 0, n.l, n.t, n.r - n.l, n.b - n.t, SWP_NOZORDER | SWP_NOACTIVATE);
     if (show) rt_wnd_show(w, (int)show);
+    /* maximizing saved the current rectangle as the one to restore; the placement's wins */
+    if (show == 3 && (w = rt_wnd(GA(0))) != NULL) w->normal_rect = n;
     GRET(1);
 }
 

@@ -1103,6 +1103,29 @@ static void test_gdi_text_calls(void) {
     DeleteDC(dc);
 }
 
+static HWND g_find; static int g_found;
+static BOOL CALLBACK enum_top(HWND h, LPARAM l) { (void)l; if (h == g_find) g_found = 1; return TRUE; }
+/* SetWindowPos keeps a message-only window out of the z-order, a window created with
+   WS_MINIMIZE is iconic, and SetWindowPlacement keeps its normal rectangle when it maximizes. */
+static void test_window_state(void) {
+    HWND mo = CreateWindowExW(0, L"STATIC", L"mo", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
+    SetWindowPos(mo, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    g_find = mo; g_found = 0;
+    EnumWindows(enum_top, 0);
+    check("message_only_stays_out_of_zorder", mo && !g_found);
+    DestroyWindow(mo);
+    HWND mn = CreateWindowExW(0, L"STATIC", L"mn", WS_OVERLAPPEDWINDOW | WS_MINIMIZE, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    check("created_minimized_is_iconic", mn && IsIconic(mn));
+    DestroyWindow(mn);
+    HWND pw = CreateWindowExW(0, L"STATIC", L"pw", WS_OVERLAPPEDWINDOW, 10, 10, 100, 100, NULL, NULL, NULL, NULL);
+    WINDOWPLACEMENT wp; zero(&wp, sizeof wp); wp.length = sizeof wp; wp.showCmd = SW_SHOWMAXIMIZED;
+    wp.rcNormalPosition.left = 50; wp.rcNormalPosition.top = 60; wp.rcNormalPosition.right = 250; wp.rcNormalPosition.bottom = 160;
+    SetWindowPlacement(pw, &wp);
+    ShowWindow(pw, SW_RESTORE);
+    RECT r; GetWindowRect(pw, &r);
+    check_num("placement_restore_rect", r.left == 50 && r.top == 60 && r.right == 250 && r.bottom == 160, (unsigned long long)r.left);
+    DestroyWindow(pw);
+}
 #ifdef _WIN64
 /* SetParent refuses the window itself and its descendants, and takes the desktop for none. */
 static void test_set_parent(void) {
@@ -1230,6 +1253,7 @@ void entry(void) {
     test_helpers();
     test_console_imports();
     test_gdi_text_calls();
+    test_window_state();
 #ifdef _WIN64
     /* x86 has no adapter yet for SetParent, GetPaletteEntries and the calls in test_gdi_calls */
     test_set_parent();

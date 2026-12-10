@@ -802,7 +802,7 @@ static uint64_t rt_wnd_create(uint32_t exstyle, const uint16_t *cls_name, uint16
     memcpy(cs + 72, &exstyle, 4);
     uint8_t cbt[16]; uint64_t csp = (uint64_t)(uintptr_t)cs; memcpy(cbt, &csp, 8); memset(cbt + 8, 0, 8);
     if (rt_hook_cbt(3, hwnd, (uint64_t)(uintptr_t)cbt)) { /* HCBT_CREATEWND vetoed */
-        rt_wnd_lock(); w = rt_wnd(hwnd); if (w) { rt_wnd_unlink(w); w->used = false; } rt_wnd_unlock();
+        rt_wnd_lock(); w = rt_wnd(hwnd); if (w) { rt_wnd_unlink(w); rt_wnd_free_slot(w); } rt_wnd_unlock();
         return 0;
     }
 
@@ -999,7 +999,7 @@ static void rt_wnd_set_pos(RtWnd *w, uint64_t after, int x, int y, int cx, int c
         int dx = w->wr.l - old_wr.l, dy = w->wr.t - old_wr.t;
         w->cr = rt_rect_offset(old_cr, dx, dy);
     }
-    if (!(flags & SWP_NOZORDER)) {
+    if (!(flags & SWP_NOZORDER) && !w->message_only) { /* message-only windows stay out of the z-order */
         /* HWND_TOP 0, HWND_BOTTOM 1, HWND_TOPMOST -1, HWND_NOTOPMOST -2 */
         if (after == (uint64_t)-1) w->exstyle |= WS_EX_TOPMOST;
         else if (after == (uint64_t)-2) w->exstyle &= ~WS_EX_TOPMOST;
