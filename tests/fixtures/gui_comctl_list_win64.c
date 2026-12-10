@@ -172,7 +172,8 @@ static int lv_text_is(HWND lv, int i, int sub, const WCHAR *want) {
     WCHAR buf[64];
     LVITEMW it;
     memset(&it, 0, sizeof(it));
-    it.iSubItem = sub; it.pszText = buf; it.cchTextMax = 64; buf[0] = 0;
+    it.iSubItem = sub; it.pszText = buf; it.cchTextMax = 64;
+    buf[0] = L'?'; buf[1] = 0; /* a getter that writes nothing does not match an empty text */
     SendMessageW(lv, LVM_GETITEMTEXTW, i, (LPARAM)&it);
     return wcs_eq(buf, want);
 }
@@ -732,6 +733,7 @@ static void test_ansi(HINSTANCE hinst) {
     notes_clear();
     SetFocus(lv);
     HWND edit = (HWND)SendMessageA(lv, LVM_EDITLABELA, 0, 0);
+    CHECK(edit != NULL);
     CHECK(note_count(LVN_BEGINLABELEDITA) == 1 && note_get(LVN_BEGINLABELEDITA)->item == 0);
     CHECK(note_count(LVN_BEGINLABELEDITW) == 0);
     CHECK((HWND)SendMessageA(lv, LVM_GETEDITCONTROL, 0, 0) == edit);

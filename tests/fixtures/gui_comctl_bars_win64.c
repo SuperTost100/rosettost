@@ -216,7 +216,7 @@ static void test_trackbar(void) {
     SendMessageW(tb, WM_KEYDOWN, VK_NEXT, 0);
     CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 21 && g_nev == 1 && g_ev[0].code == TB_PAGEDOWN);
     SendMessageW(tb, WM_KEYDOWN, VK_END, 0);
-    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 50 && g_ev[g_nev - 1].code == TB_BOTTOM);
+    CHECK(SendMessageW(tb, TBM_GETPOS, 0, 0) == 50 && g_nev > 0 && g_ev[g_nev - 1].code == TB_BOTTOM);
     /* the thumb follows the position */
     RECT t0, t50, ch;
     SendMessageW(tb, TBM_GETTHUMBRECT, 0, (LPARAM)&t50);

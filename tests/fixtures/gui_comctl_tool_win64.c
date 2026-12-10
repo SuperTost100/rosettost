@@ -311,7 +311,8 @@ static void test_toolbar(HWND parent, HINSTANCE hinst) {
     CHECK(GetPixel(dc, (r2.left + r2.right) / 2 + 1, (r2.top + r2.bottom) / 2 + 1) == RGB(0, 255, 0));
     COLORREF d1 = GetPixel(dc, r2.left + 2, r2.top + 2), d2 = GetPixel(dc, r2.left + 3, r2.top + 2);
     CHECK(d1 != d2 && (d1 == GetSysColor(COLOR_BTNHIGHLIGHT) || d2 == GetSysColor(COLOR_BTNHIGHLIGHT)));
-    CHECK(GetPixel(dc, (r7.left + r7.right) / 2, (r7.top + r7.bottom) / 2) != RGB(255, 255, 0));
+    COLORREF dis = GetPixel(dc, (r7.left + r7.right) / 2, (r7.top + r7.bottom) / 2);
+    CHECK(dis != CLR_INVALID && dis != RGB(255, 255, 0));
     ReleaseDC(tb, dc);
 
     /* hiding a button moves the ones after it */
