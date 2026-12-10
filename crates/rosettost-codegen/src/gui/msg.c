@@ -534,8 +534,17 @@ static uint64_t rt_wnd_begin_paint(uint64_t hwnd, uint8_t *ps) {
     rt_wnd_unlock();
     RtRect bounds = rt_rgn_bounds(&upd);
     uint64_t hdc = rt_wnd_get_dc(hwnd, false, &upd, true);
+    if (!hdc) {
+        /* No DC (the GDI table is full): the window still needs this paint, together with
+           anything invalidated meanwhile. */
+        rt_wnd_lock();
+        if ((w = rt_wnd(hwnd)) != NULL) { rt_rgn_add(&w->upd, &upd); w->upd_erase |= erase; }
+        rt_wnd_unlock();
+        rt_rgn_free(&upd);
+        if (g_caret.hwnd == hwnd && g_caret.hide > 0) g_caret.hide--;
+        return 0;
+    }
     rt_rgn_free(&upd);
-    if (!hdc) return 0;
     if (erase) erase = rt_msg_send(hwnd, WM_ERASEBKGND, hdc, 0, true) == 0;
     memset(ps, 0, 72);
     memcpy(ps, &hdc, 8);

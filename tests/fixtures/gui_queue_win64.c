@@ -276,6 +276,27 @@ static void scroll_tracking(void) {
     DestroyWindow(g_sb_parent);
 }
 
+/* BeginPaint that can't get a DC (the GDI table is full) fails and leaves the update region for
+   the next paint. */
+static HBRUSH g_brushes[20000];
+static void paint_without_dc(void) {
+    HWND h = CreateWindowExW(0, L"STATIC", L"p", WS_POPUP | WS_VISIBLE, 0, 0, 40, 40, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    MSG m;
+    while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    ValidateRect(h, NULL);
+    int n = 0;
+    while (n < 20000 && (g_brushes[n] = CreateSolidBrush(RGB(n & 255, 0, 0))) != NULL) n++;
+    InvalidateRect(h, NULL, TRUE);
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    for (int i = 0; i < n; i++) DeleteObject(g_brushes[i]);
+    RECT r; zero(&r, sizeof r);
+    BOOL left = GetUpdateRect(h, &r, FALSE);
+    check_num("begin_paint_without_dc_fails", dc == NULL, (unsigned long long)n);
+    check_num("begin_paint_without_dc_keeps_update", left && r.right == 40 && r.bottom == 40, (unsigned long long)r.right);
+    DestroyWindow(h);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -330,6 +351,7 @@ void entry(void) {
     msg_wait_new_input();
     msg_wait_all_apc();
     scroll_tracking();
+    paint_without_dc();
     timers();
     dialogs();
     quit_filter();
