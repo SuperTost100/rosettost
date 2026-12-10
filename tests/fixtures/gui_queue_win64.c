@@ -808,6 +808,21 @@ static void dde_strings(void) {
     DdeUninitialize(ib);
 }
 
+/* MsgWaitForMultipleObjects takes at most 63 handles: the queue needs the 64th slot. */
+static void msg_wait_limit(void) {
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    HANDLE hs[64];
+    for (int i = 0; i < 64; i++) hs[i] = ev;
+    SetLastError(0);
+    DWORD r64 = MsgWaitForMultipleObjects(64, hs, FALSE, 0, QS_ALLINPUT);
+    DWORD e64 = GetLastError();
+    DWORD r63 = MsgWaitForMultipleObjects(63, hs, FALSE, 0, QS_ALLINPUT);
+    DWORD r64ex = MsgWaitForMultipleObjectsEx(64, hs, 0, QS_ALLINPUT, 0);
+    check_num("msg_wait_64_handles_fails", r64 == WAIT_FAILED && e64 == ERROR_INVALID_PARAMETER && r64ex == WAIT_FAILED, (unsigned long long)r64);
+    check_num("msg_wait_63_handles", r63 == WAIT_OBJECT_0, (unsigned long long)r63);
+    CloseHandle(ev);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -872,6 +887,7 @@ void entry(void) {
     radio_group();
     input_edges();
     dde_strings();
+    msg_wait_limit();
     timers();
     dialogs();
     quit_filter();

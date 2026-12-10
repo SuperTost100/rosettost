@@ -759,6 +759,7 @@ RT_GUI_API(rt_api_register_window_message_w) {
 static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, uint32_t wake_mask, uint32_t flags) {
     bool alertable = (flags & 2u) != 0;
     uint64_t deadline = rt_deadline_after_ms(ms);
+    if (n > 63) { g_last_error = 87; return RT_WAIT_FAILED; } /* MAXIMUM_WAIT_OBJECTS - 1: the queue takes the last slot */
     if (wait_all && !rt_ko_wait_valid(n, hs, true)) return RT_WAIT_FAILED;
     RtQueue *q = rt_myq();
     for (;;) {
