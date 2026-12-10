@@ -136,6 +136,7 @@ void rt_call_indirect(CpuState *c, uint64_t target, uint64_t ret_va);
 static uint64_t rt_x86_call_msgproc(uint64_t proc, int nargs, const uint64_t *args, bool unicode);
 static uint64_t rt_x86_gui_call(uint64_t fn, int nargs, const uint64_t *args);
 static uint64_t rt_x86_gui_call_mem(uint64_t fn, int nargs, uint64_t *args, uint32_t ptrs, const uint32_t *sizes);
+static uint64_t rt_x86_gui_call_struct(uint64_t fn, const char *desc, uint64_t n);
 static uint64_t rt_x86_call_hook(uint64_t proc, int type, int code, uint64_t wp, uint64_t lp);
 struct RtHook;
 static bool rt_x86_call_next_hook(struct RtHook *cur, int code, uint64_t wp, uint64_t lp, uint64_t *res);

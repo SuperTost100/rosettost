@@ -171,6 +171,38 @@ static void wait_message(void) {
     check("wait_message_until_message", g_wm_got);
 }
 
+/* A message another thread sends (a non-queued message) ends WaitMessage as well. */
+static HWND g_wms_wnd;
+static volatile LONG g_wms_handled;
+static LRESULT CALLBACK wms_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_APP + 13) { g_wms_handled = 1; return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI wait_message_sent_thread(void *p) {
+    (void)p;
+    g_wms_wnd = CreateWindowExW(0, L"RtQueueWms", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    MSG m;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+    SetEvent(g_wm_ready);
+    WaitMessage();
+    DestroyWindow(g_wms_wnd);
+    return 0;
+}
+static void wait_message_sent(void) {
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = wms_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtQueueWms";
+    RegisterClassW(&wc);
+    ResetEvent(g_wm_ready);
+    DWORD tid;
+    HANDLE th = CreateThread(NULL, 0, wait_message_sent_thread, NULL, 0, &tid);
+    WaitForSingleObject(g_wm_ready, 5000);
+    Sleep(100);
+    SendNotifyMessageW(g_wms_wnd, WM_APP + 13, 0, 0);
+    DWORD done = WaitForSingleObject(th, 1000);
+    if (done != WAIT_OBJECT_0) { PostThreadMessageW(tid, WM_APP + 11, 0, 0); WaitForSingleObject(th, 5000); }
+    check_num("wait_message_sent_message", done == WAIT_OBJECT_0 && g_wms_handled, done);
+}
+
 /* CPU time of the calling thread, in 100 ns units. */
 static ULONGLONG thread_cpu(void) {
     FILETIME c, e, k, u;
@@ -204,8 +236,9 @@ static DWORD WINAPI caret_thread(void *p) {
 }
 static void hidden_caret(void) {
     HANDLE th = CreateThread(NULL, 0, caret_thread, NULL, 0, NULL);
-    WaitForSingleObject(th, 10000);
-    check_num("hidden_caret_wait_blocks", g_caret_cpu < 1500000, g_caret_cpu); /* 400 ms waited, under 150 ms of CPU */
+    DWORD done = WaitForSingleObject(th, 10000);
+    /* 400 ms waited, under 150 ms of CPU */
+    check_num("hidden_caret_wait_blocks", done == WAIT_OBJECT_0 && g_caret_cpu < 1500000, done == WAIT_OBJECT_0 ? g_caret_cpu : done);
 }
 
 /* MsgWaitForMultipleObjects wakes for input that arrived since the queue was last read; input
@@ -244,14 +277,27 @@ static void msg_wait_all_apc(void) {
    thumb waits without a busy loop. */
 #define WM_DURING (WM_APP + 20)
 static HWND g_sb_parent, g_sb;
-static volatile LONG g_tracking, g_during_in_track;
-static HANDLE g_during_seen;
+static volatile LONG g_tracking, g_during_in_track, g_key_down_in_track, g_char_in_track;
+static HANDLE g_during_seen, g_char_seen;
 static LRESULT CALLBACK sb_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_DURING) { if (g_tracking) g_during_in_track = 1; SetEvent(g_during_seen); return 0; }
+    if (m == WM_DURING) {
+        if (g_tracking) { g_during_in_track = 1; g_key_down_in_track = (GetKeyState('Q') & 0x8000) != 0; }
+        SetEvent(g_during_seen);
+        return 0;
+    }
+    if (m == WM_CHAR && w == 'q') { if (g_tracking) g_char_in_track = 1; SetEvent(g_char_seen); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
 static DWORD WINAPI sb_driver(void *p) {
-    if (p) { Sleep(100); PostMessageW(g_sb_parent, WM_DURING, 0, 0); WaitForSingleObject(g_during_seen, 1500); }
+    if (p) {
+        /* a key pressed while the thumb is held: its state and its character still come through */
+        Sleep(100);
+        PostMessageW(g_sb_parent, WM_KEYDOWN, 'Q', 0x00100001);
+        PostMessageW(g_sb_parent, WM_DURING, 0, 0);
+        WaitForSingleObject(g_during_seen, 1500);
+        WaitForSingleObject(g_char_seen, 1500);
+        PostMessageW(g_sb_parent, WM_KEYUP, 'Q', 0xC0100001);
+    }
     else Sleep(1000);
     PostMessageW(g_sb, WM_LBUTTONUP, 0, MAKELPARAM(8, 24));
     return 0;
@@ -261,6 +307,7 @@ static void scroll_tracking(void) {
     wc.lpfnWndProc = sb_parent_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtQueueSbParent";
     RegisterClassW(&wc);
     g_during_seen = CreateEventW(NULL, FALSE, FALSE, NULL);
+    g_char_seen = CreateEventW(NULL, FALSE, FALSE, NULL);
     g_sb_parent = CreateWindowExW(0, L"RtQueueSbParent", L"", WS_OVERLAPPEDWINDOW, 0, 0, 200, 300, NULL, NULL, GetModuleHandleW(NULL), NULL);
     g_sb = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 16, 200, g_sb_parent, NULL,
                            GetModuleHandleW(NULL), NULL);
@@ -272,6 +319,8 @@ static void scroll_tracking(void) {
     g_tracking = 0;
     WaitForSingleObject(d, 5000);
     check("scroll_track_dispatches_others", g_during_in_track);
+    check("scroll_track_updates_key_state", g_key_down_in_track && !(GetKeyState('Q') & 0x8000));
+    check("scroll_track_translates_keys", g_char_in_track);
     d = CreateThread(NULL, 0, sb_driver, NULL, 0, NULL);
     ULONGLONG t0 = thread_cpu();
     SendMessageW(g_sb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 24));
@@ -289,16 +338,28 @@ static void paint_without_dc(void) {
     MSG m;
     while (PeekMessageW(&m, h, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     ValidateRect(h, NULL);
+    CreateCaret(h, NULL, 4, 4); /* created hidden */
     int n = 0;
     while (n < 20000 && (g_brushes[n] = CreateSolidBrush(RGB(n & 255, 0, 0))) != NULL) n++;
     InvalidateRect(h, NULL, TRUE);
-    PAINTSTRUCT ps;
+    PAINTSTRUCT ps; zero(&ps, sizeof ps);
     HDC dc = BeginPaint(h, &ps);
     for (int i = 0; i < n; i++) DeleteObject(g_brushes[i]);
     RECT r; zero(&r, sizeof r);
     BOOL left = GetUpdateRect(h, &r, FALSE);
     check_num("begin_paint_without_dc_fails", dc == NULL, (unsigned long long)n);
     check_num("begin_paint_without_dc_keeps_update", left && r.right == 40 && r.bottom == 40, (unsigned long long)r.right);
+    /* EndPaint after the failed BeginPaint (as MFC's CPaintDC does) leaves the caret hidden:
+       its pixels stay as they were while the message loop runs */
+    ValidateRect(h, NULL);
+    HDC wdc = GetDC(h);
+    COLORREF before = GetPixel(wdc, 1, 1);
+    EndPaint(h, &ps);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    COLORREF after = GetPixel(wdc, 1, 1);
+    ReleaseDC(h, wdc);
+    check_num("end_paint_after_failed_begin_keeps_caret_hidden", before == after, (unsigned long long)after);
+    DestroyCaret();
     DestroyWindow(h);
 }
 
@@ -386,6 +447,8 @@ static void listbox_edges(void) {
     SendMessageW(g_lb_combo, CB_ADDSTRING, 0, 50);
     SendMessageW(g_lb_combo, CB_ADDSTRING, 0, 30);
     check_num("sorted_combo_compares_as_combo", g_lb_cmp_combo > 0 && g_lb_cmp_other == 0 && SendMessageW(g_lb_combo, CB_GETITEMDATA, 0, 0) == 30, (unsigned long long)g_lb_cmp_other);
+    /* its dropdown rows have the height the parent measured */
+    check_num("fixed_owner_combo_measured", SendMessageW(g_lb_combo, CB_GETITEMHEIGHT, 0, 0) == 21, (unsigned long long)SendMessageW(g_lb_combo, CB_GETITEMHEIGHT, 0, 0));
     /* the dropped width has the combo's width as its minimum */
     SendMessageW(g_lb_combo, CB_SETDROPPEDWIDTH, 240, 0);
     LRESULT dw = SendMessageW(g_lb_combo, CB_GETDROPPEDWIDTH, 0, 0);
@@ -631,13 +694,32 @@ static void msgbox_help(void) {
    converted handles stay valid while the clipboard is open, only the thread that opened the
    clipboard closes it, and a full format table refuses a new format. */
 static DWORD WINAPI clip_closer(void *p) { (void)p; return (DWORD)CloseClipboard(); }
+static HGLOBAL clip_text(const char *s) {
+    SIZE_T n = 0; while (s[n]) n++;
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n + 1);
+    char *a = (char *)GlobalLock(g);
+    for (SIZE_T i = 0; i <= n; i++) a[i] = s[i];
+    GlobalUnlock(g);
+    return g;
+}
+static LRESULT CALLBACK clip_owner_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_RENDERFORMAT && w == CF_TEXT) { SetClipboardData(CF_TEXT, clip_text("later")); return 0; }
+    return DefWindowProcW(h, m, w, l);
+}
 static void clipboard_edges(void) {
-    HWND o = CreateWindowExW(0, L"STATIC", L"clip", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = clip_owner_proc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"RtClipOwner";
+    RegisterClassW(&wc);
+    HWND o = CreateWindowExW(0, L"RtClipOwner", L"clip", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
     OpenClipboard(o);
     EmptyClipboard();
-    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 3);
-    char *a = (char *)GlobalLock(g); a[0] = 'h'; a[1] = 'i'; a[2] = 0; GlobalUnlock(g);
-    SetClipboardData(CF_TEXT, g);
+    SetClipboardData(CF_TEXT, clip_text("hi"));
+    /* text set as CF_TEXT alone lists each text format once, as many as it counts */
+    UINT seen[8]; int ns = 0;
+    for (UINT f = EnumClipboardFormats(0); f && ns < 8; f = EnumClipboardFormats(f)) seen[ns++] = f;
+    int dup = 0;
+    for (int i = 0; i < ns; i++) for (int j = i + 1; j < ns; j++) if (seen[i] == seen[j]) dup++;
+    check_num("clip_enum_text_once", ns >= 3 && !dup && CountClipboardFormats() == ns, (unsigned long long)ns);
     HANDLE u = GetClipboardData(CF_UNICODETEXT);
     WCHAR *wu = u ? (WCHAR *)GlobalLock(u) : NULL;
     check("clip_unicode_from_text", wu && wseq(wu, L"hi") && IsClipboardFormatAvailable(CF_UNICODETEXT));
@@ -646,6 +728,12 @@ static void clipboard_edges(void) {
     WCHAR *wu2 = u ? (WCHAR *)GlobalLock(u) : NULL;
     check("clip_converted_handles_stay", oem && wu2 && wseq(wu2, L"hi"));
     if (wu2) GlobalUnlock(u);
+    /* setting another format leaves the converted text handle valid */
+    HGLOBAL other = GlobalAlloc(GMEM_MOVEABLE, 4);
+    SetClipboardData(0x200, other);
+    WCHAR *wu3 = u ? (WCHAR *)GlobalLock(u) : NULL;
+    check_num("clip_converted_handle_survives_other_format", GlobalSize(u) == 6 && wu3 && wseq(wu3, L"hi"), (unsigned long long)GlobalSize(u));
+    if (wu3) GlobalUnlock(u);
     HANDLE th = CreateThread(NULL, 0, clip_closer, NULL, 0, NULL);
     WaitForSingleObject(th, 5000);
     DWORD ec = 1; GetExitCodeThread(th, &ec); CloseHandle(th);
@@ -656,6 +744,13 @@ static void clipboard_edges(void) {
         if (SetClipboardData(0x200 + f, x)) stored++; else GlobalFree(x);
     }
     check_num("clip_full_table_refuses", stored == 31 && GetClipboardData(0x200 + 31) == NULL, (unsigned long long)stored);
+    /* text the owner renders only when asked converts too */
+    EmptyClipboard();
+    SetClipboardData(CF_TEXT, NULL);
+    HANDLE ul = GetClipboardData(CF_UNICODETEXT);
+    WCHAR *wl = ul ? (WCHAR *)GlobalLock(ul) : NULL;
+    check("clip_unicode_from_delayed_text", IsClipboardFormatAvailable(CF_UNICODETEXT) && wl && wseq(wl, L"later"));
+    if (wl) GlobalUnlock(ul);
     EmptyClipboard();
     CloseClipboard();
     DestroyWindow(o);
@@ -732,6 +827,12 @@ static void radio_group(void) {
     SendMessageW(b, BM_CLICK, 0, 0);
     BOOL a_tab = (GetWindowLongW(a, GWL_STYLE) & WS_TABSTOP) != 0, b_tab = (GetWindowLongW(b, GWL_STYLE) & WS_TABSTOP) != 0;
     check_num("radio_click_moves_tabstop", !a_tab && b_tab && SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED, (unsigned long long)(a_tab * 2 + b_tab));
+    /* a list box in the group whose style bits look like an auto radio button keeps its tab stop */
+    HWND lb = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_MULTIPLESEL, 0, 40, 80, 60, p, (HMENU)3, hi, NULL);
+    SendMessageW(a, BM_CLICK, 0, 0);
+    check("radio_click_skips_other_controls", (GetWindowLongW(lb, GWL_STYLE) & WS_TABSTOP) != 0);
+    DestroyWindow(lb);
+    SendMessageW(b, BM_CLICK, 0, 0);
     SendMessageW(b, BM_SETCHECK, BST_UNCHECKED, 0);
     SendMessageW(a, BM_SETCHECK, BST_CHECKED, 0);
     EnableWindow(a, FALSE);
@@ -876,6 +977,7 @@ void entry(void) {
     g_main_tid = GetCurrentThreadId();
     cross_thread();
     wait_message();
+    wait_message_sent();
     hidden_caret();
     queue_status();
     msg_wait_new_input();

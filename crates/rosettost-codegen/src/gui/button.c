@@ -288,6 +288,7 @@ static void rt_button_paint(RtWnd *w, uint64_t hdc) {
 
 static bool rt_is_radio(RtWnd *w) { uint32_t t = w->style & BS_TYPEMASK; return t == BS_RADIOBUTTON || t == BS_AUTORADIOBUTTON; }
 static int rt_dlg_controls(uint64_t hdlg, uint64_t *out, int max); /* dialog.c */
+static uint64_t rt_button_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);
 
 /* A click: toggle auto buttons, then BN_CLICKED. */
 static void rt_button_click(RtWnd *w) {
@@ -311,7 +312,9 @@ static void rt_button_click(RtWnd *w) {
                 while (end < n && !(rt_wnd(list[end]) && (rt_wnd(list[end])->style & WS_GROUP))) end++;
                 for (int i = start; i < end; i++) {
                     RtWnd *nw = i == at ? NULL : rt_wnd(list[i]);
-                    if (!nw || (nw->style & BS_TYPEMASK) != BS_AUTORADIOBUTTON || !nw->ctl) continue;
+                    /* a button by its class: other controls' style bits can match BS_AUTORADIOBUTTON */
+                    if (!nw || rt_builtin_proc_fn(g_classes[nw->cls].proc) != rt_button_proc) continue;
+                    if ((nw->style & BS_TYPEMASK) != BS_AUTORADIOBUTTON || !nw->ctl) continue;
                     RtButton *nb = (RtButton *)nw->ctl;
                     if (nb->state & BST_CHECKED) { nb->state &= ~BST_CHECKED; rt_wnd_invalidate(nw, NULL, false, false); }
                     nw->style &= ~WS_TABSTOP;

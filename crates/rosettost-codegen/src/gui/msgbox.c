@@ -113,7 +113,14 @@ RT_GUI_API(rt_msgbox_dlgproc) {
             memcpy(hi, &cb, 4); memcpy(hi + 4, &type, 4); memcpy(hi + 8, &ctl, 4); memcpy(hi + 16, &hwnd, 8); memcpy(hi + 24, &mb->help_ctx, 8);
             int32_t pt[2] = { (int32_t)g_cursor_x, (int32_t)g_cursor_y }; memcpy(hi + 32, pt, 8);
             RtWnd *dw = rt_wnd(hwnd);
-            if (mb->help_cb) { uint64_t a = (uint64_t)(uintptr_t)hi; rt_gui_call(mb->help_cb, 1, &a); } /* MessageBoxIndirect's callback */
+            if (mb->help_cb) { /* MessageBoxIndirect's callback */
+#ifdef RT_ARCH_X86
+                rt_x86_gui_call_struct(mb->help_cb, "Sddhzdd", (uint64_t)(uintptr_t)hi); /* the WM_HELP layout */
+#else
+                uint64_t a = (uint64_t)(uintptr_t)hi;
+                rt_gui_call(mb->help_cb, 1, &a);
+#endif
+            }
             else if (dw && dw->owner) rt_msg_send(dw->owner, WM_HELP, 0, (uint64_t)(uintptr_t)hi, true);
         }
         GRET(1);

@@ -269,7 +269,8 @@ static uint64_t rt_clip_set(uint32_t fmt, uint64_t hmem) {
         at = g_clip_n++;
     } else rt_gui_global_free(g_clip_items[at].hmem);
     g_clip_items[at].fmt = fmt; g_clip_items[at].hmem = hmem;
-    rt_clip_drop_synth();
+    /* new text makes the converted handles stale; another format leaves the ones handed out valid */
+    if (rt_clip_synth_slot(fmt) >= 0) rt_clip_drop_synth();
     g_clip_seq++;
     if (hmem && (fmt == 13 || fmt == 1 || fmt == 7)) {
         size_t sz = 0;
@@ -281,13 +282,17 @@ static uint64_t rt_clip_set(uint32_t fmt, uint64_t hmem) {
     }
     return hmem ? hmem : 1;
 }
-/* The text of a local CF_UNICODETEXT, CF_TEXT or CF_OEMTEXT item, as UTF-16 (malloc'd). */
+static uint64_t rt_clip_get(uint32_t fmt);
+/* The text of a local CF_UNICODETEXT, CF_TEXT or CF_OEMTEXT item, as UTF-16 (malloc'd). An item
+   the owner renders only on request is rendered first. */
 static uint16_t *rt_clip_local_text(void) {
     static const uint32_t order[3] = { 13, 1, 7 };
     for (int k = 0; k < 3; k++) for (int i = 0; i < g_clip_n; i++) {
-        if (g_clip_items[i].fmt != order[k] || !g_clip_items[i].hmem) continue;
+        if (g_clip_items[i].fmt != order[k]) continue;
+        uint64_t h = g_clip_items[i].hmem ? g_clip_items[i].hmem : rt_clip_get(order[k]);
+        if (!h) continue;
         size_t sz = 0;
-        const void *p = rt_gui_global_lock(g_clip_items[i].hmem, &sz);
+        const void *p = rt_gui_global_lock(h, &sz);
         if (!p) continue;
         if (order[k] == 13) { size_t n = 0; const uint16_t *w = (const uint16_t *)p; while (n * 2 + 1 < sz && w[n]) n++; return rt_gui_wdup(w, (int)n); }
         return rt_gui_a2w((const char *)p, (int)strnlen((const char *)p, sz));
@@ -330,6 +335,22 @@ static uint64_t rt_clip_get(uint32_t fmt) {
     }
     g_last_error = 0;
     return 0;
+}
+/* The formats on the clipboard, each once, in EnumClipboardFormats order: the ones set, then the
+   text formats converted from them. `fmts` holds 35. Returns the count. */
+static bool rt_clip_available(uint32_t fmt);
+static int rt_clip_formats(uint32_t *fmts) {
+    int n = 0;
+    for (int i = 0; i < g_clip_n; i++) fmts[n++] = g_clip_items[i].fmt;
+    if (rt_clip_available(13)) {
+        static const uint32_t text[3] = { 13, 1, 7 };
+        for (int k = 0; k < 3; k++) {
+            bool has = false;
+            for (int i = 0; i < n; i++) if (fmts[i] == text[k]) has = true;
+            if (!has) fmts[n++] = text[k];
+        }
+    }
+    return n;
 }
 static bool rt_clip_available(uint32_t fmt) {
     for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == fmt) return true;

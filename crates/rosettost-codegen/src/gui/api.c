@@ -1578,12 +1578,11 @@ RT_GUI_API(rt_api_is_clipboard_format_available) { GRET(rt_clip_available(GU(0))
 RT_GUI_API(rt_api_get_clipboard_owner) { GRET(g_clip_owner); }
 RT_GUI_API(rt_api_get_open_clipboard_window) { GRET(g_clip_is_open ? g_clip_open : 0); }
 RT_GUI_API(rt_api_get_clipboard_sequence_number) { GRET((uint32_t)g_clip_seq); }
-RT_GUI_API(rt_api_count_clipboard_formats) { GRET(g_clip_n + ((rt_clip_available(13) && !g_clip_n) ? 3 : 0)); }
+RT_GUI_API(rt_api_count_clipboard_formats) { uint32_t fmts[35]; GRET(rt_clip_formats(fmts)); }
 RT_GUI_API(rt_api_enum_clipboard_formats) {
     uint32_t prev = GU(0);
-    uint32_t fmts[40]; int n = 0;
-    for (int i = 0; i < g_clip_n; i++) fmts[n++] = g_clip_items[i].fmt;
-    if (rt_clip_available(13)) { bool has = false; for (int i = 0; i < n; i++) if (fmts[i] == 13) has = true; if (!has) { fmts[n++] = 13; fmts[n++] = 1; fmts[n++] = 7; } }
+    uint32_t fmts[35];
+    int n = rt_clip_formats(fmts);
     if (!prev) { g_last_error = 0; GRET(n ? fmts[0] : 0); return; }
     for (int i = 0; i + 1 < n; i++) if (fmts[i] == prev) { GRET(fmts[i + 1]); return; }
     g_last_error = 0;

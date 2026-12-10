@@ -775,7 +775,10 @@ static uint64_t rt_edit_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t 
     case 0x00CC: /* EM_SETPASSWORDCHAR: a character turns ES_PASSWORD on, zero turns it off */
         e->pw_char = (uint16_t)wp;
         if (!rt_edit_multi(w)) { if (wp) w->style |= ES_PASSWORD; else w->style &= ~ES_PASSWORD; }
-        e->lines_dirty = true; rt_edit_layout(w, e); rt_edit_scroll_caret(w, e); rt_edit_place_caret(w, e);
+        e->lines_dirty = true; rt_edit_layout(w, e); rt_edit_scroll_caret(w, e);
+        /* the scroll notification's handler may have destroyed the edit */
+        if (!(w = rt_wnd(hwnd)) || w->ctl != e) return 0;
+        rt_edit_place_caret(w, e);
         rt_wnd_invalidate(w, NULL, true, false);
         return 0;
     case 0x00CD: e->can_undo = false; free(e->undo); e->undo = NULL; return 0; /* EM_EMPTYUNDOBUFFER */

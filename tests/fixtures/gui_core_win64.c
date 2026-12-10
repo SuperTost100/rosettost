@@ -1013,6 +1013,29 @@ static void test_console_imports(void) {
     ReleaseDC(NULL, dc);
 }
 
+/* MessageBoxIndirect's help callback reads a HELPINFO in the program's own layout. A thread
+   timer presses Help, then OK. */
+static int g_help_cb;
+static void CALLBACK help_cb(LPHELPINFO hi) {
+    if (hi && hi->cbSize == sizeof(HELPINFO) && hi->iCtrlId == IDHELP && hi->dwContextId == 4242) g_help_cb++;
+}
+static void CALLBACK help_tick(HWND h, UINT m, UINT_PTR id, DWORD t) {
+    (void)h; (void)m; (void)t;
+    HWND d = FindWindowW(NULL, L"rthelp");
+    if (!d) return; /* not up yet: the timer fires again */
+    KillTimer(NULL, id);
+    SendMessageW(d, WM_COMMAND, IDHELP, 0);
+    SendMessageW(d, WM_COMMAND, IDOK, 0);
+}
+static void test_msgbox_help_callback(void) {
+    MSGBOXPARAMSW mp; zero(&mp, sizeof mp);
+    mp.cbSize = sizeof mp; mp.hInstance = GetModuleHandleW(NULL); mp.lpszText = L"help"; mp.lpszCaption = L"rthelp";
+    mp.dwStyle = MB_OK | MB_HELP; mp.dwContextHelpId = 4242; mp.lpfnMsgBoxCallback = help_cb;
+    SetTimer(NULL, 0, 20, help_tick);
+    int r = MessageBoxIndirectW(&mp);
+    check_num("msgbox_help_callback_layout", r == IDOK && g_help_cb == 1, (unsigned long long)g_help_cb);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     HDC screen = GetDC(NULL);
@@ -1034,6 +1057,7 @@ void entry(void) {
     test_draw_state();
 #endif
     test_helpers();
+    test_msgbox_help_callback();
     test_console_imports();
     test_desktop_dc();
     finish("gui_core");

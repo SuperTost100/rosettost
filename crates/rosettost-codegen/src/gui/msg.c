@@ -548,6 +548,7 @@ static uint64_t rt_wnd_begin_paint(uint64_t hwnd, uint8_t *ps) {
         rt_wnd_unlock();
         rt_rgn_free(&upd);
         if (g_caret.hwnd == hwnd && g_caret.hide > 0) g_caret.hide--;
+        memset(ps, 0, 72); /* EndPaint, which programs call anyway, then has nothing to undo */
         return 0;
     }
     rt_rgn_free(&upd);
@@ -560,7 +561,10 @@ static uint64_t rt_wnd_begin_paint(uint64_t hwnd, uint8_t *ps) {
     return hdc;
 }
 static void rt_wnd_end_paint(uint64_t hwnd, const uint8_t *ps) {
-    if (ps) { uint64_t hdc; memcpy(&hdc, ps, 8); rt_wnd_release_dc(hwnd, hdc); }
+    uint64_t hdc = 0;
+    if (ps) { memcpy(&hdc, ps, 8); rt_wnd_release_dc(hwnd, hdc); }
+    /* a failed BeginPaint left no DC and already showed the caret again */
+    if (ps && !hdc) return;
     if (g_caret.hwnd == hwnd && g_caret.hide > 0) g_caret.hide--;
 }
 
@@ -1060,8 +1064,9 @@ static bool rt_peek_message(uint8_t *out, uint64_t fh, uint32_t lo, uint32_t hi,
     return false;
 }
 
-/* WaitMessage: until a message is there. rt_queue_wait also returns without one (its fallback
-   deadline, a caret blink, a wake for another reason), so it loops.
+/* WaitMessage: until a message is there, or one another thread sent (a non-queued message) has
+   been delivered. rt_queue_wait also returns without either (its fallback deadline, a caret
+   blink, a wake for another reason), so it loops.
    shortcut: a message PeekMessage(PM_NOREMOVE) already saw ends the wait at once, where Windows
    waits for a new one. Upgrade with a wait on the queue's new-input bits (qs_new). */
 static void rt_wait_message(void) {
@@ -1069,7 +1074,7 @@ static void rt_wait_message(void) {
     uint8_t tmp[48];
     for (;;) {
         rt_caret_tick();
-        if (rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
+        if (rt_queue_deliver_sent(q) || rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
         rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
     }
 }

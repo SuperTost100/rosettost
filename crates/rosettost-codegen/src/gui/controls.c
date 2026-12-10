@@ -506,13 +506,15 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
                 pthread_mutex_lock(&g_q_mu); q->quit = true; q->quit_code = (int)code; pthread_mutex_unlock(&g_q_mu);
                 break;
             }
-            /* Messages other than the mouse's go to their windows, so none stays queued and
-               ends every wait at once. */
+            uint64_t mwp; memcpy(&mwp, m + 16, 8);
+            rt_input_key_update(msg, mwp);
+            /* Messages other than the mouse's go to their windows, translated as a message loop
+               would, so none stays queued and ends every wait at once. */
             if (!((msg >= WM_MOUSEMOVE && msg <= WM_MBUTTONDBLCLK) || (msg >= WM_NCMOUSEMOVE && msg <= 0x00A9u))) {
+                rt_translate_message(m);
                 rt_dispatch_message(m, true);
                 continue;
             }
-            rt_input_key_update(msg, 0);
             /* positions of mouse messages are client coordinates of the capture window */
             RtWnd *cw = rt_wnd(mh);
             int px = RT_GET_X_LPARAM(lp), py = RT_GET_Y_LPARAM(lp);

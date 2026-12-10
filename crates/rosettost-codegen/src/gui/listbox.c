@@ -97,7 +97,13 @@ static int rt_lb_measure(RtWnd *w, RtListbox *b, int index, uint64_t data) {
     return (int)RT_MAX(1u, h);
 }
 
+/* Whether window `hwnd` still has the list `b`: a callback into the application (a comparison,
+   a measurement, a notification) may have destroyed it. */
+static bool rt_lb_alive(uint64_t hwnd, RtListbox *b) { RtWnd *w = rt_wnd(hwnd); return w && w->ctl == b; }
+
+/* Returns the row, -2 without memory, or -3 when a comparison or measurement destroyed the list. */
 static int rt_lb_insert(RtWnd *w, RtListbox *b, int at, const uint16_t *s, uint64_t data, bool add) {
+    uint64_t hwnd = w->hwnd;
     if (b->n == b->cap) {
         b->cap = b->cap ? b->cap * 2 : 16;
         RtLbItem *ni = (RtLbItem *)realloc(b->items, sizeof(RtLbItem) * (size_t)b->cap);
@@ -107,7 +113,11 @@ static int rt_lb_insert(RtWnd *w, RtListbox *b, int at, const uint16_t *s, uint6
     bool sort = add && (w->style & LBS_SORT); /* LB_INSERTSTRING keeps its index in a sorted list */
     if (sort) {
         at = b->n;
-        for (int i = 0; i < b->n; i++) if (rt_lb_cmp(w, b, i, s, data) > 0) { at = i; break; }
+        for (int i = 0; i < b->n; i++) {
+            int c = rt_lb_cmp(w, b, i, s, data);
+            if (!rt_lb_alive(hwnd, b)) return -3;
+            if (c > 0) { at = i; break; }
+        }
     } else if (at < 0 || at > b->n) at = b->n;
     memmove(b->items + at + 1, b->items + at, sizeof(RtLbItem) * (size_t)(b->n - at));
     RtLbItem *it = &b->items[at];
@@ -117,7 +127,7 @@ static int rt_lb_insert(RtWnd *w, RtListbox *b, int at, const uint16_t *s, uint6
     b->n++;
     if (b->cur >= at && b->cur >= 0 && b->n > 1) b->cur++;
     if (b->anchor >= at && b->n > 1) b->anchor++;
-    if ((w->style & LBS_OWNERDRAWVARIABLE)) it->height = rt_lb_measure(w, b, at, it->data);
+    if ((w->style & LBS_OWNERDRAWVARIABLE)) { int h = rt_lb_measure(w, b, at, it->data); if (!rt_lb_alive(hwnd, b)) return -3; b->items[at].height = h; }
     return at;
 }
 static void rt_lb_delete_item(RtWnd *w, RtListbox *b, int i) {
@@ -227,16 +237,17 @@ static void rt_lb_notify(RtWnd *w, RtListbox *b, uint16_t code) {
     if (w->style & LBS_NOTIFY) rt_ctl_notify(w, code);
 }
 
-/* Select item `i` the way a click with the given keys would. */
+/* Select item `i` the way a click with the given keys would. The notification comes last: its
+   handler may destroy the list. */
 static void rt_lb_select(RtWnd *w, RtListbox *b, int i, bool shift, bool ctrl, bool notify) {
     if (i < 0 || i >= b->n || (w->style & LBS_NOSEL)) return;
+    bool changed = true;
     if (!rt_lb_multi(w)) {
-        if (b->cur != i) { b->cur = i; rt_wnd_invalidate(w, NULL, false, false); if (notify) rt_lb_notify(w, b, LBN_SELCHANGE); }
-        else if (notify && b->combo) rt_lb_notify(w, b, LBN_SELCHANGE);
+        changed = b->cur != i || b->combo; /* a combo hears of every click */
+        if (b->cur != i) { b->cur = i; rt_wnd_invalidate(w, NULL, false, false); }
     } else if (w->style & LBS_MULTIPLESEL) {
         b->items[i].sel = !b->items[i].sel; b->cur = i;
         rt_wnd_invalidate(w, NULL, false, false);
-        if (notify) rt_lb_notify(w, b, LBN_SELCHANGE);
     } else { /* LBS_EXTENDEDSEL */
         if (shift) {
             int an = b->anchor >= 0 && b->anchor < b->n ? b->anchor : i;
@@ -247,13 +258,14 @@ static void rt_lb_select(RtWnd *w, RtListbox *b, int i, bool shift, bool ctrl, b
         else { for (int k = 0; k < b->n; k++) b->items[k].sel = (k == i); b->anchor = i; }
         b->cur = i;
         rt_wnd_invalidate(w, NULL, false, false);
-        if (notify) rt_lb_notify(w, b, LBN_SELCHANGE);
     }
     rt_lb_ensure_visible(w, b, i);
+    if (notify && changed) rt_lb_notify(w, b, LBN_SELCHANGE);
 }
 
 static uint64_t rt_lb_find(RtWnd *w, RtListbox *b, int start, const uint16_t *s, uint64_t data, bool exact) {
     if (b->n == 0) return LB_ERR;
+    uint64_t hwnd = w->hwnd;
     size_t sl = s && rt_lb_strings(w) ? rt_wcslen16(s) : 0; /* without strings, lParam is item data */
     for (int k = 1; k <= b->n; k++) {
         int i = (start + k) % b->n;
@@ -262,6 +274,7 @@ static uint64_t rt_lb_find(RtWnd *w, RtListbox *b, int start, const uint16_t *s,
         if (!rt_lb_strings(w)) {
             bool eq = exact && (w->style & LBS_SORT) ? rt_lb_cmp(w, b, i, NULL, data) == 0 : it->data == data;
             if (eq) return (uint64_t)i;
+            if (!rt_lb_alive(hwnd, b)) return LB_ERR; /* the comparison destroyed the list */
             continue;
         }
         if (!it->text) continue;
@@ -333,6 +346,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
         int i = rt_lb_hit(w, b, y);
         if (msg == WM_LBUTTONDBLCLK) { if (!b->combo) rt_lb_notify(w, b, LBN_DBLCLK); return 0; }
         rt_lb_select(w, b, i, (wp & 0x4u) != 0, (wp & 0x8u) != 0, true); /* a dropped combo waits for the close */
+        if (!rt_lb_alive(hwnd, b)) return 0;
         b->tracking = true;
         rt_wnd_set_capture(hwnd);
         return 0;
@@ -704,6 +718,13 @@ static uint64_t rt_combobox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint6
             uint16_t ename[] = u"Edit";
             uint32_t es = WS_CHILD | WS_VISIBLE | ((w->style & CBS_AUTOHSCROLL) ? ES_AUTOHSCROLL : 0) | ((w->style & CBS_UPPERCASE) ? ES_UPPERCASE : 0) | ((w->style & CBS_LOWERCASE) ? ES_LOWERCASE : 0);
             cb->edit = rt_wnd_create(0, ename, 0, NULL, es, 1, 1, RT_MAX(1, w->cr.r - w->cr.l - RT_SB_W - 2), cb->edit_h - 2, hwnd, 1001, w->hinst, 0, true, 0, 0);
+        }
+        /* a dropdown list is created without its combo, so its fixed rows are measured now, as the combo's */
+        RtWnd *dl = rt_wnd(cb->list);
+        if (dl && dl->ctl && (dl->style & WS_POPUP) && (dl->style & LBS_OWNERDRAWFIXED)) {
+            RtListbox *lb = (RtListbox *)dl->ctl;
+            int ih = rt_lb_measure(dl, lb, 0, 0);
+            if (rt_lb_alive(cb->list, lb)) lb->item_h = ih;
         }
         w = rt_wnd(hwnd);
         if (!w) return (uint64_t)-1;
