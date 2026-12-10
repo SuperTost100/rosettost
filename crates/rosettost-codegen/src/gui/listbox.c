@@ -74,12 +74,13 @@ static int rt_lb_cmp(RtWnd *w, RtListbox *b, const RtLbItem *a, const uint16_t *
     if (rt_lb_strings(w)) return rt_wcsicmp16(a->text ? a->text : (const uint16_t *)u"", s ? s : (const uint16_t *)u"");
     /* sorted owner-drawn items without strings: WM_COMPAREITEM */
     uint8_t cis[56]; memset(cis, 0, sizeof(cis)); /* COMPAREITEMSTRUCT */
-    uint32_t type = ODT_LISTBOX, id = (uint32_t)w->id;
-    memcpy(cis, &type, 4); memcpy(cis + 4, &id, 4); memcpy(cis + 8, &w->hwnd, 8);
+    RtWnd *owner = b->combo ? rt_wnd(b->combo) : w;
+    if (!owner) return 0;
+    uint32_t type = b->combo ? ODT_COMBOBOX : ODT_LISTBOX, id = (uint32_t)owner->id;
+    memcpy(cis, &type, 4); memcpy(cis + 4, &id, 4); memcpy(cis + 8, &owner->hwnd, 8);
     uint32_t i1 = 0; memcpy(cis + 16, &i1, 4); memcpy(cis + 24, &a->data, 8);
     uint32_t i2 = (uint32_t)-1; memcpy(cis + 32, &i2, 4); memcpy(cis + 40, &data, 8);
-    (void)b;
-    return (int)(int64_t)rt_msg_send(w->parent, WM_COMPAREITEM, id, (uint64_t)(uintptr_t)cis, true);
+    return (int)(int64_t)rt_msg_send(owner->parent, WM_COMPAREITEM, id, (uint64_t)(uintptr_t)cis, true);
 }
 
 static int rt_lb_measure(RtWnd *w, RtListbox *b, int index, uint64_t data) {
@@ -114,6 +115,7 @@ static int rt_lb_insert(RtWnd *w, RtListbox *b, int at, const uint16_t *s, uint6
     else it->data = data;
     b->n++;
     if (b->cur >= at && b->cur >= 0 && b->n > 1) b->cur++;
+    if (b->anchor >= at && b->n > 1) b->anchor++;
     if ((w->style & LBS_OWNERDRAWVARIABLE)) it->height = rt_lb_measure(w, b, at, it->data);
     else if ((w->style & LBS_OWNERDRAWFIXED) && b->n == 1) b->item_h = rt_lb_measure(w, b, 0, it->data);
     return at;
@@ -134,6 +136,7 @@ static void rt_lb_delete_item(RtWnd *w, RtListbox *b, int i) {
     b->n--;
     if (b->cur == i) b->cur = rt_lb_multi(w) ? RT_MIN(i, b->n - 1) : -1;
     else if (b->cur > i) b->cur--;
+    if (b->anchor > i || b->anchor >= b->n) b->anchor = RT_MAX(0, b->anchor - 1);
 }
 
 static void rt_lb_update_scroll(RtWnd *w, RtListbox *b) {
@@ -236,7 +239,8 @@ static void rt_lb_select(RtWnd *w, RtListbox *b, int i, bool shift, bool ctrl, b
         if (notify) rt_lb_notify(w, b, LBN_SELCHANGE);
     } else { /* LBS_EXTENDEDSEL */
         if (shift) {
-            int a = RT_MIN(b->anchor, i), z = RT_MAX(b->anchor, i);
+            int an = b->anchor >= 0 && b->anchor < b->n ? b->anchor : i;
+            int a = RT_MIN(an, i), z = RT_MAX(an, i);
             if (!ctrl) for (int k = 0; k < b->n; k++) b->items[k].sel = false;
             for (int k = a; k <= z; k++) b->items[k].sel = true;
         } else if (ctrl) { b->items[i].sel = !b->items[i].sel; b->anchor = i; }
@@ -250,7 +254,7 @@ static void rt_lb_select(RtWnd *w, RtListbox *b, int i, bool shift, bool ctrl, b
 
 static uint64_t rt_lb_find(RtWnd *w, RtListbox *b, int start, const uint16_t *s, uint64_t data, bool exact) {
     if (b->n == 0) return LB_ERR;
-    size_t sl = s ? rt_wcslen16(s) : 0;
+    size_t sl = s && rt_lb_strings(w) ? rt_wcslen16(s) : 0; /* without strings, lParam is item data */
     for (int k = 1; k <= b->n; k++) {
         int i = (start + k) % b->n;
         if (start < 0 || start >= b->n) i = k - 1;
@@ -323,7 +327,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
         if (b->n == 0) return 0;
         int i = rt_lb_hit(w, b, y);
         if (msg == WM_LBUTTONDBLCLK) { if (!b->combo) rt_lb_notify(w, b, LBN_DBLCLK); return 0; }
-        rt_lb_select(w, b, i, (wp & 0x4u) != 0, (wp & 0x8u) != 0, !b->combo);
+        rt_lb_select(w, b, i, (wp & 0x4u) != 0, (wp & 0x8u) != 0, true); /* a dropped combo waits for the close */
         b->tracking = true;
         rt_wnd_set_capture(hwnd);
         return 0;
@@ -331,7 +335,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
     case WM_MOUSEMOVE:
         if (b->tracking && !rt_lb_multi(w) && b->n) {
             int i = rt_lb_hit(w, b, RT_GET_Y_LPARAM(lp));
-            if (i != b->cur) { b->cur = i; rt_wnd_invalidate(w, NULL, false, false); rt_lb_ensure_visible(w, b, i); if (!b->combo) rt_lb_notify(w, b, LBN_SELCHANGE); }
+            if (i != b->cur) { b->cur = i; rt_wnd_invalidate(w, NULL, false, false); rt_lb_ensure_visible(w, b, i); rt_lb_notify(w, b, LBN_SELCHANGE); }
         } else if (b->combo && b->n) {
             /* a dropped list follows the mouse */
             int y = RT_GET_Y_LPARAM(lp), x = RT_GET_X_LPARAM(lp);
@@ -347,6 +351,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
             int x = RT_GET_X_LPARAM(lp), y = RT_GET_Y_LPARAM(lp);
             bool inside = x >= 0 && y >= 0 && x < w->cr.r - w->cr.l && y < w->cr.b - w->cr.t;
             rt_msg_send(b->combo, 0x7FFF1000u, inside ? 1 : 0, 0, true); /* close the dropdown */
+            if (g_capture == hwnd) rt_wnd_set_capture(0); /* CBS_SIMPLE: nothing to close */
         }
         return 0;
     case WM_CAPTURECHANGED: b->tracking = false; if (b->combo && lp != hwnd) rt_msg_send(b->combo, 0x7FFF1000u, 0, 0, true); return 0;
@@ -400,7 +405,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
     case 0x0180: { int at = rt_lb_insert(w, b, -1, (const uint16_t *)(uintptr_t)lp, lp); if (at < 0) return LB_ERRSPACE; rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b); return (uint64_t)at; } /* LB_ADDSTRING */
     case 0x0181: { int at = rt_lb_insert(w, b, (int)(int32_t)wp, (const uint16_t *)(uintptr_t)lp, lp); if (at < 0) return LB_ERRSPACE; rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b); return (uint64_t)at; } /* LB_INSERTSTRING */
     case 0x0182: { int i = (int)wp; if (i < 0 || i >= b->n) return LB_ERR; rt_lb_delete_item(w, b, i); if (b->top > 0 && b->top >= b->n) b->top = RT_MAX(0, b->n - 1); rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b); return (uint64_t)b->n; } /* LB_DELETESTRING */
-    case 0x0184: for (int i = b->n - 1; i >= 0; i--) rt_lb_delete_item(w, b, i); b->cur = -1; b->top = 0; rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b); return 0; /* LB_RESETCONTENT */
+    case 0x0184: for (int i = b->n - 1; i >= 0; i--) rt_lb_delete_item(w, b, i); b->cur = -1; b->anchor = 0; b->top = 0; rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b); return 0; /* LB_RESETCONTENT */
     case 0x0185: { /* LB_SETSEL */
         if (!rt_lb_multi(w)) return LB_ERR;
         int i = (int)(int32_t)lp;
@@ -454,7 +459,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
     case 0x0197: { int i = (int)wp; i = RT_MAX(0, RT_MIN(i, b->n - 1)); if (b->n) { b->top = i; rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b); } return 0; } /* LB_SETTOPINDEX */
     case 0x0198: { /* LB_GETITEMRECT */
         int i = (int)wp;
-        if (i < 0 || (i >= b->n && b->n) || !lp) return LB_ERR;
+        if (i < 0 || (b->n ? i >= b->n : i > 0) || !lp) return LB_ERR; /* an empty list has only row 0 */
         int y = rt_lb_item_top(w, b, i);
         rt_rect_write((void *)(uintptr_t)lp, rt_rect(0, y, w->cr.r - w->cr.l, y + rt_lb_item_height(w, b, i)));
         return 1;
@@ -470,7 +475,7 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
         rt_wnd_invalidate(w, NULL, false, false);
         return 0;
     }
-    case 0x019C: b->anchor = (int)wp; return 0; /* LB_SETANCHORINDEX */
+    case 0x019C: if ((int)wp < 0 || (int)wp >= b->n) return LB_ERR; b->anchor = (int)wp; return 0; /* LB_SETANCHORINDEX */
     case 0x019D: return (uint64_t)b->anchor; /* LB_GETANCHORINDEX */
     case 0x019E: { int i = (int)wp; if (i < 0 || i >= b->n) return LB_ERR; b->cur = i; rt_lb_ensure_visible(w, b, i); rt_wnd_invalidate(w, NULL, false, false); return 0; } /* LB_SETCARETINDEX */
     case 0x019F: return (uint64_t)b->cur; /* LB_GETCARETINDEX */
@@ -495,7 +500,20 @@ static uint64_t rt_listbox_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64
         int i = b->n ? rt_lb_hit(w, b, y) : 0;
         return RT_MAKELONG(i, out ? 1 : 0);
     }
-    case 0x01A7: return 0; /* LB_SETLOCALE */
+    case 0x01A5: return 0x0409; /* LB_SETLOCALE: the previous locale */
+    case 0x01A7: { /* LB_SETCOUNT: only no-data lists, whose rows have no text or data */
+        int n = (int)wp;
+        if (!(w->style & LBS_NODATA) || rt_lb_strings(w) || n < 0) return LB_ERR;
+        if (n > b->cap) { RtLbItem *ni = (RtLbItem *)realloc(b->items, sizeof(RtLbItem) * (size_t)n); if (!ni) return LB_ERRSPACE; b->items = ni; b->cap = n; }
+        if (n > b->n) memset(b->items + b->n, 0, sizeof(RtLbItem) * (size_t)(n - b->n));
+        if (b->n == 0 && n > 0 && (w->style & LBS_OWNERDRAWFIXED)) b->item_h = rt_lb_measure(w, b, 0, 0);
+        b->n = n;
+        if (b->cur >= n) b->cur = -1;
+        if (b->anchor >= n) b->anchor = 0;
+        if (b->top >= n) b->top = RT_MAX(0, n - 1);
+        rt_wnd_invalidate(w, NULL, true, false); rt_lb_update_scroll(w, b);
+        return 0;
+    }
     case 0x01A6: return 0x0409; /* LB_GETLOCALE */
     case 0x01B2: return (uint64_t)(int64_t)RT_MAX(1, b->n ? (w->cr.r - w->cr.l) : 1); /* LB_GETLISTBOXINFO: items per column */
     case 0x018D: return LB_ERR; /* LB_DIR: shortcut: no directory listing in list boxes; add with FindFirstFile when an app needs it */
