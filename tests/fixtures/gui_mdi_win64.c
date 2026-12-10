@@ -6,10 +6,10 @@
    tiling both ways and WM_CLOSE; and a child that joins its parent's child list only after
    WM_NCCREATE, which MFC's MDI frames rely on. Then the cases around those: a callback that
    activates another document mid-activation, a disabled Close item and Ctrl+F4, minimizing the
-   active document, documents created minimized or hidden, the window menu after the app
-   adds to it, and a document's own title bar (layout, hit codes, colors, dragging, sizing,
-   its buttons, and the other messages and WM_QUIT during a press). Runs headless
-   (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
+   active document, documents created minimized or hidden, hiding the active one, the window
+   menu after the app adds to it, and a document's own title bar (layout, hit codes, colors,
+   dragging, sizing, its buttons, and the other messages and WM_QUIT during a press). Runs
+   headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
 #include "glue_common.h"
 
 #define FIRST_CHILD 50000
@@ -415,6 +415,18 @@ void entry(void) {
     check("shown_child_listed", GetMenuItemCount(win3) == 5 && menu_text_in(win3, FIRST_CHILD + 1, L"&2 Q") && menu_text_in(win3, FIRST_CHILD + 2, L"&3 R"));
     ShowWindow(q, SW_HIDE);
     check("hidden_again_unlisted", GetMenuItemCount(win3) == 4 && GetMenuState(win3, FIRST_CHILD + 1, MF_BYCOMMAND) == (UINT)-1);
+    /* hiding the active document activates the next visible one, as SW_HIDE activates another window */
+    SendMessageW(g_client2, WM_MDIACTIVATE, (WPARAM)p, 0);
+    ShowWindow(p, SW_HIDE);
+    check("hiding_active_hands_on", active2() == r);
+    ShowWindow(p, SW_SHOWNA);
+    /* a new document whose WM_NCACTIVATE(TRUE) activates another one leaves that one active */
+    g_redirect_from = 'E'; g_redirect_to = p;
+    HWND e = CreateMDIWindowW(L"RtMdiChild", L"E", WS_VISIBLE | WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, g_client2, inst, 'E');
+    g_redirect_from = 0;
+    check("new_child_activation_switched_by_callback", e && active2() == p);
+    SendMessageW(g_client2, WM_MDIDESTROY, (WPARAM)e, 0);
+    SendMessageW(g_client2, WM_MDIACTIVATE, (WPARAM)r, 0);
     /* an item the app adds after the list: refreshing keeps one separator, before the documents */
     AppendMenuW(win3, MF_STRING, 4243, L"After");
     for (int i = 0; i < 3; i++) SendMessageW(g_client2, WM_MDIREFRESHMENU, 0, 0);

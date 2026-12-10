@@ -373,10 +373,12 @@ static uint64_t rt_mdi_create_child(uint32_t exstyle, const uint16_t *cls_name, 
         st = rt_mdi_of(client);
         if (st && !st->active && rt_wnd(h)) rt_mdi_activate(client, h);
     } else if (visible && rt_wnd(h)) {
+        uint64_t before = st->active;
         rt_wnd_set_pos(rt_wnd(h), 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW);
-        /* a procedure that keeps WM_CHILDACTIVATE from DefMDIChildProc still gets activated */
+        /* a procedure that keeps WM_CHILDACTIVATE from DefMDIChildProc still gets activated,
+           but not over a document its activation callbacks switched to */
         st = rt_mdi_of(client);
-        if (st && st->active != h && rt_wnd(h)) rt_mdi_activate(client, h);
+        if (st && st->active == before && rt_wnd(h)) rt_mdi_activate(client, h);
     }
     return rt_wnd(h) ? h : 0;
 }
@@ -409,9 +411,15 @@ static void rt_mdi_child_destroying(uint64_t hwnd) {
 }
 
 /* ShowWindow or SetWindowPos showed or hid a document (wnd.c): the window menu lists the
-   visible ones. */
+   visible ones, and hiding the active one activates the next visible one, or none. */
 static void rt_mdi_child_shown(uint64_t hwnd) {
     RtMdi *st = rt_mdi_of_child(hwnd);
+    RtWnd *w = rt_wnd(hwnd);
+    if (st && w && st->active == hwnd && !(w->style & WS_VISIBLE)) {
+        uint64_t z[1], client = st->hwnd;
+        rt_mdi_activate(client, rt_mdi_zorder(st, z, 1, false) == 1 ? z[0] : 0);
+        st = rt_mdi_of(client);
+    }
     if (st) rt_mdi_menu_list(st);
 }
 
