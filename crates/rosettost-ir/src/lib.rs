@@ -809,6 +809,12 @@ fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<A
             "mmap(MAP_ANON | MAP_PRIVATE)",
             "rt_api_virtual_alloc"
         ),
+        ("kernel32.dll", "VirtualAllocEx") => glue!(
+            "kernel32!VirtualAllocEx",
+            Feature::Heap,
+            "VirtualAlloc for this process",
+            "rt_api_virtual_alloc_ex"
+        ),
         ("kernel32.dll", "VirtualFree") => glue!(
             "kernel32!VirtualFree",
             Feature::Heap,

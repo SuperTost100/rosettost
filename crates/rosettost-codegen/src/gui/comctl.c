@@ -455,6 +455,9 @@ static void rt_comctl_register_classes(void) {
 
 static void rt_cc_ensure_classes(void) { pthread_once(&g_builtin_once, rt_builtin_classes_init); }
 
+/* InitMUILanguage(uiLang): the language comctl32 takes its own strings in. They are en-US here,
+   whatever is asked for. */
+RT_GUI_API(rt_api_init_mui_language) { (void)c; }
 RT_GUI_API(rt_api_init_common_controls) { rt_cc_ensure_classes(); GRET(0); }
 /* INITCOMMONCONTROLSEX { dwSize = 8, dwICC }. */
 RT_GUI_API(rt_api_init_common_controls_ex) {

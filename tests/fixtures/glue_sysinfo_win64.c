@@ -16,6 +16,51 @@ HRESULT WINAPI WerGetFlags(HANDLE process, PDWORD flags);
 static WCHAR g_wbuf[1024];
 static char g_buf[1024];
 
+/* Locale names, preferred UI languages, the processor layout and RtlGetNtVersionNumbers. */
+void WINAPI RtlGetNtVersionNumbers(DWORD *major, DWORD *minor, DWORD *build);
+static void locale_names_and_processors(void) {
+    static WCHAR nm[LOCALE_NAME_MAX_LENGTH];
+    check("locale_name_to_lcid", LocaleNameToLCID(L"de-DE", 0) == 0x0407 && LocaleNameToLCID(L"xx-YY", 0) == 0);
+    check("lcid_to_locale_name", LCIDToLocaleName(0x040C, nm, LOCALE_NAME_MAX_LENGTH, 0) == 6 && wseq(nm, L"fr-FR"));
+    check("is_valid_locale_name", IsValidLocaleName(L"en-US") && IsValidLocaleName(L"ja-JP") && !IsValidLocaleName(L"xx-YY"));
+    check("resolve_locale_name", ResolveLocaleName(L"de", nm, LOCALE_NAME_MAX_LENGTH) == 6 && wseq(nm, L"de-DE"));
+    /* L"" is LOCALE_NAME_INVARIANT (LCID 0x7F); NULL is the user default. */
+    check("locale_invariant", LocaleNameToLCID(L"", 0) == LOCALE_INVARIANT && LocaleNameToLCID(NULL, 0) == 0x0409
+          && LCIDToLocaleName(LOCALE_INVARIANT, nm, LOCALE_NAME_MAX_LENGTH, 0) == 1 && nm[0] == 0 && IsValidLocaleName(L""));
+    ULONG num = 0, cch = 0;
+    check("preferred_ui_languages_size", GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num, NULL, &cch) && num == 1 && cch == 7);
+    static WCHAR langs[16];
+    cch = 16;
+    check("preferred_ui_languages", GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &num, langs, &cch) && wseq(langs, L"en-US") && langs[6] == 0);
+    /* The count says how many languages of the list were taken; NULL clears the list. */
+    ULONG set_n = 9;
+    check("set_process_ui_languages", SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, L"en-US\0", &set_n) && set_n == 1
+          && (set_n = 9, SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, L"de-DE\0xx-YY\0en-US\0", &set_n)) && set_n == 2
+          && (set_n = 9, SetProcessPreferredUILanguages(MUI_LANGUAGE_ID, L"0409\0", &set_n)) && set_n == 1
+          && (set_n = 9, SetProcessPreferredUILanguages(MUI_LANGUAGE_NAME, NULL, &set_n)) && set_n == 0);
+    check("set_thread_ui_language", SetThreadUILanguage(0) == 0x0409 && SetThreadUILanguage(0x0407) == 0x0407);
+    DWORD len = 0;
+    SetLastError(0);
+    check_num("lpi_ex_size", !GetLogicalProcessorInformationEx(RelationAll, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len > 0, len);
+    static BYTE lpi[16384];
+    len = sizeof lpi;
+    BOOL ok = GetLogicalProcessorInformationEx(RelationAll, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)lpi, &len);
+    DWORD cores = 0, groups = 0, active = 0, at = 0;
+    unsigned long long bits = 0;
+    while (ok && at < len) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *r = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(lpi + at);
+        if (r->Relationship == RelationProcessorCore) { cores++; bits |= r->Processor.GroupMask[0].Mask; }
+        if (r->Relationship == RelationGroup) { groups++; active = r->Group.GroupInfo[0].ActiveProcessorCount; }
+        at += r->Size;
+    }
+    DWORD logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS), set = 0;
+    for (; bits; bits &= bits - 1) set++;
+    check_num("lpi_ex_layout", ok && cores >= 1 && groups == 1 && active == logical && set == logical, cores);
+    DWORD maj = 0, mnr = 0, bld = 0;
+    RtlGetNtVersionNumbers(&maj, &mnr, &bld);
+    check("rtl_get_nt_version_numbers", maj == 10 && mnr == 0 && (bld & 0xFFFF) == 19045 && (bld >> 28) == 0xF);
+}
+
 /* Appends through a handle of its own with FILE_WRITE_TO_END_OF_FILE. */
 #define APPENDS 4000
 static DWORD WINAPI append_worker(LPVOID arg) {
@@ -289,6 +334,45 @@ void entry(void) {
     /* Virtual memory with real protections. */
     SYSTEM_INFO msi; GetSystemInfo(&msi);
     DWORD psz = msi.dwPageSize;
+    /* Windows' pages are 4 KiB and regions start on 64 KiB boundaries, whatever the host's page
+       size (16 KiB on Apple Silicon). */
+    check_num("page_size_4k", psz == 4096 && msi.dwAllocationGranularity == 65536, psz);
+    /* Each query result is captured before check_num, so a failure prints what the call
+       returned. */
+    MEMORY_BASIC_INFORMATION pmb;
+    memset(&pmb, 0, sizeof(pmb));
+    char *one = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    BOOL got = one && VirtualQuery(one, &pmb, sizeof(pmb));
+    check_num("one_page_region", got && ((ULONG_PTR)one & 0xFFFF) == 0 && pmb.RegionSize == 4096 && pmb.State == MEM_COMMIT,
+              (unsigned long long)pmb.RegionSize);
+    memset(&pmb, 0, sizeof(pmb));
+    got = one && VirtualQuery(one + 4096, &pmb, sizeof(pmb));
+    check_num("past_one_page_is_free", got && pmb.State == MEM_FREE, pmb.State);
+    DWORD pold = 0;
+    SetLastError(0);
+    BOOL pdone = one && VirtualProtect(one + 4096, 4096, PAGE_READONLY, &pold);
+    DWORD perr = GetLastError();
+    check_num("protect_past_region_fails", one && !pdone && perr == ERROR_INVALID_ADDRESS, perr);
+    check("one_page_release", one && VirtualFree(one, 0, MEM_RELEASE));
+    /* Two one-page regions 64 KiB apart leave one free range of 60 KiB between them, host page
+       padding included. */
+    char *pair = (char *)VirtualAlloc(NULL, 0x20000, MEM_RESERVE, PAGE_NOACCESS);
+    char *rlo = NULL, *rhi = NULL;
+    if (pair && VirtualFree(pair, 0, MEM_RELEASE)) {
+        rlo = (char *)VirtualAlloc(pair, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        rhi = (char *)VirtualAlloc(pair + 0x10000, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    }
+    memset(&pmb, 0, sizeof(pmb));
+    got = rlo && rhi && VirtualQuery(rlo + 4096, &pmb, sizeof(pmb));
+    check_num("free_range_between_regions", rlo == pair && rhi == pair + 0x10000 && got && pmb.State == MEM_FREE && pmb.RegionSize == 0x10000 - 4096,
+              (unsigned long long)pmb.RegionSize);
+    if (rlo) VirtualFree(rlo, 0, MEM_RELEASE);
+    if (rhi) VirtualFree(rhi, 0, MEM_RELEASE);
+    char *three = (char *)VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+    memset(&pmb, 0, sizeof(pmb));
+    got = three && VirtualQuery(three, &pmb, sizeof(pmb));
+    check_num("three_page_reservation", got && pmb.RegionSize == 3 * 4096 && pmb.State == MEM_RESERVE, (unsigned long long)pmb.RegionSize);
+    check("three_page_release", three && VirtualFree(three, 0, MEM_RELEASE));
     char *vr = (char *)VirtualAlloc(NULL, 16 * psz, MEM_RESERVE, PAGE_NOACCESS);
     MEMORY_BASIC_INFORMATION mbi;
     check("query_reserved", vr && VirtualQuery(vr, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_RESERVE && mbi.AllocationBase == vr && mbi.RegionSize == 16 * psz);
@@ -297,8 +381,40 @@ void entry(void) {
     check("query_committed", vc == vr + psz && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == psz && mbi.Type == MEM_PRIVATE);
     DWORD oldp = 0;
     check("protect_read_only", VirtualProtect(vc, psz, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY && vc[0] == 42);
-    check("protect_back", VirtualProtect(vc, psz, PAGE_EXECUTE_READWRITE, &oldp) && oldp == PAGE_READONLY);
+    /* The dynamic code policy (ProhibitDynamicCode) refuses executable protections and leaves
+       the old one in place. */
+    SetLastError(0);
+    check_num("protect_executable_blocked", !VirtualProtect(vc, psz, PAGE_EXECUTE_READWRITE, &oldp) && GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED &&
+              VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READONLY, GetLastError());
+    check("protect_back", VirtualProtect(vc, psz, PAGE_READWRITE, &oldp) && oldp == PAGE_READONLY);
     vc[1] = 1;
+    SetLastError(0);
+    check_num("alloc_executable_blocked", !VirtualAlloc(NULL, psz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ) && GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED, GetLastError());
+    char *vx = (char *)VirtualAllocEx(GetCurrentProcess(), NULL, psz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (vx) vx[0] = 7;
+    check("alloc_ex_this_process", vx && vx[0] == 7 && VirtualFree(vx, 0, MEM_RELEASE));
+    SetLastError(0);
+    check_num("alloc_ex_executable_blocked", !VirtualAllocEx(GetCurrentProcess(), NULL, psz, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) &&
+              GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED, GetLastError());
+    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY dcp;
+    dcp.Flags = 0xFFFFFFFFu;
+    check("mitigation_dynamic_code", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &dcp, sizeof dcp) && dcp.Flags == 1 && dcp.ProhibitDynamicCode);
+    PROCESS_MITIGATION_DEP_POLICY dep;
+    check("mitigation_dep", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDEPPolicy, &dep, sizeof dep) && dep.Enable && dep.Permanent);
+    /* ProcessMitigationOptionsMask: the creation option bits this system knows, in one or two
+       ULONG64s. */
+    ULONG64 opts[2] = { 0, 0 };
+    BOOL opts_ok = GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, opts, sizeof opts);
+    check("mitigation_options_mask", opts_ok && (opts[0] & PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_MASK) == PROCESS_CREATION_MITIGATION_POLICY_PROHIBIT_DYNAMIC_CODE_MASK &&
+          (opts[0] & PROCESS_CREATION_MITIGATION_POLICY_DEP_ENABLE) && (opts[1] & PROCESS_CREATION_MITIGATION_POLICY2_CET_USER_SHADOW_STACKS_MASK));
+    ULONG64 opts1 = 0;
+    check("mitigation_options_mask_one_word", GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, &opts1, sizeof opts1) && opts1 == opts[0]);
+    SetLastError(0);
+    BOOL opts_odd = GetProcessMitigationPolicy(GetCurrentProcess(), ProcessMitigationOptionsMask, opts, 12);
+    DWORD opts_err = GetLastError();
+    check_num("mitigation_options_mask_bad_size", !opts_odd && opts_err == ERROR_INVALID_PARAMETER, opts_err);
+    SetLastError(0);
+    check_num("mitigation_wrong_size", !GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &dep, sizeof dep) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
     SetLastError(0);
     check_num("protect_reserved_fails", !VirtualProtect(vr + 4 * psz, psz, PAGE_READWRITE, &oldp) && GetLastError() == ERROR_INVALID_ADDRESS, GetLastError());
     check("decommit", VirtualFree(vc, psz, MEM_DECOMMIT) && VirtualQuery(vc, &mbi, sizeof(mbi)) && mbi.State == MEM_RESERVE);
@@ -426,5 +542,6 @@ void entry(void) {
         check_num("binary_type_fifo", !GetBinaryTypeA("binary_type_fifo", &kind) && GetLastError() == ERROR_BAD_EXE_FORMAT, GetLastError());
     }
 
+    locale_names_and_processors();
     finish("glue_sysinfo");
 }

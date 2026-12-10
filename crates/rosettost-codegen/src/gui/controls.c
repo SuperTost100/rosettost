@@ -188,6 +188,185 @@ static bool rt_wnd_sb_rect(RtWnd *w, int bar, RtRect *out) {
     return true;
 }
 
+/* ---- the title bar and sizing border of a child window (geometry and hit codes: wnd.c) ---- */
+static bool rt_dfc_caption(uint64_t hdc, RtRect r, uint32_t st); /* user2.c */
+
+/* The system command of a title-bar button (HTCLOSE, HTMAXBUTTON, HTMINBUTTON), or 0 while
+   that button is disabled. */
+static uint32_t rt_child_caption_cmd(RtWnd *w, int hit) {
+    switch (hit) {
+    case 20: return rt_sysmenu_item_enabled(w->hwnd, 0xF060u) ? 0xF060u : 0;             /* SC_CLOSE */
+    case 9: return !(w->style & WS_MAXIMIZEBOX) ? 0 : w->maximized ? 0xF120u : 0xF030u; /* SC_RESTORE, SC_MAXIMIZE */
+    case 8: return !(w->style & WS_MINIMIZEBOX) ? 0 : w->minimized ? 0xF120u : 0xF020u; /* SC_RESTORE, SC_MINIMIZE */
+    default: return 0;
+    }
+}
+/* Paint the bar into `hdc`, a window DC of `w`, with the button whose hit code is `pushed`
+   drawn pressed: COLOR_ACTIVECAPTION and COLOR_CAPTIONTEXT while WM_NCACTIVATE said active,
+   COLOR_INACTIVECAPTION and COLOR_INACTIVECAPTIONTEXT otherwise. */
+static void rt_child_caption_paint(RtWnd *w, uint64_t hdc, int pushed) {
+    RtCaption g;
+    if (!rt_wnd_caption_geom(w, &g)) return;
+    bool on = w->nc_active;
+    rt_hdc_fill_color(hdc, g.bar, rt_sys_color(on ? 2 : 3));
+    if (w->text && w->text[0] && !rt_rect_empty(g.text)) {
+        uint64_t font = rt_gdi_select(hdc, rt_gdi_stock(17)); /* DEFAULT_GUI_FONT */
+        int mode = rt_hdc_bk_mode(hdc, 1);                     /* TRANSPARENT */
+        uint32_t col = rt_hdc_text_color(hdc, rt_sys_color(on ? 9 : 19));
+        RtRect tr = g.text;
+        rt_gdi_draw_text(hdc, w->text, -1, &tr, RT_DT_SINGLELINE | RT_DT_VCENTER | RT_DT_NOPREFIX | RT_DT_END_ELLIPSIS, 0);
+        rt_hdc_text_color(hdc, col);
+        rt_hdc_bk_mode(hdc, mode);
+        if (font) rt_gdi_select(hdc, font);
+    }
+    /* DFC_CAPTION glyphs: DFCS_CAPTIONCLOSE 0, MIN 1, MAX 2, RESTORE 3; DFCS_INACTIVE 0x100, DFCS_PUSHED 0x200 */
+    struct { bool shown; RtRect r; int hit; uint32_t glyph; } b[3] = {
+        { g.has_close, g.close, 20, 0 },
+        { g.has_boxes, g.max, 9, w->maximized ? 3u : 2u },
+        { g.has_boxes, g.min, 8, w->minimized ? 3u : 1u },
+    };
+    for (int i = 0; i < 3; i++) {
+        if (!b[i].shown) continue;
+        uint32_t st = b[i].glyph | (rt_child_caption_cmd(w, b[i].hit) ? 0 : 0x100u) | (pushed == b[i].hit ? 0x200u : 0);
+        rt_dfc_caption(hdc, b[i].r, st);
+    }
+}
+static void rt_child_caption_redraw(uint64_t hwnd, int pushed) {
+    RtWnd *w = rt_wnd(hwnd);
+    if (!w || !rt_wnd_visible(w)) return;
+    uint64_t hdc = rt_wnd_get_dc(hwnd, true, NULL, false);
+    if (!hdc) return;
+    rt_child_caption_paint(w, hdc, pushed);
+    rt_wnd_release_dc(hwnd, hdc);
+}
+
+/* The next mouse message, or key-down, of a modal non-client loop on `hwnd`, which holds the
+   capture: its message, wParam and the screen point the cursor was at when it was posted.
+   Other messages are dispatched, as in Windows' move and size loop, so a key-up or a posted
+   message can't keep the loop from waiting for input. False once the window or its capture
+   is gone, and on WM_QUIT, which goes back on the queue for the outer message loop. */
+static bool rt_nc_loop_next(uint64_t hwnd, uint32_t *msg, uint64_t *wp, int *x, int *y) {
+    RtQueue *q = rt_myq();
+    for (;;) {
+        if (!rt_wnd(hwnd) || g_capture != hwnd) return false;
+        uint8_t m[48];
+        if (!rt_peek_once(q, m, 0, 0, 0, RT_PM_REMOVE)) { rt_queue_wait(q, UINT64_MAX, 0, 0, 0); continue; }
+        memcpy(msg, m + 8, 4); memcpy(wp, m + 16, 8);
+        if (*msg == WM_QUIT) {
+            pthread_mutex_lock(&g_q_mu); q->quit = true; q->quit_code = (int)*wp; pthread_mutex_unlock(&g_q_mu);
+            return false;
+        }
+        rt_input_key_update(*msg, *wp);
+        bool mouse = (*msg >= WM_MOUSEMOVE && *msg <= WM_MBUTTONDBLCLK) || (*msg >= WM_NCMOUSEMOVE && *msg <= 0x00A9u);
+        if (!mouse && *msg != WM_KEYDOWN) { rt_translate_message(m); rt_dispatch_message(m, true); continue; }
+        /* a message another thread sent, delivered by the peek, may have closed the window */
+        if (!rt_wnd(hwnd) || g_capture != hwnd) return false;
+        int32_t px, py;
+        memcpy(&px, m + 36, 4); memcpy(&py, m + 40, 4);
+        *x = px; *y = py;
+        return true;
+    }
+}
+static void rt_nc_loop_release(uint64_t hwnd, uint64_t old_capture) {
+    if (g_capture == hwnd) rt_wnd_set_capture(old_capture && rt_wnd(old_capture) ? old_capture : 0);
+}
+
+/* SC_MOVE and SC_SIZE on a child window (DefWindowProc's WM_SYSCOMMAND): the window follows the
+   mouse until the left button goes up, and Escape puts it back. `how` is 0 to move, otherwise
+   the WMSZ_* edge (1 left, 2 right, 3 top, 4 top left, 5 top right, 6 bottom, 7 bottom left,
+   8 bottom right); (x0, y0) is the screen point the drag starts from. The size stays within
+   WM_GETMINMAXINFO's tracking sizes.
+   shortcut: no WM_MOVING or WM_SIZING; send them when an app adjusts its documents' rectangles
+   while they are dragged. */
+static void rt_child_frame_track(RtWnd *w, int how, int x0, int y0) {
+    uint64_t hwnd = w->hwnd, old_capture = g_capture;
+    RtRect start = w->wr;
+    /* MINMAXINFO: ptMinTrackSize at 24, ptMaxTrackSize at 32 (SM_CXMINTRACK ... SM_CYMAXTRACK) */
+    int32_t mmi[10] = { 0, 0, 0, 0, 0, 0, rt_sys_metric(34), rt_sys_metric(35), rt_sys_metric(59), rt_sys_metric(60) };
+    if (how) {
+        rt_msg_send(hwnd, WM_GETMINMAXINFO, 0, (uint64_t)(uintptr_t)mmi, true);
+        if (!rt_wnd(hwnd)) return;
+    }
+    rt_msg_send(hwnd, WM_ENTERSIZEMOVE, 0, 0, true);
+    if (!rt_wnd(hwnd)) return;
+    rt_wnd_set_capture(hwnd);
+    bool left = how == 1 || how == 4 || how == 7, right = how == 2 || how == 5 || how == 8;
+    bool top = how >= 3 && how <= 5, bottom = how >= 6;
+    uint32_t msg; uint64_t wp; int x, y;
+    RtRect r = start;
+    while (rt_nc_loop_next(hwnd, &msg, &wp, &x, &y)) {
+        if (msg == WM_KEYDOWN) {
+            if (wp != 0x1Bu) continue; /* VK_ESCAPE */
+            r = start;
+        } else if (msg == WM_MOUSEMOVE || msg == WM_NCMOUSEMOVE || msg == WM_LBUTTONUP || msg == WM_NCLBUTTONUP) {
+            int dx = x - x0, dy = y - y0;
+            r = start;
+            if (!how) r = rt_rect_offset(start, dx, dy);
+            if (left) r.l += dx;
+            if (right) r.r += dx;
+            if (top) r.t += dy;
+            if (bottom) r.b += dy;
+            if (how) {
+                int cw = RT_MAX(mmi[6], RT_MIN(r.r - r.l, mmi[8])), ch = RT_MAX(mmi[7], RT_MIN(r.b - r.t, mmi[9]));
+                if (left) r.l = r.r - cw; else r.r = r.l + cw;
+                if (top) r.t = r.b - ch; else r.b = r.t + ch;
+            }
+        } else continue;
+        RtWnd *cw = rt_wnd(hwnd);
+        if (cw && (r.l != cw->wr.l || r.t != cw->wr.t || r.r != cw->wr.r || r.b != cw->wr.b))
+            rt_wnd_set_pos(cw, 0, r.l, r.t, r.r - r.l, r.b - r.t, SWP_NOZORDER | SWP_NOACTIVATE);
+        if (msg == WM_KEYDOWN || msg == WM_LBUTTONUP || msg == WM_NCLBUTTONUP) break;
+    }
+    rt_nc_loop_release(hwnd, old_capture);
+    if (rt_wnd(hwnd)) rt_msg_send(hwnd, WM_EXITSIZEMOVE, 0, 0, true);
+}
+
+/* A title-bar button pressed: drawn pressed while the mouse is over it, until the left button
+   goes up. True when it went up over the button. */
+static bool rt_child_button_track(RtWnd *w, int hit) {
+    uint64_t hwnd = w->hwnd, old_capture = g_capture;
+    rt_wnd_set_capture(hwnd);
+    bool over = true, up = false;
+    rt_child_caption_redraw(hwnd, hit);
+    uint32_t msg; uint64_t wp; int x, y;
+    while (rt_nc_loop_next(hwnd, &msg, &wp, &x, &y)) {
+        if (msg == WM_KEYDOWN) { if (wp == 0x1Bu) { over = false; break; } continue; }
+        RtWnd *cw = rt_wnd(hwnd);
+        int sx = 0, sy = 0;
+        rt_wnd_client_to_screen(cw, &sx, &sy);
+        bool now = rt_wnd_child_nc_hit(cw, x - sx + (cw->cr.l - cw->wr.l), y - sy + (cw->cr.t - cw->wr.t)) == hit;
+        if (now != over) { over = now; rt_child_caption_redraw(hwnd, over ? hit : 0); }
+        if (msg == WM_LBUTTONUP || msg == WM_NCLBUTTONUP) { up = true; break; }
+    }
+    rt_nc_loop_release(hwnd, old_capture);
+    rt_child_caption_redraw(hwnd, 0);
+    return up && over && rt_wnd(hwnd);
+}
+
+/* DefWindowProc's WM_NCLBUTTONDOWN and WM_NCLBUTTONDBLCLK on a child's title bar or sizing
+   border. A press brings the window to the top and activates it (WM_CHILDACTIVATE, which an
+   MDI document acts on); then the caption drags it, a border sizes it and a button sends its
+   command when released over it, all as WM_SYSCOMMAND. A double click on the caption
+   maximizes, or restores a maximized or minimized window. False for other hit codes. */
+static bool rt_child_nc_mouse(RtWnd *w, uint32_t msg, int hit, uint64_t lp) {
+    uint64_t hwnd = w->hwnd;
+    bool caption = hit == 2 || hit == 8 || hit == 9 || hit == 20, border = hit >= 10 && hit <= 17;
+    if (!caption && !border) return false;
+    rt_wnd_set_pos(w, 0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); /* HWND_TOP */
+    if (!(w = rt_wnd(hwnd))) return true;
+    if (msg == WM_NCLBUTTONDBLCLK) {
+        if (hit == 2 && (w->style & WS_MAXIMIZEBOX)) rt_msg_send(hwnd, WM_SYSCOMMAND, (w->maximized || w->minimized) ? 0xF120u : 0xF030u, lp, true);
+        return true;
+    }
+    if (hit == 2) rt_msg_send(hwnd, WM_SYSCOMMAND, 0xF012u, lp, true);                    /* SC_MOVE | HTCAPTION */
+    else if (border) rt_msg_send(hwnd, WM_SYSCOMMAND, 0xF000u + (uint32_t)(hit - 9), lp, true); /* SC_SIZE | WMSZ_* */
+    else {
+        uint32_t cmd = rt_child_caption_cmd(w, hit);
+        if (cmd && rt_child_button_track(w, hit)) rt_msg_send(hwnd, WM_SYSCOMMAND, cmd, lp, true);
+    }
+    return true;
+}
+
 static void rt_def_scroll_paint(RtWnd *w) {
     if (!w) return;
     bool any = (w->style & (WS_VSCROLL | WS_HSCROLL)) != 0;
@@ -205,7 +384,17 @@ static void rt_def_scroll_paint(RtWnd *w) {
             rt_hdc_fill_color(hdc, rt_rect(r.l, r.b - 1, r.r, r.b), rt_sys_color(6));
             rt_hdc_fill_color(hdc, rt_rect(r.l, r.t, r.l + 1, r.b), rt_sys_color(6));
             rt_hdc_fill_color(hdc, rt_rect(r.r - 1, r.t, r.r, r.b), rt_sys_color(6));
+            r = rt_rect(r.l + 1, r.t + 1, r.r - 1, r.b - 1);
         }
+        if ((w->style & WS_THICKFRAME) && rt_wnd_is_child(w)) {
+            /* the sizing border: COLOR_ACTIVEBORDER or COLOR_INACTIVEBORDER */
+            uint32_t c = rt_sys_color(w->nc_active ? 10 : 11);
+            rt_hdc_fill_color(hdc, rt_rect(r.l, r.t, r.r, r.t + 3), c);
+            rt_hdc_fill_color(hdc, rt_rect(r.l, r.b - 3, r.r, r.b), c);
+            rt_hdc_fill_color(hdc, rt_rect(r.l, r.t, r.l + 3, r.b), c);
+            rt_hdc_fill_color(hdc, rt_rect(r.r - 3, r.t, r.r, r.b), c);
+        }
+        rt_child_caption_paint(w, hdc, 0);
     }
     RtRect sr;
     if (rt_wnd_sb_rect(w, SB_VERT, &sr)) rt_sb_draw(hdc, sr, true, &w->sb[SB_VERT], 0);
@@ -370,9 +559,10 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
     }
 }
 
-/* DefWindowProc's non-client mouse handling: the scroll bars. */
+/* DefWindowProc's non-client mouse handling: a child's title bar and border, the scroll bars. */
 static uint64_t rt_def_nc_mouse(RtWnd *w, uint32_t msg, uint64_t wp, uint64_t lp) {
     if (msg != WM_NCLBUTTONDOWN && msg != WM_NCLBUTTONDBLCLK) return 0;
+    if (rt_wnd_is_child(w) && rt_child_nc_mouse(w, msg, (int)wp, lp)) return 0;
     int bar = wp == 7 ? SB_VERT : wp == 6 ? SB_HORZ : -1;
     if (bar < 0) {
         if (wp == 2 && !rt_wnd_is_child(w)) { /* HTCAPTION on a top-level popup without a title bar: nothing to drag here */ }

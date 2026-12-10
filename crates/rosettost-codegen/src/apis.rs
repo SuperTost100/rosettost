@@ -180,6 +180,11 @@ pub fn emit_known_api_fn(out: &mut String, sym: &str) {
         "rt_api_virtual_alloc" => {
             "c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9);"
         }
+        // shortcut: only the GetCurrentProcess() pseudo handle reaches this process; any other
+        // handle, one OpenProcess gave for this process included, gets ERROR_ACCESS_DENIED.
+        "rt_api_virtual_alloc_ex" => {
+            "if (c->rcx != ~0ULL) { g_last_error = 5; c->rax = 0; } else c->rax = rt_win_virtual_alloc((void*)(uintptr_t)c->rdx, (size_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         "rt_api_virtual_free" => {
             "c->rax = rt_win_virtual_free((void*)(uintptr_t)c->rcx, (size_t)c->rdx, (uint32_t)c->r8);"
         }

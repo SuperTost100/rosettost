@@ -43,6 +43,32 @@ static bool rt_ver_cond(int cmp, uint32_t cond) {
     default: return false;
     }
 }
+/* GetProcessMitigationPolicy(process, policy, buffer, length) for this process: DEP (0) is on
+   and permanent, ProcessDynamicCodePolicy (2) has ProhibitDynamicCode (see
+   rt_dynamic_code_blocked), and the other policies are off. Every policy is a DWORD of flags
+   except DEP's 8 bytes and the options mask (5). */
+static uint64_t rt_get_process_mitigation_policy(uint64_t process, uint32_t policy, uint8_t *buf, uint64_t len) {
+    if (process != ~0ULL) { g_last_error = 5; return 0; } /* shortcut: this process's pseudo handle only */
+    if (policy > 18) { g_last_error = 87; return 0; }
+    if (policy == 5) {
+        /* ProcessMitigationOptionsMask: the PROCESS_CREATION_MITIGATION_POLICY_* bits that
+           Windows 10 22H2 knows, in one or two ULONG64s: DEP, ATL thunks and SEHOP, every
+           two-bit field of the first word, and the second word's fields up to CET user shadow
+           stacks. rt_win_create_process takes these bits in PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
+           and doesn't apply them. */
+        static const uint64_t mask[2] = { 0x3333333333333307ULL, 0x33333330ULL };
+        if (!buf || (len != 8u && len != 16u)) { g_last_error = 87; return 0; }
+        memcpy(buf, mask, (size_t)len);
+        return 1;
+    }
+    uint64_t need = policy == 0 ? 8u : 4u;
+    if (!buf || len != need) { g_last_error = 87; return 0; }
+    memset(buf, 0, (size_t)need);
+    if (policy == 0) { buf[0] = 1; buf[4] = 1; } /* Enable, Permanent */
+    if (policy == 2) buf[0] = 1;                 /* ProhibitDynamicCode */
+    return 1;
+}
+
 static uint64_t rt_win_verify_version(const uint8_t *info, uint32_t mask, uint64_t cond, bool wide) {
     if (!info || !mask) { g_last_error = 87; return 0; }
     uint32_t base = wide ? 276u : 148u;
@@ -1414,6 +1440,13 @@ static void rt_win_raise_fail_fast(const uint8_t *record) {
     rt_run_exit_hook(); /* puts the terminal back; no guest exit routine runs */
     _exit((int)code);
 }
+
+/* The processors of group 0, the only group: at most 64, as many as a Windows group holds.
+   GetActiveProcessorCount reports the same number. */
+static int rt_group_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)(n > 64 ? 64 : n) : 1;
+}
 "##;
 
 pub const GLUE_LOCALE_EXT_C: &str = r##"
@@ -1748,6 +1781,104 @@ static uint64_t rt_win_compare_ordinal(const uint16_t *a, int32_t na, const uint
         if (x != y) return x < y ? 1 : 3;
     }
     return la == lb ? 2 : la < lb ? 1 : 3;
+}
+
+/* --- Locale names ---
+   The runtime's locale data is en-US, but the names and LCIDs of other locales are fixed facts,
+   so LocaleNameToLCID, LCIDToLocaleName, IsValidLocaleName and ResolveLocaleName know these.
+   shortcut: the common locales only (every language Notepad3 ships among them); take the full
+   NLS table when an app asks for one that's missing. */
+static const struct { const char *name; uint32_t lcid; } g_locale_names[] = {
+    { "en-US", 0x0409 }, { "en-GB", 0x0809 }, { "en-AU", 0x0C09 }, { "en-CA", 0x1009 }, { "af-ZA", 0x0436 },
+    { "ar-SA", 0x0401 }, { "be-BY", 0x0423 }, { "bg-BG", 0x0402 }, { "ca-ES", 0x0403 }, { "cs-CZ", 0x0405 },
+    { "da-DK", 0x0406 }, { "de-DE", 0x0407 }, { "de-AT", 0x0C07 }, { "de-CH", 0x0807 }, { "el-GR", 0x0408 },
+    { "es-ES", 0x0C0A }, { "es-MX", 0x080A }, { "et-EE", 0x0425 }, { "fa-IR", 0x0429 }, { "fi-FI", 0x040B },
+    { "fr-FR", 0x040C }, { "fr-CA", 0x0C0C }, { "he-IL", 0x040D }, { "hi-IN", 0x0439 }, { "hr-HR", 0x041A },
+    { "hu-HU", 0x040E }, { "id-ID", 0x0421 }, { "it-IT", 0x0410 }, { "ja-JP", 0x0411 }, { "ko-KR", 0x0412 },
+    { "lt-LT", 0x0427 }, { "lv-LV", 0x0426 }, { "nb-NO", 0x0414 }, { "nl-NL", 0x0413 }, { "pl-PL", 0x0415 },
+    { "pt-BR", 0x0416 }, { "pt-PT", 0x0816 }, { "ro-RO", 0x0418 }, { "ru-RU", 0x0419 }, { "sk-SK", 0x041B },
+    { "sl-SI", 0x0424 }, { "sr-Latn-RS", 0x241A }, { "sv-SE", 0x041D }, { "th-TH", 0x041E }, { "tr-TR", 0x041F },
+    { "uk-UA", 0x0422 }, { "vi-VN", 0x042A }, { "zh-CN", 0x0804 }, { "zh-TW", 0x0404 }, { "zh-HK", 0x0C04 },
+    { "", 0x007F }, /* LOCALE_NAME_INVARIANT, LOCALE_INVARIANT */
+};
+#define RT_NLOCALE_NAMES (sizeof(g_locale_names) / sizeof(g_locale_names[0]))
+/* The table index of a locale name (NULL, LOCALE_NAME_USER_DEFAULT, is en-US; the empty name is
+   the invariant locale), or -1. */
+static int rt_locale_name_index(const uint16_t *wname) {
+    char n[86];
+    if (!wname) return 0;
+    if (!rt_utf16_to_utf8(wname, n, sizeof(n))) return -1;
+    for (char *p = n; *p; p++) if (*p == '_') *p = '-';
+    for (size_t i = 0; i < RT_NLOCALE_NAMES; i++) if (strcasecmp(n, g_locale_names[i].name) == 0) return (int)i;
+    return -1;
+}
+/* The table index of an LCID; the default and neutral ones are en-US. */
+static int rt_locale_lcid_index(uint32_t lcid) {
+    if (lcid == 0x0400 || lcid == 0x0800 || lcid == 0) return 0; /* LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT, LOCALE_NEUTRAL */
+    for (size_t i = 0; i < RT_NLOCALE_NAMES; i++) if (g_locale_names[i].lcid == lcid) return (int)i;
+    return -1;
+}
+/* Writes `name` as UTF-16 into buf[cap]; the characters with the NUL, or 0 with
+   ERROR_INSUFFICIENT_BUFFER. A NULL buffer with cap 0 asks for the size. */
+static int32_t rt_locale_put(const char *name, uint16_t *buf, int32_t cap) {
+    int32_t need = (int32_t)strlen(name) + 1;
+    if (!buf && cap == 0) return need;
+    if (!buf || cap < need) { g_last_error = 122; return 0; }
+    rt_utf8_to_utf16_n(name, -1, buf, (size_t)cap);
+    return need;
+}
+/* ResolveLocaleName: the locale itself, or for a neutral name ("de") the first specific locale
+   of that language. */
+static int32_t rt_resolve_locale_name(const uint16_t *wname, uint16_t *buf, int32_t cap) {
+    int i = rt_locale_name_index(wname);
+    if (i < 0 && wname) {
+        char n[86];
+        if (!rt_utf16_to_utf8(wname, n, sizeof(n))) return 0;
+        size_t len = strlen(n);
+        for (size_t k = 0; k < RT_NLOCALE_NAMES && i < 0; k++)
+            if (strncasecmp(g_locale_names[k].name, n, len) == 0 && g_locale_names[k].name[len] == '-') i = (int)k;
+    }
+    if (i < 0) { g_last_error = 87; return 0; }
+    return rt_locale_put(g_locale_names[i].name, buf, cap);
+}
+
+/* SetProcessPreferredUILanguages(dwFlags, pwszLanguagesBuffer, pulNumLanguages): the list is
+   names (MUI_LANGUAGE_NAME 8) or hex IDs (MUI_LANGUAGE_ID 4), double-NUL-terminated, and
+   *pulNumLanguages takes how many of its languages are known, at most five; a NULL list clears
+   it and counts 0. shortcut: the list isn't kept, since resources load in en-US either way; keep
+   it for GetProcessPreferredUILanguages when an app reads it back. */
+static uint64_t rt_set_process_ui_languages(uint32_t flags, const uint16_t *list, uint32_t *num) {
+    if ((flags & ~0xCu) || (flags & 0x4u && flags & 0x8u)) { g_last_error = 87; return 0; }
+    uint32_t taken = 0;
+    for (const uint16_t *p = list; p && *p && taken < 5; p += rt_wlen(p) + 1) {
+        if (!(flags & 0x4u)) { taken += rt_locale_name_index(p) >= 0; continue; }
+        uint32_t id = 0;
+        size_t k = 0;
+        for (; p[k]; k++) {
+            uint32_t d = p[k] >= '0' && p[k] <= '9' ? p[k] - '0' : (p[k] | 0x20u) >= 'a' && (p[k] | 0x20u) <= 'f' ? (p[k] | 0x20u) - 'a' + 10 : 16;
+            if (d > 15 || k >= 4) break;
+            id = id * 16 + d;
+        }
+        taken += !p[k] && id && rt_locale_lcid_index(id) >= 0;
+    }
+    if (num) *num = taken;
+    return 1;
+}
+
+/* GetUserPreferredUILanguages(dwFlags, pulNumLanguages, pwszLanguagesBuffer, pcchLanguagesBuffer):
+   one language, en-US, as a name (MUI_LANGUAGE_NAME 8) or a hex ID (MUI_LANGUAGE_ID 4), in a
+   double-NUL-terminated list. */
+static uint64_t rt_get_preferred_ui_languages(uint32_t flags, uint32_t *num, uint16_t *buf, uint32_t *cch) {
+    if (!num || !cch || (flags & 0x4u && flags & 0x8u)) { g_last_error = 87; return 0; }
+    const char *lang = (flags & 0x4u) ? "0409" : "en-US";
+    uint32_t need = (uint32_t)strlen(lang) + 2;
+    *num = 1;
+    if (!buf) { *cch = need; return 1; }
+    if (*cch < need) { *cch = need; g_last_error = 122; return 0; }
+    rt_utf8_to_utf16_n(lang, -1, buf, *cch);
+    buf[need - 1] = 0;
+    *cch = need;
+    return 1;
 }
 "##;
 
@@ -2129,6 +2260,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_ver_set_condition_mask" => {
             "c->rax = rt_ver_set_condition_mask(c->rcx, (uint32_t)c->rdx, (uint8_t)c->r8);"
         }
+        "rt_api_get_process_mitigation_policy" => {
+            "c->rax = rt_get_process_mitigation_policy(c->rcx, (uint32_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, c->r9);"
+        }
         "rt_api_get_product_info" => {
             "if (!rd64(c->rsp + 0x20)) { g_last_error = 87; c->rax = 0; } else { wr32(rd64(c->rsp + 0x20), 0x30u); c->rax = 1; } /* PRODUCT_PROFESSIONAL */"
         }
@@ -2145,7 +2279,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_get_large_page_minimum" => "c->rax = 0; /* no large pages */",
         "rt_api_get_active_processor_count" => {
-            "uint32_t _g = (uint32_t)(uint16_t)c->rcx; long _n = sysconf(_SC_NPROCESSORS_ONLN); if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)(_n > 0 ? _n : 1);"
+            "uint32_t _g = (uint32_t)(uint16_t)c->rcx; if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)rt_group_cpus();"
         }
         "rt_api_get_active_processor_group_count" => "c->rax = 1;",
         "rt_api_get_thread_locale" => "c->rax = g_thread_lcid ? g_thread_lcid : 0x0409u;",
@@ -2446,6 +2580,32 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "int32_t _cap = (int32_t)(uint32_t)c->rdx; size_t _need = 6; if (!c->rcx || _cap < (int32_t)_need) { g_last_error = 122; c->rax = 0; } else { rt_utf8_to_utf16_n(\"en-US\", -1, (uint16_t*)(uintptr_t)c->rcx, (size_t)_cap); c->rax = _need; }"
         }
         "rt_api_get_lang_id" => "c->rax = 0x0409u;",
+        // GetUserPreferredUILanguages(dwFlags, pulNumLanguages, pwszLanguagesBuffer, pcchLanguagesBuffer)
+        "rt_api_get_user_preferred_ui_languages" => {
+            "c->rax = rt_get_preferred_ui_languages((uint32_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, (uint16_t*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9);"
+        }
+        // SetThreadUILanguage(LangId): the language set, or the current one for 0.
+        "rt_api_set_thread_ui_language" => {
+            "c->rax = (uint16_t)c->rcx ? (uint16_t)c->rcx : 0x0409u;"
+        }
+        // SetProcessPreferredUILanguages(dwFlags, pwszLanguagesBuffer, pulNumLanguages)
+        "rt_api_set_process_preferred_ui_languages" => {
+            "c->rax = rt_set_process_ui_languages((uint32_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8);"
+        }
+        // LocaleNameToLCID(lpName, dwFlags), LCIDToLocaleName(Locale, lpName, cchName, dwFlags),
+        // IsValidLocaleName(lpLocaleName), ResolveLocaleName(lpNameToResolve, lpLocaleName, cchLocaleName)
+        "rt_api_locale_name_to_lcid" => {
+            "int _i = rt_locale_name_index((const uint16_t*)(uintptr_t)c->rcx); if (_i < 0) { g_last_error = 87; c->rax = 0; } else c->rax = g_locale_names[_i].lcid;"
+        }
+        "rt_api_lcid_to_locale_name" => {
+            "int _i = rt_locale_lcid_index((uint32_t)c->rcx); if (_i < 0) { g_last_error = 87; c->rax = 0; return; } c->rax = (uint32_t)rt_locale_put(g_locale_names[_i].name, (uint16_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8);"
+        }
+        "rt_api_is_valid_locale_name" => {
+            "c->rax = c->rcx && rt_locale_name_index((const uint16_t*)(uintptr_t)c->rcx) >= 0;"
+        }
+        "rt_api_resolve_locale_name" => {
+            "c->rax = (uint32_t)rt_resolve_locale_name((const uint16_t*)(uintptr_t)c->rcx, (uint16_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8);"
+        }
         "rt_api_compare_string_ordinal" => {
             "c->rax = rt_win_compare_ordinal((const uint16_t*)(uintptr_t)c->rcx, (int32_t)(uint32_t)c->rdx, (const uint16_t*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20) != 0);"
         }

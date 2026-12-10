@@ -1,0 +1,5 @@
+; shlwapi.dll exports that older import libraries only have by ordinal, at Windows' ordinals.
+LIBRARY shlwapi.dll
+EXPORTS
+StrCmpICA @157 NONAME
+StrCmpICW @158 NONAME

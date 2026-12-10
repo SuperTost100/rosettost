@@ -813,6 +813,23 @@ static uint64_t rt_input_hit(RtWnd *top, int sx, int sy, int *hit) {
 
 static uint64_t g_last_click_hwnd = 0;
 
+/* A button pressed over a child window: WM_PARENTNOTIFY to each ancestor, with the point in
+   that ancestor's client coordinates, up to a top-level window or a child with
+   WS_EX_NOPARENTNOTIFY. (An MDI client activates the child clicked this way.) */
+static void rt_input_parent_notify(uint64_t hwnd, uint32_t button_msg) {
+    for (int guard = 0; guard < 64; guard++) {
+        RtWnd *w = rt_wnd(hwnd);
+        if (!w || !rt_wnd_is_child(w) || (w->exstyle & WS_EX_NOPARENTNOTIFY)) return;
+        uint64_t parent = w->parent;
+        RtWnd *p = rt_wnd(parent);
+        if (!p) return;
+        int px = 0, py = 0;
+        rt_wnd_client_to_screen(p, &px, &py);
+        rt_msg_send(parent, WM_PARENTNOTIFY, RT_MAKELONG(button_msg, 0), RT_MAKELONG(g_cursor_x - px, g_cursor_y - py), true);
+        hwnd = parent;
+    }
+}
+
 static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind) {
     if (!top) return;
     NSView *v = (__bridge NSView *)top->ns_view;
@@ -861,6 +878,11 @@ static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind) {
     uint32_t mm = kind == 0 ? WM_MOUSEMOVE : kind == 1 ? WM_LBUTTONDOWN : kind == 2 ? WM_LBUTTONUP : kind == 3 ? WM_RBUTTONDOWN
                 : kind == 4 ? WM_RBUTTONUP : kind == 5 ? WM_MBUTTONDOWN : WM_MBUTTONUP;
     if (!g_capture && tw->tid == (uint32_t)rt_thread_id()) rt_msg_send(target, WM_SETCURSOR, target, RT_MAKELONG(hit, mm), true);
+    if ((kind == 1 || kind == 3 || kind == 5) && hit == 1 && !g_capture && tw->tid == (uint32_t)rt_thread_id()) {
+        rt_input_parent_notify(target, mm);
+        tw = rt_wnd(target);
+        if (!tw) return;
+    }
     if (kind == 1 || kind == 3 || kind == 5) {
         /* activation and focus by click */
         RtWnd *ttop = rt_wnd_top(tw);
