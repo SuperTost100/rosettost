@@ -699,10 +699,10 @@ static void msgbox_help(void) {
    clipboard closes it, and a full format table refuses a new format. */
 static DWORD WINAPI clip_closer(void *p) { (void)p; return (DWORD)CloseClipboard(); }
 static HGLOBAL clip_text(const char *s) {
-    SIZE_T n = 0; while (s[n]) n++;
+    SIZE_T n = (SIZE_T)lstrlenA(s); /* a counting loop becomes a strlen call, which -nostdlib lacks */
     HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, n + 1);
     char *a = (char *)GlobalLock(g);
-    for (SIZE_T i = 0; i <= n; i++) a[i] = s[i];
+    lstrcpyA(a, s);
     GlobalUnlock(g);
     return g;
 }
