@@ -91,10 +91,15 @@ static size_t rt_ws_text(const void *s, bool s_wide, bool out_wide, size_t max_u
     while (n < max_units && b[i]) {
         uint32_t cp = b[i];
         size_t k = 1;
-        if (cp >= 0xC2 && cp <= 0xDF && (b[i + 1] & 0xC0) == 0x80) { cp = ((cp & 0x1F) << 6) | (b[i + 1] & 0x3F); k = 2; }
-        else if (cp >= 0xE0 && cp <= 0xEF && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80) {
+        /* The second byte's range rules out overlong forms (after E0 and F0), the surrogates
+           (after ED) and code points past U+10FFFF (after F4). Only a lead byte reads further,
+           so %.8S of eight ASCII bytes never touches a ninth. */
+        uint8_t b1 = cp >= 0xC2 ? b[i + 1] : 0;
+        bool b1_ok = b1 >= (cp == 0xE0 ? 0xA0 : cp == 0xF0 ? 0x90 : 0x80) && b1 <= (cp == 0xED ? 0x9F : cp == 0xF4 ? 0x8F : 0xBF);
+        if (cp >= 0xC2 && cp <= 0xDF && b1_ok) { cp = ((cp & 0x1F) << 6) | (b1 & 0x3F); k = 2; }
+        else if (cp >= 0xE0 && cp <= 0xEF && b1_ok && (b[i + 2] & 0xC0) == 0x80) {
             cp = ((cp & 0x0F) << 12) | ((b[i + 1] & 0x3Fu) << 6) | (b[i + 2] & 0x3F); k = 3;
-        } else if (cp >= 0xF0 && cp <= 0xF4 && (b[i + 1] & 0xC0) == 0x80 && (b[i + 2] & 0xC0) == 0x80 && (b[i + 3] & 0xC0) == 0x80) {
+        } else if (cp >= 0xF0 && cp <= 0xF4 && b1_ok && (b[i + 2] & 0xC0) == 0x80 && (b[i + 3] & 0xC0) == 0x80) {
             cp = ((cp & 0x07) << 18) | ((b[i + 1] & 0x3Fu) << 12) | ((b[i + 2] & 0x3Fu) << 6) | (b[i + 3] & 0x3F); k = 4;
         }
         if (cp >= 0x10000) {
@@ -113,8 +118,11 @@ static size_t rt_ws_text(const void *s, bool s_wide, bool out_wide, size_t max_u
    take narrow arguments and %S and %C wide ones, the other way round in the wide functions, and
    h or l/w picks one explicitly. %p prints the pointer as zero-padded upper-case hex. An unknown
    type prints its letter and formatting goes on after it (glue_console_apps_win64.c checks
-   that "a%qb" gives "aqb"). A precision limits the characters a string reads, so %.8s never
-   reads a ninth. Returns the characters written without the terminator. */
+   that "a%qb" gives "aqb"). A precision limits the characters a string gives. For a string in
+   the output's own encoding that also limits what is read, so %.8s never reads a ninth; a
+   string in the other encoding can be read further, as %.1S reads both bytes of a two-byte
+   UTF-8 character to give its one UTF-16 unit. Returns the characters written without the
+   terminator. */
 static int rt_wsprintf_core(void *dst, bool wide, const void *fmt, RtWsVa va) {
     /* Narrow output collects bytes in the same buffer. */
     uint16_t buf16[RT_WS_MAX];
