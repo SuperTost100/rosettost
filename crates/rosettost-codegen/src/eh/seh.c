@@ -177,13 +177,14 @@ __attribute__((noreturn)) static void rt_eh_jump(const RtCtx *ctx) {
 #ifdef RT_ARCH_ARM64
     rt_a64_sj_drop_below(limit);
 #endif
-    f->resume = RT_EH_PC(ctx);
+    rt_eh_resume_pc = RT_EH_PC(ctx);
     _longjmp(f->jb, 1); /* pairs with the _setjmp in the lifted function */
 }
 
 void rt_eh_no_resume_label(RtEhFrame *f, uint32_t fn_rva) {
     char at[160];
-    rt_eh_describe(f->resume, at, sizeof(at));
+    (void)f;
+    rt_eh_describe(rt_eh_resume_pc, at, sizeof(at));
     fflush(stdout);
     fprintf(stderr, "[rosettost trap] an exception handler continues at %s, which lifted function fn_%x has no resume point for\n", at, fn_rva);
     rt_run_exit_hook();
@@ -522,7 +523,12 @@ static void rt_eh_unhandled(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ct
         k.kind = RT_EH_CALL_PLAIN;
         k.ctx = ctx;
         int32_t r = (int32_t)(uint32_t)rt_eh_call(c, filter, RT_P2U(ptrs), 0, 0, 0, &k);
-        if (r == -1) return;
+        if (r == -1) {
+            /* RaiseException's documentation: any attempt to continue a noncontinuable
+               exception raises STATUS_NONCONTINUABLE_EXCEPTION, the top-level filter's too. */
+            if (rec->ExceptionFlags & RT_EH_NONCONTINUABLE) rt_eh_raise_status(c, here, RT_STATUS_NONCONTINUABLE, rec);
+            return;
+        }
         if (r == 1) {
             /* The outermost __except handler: unwind every frame, then ExitProcess. */
             uint32_t code = rec->ExceptionCode;
@@ -540,6 +546,9 @@ static void rt_eh_unhandled(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ct
    continue handlers, the top-level filter. Returns when execution continues at ctx. */
 static void rt_eh_dispatch(CpuState *c, uint64_t here, RtExcRec *rec, RtCtx *ctx) {
     int handled = rt_eh_call_vectored(c, &g_eh_veh, rec, ctx);
+    /* RaiseException's documentation: any attempt to continue a noncontinuable exception
+       raises STATUS_NONCONTINUABLE_EXCEPTION, a vectored handler's included. */
+    if (handled && (rec->ExceptionFlags & RT_EH_NONCONTINUABLE)) rt_eh_raise_status(c, here, RT_STATUS_NONCONTINUABLE, rec);
     if (!handled) handled = rt_eh_dispatch_frames(c, here, rec, ctx);
     if (!handled) {
         rt_eh_unhandled(c, here, rec, ctx);
@@ -558,6 +567,9 @@ static void rt_eh_raise(CpuState *c, uint64_t here, RtExcRec *rec) {
 }
 
 static void rt_eh_raise_status(CpuState *c, uint64_t here, uint32_t status, RtExcRec *nested) {
+    /* A handler continued STATUS_NONCONTINUABLE_EXCEPTION itself: raising it again would reach
+       the same handler forever, so the process ends with that status. */
+    if (status == RT_STATUS_NONCONTINUABLE && nested && nested->ExceptionCode == RT_STATUS_NONCONTINUABLE) rt_eh_die(nested);
     RtExcRec r;
     memset(&r, 0, sizeof(r));
     r.ExceptionCode = status;

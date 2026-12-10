@@ -1,10 +1,11 @@
 /* ============================ comctl32: tree view (SysTreeView32) ============================
    Items form a tree under an invisible root. The rows on screen are the items whose
    ancestors are all expanded, in order; `top` is the first row shown. Notifications follow
-   Windows (and Wine's tests of it): TVM_EXPAND notifies only until an item has been
-   expanded once, user expansion always notifies, selecting a hidden item expands its
-   parents, deleting the selection moves it to the next sibling, else the parent, else the
-   previous sibling.
+   Windows: TVM_EXPAND notifies only until an item has been expanded once (the TVIS_EXPANDEDONCE
+   rule in Microsoft's TVM_EXPAND remarks), user expansion always notifies, selecting a hidden
+   item expands its parents, deleting the selection moves it to the next sibling, else the
+   parent, else the previous sibling (gui_comctl_win64.c checks all but the last two
+   fallbacks).
 
    Item handles are table indexes above RT_TV_HBASE, so stale or foreign handles are
    rejected instead of dereferenced.

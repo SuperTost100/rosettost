@@ -246,7 +246,7 @@ fn run_self_checking(tc: &Toolchain, tmp: &Path, src: &str, march: &str, checks:
 }
 
 /// Number of checks in `a64isa_crypto.c`.
-const CRYPTO_CHECKS: usize = 33;
+const CRYPTO_CHECKS: usize = 36;
 
 #[test]
 fn arm64_crypto_extensions_match_test_vectors() {

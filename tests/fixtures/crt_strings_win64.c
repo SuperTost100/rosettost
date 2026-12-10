@@ -45,6 +45,7 @@ int main(void) {
     check_str("strtol no digits end", end, "xyz");
     check("_strtoi64 min", _strtoi64("-9223372036854775808", NULL, 10) == INT64_MIN);
     check("_strtoui64 max", _strtoui64("18446744073709551615", NULL, 10) == UINT64_MAX);
+    check("_strtoui64 negates 2^63", _strtoui64("-9223372036854775808", NULL, 10) == 9223372036854775808ULL);
     check("strtod", strtod("1.5e3xyz", &end) == 1500.0 && strcmp(end, "xyz") == 0);
     {
         wchar_t *wend;

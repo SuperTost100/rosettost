@@ -800,9 +800,23 @@ static int rt_reg_cmp_strs(const void *a, const void *b) {
 
 /* Store names (lowercase) of the immediate subkeys ('k') or values ('v') of `path`, sorted so that
    enumeration indexes are stable. The default value has the empty name, which sorts first. */
+#ifdef RT_ARCH_ARM64
+typedef struct { RtRegStrs *strs; bool ok; } RtRegBuiltinAdd;
+static void rt_reg_add_builtin(const char *entry_key, void *ctx) {
+    RtRegBuiltinAdd *a = (RtRegBuiltinAdd *)ctx;
+    for (size_t i = 0; i < a->strs->n; i++) if (strcmp(a->strs->v[i], entry_key) == 0) return;
+    if (a->ok) a->ok = rt_reg_strs_push(a->strs, entry_key);
+}
+#endif
 static bool rt_reg_children(const char *path, char kind, RtRegStrs *out) {
     RtRegStrs all = {0};
     if (!rt_reg_store_list(&all)) { rt_reg_strs_free(&all); return false; }
+#ifdef RT_ARCH_ARM64
+    /* The read-only CPU description is listed with the stored entries. */
+    RtRegBuiltinAdd add = { &all, true };
+    rt_a64_reg_builtin_each(rt_reg_add_builtin, &add);
+    if (!add.ok) { rt_reg_strs_free(&all); return false; }
+#endif
     char pfx[1100], def_key[1100];
     if (kind == 'k') snprintf(pfx, sizeof(pfx), "k:%s/", path);
     else snprintf(pfx, sizeof(pfx), "v:%s\t", path);

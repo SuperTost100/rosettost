@@ -858,24 +858,24 @@ typedef struct RtSjEntry {
     jmp_buf env;
     struct RtSjEntry *next;
 } RtSjEntry;
-static _Thread_local RtSjFrame *g_sj_top = NULL;
+static _Thread_local volatile RtSjFrame *g_sj_top = NULL;
 
-static void rt_sj_drop_entries(RtSjFrame *f) {
+static void rt_sj_drop_entries(volatile RtSjFrame *f) {
     RtSjEntry *e = f->entries;
     while (e) { RtSjEntry *n = e->next; free(e); e = n; }
     f->entries = NULL;
 }
 /* Remove an older registration of the same guest jmp_buf on this thread. */
 static void rt_sj_forget_buf(uint64_t buf) {
-    for (RtSjFrame *f = g_sj_top; f; f = f->outer) {
-        RtSjEntry **pp = &f->entries;
+    for (volatile RtSjFrame *f = g_sj_top; f; f = f->outer) {
+        RtSjEntry *volatile *pp = &f->entries;
         while (*pp) {
             if ((*pp)->guest_buf == buf) { RtSjEntry *dead = *pp; *pp = dead->next; free(dead); return; }
             pp = &(*pp)->next;
         }
     }
 }
-jmp_buf *rt_sj_prepare(CpuState *c, RtSjFrame *frame) {
+jmp_buf *rt_sj_prepare(CpuState *c, volatile RtSjFrame *frame) {
 #ifdef RT_ARCH_ARM64
     uint64_t buf = c->x[0];
 #elif defined(RT_ARCH_X86)
@@ -908,10 +908,10 @@ jmp_buf *rt_sj_prepare(CpuState *c, RtSjFrame *frame) {
     c->rax = 0;
     return &e->env;
 }
-void rt_sj_frame_end(RtSjFrame *frame) {
+void rt_sj_frame_end(volatile RtSjFrame *frame) {
     if (!frame->active) return;
     /* Normally the top frame; after a longjmp skipped frames above it they were already popped. */
-    RtSjFrame **pp = &g_sj_top;
+    volatile RtSjFrame *volatile *pp = &g_sj_top;
     while (*pp && *pp != frame) pp = &(*pp)->outer;
     if (*pp) *pp = frame->outer;
     rt_sj_drop_entries(frame);
@@ -920,7 +920,7 @@ void rt_sj_frame_end(RtSjFrame *frame) {
 /* Frames deeper on the native stack than `limit` are gone: an exception resumed an outer frame. */
 __attribute__((unused)) static void rt_sj_drop_below(const void *limit) {
     while (g_sj_top && (g_sj_top->low ? g_sj_top->low : (const void *)g_sj_top) < limit) {
-        RtSjFrame *f = g_sj_top;
+        volatile RtSjFrame *f = g_sj_top;
         g_sj_top = f->outer;
         rt_sj_drop_entries(f);
         f->active = 0;
@@ -929,7 +929,7 @@ __attribute__((unused)) static void rt_sj_drop_below(const void *limit) {
 #ifdef RT_ARCH_X86
 /* The SEH registration that headed fs:[0] when the setjmp of `buf` ran. */
 static int rt_sj_saved_fs0(uint64_t buf, uint32_t *fs0) {
-    for (RtSjFrame *f = g_sj_top; f; f = f->outer)
+    for (volatile RtSjFrame *f = g_sj_top; f; f = f->outer)
         for (RtSjEntry *e = f->entries; e; e = e->next)
             if (e->guest_buf == buf) { *fs0 = (uint32_t)e->gpr[9]; return 1; }
     return 0;
@@ -937,8 +937,8 @@ static int rt_sj_saved_fs0(uint64_t buf, uint32_t *fs0) {
 #endif
 static void rt_sj_longjmp(uint64_t buf, int val) {
     RtSjEntry *hit = NULL;
-    RtSjFrame *owner = NULL;
-    for (RtSjFrame *f = g_sj_top; f && !hit; f = f->outer) {
+    volatile RtSjFrame *owner = NULL;
+    for (volatile RtSjFrame *f = g_sj_top; f && !hit; f = f->outer) {
         for (RtSjEntry *e = f->entries; e; e = e->next) {
             if (e->guest_buf == buf) { hit = e; owner = f; break; }
         }
@@ -950,7 +950,7 @@ static void rt_sj_longjmp(uint64_t buf, int val) {
     }
     /* Frames above the target are being unwound: forget them and what they registered. */
     while (g_sj_top && g_sj_top != owner) {
-        RtSjFrame *f = g_sj_top;
+        volatile RtSjFrame *f = g_sj_top;
         g_sj_top = f->outer;
         rt_sj_drop_entries(f);
         f->active = 0;
