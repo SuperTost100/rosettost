@@ -927,7 +927,9 @@ static void rt_x86_region_set_state(uint32_t va, uint32_t len, uint32_t state) {
     for (size_t i = 0; i < g_x86_nregions; i++) {
         RtX86Region r = g_x86_regions[i];
         uint32_t rend = r.va + r.len;
-        if (rend <= va || r.va >= end || r.state == state) continue;
+        /* A split can leave an empty record behind the one it inserts: skip it, or the loop
+           would split it again forever. */
+        if (r.len == 0 || rend <= va || r.va >= end || r.state == state) continue;
         uint32_t a = r.va > va ? r.va : va, b = rend < end ? rend : end;
         /* Split r into [r.va, a), [a, b) and [b, rend). */
         g_x86_regions[i].len = a - r.va;

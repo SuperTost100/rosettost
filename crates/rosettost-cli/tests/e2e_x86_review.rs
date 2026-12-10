@@ -174,7 +174,7 @@ fn x86_virtual_protect_alloc_ex_resume_thread_and_overlapped_result() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "protect=3111 alloc_ex=6111 resume=41 overlapped=5111"
+        "protect=3111 alloc_ex=8111 resume=41 overlapped=5111 recommit=6111 restart=71"
     );
     let _ = fs::remove_dir_all(&dir);
 }

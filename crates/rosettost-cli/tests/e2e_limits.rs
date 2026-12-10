@@ -1,6 +1,6 @@
 //! Programs Rosettost can't translate ahead of time must fail with an explanation, not crash:
-//! code generated at run time (JIT compilers), packed executables and Go programs. Each fixture
-//! in `tests/fixtures/limit_*.c` is cross-compiled with MinGW.
+//! code generated at run time (JIT compilers), packed executables, and Go code without a Go
+//! function table. Each fixture in `tests/fixtures/limit_*.c` is cross-compiled with MinGW.
 
 mod common;
 
@@ -210,13 +210,17 @@ fn a_packer_section_name_alone_only_warns() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A packed or Go companion DLL blocks the program too, and the message names the DLL.
+/// A packed companion DLL, or one with Go code but no Go function table, blocks the program
+/// too, and the message names the DLL.
 #[test]
-fn packed_and_go_dlls_are_named() {
+fn packed_and_tableless_go_dlls_are_named() {
     let tmp = fresh_dir("dlls");
     for (define, want) in [
         ("-DPACKED_DLL", "limitlib.dll is packed with UPX"),
-        ("-DGO_DLL", "limitlib.dll has Go code"),
+        (
+            "-DGO_DLL",
+            "Go 1.18 or later is needed (limitlib.dll has Go code)",
+        ),
     ] {
         let Some(_) = build(
             &tmp,
@@ -250,20 +254,24 @@ fn packed_and_go_dlls_are_named() {
 }
 
 #[test]
-fn go_programs_are_refused_with_the_reason() {
+fn go_programs_are_recognized_by_their_build_information() {
     let tmp = fresh_dir("go");
     let Some(exe) = build_exe(&tmp, "limit_go_marker_win64") else {
         return;
     };
+    // The record alone, without a Go function table, is refused with the reason. Real Go
+    // programs, which have both, run (e2e_go).
     let report = text(&rosettost(&["inspect"], &exe, None));
     assert!(
-        report.contains("go_runtime") && report.trim_end().ends_with("Status: BLOCKED"),
+        report.contains("go_runtime")
+            && report.contains("go_no_function_table")
+            && report.trim_end().ends_with("Status: BLOCKED"),
         "{report}"
     );
     let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&tmp.join("go")));
     let msg = text(&conv);
     assert!(
-        !conv.status.success() && msg.contains("Go programs are not supported yet"),
+        !conv.status.success() && msg.contains("Go 1.18 or later is needed: no Go function table"),
         "{msg}"
     );
 

@@ -256,6 +256,45 @@ int main(void) {
         check_str("freopen read data", rb, "xyz");
         if (g) fclose(g);
     }
+    /* freopen with "w+" truncates an existing file and creates a missing one. */
+    {
+        f = fopen("frw.txt", "w");
+        fputs("old contents", f);
+        fclose(f);
+        f = fopen("fr_other.txt", "w");
+        FILE *g = freopen("frw.txt", "w+", f);
+        check("freopen w+", g == f);
+        check_int("freopen w+ truncates", file_size("frw.txt"), 0);
+        if (g) fclose(g);
+        remove("frw_new.txt");
+        f = fopen("fr_other.txt", "w");
+        g = freopen("frw_new.txt", "w+", f);
+        check("freopen w+ creates", g == f && file_size("frw_new.txt") == 0);
+        if (g) fclose(g);
+    }
+    /* freopen_s onto a file another descriptor denies fails and closes the original stream. */
+    {
+        int sh = _sopen("deny.txt", _O_CREAT | _O_RDWR | _O_BINARY, _SH_DENYRW, _S_IREAD | _S_IWRITE);
+        f = fopen("orig.txt", "w");
+        int ofd = f ? _fileno(f) : -1;
+        FILE *g = (FILE *)1;
+        check("freopen_s against _SH_DENYRW fails", f && freopen_s(&g, "deny.txt", "w", f) != 0 && g == NULL);
+        errno = 0;
+        check("freopen_s failure closes the original", ofd >= 0 && _write(ofd, "x", 1) == -1 && errno == EBADF);
+        check_int("the original file is not written", file_size("orig.txt"), 0);
+        _close(sh);
+    }
+    /* _dup2 over a descriptor drops the sharing record of the file it closed. */
+    {
+        int a = _sopen("dupa.txt", _O_CREAT | _O_RDWR | _O_BINARY, _SH_DENYWR, _S_IREAD | _S_IWRITE);
+        int b = _open("dupb.txt", _O_CREAT | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        check_int("_dup2 over a _SH_DENYWR descriptor", _dup2(b, a), 0);
+        f = fopen("dupa.txt", "w");
+        check("fopen after _dup2 closed the denying descriptor", f != NULL);
+        if (f) fclose(f);
+        _close(a);
+        _close(b);
+    }
     /* Seeking drops wide pushback. */
     {
         f = fopen("wp.txt", "w+");

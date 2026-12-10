@@ -246,7 +246,7 @@ fn run_self_checking(tc: &Toolchain, tmp: &Path, src: &str, march: &str, checks:
 }
 
 /// Number of checks in `a64isa_crypto.c`.
-const CRYPTO_CHECKS: usize = 33;
+const CRYPTO_CHECKS: usize = 36;
 
 #[test]
 fn arm64_crypto_extensions_match_test_vectors() {
@@ -314,5 +314,48 @@ fn arm64_kuser_shared_data_matches_the_apis() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_ok("lifted kuser_shared_data", &run);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// vcomp140.dll from Windows ARM64 code: the nine-argument static loop initializers and a fork
+/// with region arguments past x7 take them from the stack, and the reduction's double is in d0.
+#[test]
+fn arm64_openmp_calls_read_stack_arguments() {
+    let tmp = temp_dir("a64_vcomp");
+    let Some(mut tc) = toolchain(&tmp, "arm64_openmp_calls_read_stack_arguments") else {
+        return;
+    };
+    let vcomp = tmp.join("vcomp140_arm64.lib");
+    let lib = Command::new(&tc.lld_link)
+        .arg("/lib")
+        .arg(format!("/def:{}", fixture("glue_vcomp.def").display()))
+        .arg("/machine:arm64")
+        .arg(format!("/out:{}", vcomp.display()))
+        .output()
+        .unwrap();
+    assert_ok("lld-link /lib", &lib);
+    tc.import_libs.push(vcomp);
+    let exe = tmp.join("glue_vcomp_arm64.exe");
+    build_arm64_pe(&tc, &fixture("glue_vcomp_arm64.c"), &exe, &[]);
+    let bin = exe.with_extension("bin");
+    let conv = Command::new(rosettost_bin())
+        .args(["convert", "--host-binary"])
+        .arg(&exe)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert_ok("rosettost convert", &conv);
+    let run = Command::new(&bin)
+        .env("OMP_NUM_THREADS", "4")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        !out.contains("FAIL") && out.ends_with("glue_vcomp_arm64=ok\n"),
+        "output:\n{out}\nstderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_ok("lifted glue_vcomp_arm64", &run);
     let _ = fs::remove_dir_all(&tmp);
 }

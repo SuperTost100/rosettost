@@ -6,10 +6,12 @@
    kernel32 process handle. */
 #include <windows.h>
 #include <process.h>
+#include <io.h>
 #include "crt_common.h"
 
 static int child_main(int argc, char **argv) {
-    /* argv: <argv0> map <handle> | argv0 args... */
+    /* argv: <argv0> map <handle> | <argv0> quiet | argv0 args... */
+    if (argc == 2 && strcmp(argv[1], "quiet") == 0) return 9;
     if (argc == 3 && strcmp(argv[1], "leak") == 0) {
         /* A handle the parent did not make inheritable must not reach this process. */
         HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 16);
@@ -177,6 +179,11 @@ int main(int argc, char **argv) {
     fflush(stdout);
     intptr_t rc = _spawnv(_P_WAIT, self, args);
     check_int("spawnv_wait_exit_code", rc, 5);
+
+    /* 2b. A parent that closed its standard input can still start a child. */
+    _close(0);
+    const char *quiet[] = { "kid", "quiet", NULL };
+    check_int("spawnv_with_stdin_closed", _spawnv(_P_WAIT, self, quiet), 9);
 
     /* 3. A Windows program that is not this one still fails as on a Mac. */
     errno = 0;
