@@ -83,20 +83,6 @@ static void cross_thread(void) {
     SetEvent(g_go_on);
     check_num("reply_message", ok && r == 77, (unsigned long long)r);
 
-    /* UpdateWindow from this thread paints on the worker: it waits until the worker, busy when
-       the window is invalidated, can take the paint */
-    g_hold = CreateEventW(NULL, TRUE, FALSE, NULL);
-    PostMessageW(g_worker_wnd, WM_HOLD, 0, 0);
-    Sleep(50);
-    InvalidateRect(g_worker_wnd, NULL, TRUE);
-    g_paint_tid = 0;
-    HANDLE releaser = CreateThread(NULL, 0, release_hold, NULL, 0, NULL);
-    UpdateWindow(g_worker_wnd);
-    /* the paint is done when UpdateWindow returns */
-    LONG painted_by = g_paint_tid;
-    WaitForSingleObject(releaser, 5000);
-    check_num("update_on_owner", painted_by == (LONG)g_worker_tid, (unsigned long long)painted_by);
-
     /* System messages whose parameters are pointers can't go to another thread without waiting:
        the sender may free the memory before the receiver reads it. */
     SetLastError(0);
@@ -123,6 +109,20 @@ static void cross_thread(void) {
     GetWindowTextW(own, txt, 8);
     check("notify_pointer_own_thread", own_ok && txt[0] == L'b' && txt[1] == 0);
     DestroyWindow(own);
+
+    /* UpdateWindow from this thread paints on the worker: it waits until the worker, busy when
+       the window is invalidated, can take the paint */
+    g_hold = CreateEventW(NULL, TRUE, FALSE, NULL);
+    PostMessageW(g_worker_wnd, WM_HOLD, 0, 0);
+    Sleep(50);
+    InvalidateRect(g_worker_wnd, NULL, TRUE);
+    g_paint_tid = 0;
+    HANDLE releaser = CreateThread(NULL, 0, release_hold, NULL, 0, NULL);
+    UpdateWindow(g_worker_wnd);
+    /* the paint is done when UpdateWindow returns */
+    LONG painted_by = g_paint_tid;
+    WaitForSingleObject(releaser, 5000);
+    check_num("update_on_owner", painted_by == (LONG)g_worker_tid, (unsigned long long)painted_by);
 
     /* a window remembers the instance it was created with */
     check("window_hinstance", (HINSTANCE)GetWindowLongPtrW(g_worker_wnd, GWLP_HINSTANCE) == GetModuleHandleW(NULL));
