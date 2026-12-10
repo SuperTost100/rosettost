@@ -1,6 +1,6 @@
-/* x86 adapters for VirtualProtect, ResumeThread and GetOverlappedResult: each pops its own
- * stdcall arguments and returns what the 32-bit memory and I/O model can honestly report.
- * Also: committing a reserved range again after committing its first page, and
+/* x86 adapters for VirtualProtect, VirtualAllocEx, ResumeThread and GetOverlappedResult: each
+ * pops its own stdcall arguments and returns what the 32-bit memory and I/O model can honestly
+ * report. Also: committing a reserved range again after committing its first page, and
  * GetApplicationRestartSettings with a buffer on the stack (its size is passed by pointer). */
 #define _WIN32_WINNT 0x0600
 #include <windows.h>
@@ -29,6 +29,20 @@ __attribute__((noinline)) int protect(int x) {
     BOOL no_old = VirtualProtect(g_page, sizeof(g_page), PAGE_READWRITE, NULL);
     g_page[0] = 'w'; /* the x86 arena stays writable */
     return keep * 1000 + ok * 100 + (old == PAGE_READWRITE) * 10 + (!no_old && GetLastError() == ERROR_NOACCESS);
+}
+
+/* VirtualAllocEx in this process allocates guest memory; the dynamic code policy refuses an
+   executable one, and another process's handle is refused. */
+__attribute__((noinline)) int alloc_ex(int x) {
+    volatile int keep = x;
+    char *p = VirtualAllocEx(GetCurrentProcess(), NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (p) p[0] = 'w';
+    int rw = p && p[0] == 'w' && VirtualFree(p, 0, MEM_RELEASE);
+    SetLastError(0);
+    int exec = !VirtualAllocEx(GetCurrentProcess(), NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) && GetLastError() == ERROR_DYNAMIC_CODE_BLOCKED;
+    SetLastError(0);
+    int other = !VirtualAllocEx((HANDLE)(ULONG_PTR)0x1234, NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) && GetLastError() == ERROR_ACCESS_DENIED;
+    return keep * 1000 + rw * 100 + exec * 10 + other;
 }
 
 __attribute__((noinline)) int resume(int x) {
@@ -76,6 +90,8 @@ __attribute__((noinline)) int restart(int x) {
 void WINAPI entry(void) {
     ws("protect=");
     wi(protect(3));
+    ws(" alloc_ex=");
+    wi(alloc_ex(8));
     ws(" resume=");
     wi(resume(4));
     ws(" overlapped=");
