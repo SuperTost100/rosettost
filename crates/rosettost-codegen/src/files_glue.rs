@@ -1093,6 +1093,19 @@ static uint64_t rt_win_temp_file_name(const char *dir, const char *prefix, uint3
     return 0;
 }
 
+/* SetSearchPathMode(flags): BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE (1) or ..._DISABLE_...
+   (0x10000); BASE_SEARCH_PATH_PERMANENT (0x8000) goes only with enable and locks safe search
+   on, after which only disabling it fails. Safe search moves the current folder after the
+   system folders, which SearchPath has none of here, so the mode is checked and remembered but
+   changes no lookup. */
+static int g_search_mode_permanent = 0;
+static uint64_t rt_set_search_path_mode(uint32_t flags) {
+    if (flags != 0x1u && flags != 0x8001u && flags != 0x10000u) { g_last_error = 87; return 0; }
+    if (flags == 0x10000u && __atomic_load_n(&g_search_mode_permanent, __ATOMIC_SEQ_CST)) { g_last_error = 5; return 0; }
+    if (flags & 0x8000u) __atomic_store_n(&g_search_mode_permanent, 1, __ATOMIC_SEQ_CST);
+    return 1;
+}
+
 /* SearchPath: a path searches only itself; a bare name searches the program's folder, the current
    directory and PATH. ext is appended when the name has no extension. A native program "tool"
    is found as "tool.exe" (rt_native_exe_alias), under its Windows name. */
@@ -1488,6 +1501,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_search_path_a" => {
             "c->rax = rt_win_search_path((const char*)(uintptr_t)c->rcx, (const char*)(uintptr_t)c->rdx, (const char*)(uintptr_t)c->r8, (uint32_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint64_t*)(uintptr_t)rd64(c->rsp + 0x28), false);"
         }
+        "rt_api_set_search_path_mode" => "c->rax = rt_set_search_path_mode((uint32_t)c->rcx);",
         "rt_api_search_path_w" => {
             "RT_W2U(_path, c->rcx, 0); RT_W2U(_file, c->rdx, 0); RT_W2U(_ext, c->r8, 0); c->rax = rt_win_search_path(_path, _file, _ext, (uint32_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint64_t*)(uintptr_t)rd64(c->rsp + 0x28), true);"
         }

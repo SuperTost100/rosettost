@@ -625,10 +625,28 @@ static bool rt_gui_window_server(void) {
 #endif
 }
 #define RT_HWINSTA 0x7F000C04u
+#define RT_HDESK 0x7F000C08u /* the desktop "Default" in WinSta0, every thread's */
 RT_GUI_API(rt_api_get_process_window_station) { GRET(RT_HWINSTA); }
+/* GetThreadDesktop(tid) for the calling thread, the main thread or a CreateThread thread that
+   has not ended.
+   shortcut: another thread made outside CreateThread counts only for itself; track those
+   threads when a program asks about one. */
+RT_GUI_API(rt_api_get_thread_desktop) {
+    uint32_t tid = GU(0);
+    bool live = tid && (tid == (uint32_t)rt_thread_id() || tid == g_main_tid);
+#ifdef RT_MAX_THREADS
+    pthread_mutex_lock(&g_threads_mu);
+    for (size_t i = 0; tid && i < RT_MAX_THREADS && !live; i++)
+        live = g_threads[i].in_use && !g_threads[i].finished && g_threads[i].win_tid == tid;
+    pthread_mutex_unlock(&g_threads_mu);
+#endif
+    if (!live) { g_last_error = 87; GRET(0); return; }
+    GRET(RT_HDESK);
+}
 /* GetUserObjectInformation(hObj, nIndex, pvInfo, nLength, lpnLengthNeeded) */
 static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_t len, uint8_t *needed, bool wide) {
-    if ((uint32_t)h != RT_HWINSTA || (h >> 32)) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
+    bool desk = (uint32_t)h == RT_HDESK;
+    if (((uint32_t)h != RT_HWINSTA && !desk) || (h >> 32)) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
     uint8_t buf[64];
     uint32_t n;
     const char *text = NULL;
@@ -638,8 +656,8 @@ static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_
         memcpy(buf, f, 12); n = 12;
         break;
     }
-    case 2: text = "WinSta0"; break;       /* UOI_NAME */
-    case 3: text = "WindowStation"; break; /* UOI_TYPE */
+    case 2: text = desk ? "Default" : "WinSta0"; break;       /* UOI_NAME */
+    case 3: text = desk ? "Desktop" : "WindowStation"; break; /* UOI_TYPE */
     case 4: n = 0; break;                  /* UOI_USER_SID: no user is tied to it */
     default: g_last_error = 87; return 0;
     }

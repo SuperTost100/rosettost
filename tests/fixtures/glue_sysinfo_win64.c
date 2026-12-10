@@ -38,6 +38,18 @@ void entry(void) {
     check("version_ex", GetVersionExW((OSVERSIONINFOW *)&vi) && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0 && vi.dwBuildNumber == 19045 && vi.wProductType == VER_NT_WORKSTATION);
     DWORD v = GetVersion();
     check_num("get_version", (v & 0xFF) == 10 && ((v >> 16) & 0xFFFF) == 19045, v);
+    /* SetSearchPathMode: safe search on or off, until a mode is made permanent */
+    SetLastError(0);
+    check_num("search_path_mode_invalid", !SetSearchPathMode(0) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    check("search_path_mode_safe", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE) && SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE));
+    SetLastError(0);
+    check_num("search_path_mode_permanent_disable", !SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    check("search_path_mode_not_locked", SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE));
+    check("search_path_mode_permanent", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
+    check("search_path_mode_permanent_again", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
+    SetLastError(0);
+    check_num("search_path_mode_locked", !SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE) && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
     RTL_OSVERSIONINFOW rv; zero(&rv, sizeof(rv)); rv.dwOSVersionInfoSize = sizeof(rv);
     check("rtl_get_version", RtlGetVersion(&rv) == 0 && rv.dwMajorVersion == 10 && rv.dwBuildNumber == 19045);
     /* The thread locale: SetThreadLocale changes what GetThreadLocale returns on this thread;
@@ -198,6 +210,18 @@ void entry(void) {
     check("resource_data", data && seq(data, "fixture-data"));
     SetLastError(0);
     check_num("missing_resource", FindResourceA(NULL, MAKEINTRESOURCEA(99), (LPCSTR)RT_RCDATA) == NULL && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND, GetLastError());
+    /* an activation context from a manifest resource needs that resource */
+    ACTCTXW ac;
+    zero(&ac, sizeof ac);
+    ac.cbSize = sizeof ac;
+    ac.dwFlags = ACTCTX_FLAG_HMODULE_VALID | ACTCTX_FLAG_RESOURCE_NAME_VALID;
+    ac.hModule = GetModuleHandleW(NULL);
+    ac.lpResourceName = MAKEINTRESOURCEW(2);
+    HANDLE actx = CreateActCtxW(&ac);
+    check("actctx_from_resource", actx != INVALID_HANDLE_VALUE && actx != NULL);
+    if (actx != INVALID_HANDLE_VALUE) ReleaseActCtx(actx);
+    ac.lpResourceName = MAKEINTRESOURCEW(77);
+    check("actctx_missing_resource", CreateActCtxW(&ac) == INVALID_HANDLE_VALUE);
     GetModuleFileNameW(NULL, g_wbuf, 1024);
     DWORD handle = 0, vsize = GetFileVersionInfoSizeW(g_wbuf, &handle);
     static unsigned char vblock[8192];
