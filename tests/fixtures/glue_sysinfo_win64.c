@@ -61,6 +61,20 @@ static void locale_names_and_processors(void) {
     check("rtl_get_nt_version_numbers", maj == 10 && mnr == 0 && (bld & 0xFFFF) == 19045 && (bld >> 28) == 0xF);
 }
 
+/* Appends through a handle of its own with FILE_WRITE_TO_END_OF_FILE. */
+#define APPENDS 4000
+static DWORD WINAPI append_worker(LPVOID arg) {
+    (void)arg;
+    HANDLE h = CreateFileA("append.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    for (int i = 0; i < APPENDS; i++) {
+        IO_STATUS_BLOCK io;
+        LARGE_INTEGER end; end.QuadPart = -1;
+        NtWriteFile(h, NULL, NULL, NULL, &io, (PVOID)"abcd", 4, &end, NULL);
+    }
+    CloseHandle(h);
+    return 0;
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
 
@@ -69,8 +83,27 @@ void entry(void) {
     check("version_ex", GetVersionExW((OSVERSIONINFOW *)&vi) && vi.dwMajorVersion == 10 && vi.dwMinorVersion == 0 && vi.dwBuildNumber == 19045 && vi.wProductType == VER_NT_WORKSTATION);
     DWORD v = GetVersion();
     check_num("get_version", (v & 0xFF) == 10 && ((v >> 16) & 0xFFFF) == 19045, v);
+    /* SetSearchPathMode: safe search on or off, until a mode is made permanent */
+    SetLastError(0);
+    check_num("search_path_mode_invalid", !SetSearchPathMode(0) && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    check("search_path_mode_safe", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE) && SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE));
+    SetLastError(0);
+    check_num("search_path_mode_permanent_disable", !SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT) &&
+              GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    check("search_path_mode_not_locked", SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE));
+    check("search_path_mode_permanent", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
+    check("search_path_mode_permanent_again", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
+    SetLastError(0);
+    check_num("search_path_mode_locked", !SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE) && GetLastError() == ERROR_ACCESS_DENIED, GetLastError());
     RTL_OSVERSIONINFOW rv; zero(&rv, sizeof(rv)); rv.dwOSVersionInfoSize = sizeof(rv);
     check("rtl_get_version", RtlGetVersion(&rv) == 0 && rv.dwMajorVersion == 10 && rv.dwBuildNumber == 19045);
+    /* The thread locale: SetThreadLocale changes what GetThreadLocale returns on this thread;
+       LOCALE_USER_DEFAULT is the user's locale, and an LCID without a language is refused. */
+    check_num("thread_locale_default", GetThreadLocale() == 0x0409, GetThreadLocale());
+    check_num("set_thread_locale", SetThreadLocale(0x0407) && GetThreadLocale() == 0x0407, GetThreadLocale());
+    SetLastError(0);
+    check_num("set_thread_locale_invalid", !SetThreadLocale(0) && GetLastError() == ERROR_INVALID_PARAMETER && GetThreadLocale() == 0x0407, GetLastError());
+    check_num("set_thread_locale_user_default", SetThreadLocale(LOCALE_USER_DEFAULT) && GetThreadLocale() == 0x0409, GetThreadLocale());
     OSVERSIONINFOEXW want; zero(&want, sizeof(want)); want.dwOSVersionInfoSize = sizeof(want);
     want.dwMajorVersion = 6; want.dwMinorVersion = 1;
     DWORDLONG mask = VerSetConditionMask(VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL), VER_MINORVERSION, VER_GREATER_EQUAL);
@@ -222,6 +255,18 @@ void entry(void) {
     check("resource_data", data && seq(data, "fixture-data"));
     SetLastError(0);
     check_num("missing_resource", FindResourceA(NULL, MAKEINTRESOURCEA(99), (LPCSTR)RT_RCDATA) == NULL && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND, GetLastError());
+    /* an activation context from a manifest resource needs that resource */
+    ACTCTXW ac;
+    zero(&ac, sizeof ac);
+    ac.cbSize = sizeof ac;
+    ac.dwFlags = ACTCTX_FLAG_HMODULE_VALID | ACTCTX_FLAG_RESOURCE_NAME_VALID;
+    ac.hModule = GetModuleHandleW(NULL);
+    ac.lpResourceName = MAKEINTRESOURCEW(2);
+    HANDLE actx = CreateActCtxW(&ac);
+    check("actctx_from_resource", actx != INVALID_HANDLE_VALUE && actx != NULL);
+    if (actx != INVALID_HANDLE_VALUE) ReleaseActCtx(actx);
+    ac.lpResourceName = MAKEINTRESOURCEW(77);
+    check("actctx_missing_resource", CreateActCtxW(&ac) == INVALID_HANDLE_VALUE);
     GetModuleFileNameW(NULL, g_wbuf, 1024);
     DWORD handle = 0, vsize = GetFileVersionInfoSizeW(g_wbuf, &handle);
     static unsigned char vblock[8192];
@@ -249,7 +294,28 @@ void entry(void) {
     s = NtReadFile(f, NULL, NULL, NULL, &io, rb, 8, &off, NULL);
     check_num("nt_read_eof", (ULONG)s == 0xC0000011u && io.Information == 0, (ULONG)s);
     check("nt_status_to_dos", RtlNtStatusToDosError((NTSTATUS)0xC0000011) == ERROR_HANDLE_EOF && RtlNtStatusToDosError((NTSTATUS)0xC0000034) == ERROR_FILE_NOT_FOUND);
+    /* ByteOffset FILE_WRITE_TO_END_OF_FILE (-1) appends, wherever the file pointer is. */
+    SetFilePointer(f, 0, NULL, FILE_BEGIN);
+    off.QuadPart = -1;
+    s = NtWriteFile(f, NULL, NULL, NULL, &io, (PVOID)"Z", 1, &off, NULL);
+    off.QuadPart = 0;
+    char all[8] = { 0 };
+    NtReadFile(f, NULL, NULL, NULL, &io, all, 8, &off, NULL);
+    check_num("nt_write_to_end_of_file", s == 0 && io.Information == 7 && seq(all, "ntdataZ"), io.Information);
     CloseHandle(f);
+    {
+        HANDLE ap = CreateFileA("append.bin", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+        HANDLE t1 = CreateThread(NULL, 0, append_worker, NULL, 0, NULL);
+        HANDLE t2 = CreateThread(NULL, 0, append_worker, NULL, 0, NULL);
+        WaitForSingleObject(t1, 60000);
+        WaitForSingleObject(t2, 60000);
+        CloseHandle(t1);
+        CloseHandle(t2);
+        LARGE_INTEGER sz; sz.QuadPart = 0;
+        GetFileSizeEx(ap, &sz);
+        check_num("concurrent_appends_keep_every_write", sz.QuadPart == 2 * APPENDS * 4, (unsigned long long)sz.QuadPart);
+        CloseHandle(ap);
+    }
 
     /* NtQuerySystemInformation: SystemBasicInformation matches GetSystemInfo, a short buffer
        gets STATUS_INFO_LENGTH_MISMATCH and the needed size, and a class it doesn't answer gets

@@ -208,6 +208,388 @@ static uint32_t rt_win_luid_to_index(const uint64_t *luid, uint32_t *index) {
 }
 "##;
 
+/// Address tables (`GetAdaptersAddresses`, `GetUnicastIpAddressTable`, `GetBestRoute2`) over
+/// getifaddrs. x64 and ARM64 layouts only: x86 guests have no adapters for them. Emitted after
+/// the interface table glue.
+pub const GLUE_IPHLP_ADDR_C: &str = r##"
+/* --- iphlpapi addresses: GetAdaptersAddresses, GetUnicastIpAddressTable, GetBestRoute2 --- */
+/* The host's addresses of one interface family, from getifaddrs. */
+typedef struct { unsigned index; int family; struct sockaddr_storage addr; unsigned prefix; } RtIfAddr;
+
+static unsigned rt_mask_prefix(const struct sockaddr *m) {
+    if (!m) return 0;
+    const uint8_t *b; size_t n;
+    if (m->sa_family == AF_INET) { b = (const uint8_t*)&((const struct sockaddr_in*)(const void*)m)->sin_addr; n = 4; }
+    else if (m->sa_family == AF_INET6) { b = (const uint8_t*)&((const struct sockaddr_in6*)(const void*)m)->sin6_addr; n = 16; }
+    else return 0;
+    unsigned p = 0;
+    for (size_t i = 0; i < n; i++) for (int k = 7; k >= 0; k--) { if (b[i] & (1u << k)) p++; else return p; }
+    return p;
+}
+
+/* Every IPv4 and IPv6 address of the host's interfaces (family 0: both). Returns the count. */
+static int rt_if_addrs(int family, RtIfAddr **out) {
+    *out = NULL;
+    struct ifaddrs *ifa = NULL;
+    if (getifaddrs(&ifa) != 0) return -1;
+    int cap = 16, n = 0;
+    RtIfAddr *v = (RtIfAddr*)calloc((size_t)cap, sizeof(RtIfAddr));
+    for (struct ifaddrs *a = ifa; a && v; a = a->ifa_next) {
+        if (!a->ifa_addr || (a->ifa_addr->sa_family != AF_INET && a->ifa_addr->sa_family != AF_INET6)) continue;
+        if (family && a->ifa_addr->sa_family != family) continue;
+        unsigned idx = if_nametoindex(a->ifa_name);
+        if (!idx) continue;
+        if (n == cap) {
+            RtIfAddr *nv = (RtIfAddr*)realloc(v, sizeof(RtIfAddr) * (size_t)cap * 2);
+            if (!nv) break;
+            v = nv; cap *= 2;
+        }
+        RtIfAddr *e = &v[n++];
+        memset(e, 0, sizeof(*e));
+        e->index = idx;
+        e->family = a->ifa_addr->sa_family;
+        memcpy(&e->addr, a->ifa_addr, a->ifa_addr->sa_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6));
+        e->prefix = rt_mask_prefix(a->ifa_netmask);
+    }
+    freeifaddrs(ifa);
+    if (!v) { errno = ENOMEM; return -1; }
+    *out = v;
+    return n;
+}
+
+/* A host IPv4 or IPv6 address as a Windows SOCKADDR_INET (28 bytes). */
+static void rt_sockaddr_inet(const struct sockaddr_storage *a, uint8_t out[28]) {
+    memset(out, 0, 28);
+    int32_t len = 28;
+    rt_sa_to_win((const struct sockaddr*)(const void*)a, out, &len);
+}
+
+static int rt_win_af(int32_t fam) { return fam == 0 ? 0 : fam == 2 ? AF_INET : fam == 23 ? AF_INET6 : -1; }
+
+/* /etc/resolv.conf's name servers, the host's resolver configuration on Linux and macOS. */
+static int rt_dns_servers(struct sockaddr_storage *out, int max) {
+    FILE *f = fopen("/etc/resolv.conf", "r");
+    if (!f) return 0;
+    char line[256];
+    int n = 0;
+    while (n < max && fgets(line, sizeof(line), f)) {
+        char addr[128];
+        if (sscanf(line, " nameserver %127s", addr) != 1) continue;
+        memset(&out[n], 0, sizeof(out[n]));
+        struct sockaddr_in *s4 = (struct sockaddr_in*)(void*)&out[n];
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6*)(void*)&out[n];
+        char *pct = strchr(addr, '%');
+        if (pct) *pct = 0;
+        if (inet_pton(AF_INET, addr, &s4->sin_addr) == 1) { s4->sin_family = AF_INET; n++; }
+        else if (inet_pton(AF_INET6, addr, &s6->sin6_addr) == 1) { s6->sin6_family = AF_INET6; n++; }
+    }
+    fclose(f);
+    return n;
+}
+
+/* IP_ADAPTER_ADDRESSES_LH and the lists hanging off it, x64 layout. */
+#define RT_GAA_SIZE 448u
+#define RT_GAA_UNICAST_SIZE 64u
+#define RT_GAA_ADDR_SIZE 32u   /* anycast, multicast, DNS server and gateway entries */
+#define RT_GAA_PREFIX_SIZE 40u
+
+/* A bump allocator over the caller's buffer that counts what it would need. */
+typedef struct { uint8_t *buf; size_t cap, used; } RtBump;
+static uint8_t *rt_bump(RtBump *b, size_t n, size_t align) {
+    size_t at = (b->used + align - 1) & ~(align - 1);
+    b->used = at + n;
+    if (!b->buf || b->used > b->cap) return NULL;
+    memset(b->buf + at, 0, n);
+    return b->buf + at;
+}
+static uint64_t rt_bump_wstr(RtBump *b, const char *s) {
+    size_t n = strlen(s);
+    uint16_t *w = (uint16_t*)(void*)rt_bump(b, (n + 1) * 2, 2);
+    if (!w) return 0;
+    for (size_t i = 0; i <= n; i++) w[i] = (uint8_t)s[i];
+    return (uint64_t)(uintptr_t)w;
+}
+static uint64_t rt_bump_sockaddr(RtBump *b, const struct sockaddr_storage *a, uint32_t *len) {
+    *len = a->ss_family == AF_INET ? 16u : 28u;
+    uint8_t *p = rt_bump(b, 28, 8);
+    if (!p) return 0;
+    int32_t l = 28;
+    rt_sa_to_win((const struct sockaddr*)(const void*)a, p, &l);
+    return (uint64_t)(uintptr_t)p;
+}
+static void rt_put64(uint8_t *p, size_t off, uint64_t v) { if (p) memcpy(p + off, &v, 8); }
+static void rt_put32(uint8_t *p, size_t off, uint32_t v) { if (p) memcpy(p + off, &v, 4); }
+
+/* GetAdaptersAddresses(Family, Flags, Reserved, AdapterAddresses, SizePointer): one entry per
+   host interface with its unicast addresses (and their prefixes with GAA_FLAG_INCLUDE_PREFIX)
+   and the resolver's name servers; ERROR_BUFFER_OVERFLOW with the size needed when the buffer
+   is too small, ERROR_NO_DATA when no interface has an address of the family.
+   shortcut: anycast and multicast lists, gateways (GAA_FLAG_INCLUDE_GATEWAYS) and WINS servers
+   are empty, link speeds are zero, and every interface but loopback lists the same name
+   servers; read the routing table and the per-service DNS configuration if an app needs them. */
+static uint32_t rt_win_get_adapters_addresses(int32_t wfam, uint32_t flags, uint8_t *buf, uint32_t *size) {
+    int fam = rt_win_af(wfam);
+    if (!size || fam < 0) return 87u;
+    RtIface *ifs = NULL;
+    int nif = rt_ifaces(&ifs);
+    if (nif < 0) return 8u;
+    RtIfAddr *addrs = NULL;
+    int naddr = rt_if_addrs(fam, &addrs);
+    if (naddr < 0) { free(ifs); return 8u; }
+    struct sockaddr_storage dns[8];
+    int ndns = (flags & 0x8u) ? 0 : rt_dns_servers(dns, 8);
+    RtBump b = { buf, buf ? *size : 0, 0 };
+    uint8_t *prev = NULL;
+    int listed = 0;
+    for (int i = 0; i < nif; i++) {
+        const RtIface *f = &ifs[i];
+        int count = 0;
+        bool has4 = false, has6 = false;
+        for (int k = 0; k < naddr; k++) if (addrs[k].index == f->index) { count++; if (addrs[k].family == AF_INET) has4 = true; else has6 = true; }
+        if (!count && !(flags & 0x100u)) continue; /* GAA_FLAG_INCLUDE_ALL_INTERFACES */
+        uint8_t *e = rt_bump(&b, RT_GAA_SIZE, 8);
+        listed++;
+        if (prev) rt_put64(prev, 8, (uint64_t)(uintptr_t)e);
+        prev = e;
+        bool loop = (f->flags & IFF_LOOPBACK) != 0;
+        rt_put32(e, 0, RT_GAA_SIZE);
+        rt_put32(e, 4, has4 ? f->index : 0);
+        char *an = (char*)rt_bump(&b, strlen(f->name) + 1, 1);
+        if (an) strcpy(an, f->name);
+        rt_put64(e, 16, (uint64_t)(uintptr_t)an);
+        if (!(flags & 0x1u)) { /* not GAA_FLAG_SKIP_UNICAST */
+            uint8_t *uprev = NULL;
+            for (int k = 0; k < naddr; k++) {
+                if (addrs[k].index != f->index) continue;
+                uint8_t *u = rt_bump(&b, RT_GAA_UNICAST_SIZE, 8);
+                uint32_t sl = 0;
+                uint64_t sa = rt_bump_sockaddr(&b, &addrs[k].addr, &sl);
+                if (uprev) rt_put64(uprev, 8, (uint64_t)(uintptr_t)u); else rt_put64(e, 24, (uint64_t)(uintptr_t)u);
+                uprev = u;
+                rt_put32(u, 0, RT_GAA_UNICAST_SIZE);
+                rt_put32(u, 4, loop ? 0u : 1u);          /* IP_ADAPTER_ADDRESS_DNS_ELIGIBLE */
+                rt_put64(u, 16, sa);
+                rt_put32(u, 24, sl);
+                rt_put32(u, 32, 1u);                     /* IpPrefixOriginManual */
+                rt_put32(u, 36, 1u);                     /* IpSuffixOriginManual */
+                rt_put32(u, 40, 4u);                     /* IpDadStatePreferred */
+                rt_put32(u, 44, 0xFFFFFFFFu);            /* lifetimes: infinite */
+                rt_put32(u, 48, 0xFFFFFFFFu);
+                rt_put32(u, 52, 0xFFFFFFFFu);
+                if (u) u[56] = (uint8_t)addrs[k].prefix;
+            }
+        }
+        if (!loop && ndns) {
+            uint8_t *dprev = NULL;
+            for (int k = 0; k < ndns; k++) {
+                if (fam && dns[k].ss_family != fam) continue;
+                uint8_t *d = rt_bump(&b, RT_GAA_ADDR_SIZE, 8);
+                uint32_t sl = 0;
+                uint64_t sa = rt_bump_sockaddr(&b, &dns[k], &sl);
+                if (dprev) rt_put64(dprev, 8, (uint64_t)(uintptr_t)d); else rt_put64(e, 48, (uint64_t)(uintptr_t)d);
+                dprev = d;
+                rt_put32(d, 0, RT_GAA_ADDR_SIZE);
+                rt_put64(d, 16, sa);
+                rt_put32(d, 24, sl);
+            }
+        }
+        rt_put64(e, 56, rt_bump_wstr(&b, ""));                 /* DnsSuffix */
+        rt_put64(e, 64, rt_bump_wstr(&b, f->name));            /* Description */
+        rt_put64(e, 72, (flags & 0x20u) ? 0 : rt_bump_wstr(&b, f->name)); /* FriendlyName */
+        if (e) { memcpy(e + 80, f->mac, f->mac_len > 8 ? 8 : f->mac_len); }
+        rt_put32(e, 88, f->mac_len > 8 ? 8 : f->mac_len);
+        rt_put32(e, 92, (loop ? 0u : 1u) | (has4 ? 0x80u : 0u) | (has6 ? 0x100u : 0u)); /* DDNS, IPV4/IPV6_ENABLED */
+        uint32_t mtu = 0;
+        int s = socket(AF_INET, SOCK_DGRAM, 0);
+        if (s >= 0) {
+            struct ifreq ifr;
+            memset(&ifr, 0, sizeof(ifr));
+            snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", f->name);
+            if (ioctl(s, SIOCGIFMTU, &ifr) == 0) mtu = (uint32_t)ifr.ifr_mtu;
+            close(s);
+        }
+        rt_put32(e, 96, mtu);
+        rt_put32(e, 100, loop ? RT_IF_TYPE_LOOPBACK : RT_IF_TYPE_ETHERNET);
+        rt_put32(e, 104, ((f->flags & IFF_UP) && (f->flags & IFF_RUNNING)) ? 1u : 2u); /* IfOperStatusUp/Down */
+        rt_put32(e, 108, has6 ? f->index : 0);
+        for (int z = 0; z < 16; z++) rt_put32(e, 112 + 4 * (size_t)z, z == 1 || z == 2 ? f->index : 0); /* link and subnet zones */
+        if (flags & 0x10u) { /* GAA_FLAG_INCLUDE_PREFIX: the on-link prefix of each address */
+            uint8_t *pprev = NULL;
+            for (int k = 0; k < naddr; k++) {
+                if (addrs[k].index != f->index) continue;
+                struct sockaddr_storage net = addrs[k].addr;
+                uint8_t *ab = net.ss_family == AF_INET ? (uint8_t*)&((struct sockaddr_in*)(void*)&net)->sin_addr
+                                                       : (uint8_t*)&((struct sockaddr_in6*)(void*)&net)->sin6_addr;
+                size_t nb = net.ss_family == AF_INET ? 4 : 16;
+                for (size_t bit = addrs[k].prefix; bit < nb * 8; bit++) ab[bit / 8] &= (uint8_t)~(0x80u >> (bit % 8));
+                if (net.ss_family == AF_INET6) ((struct sockaddr_in6*)(void*)&net)->sin6_scope_id = 0;
+                uint8_t *p = rt_bump(&b, RT_GAA_PREFIX_SIZE, 8);
+                uint32_t sl = 0;
+                uint64_t sa = rt_bump_sockaddr(&b, &net, &sl);
+                if (pprev) rt_put64(pprev, 8, (uint64_t)(uintptr_t)p); else rt_put64(e, 176, (uint64_t)(uintptr_t)p);
+                pprev = p;
+                rt_put32(p, 0, RT_GAA_PREFIX_SIZE);
+                rt_put64(p, 16, sa);
+                rt_put32(p, 24, sl);
+                rt_put32(p, 32, addrs[k].prefix);
+            }
+        }
+        rt_put32(e, 216, loop ? 75u : 25u);          /* Ipv4Metric */
+        rt_put32(e, 220, loop ? 75u : 25u);          /* Ipv6Metric */
+        rt_put64(e, 224, rt_iface_luid(f));
+        rt_put32(e, 248, 1u);                        /* CompartmentId */
+        rt_put32(e, 268, 1u);                        /* NET_IF_CONNECTION_DEDICATED */
+    }
+    free(ifs);
+    free(addrs);
+    if (!listed) return 232u; /* ERROR_NO_DATA */
+    if (!buf || b.used > *size) { *size = (uint32_t)b.used; return 111u; } /* ERROR_BUFFER_OVERFLOW */
+    return 0;
+}
+
+/* MIB_UNICASTIPADDRESS_ROW (80 bytes): Address 0 (SOCKADDR_INET), InterfaceLuid 32,
+   InterfaceIndex 40, PrefixOrigin 44, SuffixOrigin 48, ValidLifetime 52, PreferredLifetime 56,
+   OnLinkPrefixLength 60, SkipAsSource 61, DadState 64, ScopeId 68, CreationTimeStamp 72. The
+   table is NumEntries then the rows from offset 8. */
+#define RT_UNIROW_SIZE 80u
+static void rt_unirow_fill(uint8_t *r, const RtIfAddr *a) {
+    memset(r, 0, RT_UNIROW_SIZE);
+    rt_sockaddr_inet(&a->addr, r);
+    RtIface f;
+    uint64_t luid = rt_iface_find(NULL, a->index, NULL, &f) ? rt_iface_luid(&f) : 0;
+    memcpy(r + 32, &luid, 8);
+    rt_put32(r, 40, a->index);
+    rt_put32(r, 44, 1u); rt_put32(r, 48, 1u);    /* manual prefix and suffix */
+    rt_put32(r, 52, 0xFFFFFFFFu); rt_put32(r, 56, 0xFFFFFFFFu);
+    r[60] = (uint8_t)a->prefix;
+    rt_put32(r, 64, 4u);                         /* IpDadStatePreferred */
+    uint32_t scope = a->family == AF_INET6 ? ((const struct sockaddr_in6*)(const void*)&a->addr)->sin6_scope_id : 0;
+    rt_put32(r, 68, scope);
+}
+
+/* GetUnicastIpAddressTable(Family, Table): ERROR_NOT_FOUND when there is no address. */
+static uint32_t rt_win_get_unicast_table(int32_t wfam, uint8_t *slot) {
+    int fam = rt_win_af(wfam);
+    if (!slot || fam < 0) return 87u;
+    memset(slot, 0, 8);
+    RtIfAddr *v = NULL;
+    int n = rt_if_addrs(fam, &v);
+    if (n < 0) return 8u;
+    if (n == 0) { free(v); return 1168u; }
+    uint8_t *t = (uint8_t*)calloc(1, 8u + (size_t)RT_UNIROW_SIZE * (size_t)n);
+    if (!t) { free(v); return 8u; }
+    uint32_t count = (uint32_t)n;
+    memcpy(t, &count, 4);
+    for (int i = 0; i < n; i++) rt_unirow_fill(t + 8 + (size_t)RT_UNIROW_SIZE * (size_t)i, &v[i]);
+    free(v);
+    uint64_t p = (uint64_t)(uintptr_t)t;
+    memcpy(slot, &p, 8);
+    return 0;
+}
+
+/* GetBestRoute2(InterfaceLuid, InterfaceIndex, SourceAddress, DestinationAddress,
+   AddressSortOptions, BestRoute, BestSourceAddress): the host picks the source address the way
+   it would for a datagram socket connected to the destination, and that address's interface
+   carries the route. An interface (by LUID, or by index when the LUID is NULL) or a source
+   address limits the route to that interface or address; when none fits, or the destination
+   is unreachable, the result is ERROR_NOT_FOUND.
+   shortcut: the route is reported as a host route to the destination with no next hop and
+   metric 0; read the routing table for the real prefix and gateway if an app needs them. */
+static bool rt_same_ip(const struct sockaddr_storage *a, const struct sockaddr_storage *b) {
+    if (a->ss_family != b->ss_family) return false;
+    if (a->ss_family == AF_INET)
+        return memcmp(&((const struct sockaddr_in*)(const void*)a)->sin_addr, &((const struct sockaddr_in*)(const void*)b)->sin_addr, 4) == 0;
+    return memcmp(&((const struct sockaddr_in6*)(const void*)a)->sin6_addr, &((const struct sockaddr_in6*)(const void*)b)->sin6_addr, 16) == 0;
+}
+static bool rt_ip_unspecified(const struct sockaddr_storage *a) {
+    static const uint8_t zero[16];
+    if (a->ss_family == AF_INET) return ((const struct sockaddr_in*)(const void*)a)->sin_addr.s_addr == 0;
+    return memcmp(&((const struct sockaddr_in6*)(const void*)a)->sin6_addr, zero, 16) == 0;
+}
+static uint32_t rt_win_get_best_route2(const uint64_t *want_luid, uint32_t want_index, const uint8_t *want_src,
+                                       const uint8_t *dst, uint8_t *route, uint8_t *best_src) {
+    if (!dst || !route || !best_src) return 87u;
+    struct sockaddr_storage hd;
+    socklen_t hl = rt_sa_from_win(dst, 28, &hd);
+    if (!hl || (hd.ss_family != AF_INET && hd.ss_family != AF_INET6)) return 87u;
+    unsigned want_if = 0;
+    if (want_luid && *want_luid) {
+        RtIface wf;
+        if (!rt_iface_find(want_luid, 0, NULL, &wf)) return 1168u;
+        want_if = wf.index;
+    } else if (want_index) {
+        RtIface wf;
+        if (!rt_iface_find(NULL, want_index, NULL, &wf)) return 1168u;
+        want_if = want_index;
+    }
+    struct sockaddr_storage bind_to;
+    bool do_bind = false;
+    memset(&bind_to, 0, sizeof(bind_to));
+    if (want_src) {
+        if (!rt_sa_from_win(want_src, 28, &bind_to) || bind_to.ss_family != hd.ss_family) return 87u;
+        do_bind = !rt_ip_unspecified(&bind_to);
+    }
+    RtIfAddr *v = NULL;
+    int n = rt_if_addrs(hd.ss_family, &v);
+    if (n < 0) return 8u;
+    if (do_bind) {
+        /* The source must be an address of this host (on the requested interface, if any). */
+        bool mine = false;
+        for (int i = 0; i < n; i++) if (rt_same_ip(&v[i].addr, &bind_to) && (!want_if || v[i].index == want_if)) mine = true;
+        if (!mine) { free(v); return 1168u; }
+    } else if (want_if) {
+        /* Send from an address of the requested interface. */
+        for (int i = 0; i < n && !do_bind; i++) {
+            if (v[i].index != want_if) continue;
+            bind_to = v[i].addr;
+            do_bind = true;
+        }
+        if (!do_bind) { free(v); return 1168u; }
+    }
+    if (hd.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&hd)->sin_port = htons(9);
+    else ((struct sockaddr_in6*)(void*)&hd)->sin6_port = htons(9);
+    if (do_bind) {
+        if (bind_to.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&bind_to)->sin_port = 0;
+        else ((struct sockaddr_in6*)(void*)&bind_to)->sin6_port = 0;
+    }
+    int s = socket(hd.ss_family, SOCK_DGRAM, 0);
+    if (s < 0) { free(v); return 8u; }
+    struct sockaddr_storage src;
+    socklen_t sl = sizeof(src);
+    socklen_t bl = bind_to.ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+#ifdef __APPLE__
+    if (do_bind) ((struct sockaddr*)&bind_to)->sa_len = (uint8_t)bl;
+#endif
+    bool ok = (!do_bind || bind(s, (struct sockaddr*)&bind_to, bl) == 0) &&
+              connect(s, (struct sockaddr*)&hd, hl) == 0 && getsockname(s, (struct sockaddr*)&src, &sl) == 0;
+    close(s);
+    if (!ok) { free(v); return 1168u; }
+    unsigned index = 0;
+    for (int i = 0; i < n && !index; i++) if (rt_same_ip(&v[i].addr, &src) && (!want_if || v[i].index == want_if)) index = v[i].index;
+    free(v);
+    if (!index) return 1168u;
+    RtIface f;
+    uint64_t luid = rt_iface_find(NULL, index, NULL, &f) ? rt_iface_luid(&f) : 0;
+    memset(route, 0, 104);
+    memcpy(route, &luid, 8);
+    rt_put32(route, 8, index);
+    if (hd.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&hd)->sin_port = 0;
+    else ((struct sockaddr_in6*)(void*)&hd)->sin6_port = 0;
+    rt_sockaddr_inet(&hd, route + 12);                 /* DestinationPrefix.Prefix */
+    route[40] = hd.ss_family == AF_INET ? 32u : 128u;  /* DestinationPrefix.PrefixLength */
+    uint16_t nh_fam = hd.ss_family == AF_INET ? 2u : 23u;
+    memcpy(route + 44, &nh_fam, 2);                    /* NextHop: unspecified (on link) */
+    rt_put32(route, 76, 0xFFFFFFFFu); rt_put32(route, 80, 0xFFFFFFFFu);
+    rt_put32(route, 88, 2u);                           /* MIB_IPPROTO_LOCAL */
+    route[95] = 1;                                     /* Immortal */
+    if (hd.ss_family == AF_INET) ((struct sockaddr_in*)(void*)&src)->sin_port = 0;
+    else ((struct sockaddr_in6*)(void*)&src)->sin6_port = 0;
+    rt_sockaddr_inet(&src, best_src);
+    return 0;
+}
+
+"##;
+
 /// UUID string glue. Emitted with the system information glue, which brings the random bytes.
 pub const GLUE_RPC_UUID_C: &str = r##"
 /* --- rpcrt4 UUIDs --- */

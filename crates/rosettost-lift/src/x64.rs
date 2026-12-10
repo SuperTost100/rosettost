@@ -7,14 +7,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod bitops;
 pub(crate) mod eh;
 pub(crate) mod guest;
-mod insn_runs;
+pub(crate) mod insn_runs;
 pub(crate) mod simd;
 pub(crate) mod x87;
 
 use guest::{Guest, X64Guest};
 use insn_runs::{InsnRuns, decode_at};
 
-pub struct X64Lifter;
+pub struct X64Lifter {
+    /// Lift for a resumable module (see `TranslatedModule::resumable`).
+    pub resumable: bool,
+}
 
 impl Lifter for X64Lifter {
     fn architecture(&self) -> Architecture {
@@ -84,6 +87,11 @@ impl Lifter for X64Lifter {
         for begin_rva in root_pdata_starts {
             enqueue(begin_rva, &mut func_queue, &mut known_funcs);
         }
+        // A Go module lists every function in its function table, assembly helpers without
+        // .pdata among them (runtime.goexit, the callback trampolines).
+        for f in &pe.go_funcs {
+            enqueue(f.entry_rva, &mut func_queue, &mut known_funcs);
+        }
         // Function pointers stored in .rdata/.data via DIR64 relocations (vtables, CRT init tables).
         for reloc in &pe.relocations {
             if reloc.kind == rosettost_pe::RelocationKind::Dir64
@@ -135,6 +143,17 @@ impl Lifter for X64Lifter {
         // Addresses exceptions resume at, per function: from the unwind data, and the catch
         // continuations funclets load with `lea` (collected while decoding).
         let mut resume: BTreeMap<u32, BTreeSet<u32>> = eh_tables.resume.clone();
+        // Code a Go function reaches only when a recovered panic continues there (its
+        // `CALL runtime.deferreturn`) is decoded from that address too.
+        let mut go_roots: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for f in &pe.go_funcs {
+            if f.deferreturn != 0 {
+                go_roots
+                    .entry(f.entry_rva)
+                    .or_default()
+                    .insert(f.entry_rva.saturating_add(f.deferreturn));
+            }
+        }
         let mut interior_refs: BTreeSet<u32> = BTreeSet::new();
         let mut seen_data_refs: BTreeSet<u32> = BTreeSet::new();
         let no_roots = BTreeSet::new();
@@ -144,8 +163,13 @@ impl Lifter for X64Lifter {
                     continue;
                 }
                 let region = code_region(pe, &pdata_ranges, fn_rva);
-                let extra = resume.get(&fn_rva).unwrap_or(&no_roots);
-                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, extra);
+                let extra: BTreeSet<u32> = resume
+                    .get(&fn_rva)
+                    .unwrap_or(&no_roots)
+                    .union(go_roots.get(&fn_rva).unwrap_or(&no_roots))
+                    .copied()
+                    .collect();
+                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, &extra);
                 if weak {
                     if d.implausible {
                         rejected_weak.insert(fn_rva);
@@ -224,17 +248,23 @@ impl Lifter for X64Lifter {
         }
 
         // Second pass: lift every discovered function into C statements, one at a time.
+        let saved_pcs = go_saved_pcs(pe);
+        let ctx = FnCtx {
+            pe,
+            rva_offset,
+            known_funcs: &known_funcs,
+            iat_lowerings,
+            iat_thunks: &iat_thunks,
+            resumable: self.resumable,
+            saved_pcs: &saved_pcs,
+        };
         for (&fn_rva, func) in &decoded_funcs {
             let insns = func.insns.decode(pe);
             sink(lift_function(
-                pe,
-                rva_offset,
+                &ctx,
                 fn_rva,
                 &insns,
                 &func.local_switch_targets,
-                &known_funcs,
-                iat_lowerings,
-                &iat_thunks,
                 resume.get(&fn_rva).unwrap_or(&no_roots),
             )?)?;
         }
@@ -297,8 +327,9 @@ fn rip_relative_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
 struct DiscoveredFunction {
     insns: InsnRuns,
     local_switch_targets: BTreeSet<u32>,
-    /// The memory operand's RVA when the function starts with `jmp [rip + x]`: an IAT thunk
-    /// when `x` is an IAT slot.
+    /// The memory operand's RVA when the function starts with a near `jmp [rip + x]`: an IAT
+    /// thunk when `x` is an IAT slot. A far `jmp fword [rip + x]` is no thunk: its lifted body
+    /// reports the unsupported instruction.
     jmp_through: Option<u32>,
 }
 
@@ -311,7 +342,7 @@ impl DiscoveredFunction {
     ) -> Self {
         let jmp_through = insns
             .get(&fn_rva)
-            .filter(|first| first.mnemonic() == Mnemonic::Jmp && first.op0_kind() == OpKind::Memory)
+            .filter(|first| first.is_jmp_near_indirect() && first.op0_kind() == OpKind::Memory)
             .and_then(|first| rip_relative_rva(pe, first));
         DiscoveredFunction {
             insns: InsnRuns::new(insns),
@@ -1329,18 +1360,35 @@ fn recover_jump_table(
         .unwrap_or_default()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lift_function(
-    pe: &PeFile,
+/// What every function of one module is lifted with.
+#[derive(Clone, Copy)]
+struct FnCtx<'a> {
+    pe: &'a PeFile,
     rva_offset: u32,
+    known_funcs: &'a BTreeSet<u32>,
+    iat_lowerings: &'a BTreeMap<u32, ResolvedImport>,
+    iat_thunks: &'a BTreeMap<u32, &'a ResolvedImport>,
+    resumable: bool,
+    /// Addresses other than return addresses that the program saves and jumps back to.
+    saved_pcs: &'a BTreeSet<u32>,
+}
+
+fn lift_function(
+    ctx: &FnCtx,
     fn_rva: u32,
     insns: &BTreeMap<u32, Instruction>,
     local_switch_targets: &BTreeSet<u32>,
-    known_funcs: &BTreeSet<u32>,
-    iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    iat_thunks: &BTreeMap<u32, &ResolvedImport>,
     resume_targets: &BTreeSet<u32>,
 ) -> Result<LiftedFunction, LiftError> {
+    let FnCtx {
+        pe,
+        rva_offset,
+        known_funcs,
+        iat_lowerings,
+        iat_thunks,
+        resumable,
+        saved_pcs,
+    } = *ctx;
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
 
@@ -1369,6 +1417,16 @@ fn lift_function(
         let t: Vec<u32> = targets.into_iter().collect();
         body.extend(eh::resume_prologue(combined_fn, &t));
     }
+    let resume_points = if resumable {
+        let points = resume_labels(pe, insns, iat_lowerings, iat_thunks, saved_pcs);
+        body.push(resumable_entry(rva_offset, fn_rva, &points));
+        points
+            .into_iter()
+            .map(|r| (rva_offset.saturating_add(r), r))
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Ensure execution enters at fn_rva even if a basic block exists at a lower RVA.
     if let Some(&first_rva) = label_rvas.first()
@@ -1379,18 +1437,7 @@ fn lift_function(
 
     for (&rva, instr) in insns {
         body.push(format!("L_{rva:x}: ;"));
-        lift_instruction(
-            pe,
-            rva_offset,
-            rva,
-            instr,
-            insns,
-            local_switch_targets,
-            known_funcs,
-            iat_lowerings,
-            iat_thunks,
-            &mut body,
-        )?;
+        lift_instruction(ctx, rva, instr, insns, local_switch_targets, &mut body)?;
         // Execution continues at the next instruction, but decoding stopped there (the end
         // of the function's region, usually after a call that does not return). The next
         // label in the C body belongs to other code, so make the fall-through explicit.
@@ -1411,7 +1458,7 @@ fn lift_function(
         if falls_through && !insns.contains_key(&next_rva) {
             if known_funcs.contains(&next_rva) {
                 let combined = rva_offset.saturating_add(next_rva);
-                body.push(format!("fn_{combined:x}(c); return;"));
+                body.push(tail_call_stmt(combined, resumable));
             } else {
                 body.push(format!(
                     "rt_trap(\"fell off the end of decoded code at 0x{next_rva:x}\");"
@@ -1424,7 +1471,8 @@ fn lift_function(
         // The frame record setjmp registers in; it unregisters when this function returns.
         body.insert(
             0,
-            "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
+            "volatile RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };"
+                .to_string(),
         );
     }
     if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
@@ -1441,7 +1489,94 @@ fn lift_function(
         name: format!("fn_{combined_fn:x}"),
         body_statements: body,
         label_rvas,
+        resume_points,
+        resumable,
     })
+}
+
+/// The labels a resumable function can be entered at: the return address of every call that
+/// pushes one (a call to a lifted function or through a pointer, not an API lowered in place),
+/// and the decoded `saved_pcs`. The Go scheduler saves such an address and later jumps back to
+/// it, possibly on another stack, when no C frame that made the call is left.
+fn resume_labels(
+    pe: &PeFile,
+    insns: &BTreeMap<u32, Instruction>,
+    iat_lowerings: &BTreeMap<u32, ResolvedImport>,
+    iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    saved_pcs: &BTreeSet<u32>,
+) -> Vec<u32> {
+    let mut labels: BTreeSet<u32> = insns
+        .iter()
+        .filter(|(_, i)| {
+            i.mnemonic() == Mnemonic::Call
+                && !(i.is_call_far() || i.is_call_far_indirect())
+                && direct_import(pe, i, iat_lowerings, iat_thunks).is_none()
+        })
+        .map(|(&rva, i)| rva.saturating_add(i.len() as u32))
+        .filter(|r| insns.contains_key(r))
+        .collect();
+    if let (Some((&lo, _)), Some((&hi, _))) = (insns.first_key_value(), insns.last_key_value()) {
+        labels.extend(saved_pcs.range(lo..=hi).filter(|r| insns.contains_key(r)));
+    }
+    labels.into_iter().collect()
+}
+
+/// The places in a Go module that the runtime jumps to other than return addresses:
+/// `runtime.goexit+1`, the return address `newproc` gives every goroutine's function, and each
+/// function's `CALL runtime.deferreturn`, where a recovered panic continues.
+fn go_saved_pcs(pe: &PeFile) -> BTreeSet<u32> {
+    let mut pcs = BTreeSet::new();
+    for f in &pe.go_funcs {
+        if f.deferreturn != 0 {
+            pcs.insert(f.entry_rva.saturating_add(f.deferreturn));
+        }
+        if f.name == "runtime.goexit" {
+            pcs.insert(f.entry_rva.saturating_add(1));
+        }
+    }
+    pcs
+}
+
+/// The entry of a resumable function: `at` names a resume point to continue at, or is 0 for
+/// the start. Entered at the start with the native stack nearly used up, it returns its own
+/// address instead, which unwinds every C frame to the nearest native caller; that one enters
+/// the function again on an empty native stack. Deep guest recursion therefore can't overflow
+/// the native stack.
+fn resumable_entry(rva_offset: u32, fn_rva: u32, points: &[u32]) -> String {
+    let combined_fn = rva_offset.saturating_add(fn_rva);
+    let mut s = String::from("if (__builtin_expect(at != 0u, 0)) {");
+    if !points.is_empty() {
+        s.push_str(" switch (at) {");
+        for &p in points {
+            let combined = rva_offset.saturating_add(p);
+            s.push_str(&format!(" case 0x{combined:x}u: goto L_{p:x};"));
+        }
+        s.push_str(" default: break; }");
+    }
+    s.push_str(&format!(
+        " return rt_no_resume_point(c, at, 0x{combined_fn:x}u); }} else if (__builtin_expect(RT_HOST_SP() < c->host_floor, 0)) return _mod_base + 0x{fn_rva:x}ULL;"
+    ));
+    s
+}
+
+/// A tail call to the lifted function at combined RVA `combined`.
+fn tail_call_stmt(combined: u32, resumable: bool) -> String {
+    if resumable {
+        format!("return fn_{combined:x}(c, 0u);")
+    } else {
+        format!("fn_{combined:x}(c); return;")
+    }
+}
+
+/// A call that pushed `ret` (a C expression) as its return address; `call` is the C call
+/// expression. In a resumable module the call continues here only when the callee returned to
+/// that address. Any other address is where the guest continues, and the caller hands it up.
+fn call_stmt(call: &str, ret: &str, resumable: bool) -> String {
+    if resumable {
+        format!("{{ uint64_t _r = {call}; if (__builtin_expect(_r != {ret}, 0)) return _r; }}")
+    } else {
+        format!("{call};")
+    }
 }
 
 const SETJMP_PREPARE: &str = "rt_sj_prepare(";
@@ -1479,27 +1614,41 @@ fn api_call_stmt(lowering_symbol: &str, ret_rva: u32) -> String {
 }
 
 /// The C statement for a tail jump to an imported API: the API returns straight to our caller.
-fn api_tail_stmt(lowering_symbol: &str) -> String {
-    if rosettost_ir::eh_needs_return_address(lowering_symbol) {
-        format!("rt_eh_ret = rd64_raw(c->rsp); c->rsp += 8; {lowering_symbol}(c); return;")
+/// In a resumable module the function returns the address the API returns to.
+fn api_tail_stmt(lowering_symbol: &str, resumable: bool) -> String {
+    let eh_ret = if rosettost_ir::eh_needs_return_address(lowering_symbol) {
+        "rt_eh_ret = _r; "
     } else {
+        ""
+    };
+    if resumable {
+        format!(
+            "{{ uint64_t _r = rd64_raw(c->rsp); c->rsp += 8; {eh_ret}{lowering_symbol}(c); return _r; }}"
+        )
+    } else if eh_ret.is_empty() {
         format!("c->rsp += 8; {lowering_symbol}(c); return;")
+    } else {
+        format!("rt_eh_ret = rd64_raw(c->rsp); c->rsp += 8; {lowering_symbol}(c); return;")
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn lift_instruction(
-    pe: &PeFile,
-    rva_offset: u32,
+    ctx: &FnCtx,
     rva: u32,
     instr: &Instruction,
     fn_insns: &BTreeMap<u32, Instruction>,
     local_switch_targets: &BTreeSet<u32>,
-    known_funcs: &BTreeSet<u32>,
-    iat_lowerings: &BTreeMap<u32, ResolvedImport>,
-    iat_thunks: &BTreeMap<u32, &ResolvedImport>,
     out: &mut Vec<String>,
 ) -> Result<(), LiftError> {
+    let FnCtx {
+        pe,
+        rva_offset,
+        known_funcs,
+        iat_lowerings,
+        iat_thunks,
+        resumable,
+        ..
+    } = *ctx;
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
 
@@ -1558,16 +1707,16 @@ fn lift_instruction(
             &local_continuations(rva, next_rva, fn_insns),
             "0x80000003u /* EXCEPTION_BREAKPOINT */",
             1,
-            "0",
-            "0",
+            ("0", "0"),
+            resumable,
         )),
         Mnemonic::Ud2 => out.push(eh::fault_stmt(
             rva,
             &local_continuations(rva, next_rva, fn_insns),
             "0xC000001Du /* EXCEPTION_ILLEGAL_INSTRUCTION */",
             0,
-            "0",
-            "0",
+            ("0", "0"),
+            resumable,
         )),
 
         // --- Data movement ---
@@ -1805,8 +1954,8 @@ fn lift_instruction(
                 &local_continuations(rva, next_rva, fn_insns),
                 "(_de == 1 ? 0xC0000094u : 0xC0000095u)",
                 0,
-                "0",
-                "0",
+                ("0", "0"),
+                resumable,
             );
             emit_div(pe, instr, signed, &fault, out)
         }
@@ -2012,7 +2161,7 @@ fn lift_instruction(
                     _ => nz_expr.to_string(),
                 };
                 out.push(dec_stmt.to_string());
-                emit_cond_branch(rva_offset, target_rva, &cond, fn_insns, known_funcs, out);
+                emit_cond_branch(ctx, target_rva, &cond, fn_insns, out);
             }
         }
         Mnemonic::Jrcxz | Mnemonic::Jecxz => {
@@ -2022,7 +2171,7 @@ fn lift_instruction(
                 } else {
                     "(c->rcx == 0ULL)"
                 };
-                emit_cond_branch(rva_offset, target_rva, cond, fn_insns, known_funcs, out);
+                emit_cond_branch(ctx, target_rva, cond, fn_insns, out);
             }
         }
 
@@ -2030,7 +2179,7 @@ fn lift_instruction(
         _ if instr.flow_control() == FlowControl::ConditionalBranch => {
             let cond = cond_expr(instr.condition_code());
             if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
-                emit_cond_branch(rva_offset, target_rva, cond, fn_insns, known_funcs, out);
+                emit_cond_branch(ctx, target_rva, cond, fn_insns, out);
             }
         }
         // A far call or jump loads a new code segment, which user-mode Windows code never
@@ -2050,10 +2199,10 @@ fn lift_instruction(
                         out.push(format!("goto L_{target_rva:x};"));
                     } else if let Some(imp) = iat_thunks.get(&target_rva) {
                         // Tail jump to an IAT thunk: pop guest return address first so Win64 stack args align.
-                        out.push(api_tail_stmt(&imp.lowering_symbol));
+                        out.push(api_tail_stmt(&imp.lowering_symbol, resumable));
                     } else if known_funcs.contains(&target_rva) {
                         let combined = rva_offset.saturating_add(target_rva);
-                        out.push(format!("fn_{combined:x}(c); return;"));
+                        out.push(tail_call_stmt(combined, resumable));
                     } else {
                         out.push(format!(
                             "rt_trap(\"unresolved jmp target 0x{target_rva:x}\");"
@@ -2064,17 +2213,18 @@ fn lift_instruction(
                 if let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
-                    out.push(api_tail_stmt(&imp.lowering_symbol));
+                    out.push(api_tail_stmt(&imp.lowering_symbol, resumable));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
-                emit_indirect_jmp(&target, local_switch_targets, fn_insns, out);
+                emit_indirect_jmp(&target, local_switch_targets, fn_insns, resumable, out);
             } else {
                 let target = read_op(pe, instr, 0);
-                emit_indirect_jmp(&target, local_switch_targets, fn_insns, out);
+                emit_indirect_jmp(&target, local_switch_targets, fn_insns, resumable, out);
             }
         }
         Mnemonic::Call => {
+            let ret = format!("_mod_base + 0x{next_rva:x}ULL");
             if instr.op0_kind() == OpKind::NearBranch64 {
                 if let Some(target_rva) = va_to_rva(pe, instr.near_branch_target()) {
                     if let Some(imp) = iat_thunks.get(&target_rva) {
@@ -2082,8 +2232,14 @@ fn lift_instruction(
                         out.push(api_call_stmt(&imp.lowering_symbol, next_rva));
                     } else if known_funcs.contains(&target_rva) {
                         let combined = rva_offset.saturating_add(target_rva);
+                        let call = if resumable {
+                            format!("fn_{combined:x}(c, 0u)")
+                        } else {
+                            format!("fn_{combined:x}(c)")
+                        };
                         out.push(format!(
-                            "c->rsp -= 8; wr64(c->rsp, _mod_base + 0x{next_rva:x}ULL); fn_{combined:x}(c);"
+                            "c->rsp -= 8; wr64(c->rsp, {ret}); {}",
+                            call_stmt(&call, &ret, resumable)
                         ));
                     } else {
                         out.push(format!(
@@ -2091,30 +2247,36 @@ fn lift_instruction(
                         ));
                     }
                 }
-            } else if instr.op0_kind() == OpKind::Memory {
-                if let Some(iat_rva) = rip_relative_rva(pe, instr)
+            } else {
+                if instr.op0_kind() == OpKind::Memory
+                    && let Some(iat_rva) = rip_relative_rva(pe, instr)
                     && let Some(imp) = iat_lowerings.get(&iat_rva)
                 {
                     out.push(api_call_stmt(&imp.lowering_symbol, next_rva));
                     return Ok(());
                 }
                 let target = read_op(pe, instr, 0);
-                out.push(format!(
-                    "rt_call_indirect(c, {target}, _mod_base + 0x{next_rva:x}ULL);"
-                ));
-            } else {
-                let target = read_op(pe, instr, 0);
-                out.push(format!(
-                    "rt_call_indirect(c, {target}, _mod_base + 0x{next_rva:x}ULL);"
-                ));
+                let call = if resumable {
+                    format!("rt_resumable_call(c, {target}, {ret})")
+                } else {
+                    format!("rt_call_indirect(c, {target}, {ret})")
+                };
+                out.push(call_stmt(&call, &ret, resumable));
             }
         }
         Mnemonic::Ret => {
-            if instr.op_count() == 1 && instr.op0_kind() == OpKind::Immediate16 {
-                let imm = instr.immediate16();
-                out.push(format!("c->rsp += {}; return;", 8 + usize::from(imm)));
+            let pop = if instr.op_count() == 1 && instr.op0_kind() == OpKind::Immediate16 {
+                8 + usize::from(instr.immediate16())
             } else {
-                out.push("c->rsp += 8; return;".to_string());
+                8
+            };
+            if resumable {
+                // The caller continues only if this is the address it pushed.
+                out.push(format!(
+                    "{{ uint64_t _r = rd64_raw(c->rsp); c->rsp += {pop}; return _r; }}"
+                ));
+            } else {
+                out.push(format!("c->rsp += {pop}; return;"));
             }
         }
 
@@ -2810,8 +2972,8 @@ fn lift_instruction(
                     &conts,
                     "0x80000003u /* EXCEPTION_BREAKPOINT */",
                     1,
-                    "0",
-                    "0",
+                    ("0", "0"),
+                    resumable,
                 )),
                 // __int2c: Rip already points past the instruction, as on Windows.
                 0x2c => out.push(eh::fault_stmt(
@@ -2819,8 +2981,8 @@ fn lift_instruction(
                     &conts[1..],
                     "0xC0000420u /* STATUS_ASSERTION_FAILURE */",
                     0,
-                    "0",
-                    "0",
+                    ("0", "0"),
+                    resumable,
                 )),
                 // Any other vector is a general-protection fault in user mode.
                 _ => out.push(eh::fault_stmt(
@@ -2828,8 +2990,8 @@ fn lift_instruction(
                     &conts,
                     "0xC0000005u /* EXCEPTION_ACCESS_VIOLATION */",
                     2,
-                    "0",
-                    "~0ULL",
+                    ("0", "~0ULL"),
+                    resumable,
                 )),
             }
         }
@@ -2954,18 +3116,18 @@ fn emit_bit_test_mem(pe: &PeFile, instr: &Instruction, out: &mut Vec<String>) {
 }
 
 fn emit_cond_branch(
-    rva_offset: u32,
+    ctx: &FnCtx,
     target_rva: u32,
     cond: &str,
     fn_insns: &BTreeMap<u32, Instruction>,
-    known_funcs: &BTreeSet<u32>,
     out: &mut Vec<String>,
 ) {
     if fn_insns.contains_key(&target_rva) {
         out.push(format!("if ({cond}) goto L_{target_rva:x};"));
-    } else if known_funcs.contains(&target_rva) {
-        let combined = rva_offset.saturating_add(target_rva);
-        out.push(format!("if ({cond}) {{ fn_{combined:x}(c); return; }}"));
+    } else if ctx.known_funcs.contains(&target_rva) {
+        let combined = ctx.rva_offset.saturating_add(target_rva);
+        let tail = tail_call_stmt(combined, ctx.resumable);
+        out.push(format!("if ({cond}) {{ {tail} }}"));
     } else {
         out.push(format!(
             "if ({cond}) rt_trap(\"unresolved conditional branch target 0x{target_rva:x}\");"
@@ -3054,10 +3216,14 @@ fn xmm_index(reg: Register) -> usize {
     reg.number()
 }
 
+/// A jump through a register or memory: to a local switch target, or else through the
+/// runtime. In a resumable module the runtime calls a function that starts there, or returns
+/// the address, which a C frame further up continues at.
 fn emit_indirect_jmp(
     target: &str,
     local_switch_targets: &BTreeSet<u32>,
     fn_insns: &BTreeMap<u32, Instruction>,
+    resumable: bool,
     out: &mut Vec<String>,
 ) {
     let valid_locals: Vec<u32> = local_switch_targets
@@ -3065,8 +3231,15 @@ fn emit_indirect_jmp(
         .copied()
         .filter(|r| fn_insns.contains_key(r))
         .collect();
+    let jump = |t: &str| {
+        if resumable {
+            format!("return rt_resumable_jump(c, {t});")
+        } else {
+            format!("rt_tail_indirect(c, {t}); return;")
+        }
+    };
     if valid_locals.is_empty() {
-        out.push(format!("rt_tail_indirect(c, {target}); return;"));
+        out.push(jump(target));
         return;
     }
     out.push(format!("{{ uint64_t _jt = {target};"));
@@ -3076,7 +3249,7 @@ fn emit_indirect_jmp(
         out.push(format!("case 0x{r:x}ULL: goto L_{r:x};"));
     }
     out.push("default: break; } }".to_string());
-    out.push("rt_tail_indirect(c, _jt); return; }".to_string());
+    out.push(format!("{} }}", jump("_jt")));
 }
 
 fn read_sse_shift_count(pe: &PeFile, instr: &Instruction) -> String {
@@ -3622,6 +3795,26 @@ fn write_reg(reg: Register, val: &str, out: &mut Vec<String>) {
 mod tests {
     use super::*;
 
+    /// Only a near `jmp [rip + x]` makes a function an IAT thunk that call sites lower inline.
+    #[test]
+    fn far_indirect_jump_is_no_iat_thunk() {
+        // 0x1000: jmp qword [rip + 0xfa]; 0x1010: rex.w jmp fword [rip + 0xe9]. Both read 0x1100.
+        let mut code = vec![0xff, 0x25, 0xfa, 0x00, 0x00, 0x00];
+        code.resize(0x10, 0xcc);
+        code.extend_from_slice(&[0x48, 0xff, 0x2d, 0xe9, 0x00, 0x00, 0x00]);
+        let pe = insn_runs::tests::image_with_code(&code);
+        let first = |rva| BTreeMap::from([(rva, insn_runs::decode_at(&pe, rva).unwrap())]);
+        let near = DiscoveredFunction::new(&pe, 0x1000, &first(0x1000), BTreeSet::new());
+        assert_eq!(near.jmp_through, Some(0x1100));
+        assert!(
+            insn_runs::decode_at(&pe, 0x1010)
+                .unwrap()
+                .is_jmp_far_indirect()
+        );
+        let far = DiscoveredFunction::new(&pe, 0x1010, &first(0x1010), BTreeSet::new());
+        assert_eq!(far.jmp_through, None);
+    }
+
     /// The jump table reader skips a candidate for a jump when its leading entries say no
     /// reading can find a table there. That must never skip a table `recover_jump_table`
     /// would find.
@@ -3671,6 +3864,42 @@ mod tests {
         assert!(
             found > 20,
             "the data should hold tables to find, found {found}"
+        );
+    }
+
+    #[test]
+    fn resumable_entry_jumps_to_each_resume_point_and_checks_the_native_stack() {
+        let s = resumable_entry(0x10000, 0x1000, &[0x1010, 0x1024]);
+        assert!(
+            s.contains("case 0x11010u: goto L_1010;") && s.contains("case 0x11024u: goto L_1024;"),
+            "{s}"
+        );
+        assert!(
+            s.contains("return rt_no_resume_point(c, at, 0x11000u);"),
+            "{s}"
+        );
+        assert!(
+            s.contains("RT_HOST_SP() < c->host_floor, 0)) return _mod_base + 0x1000ULL;"),
+            "{s}"
+        );
+        // Without resume points there is no switch, only the stack check.
+        assert!(!resumable_entry(0, 0x1000, &[]).contains("switch"));
+    }
+
+    #[test]
+    fn resumable_calls_continue_only_at_their_own_return_address() {
+        let ret = "_mod_base + 0x1005ULL";
+        assert_eq!(
+            call_stmt("fn_2000(c, 0u)", ret, true),
+            "{ uint64_t _r = fn_2000(c, 0u); if (__builtin_expect(_r != _mod_base + 0x1005ULL, 0)) return _r; }"
+        );
+        assert_eq!(call_stmt("fn_2000(c)", ret, false), "fn_2000(c);");
+        assert_eq!(tail_call_stmt(0x2000, true), "return fn_2000(c, 0u);");
+        assert_eq!(tail_call_stmt(0x2000, false), "fn_2000(c); return;");
+        assert!(api_tail_stmt("rt_api_sleep", true).ends_with("rt_api_sleep(c); return _r; }"));
+        assert_eq!(
+            api_tail_stmt("rt_api_sleep", false),
+            "c->rsp += 8; rt_api_sleep(c); return;"
         );
     }
 }

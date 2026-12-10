@@ -88,6 +88,10 @@ user32 GetPropA rt_api_get_prop_a
 user32 GetPropW rt_api_get_prop_w
 user32 RemovePropA rt_api_remove_prop_a
 user32 RemovePropW rt_api_remove_prop_w
+user32 EnumPropsA rt_api_enum_props_a
+user32 EnumPropsW rt_api_enum_props_w
+user32 EnumPropsExA rt_api_enum_props_ex_a
+user32 EnumPropsExW rt_api_enum_props_ex_w
 user32 GetWindowPlacement rt_api_get_window_placement
 user32 SetWindowPlacement rt_api_set_window_placement
 user32 WindowFromPoint rt_api_window_from_point
@@ -269,6 +273,7 @@ user32 EnumDisplayDevicesW rt_api_enum_display_devices_w
 user32 GetProcessWindowStation rt_api_get_process_window_station
 user32 GetUserObjectInformationA rt_api_get_user_object_information_a
 user32 GetUserObjectInformationW rt_api_get_user_object_information_w
+user32 GetThreadDesktop rt_api_get_thread_desktop
 user32 OpenClipboard rt_api_open_clipboard
 user32 CloseClipboard rt_api_close_clipboard
 user32 EmptyClipboard rt_api_empty_clipboard

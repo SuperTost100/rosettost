@@ -155,6 +155,18 @@ static uint64_t rt_win_memory_status(uint8_t *m, bool ex) {
     return 1;
 }
 
+/* SetThreadLocale and GetThreadLocale: the calling thread's LCID, the user's (0x0409) until it is
+   set. LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT stand for it.
+   shortcut: any LCID with a primary language and a sort ID up to 5 is accepted; check it
+   against the locale table once there is one. */
+static _Thread_local uint32_t g_thread_lcid = 0;
+static bool rt_set_thread_locale(uint32_t lcid) {
+    if (lcid == 0x0400u || lcid == 0x0800u) lcid = 0x0409u; /* LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT */
+    if ((lcid & 0x3FFu) == 0 || ((lcid >> 16) & 0xFu) > 5u || (lcid >> 20) != 0) { g_last_error = 87; return false; }
+    g_thread_lcid = lcid;
+    return true;
+}
+
 /* --- Names and folders --- */
 static void rt_host_name(char *out, size_t cap, int part) {
     char h[256] = "localhost";
@@ -299,6 +311,92 @@ static uint64_t rt_win_dos_to_ft(uint16_t date, uint16_t timev, uint64_t *ft) {
     uint16_t st[8] = { (uint16_t)(1980 + (date >> 9)), (uint16_t)((date >> 5) & 15), 0, (uint16_t)(date & 31),
                        (uint16_t)(timev >> 11), (uint16_t)((timev >> 5) & 63), (uint16_t)((timev & 31) * 2), 0 };
     return rt_win_systime_to_ft(st, ft);
+}
+
+/* --- Activation contexts ---
+   What a context selects on Windows is side-by-side assemblies, chiefly common controls 6, which
+   every program gets here anyway. So contexts are handles with no content: CreateActCtxW gives one
+   for a manifest that exists, QueryActCtxW describes the active one or a module's
+   (ActivationContextBasicInformation), and ActivateActCtx/DeactivateActCtx keep a per-thread
+   stack of cookies. No assembly redirects a DLL, window class or COM server, so
+   FindActCtxSectionString finds nothing, as in a context without such entries. The SDK's
+   ISOLATION_AWARE_ENABLED wrappers, which MFC apps such as WinMerge use, need the first three.
+   shortcut: QueryActCtxW answers only ActivationContextBasicInformation; the detailed classes
+   need a manifest reader.
+   shortcut: a new thread starts with an empty stack, where Windows may start it in the context
+   its creator had active; nothing here looks up the active context, so only GetCurrentActCtx
+   in the new thread tells. Carry it in CreateThread when contexts redirect something. */
+#define RT_ACTCTX_MODULE 0x7FAC0000u /* the context of the program's own manifest */
+static uint32_t g_actctx_next = 1;
+static _Thread_local uint64_t g_actctx_handles[64], g_actctx_cookies[64];
+static _Thread_local int g_actctx_depth = 0;
+static uint64_t g_actctx_cookie_seq = 0; /* process-wide, so no two threads share a cookie */
+static bool rt_resource_find_s(uint64_t hmod, uint64_t type, const char *type_s, uint64_t name, const char *name_s, uint16_t lang, uint8_t **data, uint32_t *size, const uint8_t **entry_out);
+static bool rt_module_base(uint64_t hmod, uint64_t *base);
+static uint64_t rt_create_act_ctx(const uint8_t *ac) {
+    uint32_t cb = 0, flags = 0;
+    if (ac) { memcpy(&cb, ac, 4); memcpy(&flags, ac + 4, 4); }
+    if (!ac || cb < 16) { g_last_error = 87; return ~0ULL; }
+    uint64_t src = 0;
+    memcpy(&src, ac + 8, 8);
+    bool from_module = (flags & 0x80u) != 0; /* ACTCTX_FLAG_HMODULE_VALID: a manifest resource */
+    if (from_module && (flags & 0x8u)) {     /* ACTCTX_FLAG_RESOURCE_NAME_VALID: that RT_MANIFEST */
+        if (cb < 56) { g_last_error = 87; return ~0ULL; }
+        uint64_t name = 0, hmod = 0;
+        memcpy(&name, ac + 32, 8);
+        memcpy(&hmod, ac + 48, 8);
+        char name8[512];
+        if (name >= 0x10000 && !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)name, name8, sizeof(name8))) { g_last_error = 87; return ~0ULL; }
+        uint8_t *data;
+        uint32_t size;
+        if (!rt_resource_find_s(hmod, 24, NULL, name, name >= 0x10000 ? name8 : NULL, 0, &data, &size, NULL)) return ~0ULL;
+    } else if (!from_module) {
+        char path[2048], host[2048];
+        struct stat st;
+        if (!src || !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)src, path, sizeof(path))) { g_last_error = 87; return ~0ULL; }
+        if (!rt_map_win_path(path, host, sizeof(host)) || stat(host, &st) != 0) { g_last_error = 2; return ~0ULL; }
+    }
+    return RT_ACTCTX_MODULE + __atomic_fetch_add(&g_actctx_next, 1u, __ATOMIC_SEQ_CST);
+}
+static uint64_t rt_query_act_ctx(uint32_t flags, uint64_t h, uint32_t info_class, uint8_t *buf, uint64_t cb, uint64_t needed) {
+    if (info_class != 1) { g_last_error = 87; return 0; } /* ActivationContextBasicInformation */
+    uint64_t base;
+    if (flags & 0x4u) h = g_actctx_depth ? g_actctx_handles[g_actctx_depth - 1] : 0; /* USE_ACTIVE_ACTCTX */
+    else if (flags & 0x18u) { /* IS_HMODULE, IS_ADDRESS: the context of the image it names */
+        bool in_image = (flags & 0x8u) ? h && rt_module_base(h, &base) : h >= g_image_base && h < g_image_base + g_pe_image_size;
+        if (!in_image) { g_last_error = 126; return 0; } /* ERROR_MOD_NOT_FOUND */
+        h = RT_ACTCTX_MODULE;
+    }
+    if (needed) wr64(needed, 16);
+    if (!buf || cb < 16) { g_last_error = 122; return 0; } /* ERROR_INSUFFICIENT_BUFFER */
+    memset(buf, 0, 16);
+    memcpy(buf, &h, 8);
+    return 1;
+}
+static uint64_t rt_activate_act_ctx(uint64_t h, uint64_t cookie_out) {
+    if (!cookie_out) { g_last_error = 87; return 0; }
+    if (g_actctx_depth == 64) { g_last_error = 8; return 0; }
+    uint64_t cookie = __atomic_add_fetch(&g_actctx_cookie_seq, 1u, __ATOMIC_SEQ_CST);
+    g_actctx_handles[g_actctx_depth] = h;
+    g_actctx_cookies[g_actctx_depth++] = cookie;
+    wr64(cookie_out, cookie);
+    return 1;
+}
+/* DeactivateActCtx(flags, cookie) pops the top frame. A lower one ends with the frames above it
+   only with DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION (1), which in turn refuses the top.
+   shortcut: where Windows raises STATUS_SXS_EARLY_DEACTIVATION or ..._INVALID_DEACTIVATION, this
+   returns FALSE with the matching error and leaves the stack alone; raise them when a caller
+   relies on the exception. */
+static uint64_t rt_deactivate_act_ctx(uint32_t flags, uint64_t cookie) {
+    if (flags & ~1u) { g_last_error = 87; return 0; }
+    int i = g_actctx_depth - 1;
+    while (i >= 0 && g_actctx_cookies[i] != cookie) i--;
+    if (i < 0) { g_last_error = 14085; return 0; } /* ERROR_SXS_INVALID_DEACTIVATION */
+    bool top = i == g_actctx_depth - 1;
+    if (top && (flags & 1u)) { g_last_error = 87; return 0; }
+    if (!top && !(flags & 1u)) { g_last_error = 14084; return 0; } /* ERROR_SXS_EARLY_DEACTIVATION */
+    g_actctx_depth = i;
+    return 1;
 }
 
 static void rt_win_get_local_time(uint16_t st[8]) {
@@ -1205,6 +1303,34 @@ static uint32_t rt_nt_status_to_dos(uint32_t st) {
     }
 }
 
+/* FILE_WRITE_TO_END_OF_FILE: the end is found and written in one step, so two handles appending
+   at once both keep their data. The write goes through a second descriptor of the same file
+   opened with O_APPEND, which leaves the handle's own flags (and its offset writes) alone; the
+   handle's position then moves to the end, as after any synchronous write. A file that can't be
+   reopened (a pipe, or one renamed in the meantime) falls back to seeking to the end. */
+static ssize_t rt_nt_append(int fd, const void *buf, uint32_t len) {
+    struct stat sb, ab;
+    int afd = -1;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) {
+#ifdef __APPLE__
+        char p[MAXPATHLEN];
+        if (fcntl(fd, F_GETPATH, p) != -1) afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#else
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#endif
+        if (afd >= 0 && (fstat(afd, &ab) != 0 || ab.st_dev != sb.st_dev || ab.st_ino != sb.st_ino)) { close(afd); afd = -1; }
+    }
+    if (afd < 0) return (lseek(fd, 0, SEEK_END) < 0 && errno != ESPIPE) ? -1 : write(fd, buf, len);
+    ssize_t n = write(afd, buf, len);
+    int e = errno;
+    close(afd);
+    if (n >= 0) lseek(fd, 0, SEEK_END);
+    errno = e;
+    return n;
+}
+
 /* NtReadFile / NtWriteFile, completed synchronously: IO_STATUS_BLOCK {status, information}. */
 static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint32_t len, const int64_t *off, bool is_write) {
     int fd = rt_handle_to_fd(h);
@@ -1212,7 +1338,7 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     ssize_t n;
     bool use_off = off && *off >= 0;
     if (is_write) {
-        if (off && *off == -1) n = write(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
+        if (off && *off == -1) n = rt_nt_append(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
         else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
     } else {
         n = use_off ? pread(fd, buf, len, (off_t)*off) : read(fd, buf, len);
@@ -1231,6 +1357,19 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     }
     if (ev) rt_win_event_op(ev, 0);
     return st;
+}
+
+/* NtQueryInformationFile. Only FileModeInformation (16): FILE_SYNCHRONOUS_IO_NONALERT for a
+   handle opened without FILE_FLAG_OVERLAPPED. Other classes fail with STATUS_INVALID_INFO_CLASS. */
+static uint32_t rt_nt_query_information_file(uint64_t h, uint8_t *iosb, uint8_t *buf, uint32_t len, uint32_t cls) {
+    if (cls != 16u) return 0xC0000003u;
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) return 0xC0000008u; /* STATUS_INVALID_HANDLE */
+    if (!buf || len < 4) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    uint32_t mode = g_rt_fd_async_hook && g_rt_fd_async_hook(fd) ? 0u : 0x20u;
+    memcpy(buf, &mode, 4);
+    if (iosb) { uint64_t st = 0, info = 4; memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8); }
+    return 0;
 }
 
 static uint32_t g_wer_flags = 0, g_priority_boost_off = 0;
@@ -1276,75 +1415,11 @@ static void rt_win_raise_fail_fast(const uint8_t *record) {
     _exit((int)code);
 }
 
-#ifdef __APPLE__
-#include <sys/sysctl.h>
-#endif
-/* --- GetLogicalProcessorInformationEx ---
-   The host's processors as Windows describes them: one package, one NUMA node, one group, and a
-   core record per physical core whose mask holds that core's logical processors. On Apple
-   silicon the efficiency cores get EfficiencyClass 0 and the performance cores 1, as Windows
-   ranks hybrid cores. shortcut: no RelationCache records (an app asking only for caches gets
-   none); describe the caches from hw.l1dcachesize and friends when an app sizes buffers by them. */
 /* The processors of group 0, the only group: at most 64, as many as a Windows group holds.
    GetActiveProcessorCount reports the same number. */
 static int rt_group_cpus(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     return n > 0 ? (int)(n > 64 ? 64 : n) : 1;
-}
-static void rt_cpu_counts(int *logical, int *physical, int *perf) {
-    *logical = rt_group_cpus();
-    *physical = *logical; *perf = 0;
-#ifdef __APPLE__
-    int v = 0; size_t sz = sizeof(v);
-    if (sysctlbyname("hw.physicalcpu", &v, &sz, NULL, 0) == 0 && v > 0 && v <= *logical) *physical = v;
-    sz = sizeof(v);
-    if (sysctlbyname("hw.perflevel0.physicalcpu", &v, &sz, NULL, 0) == 0 && v > 0 && v < *physical) *perf = v;
-#endif
-}
-static size_t rt_lpi_record(uint8_t *out, uint32_t rel, int core, int logical, int physical, int perf) {
-    uint64_t all = logical >= 64 ? ~0ULL : ((1ULL << logical) - 1);
-    uint32_t size = rel == 4 ? 80u : 48u;
-    if (out) {
-        memset(out, 0, size);
-        memcpy(out, &rel, 4); memcpy(out + 4, &size, 4);
-        uint8_t *r = out + 8;
-        uint16_t one = 1;
-        if (rel == 0 || rel == 3) { /* PROCESSOR_RELATIONSHIP */
-            int per = logical / physical;
-            uint64_t mask = rel == 3 ? all : (((per >= 64 ? ~0ULL : ((1ULL << per) - 1))) << (core * per));
-            r[0] = (rel == 0 && per > 1) ? 1 : 0; /* LTP_PC_SMT */
-            r[1] = (rel == 0 && perf) ? (uint8_t)(core >= physical - perf ? 1 : 0) : 0; /* the performance cores come last */
-            memcpy(r + 22, &one, 2); memcpy(r + 24, &mask, 8);
-        } else if (rel == 1) { /* NUMA_NODE_RELATIONSHIP: node 0 */
-            memcpy(r + 22, &one, 2); memcpy(r + 24, &all, 8);
-        } else { /* GROUP_RELATIONSHIP: group 0 */
-            memcpy(r, &one, 2); memcpy(r + 2, &one, 2);
-            r[24] = (uint8_t)logical; r[25] = (uint8_t)logical;
-            memcpy(r + 24 + 40, &all, 8);
-        }
-    }
-    return size;
-}
-static uint64_t rt_get_logical_processor_info_ex(uint32_t rel, uint8_t *buf, uint32_t *len) {
-    if (!len || (rel > 7 && rel != 0xFFFFu)) { g_last_error = 87; return 0; }
-    int logical, physical, perf;
-    rt_cpu_counts(&logical, &physical, &perf);
-    /* records in Windows' order: cores, NUMA node, package, group */
-    size_t total = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        size_t at = 0;
-        uint8_t *o = pass ? buf : NULL;
-        if (rel == 0 || rel == 0xFFFFu) for (int c = 0; c < physical; c++) at += rt_lpi_record(o ? o + at : NULL, 0, c, logical, physical, perf);
-        if (rel == 1 || rel == 0xFFFFu) at += rt_lpi_record(o ? o + at : NULL, 1, 0, logical, physical, perf);
-        if (rel == 3 || rel == 0xFFFFu) at += rt_lpi_record(o ? o + at : NULL, 3, 0, logical, physical, perf);
-        if (rel == 4 || rel == 0xFFFFu) at += rt_lpi_record(o ? o + at : NULL, 4, 0, logical, physical, perf);
-        if (!pass) {
-            total = at;
-            if (!buf || *len < total) { *len = (uint32_t)total; g_last_error = 122; return 0; }
-        }
-    }
-    *len = (uint32_t)total;
-    return 1;
 }
 "##;
 
@@ -1990,6 +2065,8 @@ static uint64_t rt_win_set_buffer_size(uint64_t h, uint32_t coord) {
 typedef struct { uint16_t vk; uint16_t ch; uint32_t ctrl; } RtKey;
 static RtKey g_key_queue[256];
 static size_t g_key_head = 0, g_key_count = 0;
+/* The head key's key-down record was read and its key-up record is still queued. */
+static bool g_key_head_up_only = false;
 static pthread_mutex_t g_key_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void rt_key_push(uint16_t vk, uint16_t ch, uint32_t ctrl) {
@@ -2081,9 +2158,11 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
     else rt_fill_keys(fd, false);
     uint32_t n = 0;
     size_t idx = 0;
-    while (n + 1 < len + 1 && idx < g_key_count && recs && n < len) {
+    bool half = false; /* stopped after a key-down record */
+    while (idx < g_key_count && recs && n < len) {
         RtKey k = g_key_queue[(g_key_head + idx) % 256];
-        for (int down = 1; down >= 0 && n < len; down--) {
+        int down = (idx == 0 && g_key_head_up_only) ? 0 : 1;
+        for (; down >= 0 && n < len; down--) {
             uint8_t *r = recs + 20 * n;
             memset(r, 0, 20);
             uint16_t type = 1; uint32_t bdown = (uint32_t)down; uint16_t rep = 1;
@@ -2093,9 +2172,13 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
             memcpy(r + 16, &k.ctrl, 4);
             n++;
         }
+        if (down >= 0) { half = true; break; } /* the key-up did not fit */
         idx++;
     }
-    if (!peek) { g_key_head = (g_key_head + idx) % 256; g_key_count -= idx; }
+    if (!peek) {
+        g_key_head = (g_key_head + idx) % 256; g_key_count -= idx;
+        if (idx > 0 || half) g_key_head_up_only = half;
+    }
     pthread_mutex_unlock(&g_key_mu);
     if (got) *got = n;
     return 1;
@@ -2106,7 +2189,7 @@ static uint64_t rt_win_console_input_count(uint64_t h, uint32_t *count) {
     if (fd < 0 || !isatty(fd) || !count) { g_last_error = 6; return 0; }
     pthread_mutex_lock(&g_key_mu);
     rt_fill_keys(fd, false);
-    *count = (uint32_t)(g_key_count * 2);
+    *count = (uint32_t)(g_key_count * 2 - (g_key_count && g_key_head_up_only ? 1 : 0));
     pthread_mutex_unlock(&g_key_mu);
     return 1;
 }
@@ -2135,6 +2218,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_get_version_ex((uint8_t*)(uintptr_t)c->rcx, true);"
         }
         "rt_api_rtl_get_current_peb" => "rt_teb_base(); c->rax = (uint64_t)(uintptr_t)g_peb_buf;",
+        // The build number has the high nibble 0xF of a free (release) build.
+        "rt_api_rtl_get_nt_version_numbers" => {
+            "if (c->rcx) wr32(c->rcx, RT_WIN_MAJOR); if (c->rdx) wr32(c->rdx, RT_WIN_MINOR); if (c->r8) wr32(c->r8, 0xF0000000u | RT_WIN_BUILD);"
+        }
         "rt_api_rtl_get_version" => {
             "uint8_t *_i = (uint8_t*)(uintptr_t)c->rcx; uint32_t _sz = _i ? rd32(c->rcx) : 0; if (!_i) c->rax = 0xC000000Du; else { uint32_t _keep = _sz; if (_sz != 276u && _sz != 284u) { _sz = 276u; } memcpy(_i, &_sz, 4); rt_win_get_version_ex(_i, true); memcpy(_i, &_keep, 4); c->rax = 0; }"
         }
@@ -2166,8 +2253,25 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "uint32_t _g = (uint32_t)(uint16_t)c->rcx; if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)rt_group_cpus();"
         }
         "rt_api_get_active_processor_group_count" => "c->rax = 1;",
+        "rt_api_get_thread_locale" => "c->rax = g_thread_lcid ? g_thread_lcid : 0x0409u;",
+        "rt_api_set_thread_locale" => "c->rax = rt_set_thread_locale((uint32_t)c->rcx);",
         "rt_api_get_computer_name_a" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_create_act_ctx_w" => {
+            "c->rax = rt_create_act_ctx((const uint8_t*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_query_act_ctx_w" => {
+            "c->rax = rt_query_act_ctx((uint32_t)c->rcx, c->rdx, (uint32_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), rd64(c->rsp + 0x28), rd64(c->rsp + 0x30));"
+        }
+        "rt_api_activate_act_ctx" => "c->rax = rt_activate_act_ctx(c->rcx, c->rdx);",
+        "rt_api_deactivate_act_ctx" => "c->rax = rt_deactivate_act_ctx((uint32_t)c->rcx, c->rdx);",
+        "rt_api_get_current_act_ctx" => {
+            "if (!c->rcx) { g_last_error = 87; c->rax = 0; } else { wr64(c->rcx, g_actctx_depth ? g_actctx_handles[g_actctx_depth - 1] : 0); c->rax = 1; }"
+        }
+        "rt_api_release_act_ctx" => "(void)c;",
+        "rt_api_find_act_ctx_section_string_w" => {
+            "g_last_error = 14007; c->rax = 0; /* ERROR_SXS_KEY_NOT_FOUND */"
         }
         "rt_api_get_computer_name_w" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, true);"
@@ -2414,6 +2518,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_nt_rw(c->rcx, c->rdx, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (void*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (const int64_t*)(uintptr_t)rd64(c->rsp + 0x38), true);"
         }
         "rt_api_rtl_nt_status_to_dos_error" => "c->rax = rt_nt_status_to_dos((uint32_t)c->rcx);",
+        "rt_api_nt_query_information_file" => {
+            "c->rax = rt_nt_query_information_file(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         // --- Code pages and locale ---
         "rt_api_mb_to_wc" => {
             "c->rax = rt_win_mb_to_wc_cp((uint32_t)c->rcx, (uint32_t)c->rdx, (const char*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"
@@ -2469,15 +2576,6 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_resolve_locale_name" => {
             "c->rax = (uint32_t)rt_resolve_locale_name((const uint16_t*)(uintptr_t)c->rcx, (uint16_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8);"
-        }
-        // GetLogicalProcessorInformationEx(RelationshipType, Buffer, ReturnedLength)
-        "rt_api_get_logical_processor_information_ex" => {
-            "c->rax = rt_get_logical_processor_info_ex((uint32_t)c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8);"
-        }
-        // RtlGetNtVersionNumbers(MajorVersion, MinorVersion, BuildNumber): the version GetVersionEx
-        // reports, with the free-build flag in the build number's top nibble.
-        "rt_api_rtl_get_nt_version_numbers" => {
-            "if (c->rcx) wr32(c->rcx, 10); if (c->rdx) wr32(c->rdx, 0); if (c->r8) wr32(c->r8, 0xF0000000u | 19045u);"
         }
         "rt_api_compare_string_ordinal" => {
             "c->rax = rt_win_compare_ordinal((const uint16_t*)(uintptr_t)c->rcx, (int32_t)(uint32_t)c->rdx, (const uint16_t*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20) != 0);"
@@ -2590,7 +2688,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_console_input(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, false, true);"
         }
         "rt_api_flush_console_input_buffer" => {
-            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
+            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; g_key_head_up_only = false; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
         }
         "rt_api_beep" => "c->rax = rt_win_beep((uint32_t)c->rdx);",
         _ => return None,

@@ -314,24 +314,28 @@ uint64_t rt_a64_processor_feature(uint32_t pf);
  * The guest functions still save and restore the guest registers in the guest buffer. What
  * they cannot do is return into a lifted function that is further up the native stack, so the
  * lifted caller of setjmp also runs a native setjmp, registered under the guest buffer's
- * address, and a call to longjmp ends with a native longjmp to it. */
+ * address, and a call to longjmp ends with a native longjmp to it.
+ * The lifted function's record is volatile: a later setjmp in the same function changes it after
+ * an earlier one's _setjmp, and only a volatile automatic object keeps such a change across the
+ * longjmp back to that earlier one. */
 #include <setjmp.h>
 struct RtA64SjEntry;
 typedef struct RtA64SjFrame {
-    struct RtA64SjFrame *outer;
+    volatile struct RtA64SjFrame *outer;
     struct RtA64SjEntry *entries;
     int active;
     /* The lowest address of the function's frame records when it also has an exception resume
        record (see eh/header.h); null means this record. */
     const void *low;
 } RtA64SjFrame;
-jmp_buf *rt_a64_sj_prepare(uint64_t guest_buf, RtA64SjFrame *frame);
-void rt_a64_sj_frame_end(RtA64SjFrame *frame);
+jmp_buf *rt_a64_sj_prepare(uint64_t guest_buf, volatile RtA64SjFrame *frame);
+void rt_a64_sj_frame_end(volatile RtA64SjFrame *frame);
 _Noreturn void rt_a64_sj_jump(uint64_t guest_buf);
 /* Frames deeper on the native stack than `limit` are gone: an exception resumed an outer frame. */
 void rt_a64_sj_drop_below(const void *limit);
 /* Read-only registry keys Windows provides about the CPU (HKLM\HARDWARE\...\CentralProcessor). */
 bool rt_a64_reg_builtin(const char *entry_key, uint32_t *type_out, uint8_t **data_out, size_t *len_out);
+void rt_a64_reg_builtin_each(void (*fn)(const char *entry_key, void *ctx), void *ctx);
 "#;
 
 /// Storage for the thread-local ARM64 state declared in [`ARM64_HELPERS_H`], and the bodies of
@@ -689,21 +693,25 @@ typedef struct RtA64SjEntry {
     jmp_buf env;
     struct RtA64SjEntry *next;
 } RtA64SjEntry;
-static _Thread_local RtA64SjFrame *g_a64_sj_top;
-static void rt_a64_sj_drop(RtA64SjFrame *f) {
+static _Thread_local volatile RtA64SjFrame *g_a64_sj_top;
+/* The address that orders a frame on the native stack. */
+static const void *rt_a64_sj_low(volatile RtA64SjFrame *f) {
+    return f->low ? f->low : (const void *)(uintptr_t)f;
+}
+static void rt_a64_sj_drop(volatile RtA64SjFrame *f) {
     RtA64SjEntry *e = f->entries;
     while (e) { RtA64SjEntry *n = e->next; free(e); e = n; }
     f->entries = NULL;
 }
-jmp_buf *rt_a64_sj_prepare(uint64_t guest_buf, RtA64SjFrame *frame) {
+jmp_buf *rt_a64_sj_prepare(uint64_t guest_buf, volatile RtA64SjFrame *frame) {
     if (!frame->active) {
         frame->active = 1;
         frame->outer = g_a64_sj_top;
         g_a64_sj_top = frame;
     }
     /* A buffer registered again (the usual loop around setjmp) replaces its older entry. */
-    for (RtA64SjFrame *f = g_a64_sj_top; f; f = f->outer) {
-        for (RtA64SjEntry **pp = &f->entries; *pp; pp = &(*pp)->next) {
+    for (volatile RtA64SjFrame *f = g_a64_sj_top; f; f = f->outer) {
+        for (RtA64SjEntry *volatile *pp = &f->entries; *pp; pp = &(*pp)->next) {
             if ((*pp)->guest_buf == guest_buf) {
                 RtA64SjEntry *dead = *pp;
                 *pp = dead->next;
@@ -720,35 +728,35 @@ fresh:;
     frame->entries = e;
     return &e->env;
 }
-void rt_a64_sj_frame_end(RtA64SjFrame *frame) {
+void rt_a64_sj_frame_end(volatile RtA64SjFrame *frame) {
     if (!frame->active) return;
-    RtA64SjFrame **pp = &g_a64_sj_top;
+    volatile RtA64SjFrame *volatile *pp = &g_a64_sj_top;
     while (*pp && *pp != frame) pp = &(*pp)->outer;
     if (*pp) *pp = frame->outer;
     rt_a64_sj_drop(frame);
     frame->active = 0;
 }
 void rt_a64_sj_drop_below(const void *limit) {
-    while (g_a64_sj_top && (g_a64_sj_top->low ? g_a64_sj_top->low : (const void *)g_a64_sj_top) < limit) {
-        RtA64SjFrame *dead = g_a64_sj_top;
+    while (g_a64_sj_top && rt_a64_sj_low(g_a64_sj_top) < limit) {
+        volatile RtA64SjFrame *dead = g_a64_sj_top;
         g_a64_sj_top = dead->outer;
         rt_a64_sj_drop(dead);
         dead->active = 0;
     }
 }
 _Noreturn void rt_a64_sj_jump(uint64_t guest_buf) {
-    for (RtA64SjFrame *f = g_a64_sj_top; f; f = f->outer) {
+    for (volatile RtA64SjFrame *f = g_a64_sj_top; f; f = f->outer) {
         for (RtA64SjEntry *e = f->entries; e; e = e->next) {
             if (e->guest_buf != guest_buf) continue;
             /* Frames above the target are unwound without returning: forget them. */
             while (g_a64_sj_top != f) {
-                RtA64SjFrame *dead = g_a64_sj_top;
+                volatile RtA64SjFrame *dead = g_a64_sj_top;
                 g_a64_sj_top = dead->outer;
                 rt_a64_sj_drop(dead);
                 dead->active = 0;
             }
             /* So are the exception resume points of the lifted functions above it. */
-            rt_eh_drop_native_below(f->low ? f->low : (const void *)f);
+            rt_eh_drop_native_below(rt_a64_sj_low(f));
             longjmp(e->env, 1);
         }
     }
@@ -768,32 +776,73 @@ static bool rt_a64_reg_out(uint32_t ty, const void *data, size_t len, uint32_t *
     return true;
 }
 /* Entry keys as the registry glue spells them: "k:HKLM/hardware/description/system/centralprocessor/0"
- * for a key, "v:<key path>\t<lowercase value name>" for a value. */
-bool rt_a64_reg_builtin(const char *entry_key, uint32_t *type_out, uint8_t **data_out, size_t *len_out) {
-    static const char *const ancestors[] = {
-        "HKLM/hardware", "HKLM/hardware/description", "HKLM/hardware/description/system",
-        "HKLM/hardware/description/system/centralprocessor",
-    };
-    static const char cpu_prefix[] = "HKLM/hardware/description/system/centralprocessor/";
-    static const uint8_t one = 1;
-    if (strncmp(entry_key, "k:", 2) == 0) {
-        const char *path = entry_key + 2;
-        for (size_t i = 0; i < sizeof(ancestors) / sizeof(ancestors[0]); i++) {
-            if (strcmp(path, ancestors[i]) == 0) return rt_a64_reg_out(0, &one, 1, type_out, data_out, len_out);
+ * for a key (its data, a REG_SZ without terminator, is the key's own spelling), "v:<key path>\t<lowercase
+ * value name>" for a value and "n:<key path>\t<lowercase value name>" for the value name's spelling. */
+static const char *const g_a64_reg_ancestors[] = {
+    "HKLM/hardware", "HKLM/hardware/description", "HKLM/hardware/description/system",
+    "HKLM/hardware/description/system/centralprocessor",
+};
+static const char *const g_a64_reg_ancestor_names[] = { "HARDWARE", "DESCRIPTION", "System", "CentralProcessor" };
+static const char g_a64_reg_cpu_prefix[] = "HKLM/hardware/description/system/centralprocessor/";
+static const char *const g_a64_reg_values[] = { "CP 4020", "CP 4030", "CP 4031", "ProcessorNameString" };
+static long rt_a64_reg_cpus(void) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    return ncpu > 0 ? ncpu : 1;
+}
+/* The spelling of a built-in value, from its lowercase store name, or NULL. */
+static const char *rt_a64_reg_value_name(const char *lower) {
+    for (size_t i = 0; i < sizeof(g_a64_reg_values) / sizeof(g_a64_reg_values[0]); i++) {
+        if (strcasecmp(lower, g_a64_reg_values[i]) == 0) return g_a64_reg_values[i];
+    }
+    return NULL;
+}
+/* Calls `fn` with every built-in entry key, so enumeration lists what a read by name finds. */
+void rt_a64_reg_builtin_each(void (*fn)(const char *entry_key, void *ctx), void *ctx) {
+    char ek[160];
+    for (size_t i = 0; i < sizeof(g_a64_reg_ancestors) / sizeof(g_a64_reg_ancestors[0]); i++) {
+        snprintf(ek, sizeof(ek), "k:%s", g_a64_reg_ancestors[i]);
+        fn(ek, ctx);
+    }
+    long ncpu = rt_a64_reg_cpus();
+    for (long cpu = 0; cpu < ncpu; cpu++) {
+        snprintf(ek, sizeof(ek), "k:%s%ld", g_a64_reg_cpu_prefix, cpu);
+        fn(ek, ctx);
+        for (size_t v = 0; v < sizeof(g_a64_reg_values) / sizeof(g_a64_reg_values[0]); v++) {
+            char lower[32];
+            size_t j = 0;
+            for (; g_a64_reg_values[v][j] && j + 1 < sizeof(lower); j++) lower[j] = (char)tolower((unsigned char)g_a64_reg_values[v][j]);
+            lower[j] = '\0';
+            snprintf(ek, sizeof(ek), "v:%s%ld\t%s", g_a64_reg_cpu_prefix, cpu, lower);
+            fn(ek, ctx);
         }
     }
-    bool is_value = strncmp(entry_key, "v:", 2) == 0;
-    if (!is_value && strncmp(entry_key, "k:", 2) != 0) return false;
+}
+bool rt_a64_reg_builtin(const char *entry_key, uint32_t *type_out, uint8_t **data_out, size_t *len_out) {
+    if (strncmp(entry_key, "k:", 2) == 0) {
+        const char *path = entry_key + 2;
+        for (size_t i = 0; i < sizeof(g_a64_reg_ancestors) / sizeof(g_a64_reg_ancestors[0]); i++) {
+            if (strcmp(path, g_a64_reg_ancestors[i]) == 0) {
+                const char *name = g_a64_reg_ancestor_names[i];
+                return rt_a64_reg_out(1, name, strlen(name), type_out, data_out, len_out);
+            }
+        }
+    }
+    char kind = entry_key[0];
+    if ((kind != 'k' && kind != 'v' && kind != 'n') || entry_key[1] != ':') return false;
     const char *p = entry_key + 2;
-    if (strncmp(p, cpu_prefix, sizeof(cpu_prefix) - 1) != 0) return false;
-    p += sizeof(cpu_prefix) - 1;
+    if (strncmp(p, g_a64_reg_cpu_prefix, sizeof(g_a64_reg_cpu_prefix) - 1) != 0) return false;
+    p += sizeof(g_a64_reg_cpu_prefix) - 1;
+    const char *digits = p;
     char *end = NULL;
     long cpu = strtol(p, &end, 10);
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-    if (end == p || cpu < 0 || cpu >= (ncpu > 0 ? ncpu : 1)) return false;
-    if (!is_value) return *end == '\0' && rt_a64_reg_out(0, &one, 1, type_out, data_out, len_out);
+    if (end == p || cpu < 0 || cpu >= rt_a64_reg_cpus()) return false;
+    if (kind == 'k') return *end == '\0' && rt_a64_reg_out(1, digits, (size_t)(end - digits), type_out, data_out, len_out);
     if (*end != '\t') return false;
     const char *name = end + 1;
+    if (kind == 'n') {
+        const char *spelled = rt_a64_reg_value_name(name);
+        return spelled && rt_a64_reg_out(1, spelled, strlen(spelled), type_out, data_out, len_out);
+    }
     /* "CP <hex>" holds the ID register whose MRS encoding is <hex>, as a REG_QWORD. */
     uint64_t q;
     if (strcmp(name, "cp 4020") == 0) q = RT_A64_ID_AA64PFR0;

@@ -415,15 +415,18 @@ pub(crate) fn parse_fh4(pe: &PeFile, data: u32, fn_begin: u32, out: &mut EhData)
         if header & 0x04 != 0 {
             c.fh4_unsigned()?;
         }
-        if header & 0x08 != 0 {
-            c.u32()?;
-        }
+        let unwind_map = if header & 0x08 != 0 { c.u32()? } else { 0 };
         let try_map = if header & 0x10 != 0 { c.u32()? } else { 0 };
         let ip_map = c.u32()?;
         if !is_data(pe, ip_map) {
             return None;
         }
         let mut found = EhData::default();
+        // Unwind actions (destructor funclets, or the destructors themselves): only the frame
+        // handler calls them, through these RVAs.
+        if is_data(pe, unwind_map) {
+            found.roots.extend(fh4_unwind_actions(pe, unwind_map));
+        }
         if try_map == 0 {
             return Some(found);
         }
@@ -494,6 +497,36 @@ pub(crate) fn parse_fh4(pe: &PeFile, data: u32, fn_begin: u32, out: &mut EhData)
         }
         None => false,
     }
+}
+
+/// The actions of the FH4 unwind map at `rva`: entries of `{ next offset << 2 | type }`, then
+/// an action RVA unless the type is 0 (no action), then an object offset for types 1 and 2
+/// (a destructor with the object, or with a pointer to it).
+fn fh4_unwind_actions(pe: &PeFile, rva: u32) -> Vec<u32> {
+    let mut c = Cursor { pe, rva };
+    let mut actions = Vec::new();
+    let Some(n) = c.fh4_unsigned() else {
+        return actions;
+    };
+    for _ in 0..n.min(1 << 16) {
+        let Some(v) = c.fh4_unsigned() else {
+            break;
+        };
+        let kind = v & 3;
+        if kind == 0 {
+            continue;
+        }
+        let Some(action) = c.u32() else {
+            break;
+        };
+        if kind != 3 && c.fh4_unsigned().is_none() {
+            break;
+        }
+        if is_exec(pe, action) {
+            actions.push(action);
+        }
+    }
+    actions
 }
 
 /// The code a C++ `ThrowInfo` at `rva` names: the thrown type's destructor and the copy
@@ -595,7 +628,7 @@ pub(crate) fn resume_prologue(combined_fn_rva: u32, targets: &[u32]) -> Vec<Stri
     let mut v = vec![
         "rt_eh_frame_push(&_ehf, c, _mod_base);".to_string(),
         "if (__builtin_expect(_setjmp(_ehf.jb) != 0, 0)) {".to_string(),
-        "switch (_ehf.resume - _mod_base) {".to_string(),
+        "switch (rt_eh_resume_pc - _mod_base) {".to_string(),
     ];
     for t in targets {
         v.push(format!("case 0x{t:x}ULL: goto L_{t:x};"));
@@ -607,8 +640,9 @@ pub(crate) fn resume_prologue(combined_fn_rva: u32, targets: &[u32]) -> Vec<Stri
     v
 }
 
-/// Gives the resume record and the setjmp record of one function the same frame identity.
-pub(crate) const PAIR_WITH_SETJMP: &str = "{ const void *_lo = (const void *)&_ehf < (const void *)&_sjf ? (const void *)&_ehf : (const void *)&_sjf; _ehf.low = _lo; _sjf.low = _lo; }";
+/// Gives the resume record and the setjmp record of one function the same frame identity. The
+/// two records are distinct objects, so their addresses are compared as integers.
+pub(crate) const PAIR_WITH_SETJMP: &str = "{ uintptr_t _e = (uintptr_t)&_ehf, _s = (uintptr_t)&_sjf; const void *_lo = (const void *)(_e < _s ? _e : _s); _ehf.low = _lo; _sjf.low = _lo; }";
 
 /// The declaration of the jump point record; it must come before any label.
 pub(crate) const RESUME_FRAME_DECL: &str =
@@ -618,14 +652,15 @@ pub(crate) const RESUME_FRAME_DECL: &str =
 /// for the NTSTATUS) with the context's Rip at `rip`. The dispatcher either resumes elsewhere
 /// or continues here: at one of `labels` (decoded instructions of this function: the
 /// instruction itself, so it runs again, or the next one), or at another address of a live
-/// frame.
+/// frame. In a resumable module any other address is a jump there (a Go handler continues at
+/// the runtime's `sigresume`).
 pub(crate) fn fault_stmt(
     rip: u32,
     labels: &[u32],
     code: &str,
     nparams: u32,
-    p0: &str,
-    p1: &str,
+    (p0, p1): (&str, &str),
+    resumable: bool,
 ) -> String {
     let mut s = format!(
         "{{ uint64_t _ip = rt_eh_raise_fault(c, {code}, _mod_base + 0x{rip:x}ULL, {nparams}u, {p0}, {p1});"
@@ -635,7 +670,11 @@ pub(crate) fn fault_stmt(
             " if (_ip == _mod_base + 0x{l:x}ULL) goto L_{l:x};"
         ));
     }
-    s.push_str(" rt_eh_continue_at(c, _ip); }");
+    if resumable {
+        s.push_str(" return rt_resumable_continue(c, _ip); }");
+    } else {
+        s.push_str(" rt_eh_continue_at(c, _ip); }");
+    }
     s
 }
 
@@ -678,6 +717,56 @@ mod tests {
         (PeFile::parse(img).expect("test image parses"), 0x1000)
     }
 
+    /// A PE32+ image with a data section at RVA 0x1000 holding `data` and a code section at
+    /// RVA 0x2000 holding `code`.
+    fn data_and_code(data: &[u8], code: &[u8]) -> PeFile {
+        let (one, _) = cursor_over(data);
+        let mut img = one.raw;
+        let coff = 0x84;
+        img[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+        let opt = coff + 20;
+        img[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+        let sec = opt + 240 + 40;
+        img[sec..sec + 5].copy_from_slice(b".text");
+        img[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        img[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes());
+        img[sec + 20..sec + 24].copy_from_slice(&0x600u32.to_le_bytes());
+        img[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+        let mut text = code.to_vec();
+        text.resize(0x200, 0xcc);
+        img.extend_from_slice(&text);
+        PeFile::parse(img).expect("test image parses")
+    }
+
+    /// An FH4 unwind action nothing else references is still a root, as in FH3.
+    #[test]
+    fn fh4_unwind_map_actions_are_roots() {
+        let mut data = vec![0u8; 0x100];
+        // Handler data at 0x1000: the FuncInfo4 at 0x1010. Header 0x08: an unwind map, no
+        // try map. Then the unwind map's RVA and the IP map's.
+        data[0..4].copy_from_slice(&0x1010u32.to_le_bytes());
+        data[0x10] = 0x08;
+        data[0x11..0x15].copy_from_slice(&0x1040u32.to_le_bytes());
+        data[0x15..0x19].copy_from_slice(&0x1080u32.to_le_bytes());
+        // Two entries: a destructor with its object (type 1, object offset 0x28) and an RVA
+        // action (type 3).
+        data[0x40] = 2 << 1;
+        data[0x41] = 1 << 1;
+        data[0x42..0x46].copy_from_slice(&0x2000u32.to_le_bytes());
+        data[0x46] = 0x28 << 1;
+        data[0x47] = ((1 << 2) | 3) << 1;
+        data[0x48..0x4c].copy_from_slice(&0x2010u32.to_le_bytes());
+        let pe = data_and_code(&data, &[0xc3]);
+        let mut out = EhData::default();
+        assert!(parse_fh4(&pe, 0x1000, 0x2000, &mut out));
+        assert!(
+            out.roots.contains(&0x2000) && out.roots.contains(&0x2010),
+            "{:x?}",
+            out.roots
+        );
+    }
+
     #[test]
     fn fh4_unsigned_matches_the_vcruntime_encoding() {
         // 1 byte: value << 1; 2 bytes: (value << 2) | 1; 3: (value << 3) | 3; 4: (value << 4) | 7;
@@ -700,12 +789,31 @@ mod tests {
         assert_eq!(c.rva, rva + enc.len() as u32);
     }
 
+    /// After the longjmp, the jump point reads the resume address from the thread: the frame
+    /// record is a non-volatile automatic object, so a field changed after `_setjmp` has no
+    /// defined value there.
+    #[test]
+    fn resume_prologue_reads_the_resume_address_from_the_thread() {
+        let v = resume_prologue(0x2000, &[0x2010]).join("\n");
+        assert!(
+            v.contains("switch (rt_eh_resume_pc - _mod_base)") && !v.contains(".resume"),
+            "{v}"
+        );
+    }
+
     #[test]
     fn fault_continuations_only_jump_to_decoded_labels() {
         // `int 0x2c` reports the next instruction as Rip; without it decoded there is no label.
-        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, "0", "0");
+        let s = fault_stmt(0x1006, &[], "0xC0000420u", 0, ("0", "0"), false);
         assert!(!s.contains("goto"), "{s}");
-        let s = fault_stmt(0x1000, &[0x1000, 0x1001], "0x80000003u", 1, "0", "0");
+        let s = fault_stmt(
+            0x1000,
+            &[0x1000, 0x1001],
+            "0x80000003u",
+            1,
+            ("0", "0"),
+            false,
+        );
         assert!(
             s.contains("goto L_1000;") && s.contains("goto L_1001;"),
             "{s}"

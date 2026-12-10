@@ -168,19 +168,7 @@ impl Lifter for Arm64Lifter {
             }
             // Catch continuations: the function holding one resumes there, so decode it again
             // with the continuation as a start when normal control flow does not reach it.
-            let mut redo: BTreeSet<u32> = BTreeSet::new();
-            for &r in &interior {
-                let Some(lo) = eh_tables.handler_function_around(r) else {
-                    continue;
-                };
-                resume.entry(lo).or_default().insert(r);
-                if decoded_funcs
-                    .get(&lo)
-                    .is_some_and(|d| !d.insns.contains_key(&r))
-                {
-                    redo.insert(lo);
-                }
-            }
+            let redo = continuation_redos(&eh_tables, &interior, &mut resume, &decoded_funcs);
             interior.clear();
             if redo.is_empty() {
                 break;
@@ -251,6 +239,32 @@ impl Lifter for Arm64Lifter {
 
 /// Sends a decoded function's address references on: an address inside a function with a
 /// language handler is a catch continuation, anything else a weak function candidate.
+/// The functions to decode again for the catch continuations in `interior` (which are added to
+/// `resume`): those holding a new one they haven't decoded. A continuation asked for before and
+/// still missing (the function reached the instruction cap first) asks for nothing, or the
+/// same decode would be scheduled forever.
+fn continuation_redos(
+    eh_tables: &eh::EhTables,
+    interior: &BTreeSet<u32>,
+    resume: &mut BTreeMap<u32, BTreeSet<u32>>,
+    decoded_funcs: &BTreeMap<u32, DecodedFunction>,
+) -> BTreeSet<u32> {
+    let mut redo = BTreeSet::new();
+    for &r in interior {
+        let Some(lo) = eh_tables.handler_function_around(r) else {
+            continue;
+        };
+        if resume.entry(lo).or_default().insert(r)
+            && decoded_funcs
+                .get(&lo)
+                .is_some_and(|d| !d.insns.contains_key(&r))
+        {
+            redo.insert(lo);
+        }
+    }
+    redo
+}
+
 fn split_code_refs(
     eh_tables: &eh::EhTables,
     decoded: &DecodedFunction,
@@ -1387,8 +1401,12 @@ fn classify_nonlocal(fn_rva: u32, insns: &BTreeMap<u32, u32>) -> Option<NonLocal
 
 const A64_SETJMP_PREPARE: &str = "rt_a64_sj_prepare(";
 const EH_CAPTURE_CONTEXT: &str = "rt_api_eh_capture_context";
-/// Gives the resume record and the guest-setjmp record of one function the same identity.
-const PAIR_WITH_A64_SETJMP: &str = "{ const void *_lo = (const void *)&_ehf < (const void *)&_a64sjf ? (const void *)&_ehf : (const void *)&_a64sjf; _ehf.low = _lo; _a64sjf.low = _lo; }";
+/// Gives the resume record and the guest-setjmp record of one function the same identity. The
+/// two records are distinct objects, so their addresses are compared as integers.
+const PAIR_WITH_A64_SETJMP: &str = "{ uintptr_t _e = (uintptr_t)&_ehf, _s = (uintptr_t)&_a64sjf; const void *_lo = (const void *)(_e < _s ? _e : _s); _ehf.low = _lo; _a64sjf.low = _lo; }";
+/// The function's guest-setjmp record (see `RtA64SjFrame` in the ARM64 glue).
+const A64_SETJMP_FRAME_DECL: &str =
+    "volatile RtA64SjFrame _a64sjf __attribute__((cleanup(rt_a64_sj_frame_end))) = { 0 };";
 
 fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     let rva_offset = ctx.rva_offset;
@@ -1440,11 +1458,7 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
     let has_setjmp = body.iter().any(|s| s.contains(A64_SETJMP_PREPARE));
     if has_setjmp {
         // Where the setjmps in this function register; it unregisters when the function returns.
-        body.insert(
-            0,
-            "RtA64SjFrame _a64sjf __attribute__((cleanup(rt_a64_sj_frame_end))) = { 0 };"
-                .to_string(),
-        );
+        body.insert(0, A64_SETJMP_FRAME_DECL.to_string());
     }
     if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
         if has_setjmp {
@@ -1458,6 +1472,8 @@ fn lift_function_arm64(ctx: &LiftCtx, fn_rva: u32) -> LiftedFunction {
         name: format!("fn_{combined:x}"),
         body_statements: body,
         label_rvas,
+        resume_points: Vec::new(),
+        resumable: false,
     }
 }
 
@@ -2548,6 +2564,9 @@ fn mem_type(bits: u32) -> String {
 
 /// LDXR/STXR and friends, LDAR/STLR, and the CAS family. STXR is emulated with a compare-and-swap
 /// against the value LDXR saw, which is what the exclusive monitor guarantees in practice.
+/// shortcut: the compare-and-swap can't see another thread's writes that put the reserved value
+/// back (an ABA), so STXR and STXP succeed where hardware would fail them; track reservations
+/// per address if a guest's lock-free code relies on that failure.
 fn lift_exclusive(rva: u32, w: u32, out: &mut Vec<String>) {
     let size = (w >> 30) & 3;
     let o2 = (w >> 23) & 1;
@@ -2808,6 +2827,46 @@ mod tests {
         let mut out = Vec::new();
         lift_arm64_word(&ctx, rva, insns[&rva], &mut out);
         out.join("\n")
+    }
+
+    /// A continuation the function's decode can't reach (it hit the instruction cap) asks for
+    /// one more decode, not one per pass.
+    #[test]
+    fn a_missing_continuation_is_retried_once() {
+        let eh_tables = eh::EhTables {
+            ranges: BTreeMap::from([(0x1000, 0x2000)]),
+            with_handler: BTreeSet::from([0x1000]),
+            ..Default::default()
+        };
+        let decoded = DecodedFunction {
+            insns: BTreeMap::from([(0x1000, 0xD65F_03C0)]),
+            jump_tables: BTreeMap::new(),
+            callees: Vec::new(),
+            code_refs: Vec::new(),
+            implausible: false,
+            data_refs: Vec::new(),
+        };
+        let decoded_funcs = BTreeMap::from([(0x1000, decoded)]);
+        let interior = BTreeSet::from([0x1100]);
+        let mut resume = BTreeMap::new();
+        let first = continuation_redos(&eh_tables, &interior, &mut resume, &decoded_funcs);
+        assert_eq!(first, BTreeSet::from([0x1000]));
+        let again = continuation_redos(&eh_tables, &interior, &mut resume, &decoded_funcs);
+        assert!(again.is_empty(), "{again:x?}");
+    }
+
+    /// The guest-setjmp record changes after `_setjmp` (a second setjmp in the function adds an
+    /// entry), so it must be volatile to keep that change across a longjmp back to the first.
+    /// The frame records are ordered by their addresses as integers.
+    #[test]
+    fn setjmp_frame_record_survives_the_longjmp() {
+        assert!(A64_SETJMP_FRAME_DECL.starts_with("volatile RtA64SjFrame _a64sjf "));
+        for pair in [PAIR_WITH_A64_SETJMP, crate::x64::eh::PAIR_WITH_SETJMP] {
+            assert!(
+                pair.contains("(uintptr_t)&_ehf") && !pair.contains("(const void *)&"),
+                "{pair}"
+            );
+        }
     }
 
     #[test]

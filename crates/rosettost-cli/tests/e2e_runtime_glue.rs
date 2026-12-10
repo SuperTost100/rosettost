@@ -325,6 +325,10 @@ fn console_reads_lines_and_writes_newlines_like_conhost() {
     }
     stdin.write_all(b"go\n").unwrap();
     stdin.flush().unwrap();
+    // One key for the ReadConsoleInput checks, typed once the line read has returned.
+    thread::sleep(Duration::from_millis(500));
+    stdin.write_all(b"k").unwrap();
+    stdin.flush().unwrap();
     // Keep stdin open until the fixture is done: it must not need EOF to return a line.
     let status = wait_or_kill(&mut child, Duration::from_secs(10));
     drop(stdin);

@@ -315,6 +315,44 @@ static OPENFILENAMEW ofn_w(WCHAR *buf, DWORD cap, DWORD flags) {
     return o;
 }
 
+/* GetRandomRgn(CLIPRGN) gives the clip region the app selected, as GetClipRgn does, not its
+   intersection with the visible region, and 0 when there is none. */
+#ifndef CLIPRGN
+#define CLIPRGN 1 /* MinGW's wingdi.h only defines SYSRGN */
+#endif
+static void clip_regions(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateBitmap(40, 40, 1, 32, NULL);
+    HGDIOBJ old = SelectObject(dc, bm);
+    HRGN got = CreateRectRgn(0, 0, 1, 1);
+    check("cliprgn_none", GetRandomRgn(dc, got, CLIPRGN) == 0);
+    HRGN clip = CreateRectRgn(30, 30, 60, 60);
+    SelectClipRgn(dc, clip);
+    RECT box = {0, 0, 0, 0};
+    int n = GetRandomRgn(dc, got, CLIPRGN);
+    GetRgnBox(got, &box);
+    check("cliprgn_is_the_selected_region", n == 1 && box.left == 30 && box.top == 30 && box.right == 60 && box.bottom == 60);
+    /* A first RGN_DIFF on a DC without a clip starts from the device: the bitmap's bounds. */
+    SelectClipRgn(dc, NULL);
+    HRGN empty = CreateRectRgn(0, 0, 0, 0);
+    ExtSelectClipRgn(dc, empty, RGN_DIFF);
+    n = GetRandomRgn(dc, got, CLIPRGN);
+    GetRgnBox(got, &box);
+    check("cliprgn_diff_is_the_bitmap", n == 1 && box.left == 0 && box.top == 0 && box.right == 40 && box.bottom == 40);
+    /* IntersectClipRect on a DC without a clip takes the rectangle as it is. */
+    SelectClipRgn(dc, NULL);
+    IntersectClipRect(dc, -10, -10, 50, 50);
+    n = GetClipRgn(dc, got);
+    GetRgnBox(got, &box);
+    check("cliprgn_intersect_is_the_rect", n == 1 && box.left == -10 && box.top == -10 && box.right == 50 && box.bottom == 50);
+    DeleteObject(empty);
+    DeleteObject(clip);
+    DeleteObject(got);
+    SelectObject(dc, old);
+    DeleteObject(bm);
+    DeleteDC(dc);
+}
+
 static void dialogs(void) {
     WCHAR buf[MAX_PATH], title[64];
     OPENFILENAMEW o = ofn_w(buf, MAX_PATH, OFN_FILEMUSTEXIST | OFN_EXPLORER);
@@ -594,6 +632,7 @@ void entry(void) {
     dark_mode_and_shell();
     strings();
     dialogs();
+    clip_regions();
     shell();
     windowed();
     finish("gui_res");

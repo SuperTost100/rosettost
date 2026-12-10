@@ -458,3 +458,18 @@ fn ucrt_program_runs_on_x64() {
 fn ucrt_program_runs_on_arm64() {
     check_ucrt("aarch64-pc-windows-msvc", "arm64", "ucrt_arm64");
 }
+
+/// msvcrt's `__pioinfo` table mirrors the descriptors, and an entry whose handle the app
+/// cleared (Perl after closesocket) is freed by `_close` and `fclose` without closing anything.
+/// Perl makes its sockets from `WSCEnumProtocols` provider info.
+#[test]
+fn lowio_table_and_perl_socket_close() {
+    let tmp = fresh_dir("lowio");
+    let Some(bin) = build_mingw_with(&tmp, "crt_lowio_win64", &[PathBuf::from("-lws2_32")]) else {
+        return;
+    };
+    let out = run(&bin, &tmp, &[], &[], "");
+    assert_checks_min(&out, "crt_lowio", 20);
+    assert_ok("crt_lowio", &out);
+    let _ = fs::remove_dir_all(&tmp);
+}

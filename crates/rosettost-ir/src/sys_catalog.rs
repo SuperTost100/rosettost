@@ -46,7 +46,7 @@ macro_rules! sys_table {
             v
         }
 
-        #[cfg(test)]
+        /// Every `(dll, name)` the table lowers.
         pub(crate) fn all_entries() -> Vec<(&'static str, &'static str)> {
             vec![$($( (concat!($dll, ".dll"), $name) ),+),*]
         }
@@ -55,10 +55,13 @@ macro_rules! sys_table {
 
 /// The catalog entry for `dll!name`. wsock32.dll (Winsock 1.1) forwards to ws2_32.dll.
 pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
-    let dll = if dll == "wsock32.dll" {
-        "ws2_32.dll"
-    } else {
-        dll
+    let dll = match dll {
+        "wsock32.dll" => "ws2_32.dll",
+        // The OpenMP runtimes of Visual C++ 2008 to 2022 share one ABI.
+        "vcomp.dll" | "vcomp90.dll" | "vcomp100.dll" | "vcomp110.dll" | "vcomp120.dll" => {
+            "vcomp140.dll"
+        }
+        _ => dll,
     };
     lookup_table(dll, name)
 }
@@ -69,6 +72,11 @@ pub(crate) fn add_implied_features(features: &mut BTreeSet<Feature>) {
     // The console extras (code pages, input records) build on the system information glue.
     if has(features, Feature::Console) {
         features.insert(Feature::SystemInfo);
+    }
+    // The OpenMP team threads are guest threads.
+    if has(features, Feature::OpenMp) {
+        features.insert(Feature::Threading);
+        features.insert(Feature::SyncPrimitives);
     }
     if has(features, Feature::Process) {
         features.insert(Feature::ProcessEnv);
@@ -198,6 +206,8 @@ fn oleaut32_ordinal_name(ord: u16) -> Option<&'static str> {
         26 => "SafeArrayPutElement",
         411 => "SafeArrayCreateVector",
         200 => "GetErrorInfo",
+        161 => "LoadTypeLib",
+        183 => "LoadTypeLibEx",
         _ => return None,
     })
 }
@@ -321,7 +331,7 @@ sys_table! {
     "kernel32": "FlushInstructionCache" => Process, "rt_api_flush_instruction_cache", "translated code: nothing to flush";
     "kernel32": "GenerateConsoleCtrlEvent" => Process, "rt_api_generate_console_ctrl_event", "SIGINT / SIGQUIT to child process groups";
     "kernel32": "CreatePipe" => Process, "rt_api_create_pipe", "socketpair (peekable pipe)";
-    "ntdll": "NtOpenFile" => Process, "rt_api_nt_open_file", "pipe file system and the other end of an unnamed pipe";
+    "ntdll": "NtOpenFile" => Process, "rt_api_nt_open_file", "pipe file system, the other end of an unnamed pipe, and files";
     "ntdll": "NtCreateNamedPipeFile" => Process, "rt_api_nt_create_named_pipe_file", "unnamed pipe: socketpair";
     "kernel32": "PeekNamedPipe" => Process, "rt_api_peek_named_pipe", "FIONREAD + recv(MSG_PEEK)";
     "kernel32": "CreateNamedPipeA" => Process, "rt_api_create_named_pipe_a", "Unix domain socket server";
@@ -390,6 +400,14 @@ sys_table! {
     "kernel32": "GetTempFileNameW" => FileIo, "rt_api_get_temp_file_name_w", "O_EXCL create of <prefix><hex>.TMP";
     "kernel32": "SearchPathA" => FileIo, "rt_api_search_path_a", "program folder, cwd, PATH";
     "kernel32": "SearchPathW" => FileIo, "rt_api_search_path_w", "program folder, cwd, PATH";
+    "kernel32": "SetSearchPathMode" => FileIo, "rt_api_set_search_path_mode", "safe search mode, until made permanent";
+    "kernel32": "CreateActCtxW" => SystemInfo, "rt_api_create_act_ctx_w", "a context handle for an existing manifest";
+    "kernel32": "QueryActCtxW" => SystemInfo, "rt_api_query_act_ctx_w", "ActivationContextBasicInformation";
+    "kernel32": "ActivateActCtx" => SystemInfo, "rt_api_activate_act_ctx", "per-thread stack of cookies";
+    "kernel32": "DeactivateActCtx" => SystemInfo, "rt_api_deactivate_act_ctx", "per-thread stack of cookies";
+    "kernel32": "GetCurrentActCtx" => SystemInfo, "rt_api_get_current_act_ctx", "the top of the thread's stack";
+    "kernel32": "ReleaseActCtx" | "AddRefActCtx" => SystemInfo, "rt_api_release_act_ctx", "contexts hold nothing to free";
+    "kernel32": "FindActCtxSectionStringW" => SystemInfo, "rt_api_find_act_ctx_section_string_w", "ERROR_SXS_KEY_NOT_FOUND: no assembly redirections";
     "kernel32": "NeedCurrentDirectoryForExePathA" => FileIo, "rt_api_need_current_dir_for_exe_path", "NoDefaultCurrentDirectoryInExePath";
     "kernel32": "NeedCurrentDirectoryForExePathW" => FileIo, "rt_api_need_current_dir_for_exe_path", "NoDefaultCurrentDirectoryInExePath";
     "kernel32": "MoveFileA" => FileIo, "rt_api_move_file_a", "rename (copy across volumes)";
@@ -421,6 +439,12 @@ sys_table! {
     "kernel32": "GetDriveTypeW" => FileIo, "rt_api_get_drive_type_w", "C: fixed, other letters absent";
     "kernel32": "GetVolumeInformationA" => FileIo, "rt_api_get_volume_information_a", "statfs of the host root";
     "kernel32": "GetVolumeInformationW" => FileIo, "rt_api_get_volume_information_w", "statfs of the host root";
+    "kernel32": "GetVolumeInformationByHandleW" => FileIo, "rt_api_get_volume_information_by_handle_w", "the root's volume, the file's device as the serial";
+    "kernel32": "ReOpenFile" => FileIo, "rt_api_reopen_file", "open the handle's path again";
+    "ntdll": "NtCreateFile" => FileIo, "rt_api_nt_create_file", "open/openat-style paths relative to a directory handle";
+    "ntdll": "NtSetInformationFile" => FileIo, "rt_api_nt_set_information_file", "the SetFileInformationByHandle classes";
+    "ntdll": "NtQueryVolumeInformationFile" => FileIo, "rt_api_nt_query_volume_information_file", "volume, device, size and attribute classes from fstatvfs";
+    "ntdll": "RtlIsDosDeviceName_U" => FileIo, "rt_api_rtl_is_dos_device_name_u", "CON, NUL, COM1... in the last component";
     "kernel32": "GetLogicalDrives" => FileIo, "rt_api_get_logical_drives", "C: only";
     "kernel32": "QueryDosDeviceA" => FileIo, "rt_api_query_dos_device_a", "C: as \\Device\\HarddiskVolume1";
     "kernel32": "QueryDosDeviceW" => FileIo, "rt_api_query_dos_device_w", "C: as \\Device\\HarddiskVolume1";
@@ -474,6 +498,7 @@ sys_table! {
     "ntdll": "RtlGetCurrentPeb" => SystemInfo, "rt_api_rtl_get_current_peb", "the process environment block (TEB+0x60)";
     "ntdll": "RtlGetVersion" => SystemInfo, "rt_api_rtl_get_version", "Windows 10 22H2 (10.0.19045)";
     "ntdll": "NtQuerySystemInformation" | "ZwQuerySystemInformation" => SystemInfo, "rt_api_nt_query_system_information", "SystemBasicInformation; other classes report STATUS_INVALID_INFO_CLASS";
+    "ntdll": "RtlGetNtVersionNumbers" => SystemInfo, "rt_api_rtl_get_nt_version_numbers", "10, 0, 19045 (free build)";
     "kernel32": "VerifyVersionInfoA" => SystemInfo, "rt_api_verify_version_info_a", "compare with 10.0.19045";
     "kernel32": "VerifyVersionInfoW" => SystemInfo, "rt_api_verify_version_info_w", "compare with 10.0.19045";
     "kernel32": "VerSetConditionMask" => SystemInfo, "rt_api_ver_set_condition_mask", "condition mask bit packing";
@@ -593,7 +618,8 @@ sys_table! {
     "kernel32": "WritePrivateProfileSectionW" => SystemInfo, "rt_api_write_private_profile_section_w", "INI file writer";
     "ntdll": "NtReadFile" => SystemInfo, "rt_api_nt_read_file", "read/pread, NTSTATUS";
     "ntdll": "NtWriteFile" => SystemInfo, "rt_api_nt_write_file", "write/pwrite, NTSTATUS";
-    "ntdll": "RtlNtStatusToDosError" => SystemInfo, "rt_api_rtl_nt_status_to_dos_error", "NTSTATUS to Win32 error";
+    "ntdll": "NtQueryInformationFile" => SystemInfo, "rt_api_nt_query_information_file", "FileModeInformation from the handle's overlapped flag";
+    "ntdll": "RtlNtStatusToDosError" | "RtlNtStatusToDosErrorNoTeb" => SystemInfo, "rt_api_rtl_nt_status_to_dos_error", "NTSTATUS to Win32 error";
     // --- Code pages and locale (en-US) ---
     "kernel32": "MultiByteToWideChar" => SystemInfo, "rt_api_mb_to_wc", "UTF-8, 1252, 437, Latin-1, ASCII";
     "kernel32": "WideCharToMultiByte" => SystemInfo, "rt_api_wc_to_mb", "UTF-8, 1252, 437, Latin-1, ASCII";
@@ -612,14 +638,13 @@ sys_table! {
     "kernel32": "LCIDToLocaleName" => SystemInfo, "rt_api_lcid_to_locale_name", "common locales";
     "kernel32": "IsValidLocaleName" => SystemInfo, "rt_api_is_valid_locale_name", "common locales";
     "kernel32": "ResolveLocaleName" => SystemInfo, "rt_api_resolve_locale_name", "common locales";
-    "kernel32": "GetLogicalProcessorInformationEx" => SystemInfo, "rt_api_get_logical_processor_information_ex", "cores, package, NUMA node, group";
-    "ntdll": "RtlGetNtVersionNumbers" => SystemInfo, "rt_api_rtl_get_nt_version_numbers", "Windows 10 22H2 (10.0.19045)";
     "kernel32": "GetSystemDefaultLocaleName" => SystemInfo, "rt_api_get_locale_name", "en-US";
     "kernel32": "GetUserDefaultLangID" => SystemInfo, "rt_api_get_lang_id", "0x0409";
     "kernel32": "GetSystemDefaultLangID" => SystemInfo, "rt_api_get_lang_id", "0x0409";
     "kernel32": "GetUserDefaultUILanguage" => SystemInfo, "rt_api_get_lang_id", "0x0409";
     "kernel32": "GetSystemDefaultUILanguage" => SystemInfo, "rt_api_get_lang_id", "0x0409";
-    "kernel32": "GetThreadLocale" => SystemInfo, "rt_api_get_lang_id", "0x0409";
+    "kernel32": "GetThreadLocale" => SystemInfo, "rt_api_get_thread_locale", "SetThreadLocale's LCID, else 0x0409";
+    "kernel32": "SetThreadLocale" => SystemInfo, "rt_api_set_thread_locale", "per-thread LCID";
     "kernel32": "CompareStringOrdinal" => SystemInfo, "rt_api_compare_string_ordinal", "code unit order";
     "kernel32": "CompareStringEx" => SystemInfo, "rt_api_compare_string_ex", "simple collation";
     "kernel32": "LCMapStringEx" => SystemInfo, "rt_api_lc_map_string_ex", "case mapping";
@@ -669,9 +694,16 @@ sys_table! {
     "ws2_32": "WSAStartup" => Sockets, "rt_api_ws_startup", "WSADATA for Winsock 2.2";
     "ws2_32": "WSACleanup" => Sockets, "rt_api_ws_cleanup", "startup count";
     "ws2_32": "WSAGetLastError" => Sockets, "rt_api_ws_get_last_error", "thread last error";
+    "ws2_32": "WSAGetOverlappedResult" => Sockets, "rt_api_ws_get_overlapped_result", "the OVERLAPPED's status, waiting for the poller";
+    "mswsock": "AcceptEx" => Sockets, "rt_api_ws_accept_ex", "accept(2) when the listener is ready, into the given socket";
+    "mswsock": "GetAcceptExSockaddrs" => Sockets, "rt_api_ws_get_accept_ex_sockaddrs", "the addresses AcceptEx stored";
+    "mswsock": "ConnectEx" => Sockets, "rt_api_ws_connect_ex", "non-blocking connect(2) completed by the poller (an extension function WSAIoctl returns)";
+    "ws2_32": "WSAEnumProtocolsW" => Sockets, "rt_api_ws_enum_protocols_w", "the TCP and UDP providers over IPv4 and IPv6";
+    "ws2_32": "WSAEnumProtocolsA" => Sockets, "rt_api_ws_enum_protocols_a", "the TCP and UDP providers over IPv4 and IPv6";
     "ws2_32": "WSASetLastError" => Sockets, "rt_api_ws_set_last_error", "thread last error";
     "ws2_32": "socket" => Sockets, "rt_api_ws_socket", "socket(2), SOCKET = descriptor handle";
     "ws2_32": "WSASocketA" => Sockets, "rt_api_ws_socket_ex", "socket(2)";
+    "ws2_32": "WSCEnumProtocols" => Sockets, "rt_api_wsc_enum_protocols", "the MSAFD Tcpip TCP and UDP providers";
     "ws2_32": "WSASocketW" => Sockets, "rt_api_ws_socket_ex", "socket(2)";
     "ws2_32": "closesocket" => Sockets, "rt_api_ws_closesocket", "close(2)";
     "ws2_32": "bind" => Sockets, "rt_api_ws_bind", "bind(2) with sockaddr conversion";
@@ -794,7 +826,9 @@ sys_table! {
     "advapi32": "SetSecurityDescriptorOwner" => Security, "rt_api_set_security_descriptor_owner", "absolute SD layout";
     "advapi32": "SetSecurityDescriptorGroup" => Security, "rt_api_set_security_descriptor_group", "absolute SD layout";
     "advapi32": "GetSecurityDescriptorOwner" => Security, "rt_api_get_security_descriptor_owner", "SD fields";
+    "advapi32": "GetSecurityDescriptorControl" => Security, "rt_api_get_security_descriptor_control", "SD control bits and revision";
     "advapi32": "GetSecurityDescriptorDacl" => Security, "rt_api_get_security_descriptor_dacl", "SD fields";
+    "advapi32": "GetSecurityDescriptorSacl" => Security, "rt_api_get_security_descriptor_sacl", "SD fields";
     "advapi32": "IsValidSecurityDescriptor" => Security, "rt_api_is_valid_security_descriptor", "SD revision check";
     "advapi32": "GetSecurityDescriptorLength" => Security, "rt_api_get_security_descriptor_length", "SD size";
     "advapi32": "ConvertStringSecurityDescriptorToSecurityDescriptorA" => Security, "rt_api_convert_string_sd_to_sd_a", "SDDL subset";
@@ -810,6 +844,73 @@ sys_table! {
     "advapi32": "IsTextUnicode" => Security, "rt_api_is_text_unicode", "UTF-16 heuristics";
     // --- Random numbers and hashes ---
     "advapi32": "SystemFunction036" => Security, "rt_api_rtl_gen_random", "arc4random_buf / getrandom";
+    // --- kernel32, advapi32 and dnsapi extras (winmisc_glue.rs) ---
+    "kernel32": "QueueUserWorkItem" => Threading, "rt_api_queue_user_work_item", "a thread per work item";
+    "kernel32": "RegisterWaitForSingleObject" => Threading, "rt_api_register_wait_for_single_object", "a waiting thread calls back";
+    "kernel32": "UnregisterWait" => Threading, "rt_api_unregister_wait", "stop the waiting thread";
+    "kernel32": "GetLogicalProcessorInformationEx" => SystemInfo, "rt_api_get_logical_processor_information_ex", "sysfs or sysctl topology";
+    "kernel32": "GetModuleHandleExA" => ProcessEnv, "rt_api_get_module_handle_ex_a", "GetModuleHandleExW";
+    "kernel32": "CreateDirectoryExW" => FileIo, "rt_api_create_directory_ex_w", "template must exist, then mkdir";
+    "kernel32": "CreateFile2" => FileIo, "rt_api_create_file2", "CreateFileW with the extended parameters";
+    "kernel32": "HeapQueryInformation" => Heap, "rt_api_heap_query_information", "low-fragmentation heap";
+    "advapi32": "GetSecurityDescriptorGroup" => Security, "rt_api_get_security_descriptor_group", "absolute or self-relative SD";
+    "advapi32": "RegisterEventSourceA" => Security, "rt_api_register_event_source_a", "local event log";
+    "advapi32": "DeregisterEventSource" => Security, "rt_api_deregister_event_source", "free";
+    "advapi32": "ReportEventA" => Security, "rt_api_report_event_a", "syslog(3)";
+    "advapi32": "RegLoadMUIStringW" => Registry, "rt_api_reg_load_mui_string_w", "plain REG_SZ values";
+    "dnsapi": "DnsQuery_A" => Sockets, "rt_api_dns_query_a", "getaddrinfo A and AAAA records";
+    "dnsapi": "DnsFree" => Sockets, "rt_api_dns_free", "free";
+    "kernel32": "SetFileValidData" => FileIo, "rt_api_set_file_valid_data", "ERROR_PRIVILEGE_NOT_HELD (SE_MANAGE_VOLUME_NAME)";
+    // --- iphlpapi addresses and routes (iphlp_rpc_glue.rs, winmisc_glue.rs) ---
+    "iphlpapi": "GetAdaptersAddresses" => Sockets, "rt_api_get_adapters_addresses", "getifaddrs as IP_ADAPTER_ADDRESSES";
+    "iphlpapi": "GetUnicastIpAddressTable" => Sockets, "rt_api_get_unicast_ip_address_table", "getifaddrs as MIB_UNICASTIPADDRESS_ROW";
+    "iphlpapi": "GetBestRoute2" => Sockets, "rt_api_get_best_route2", "source address of a connected UDP socket";
+    "iphlpapi": "GetIpForwardTable2" => Sockets, "rt_api_get_ip_forward_table2", "ERROR_NOT_SUPPORTED (no routing table reader)";
+    "iphlpapi": "NotifyRouteChange2" => Threading, "rt_api_notify_route_change2", "initial notification only";
+    "iphlpapi": "CancelMibChangeNotify2" => Threading, "rt_api_cancel_mib_change_notify2", "free";
+    // --- bcrypt keys and crypt32 decoding (bcrypt_glue.rs) ---
+    "bcrypt": "BCryptSetProperty" => Security, "rt_api_bcrypt_set_property", "AES chaining mode";
+    "bcrypt": "BCryptGenerateSymmetricKey" => Security, "rt_api_bcrypt_generate_symmetric_key", "AES-128/192/256 key";
+    "bcrypt": "BCryptImportKey" => Security, "rt_api_bcrypt_import_key", "BCRYPT_KEY_DATA_BLOB";
+    "bcrypt": "BCryptExportKey" => Security, "rt_api_bcrypt_export_key", "BCRYPT_KEY_DATA_BLOB";
+    "bcrypt": "BCryptEncrypt" => Security, "rt_api_bcrypt_encrypt", "AES ECB and CBC, PKCS #7 padding";
+    "bcrypt": "BCryptDecrypt" => Security, "rt_api_bcrypt_decrypt", "AES ECB and CBC, PKCS #7 padding";
+    "bcrypt": "BCryptDestroyKey" => Security, "rt_api_bcrypt_destroy_key", "free";
+    "bcrypt": "BCryptDeriveKeyPBKDF2" => Security, "rt_api_bcrypt_derive_key_pbkdf2", "PBKDF2 over the HMAC providers";
+    "bcrypt": "BCryptImportKeyPair" | "BCryptGenerateKeyPair" | "BCryptFinalizeKeyPair" | "BCryptSignHash" | "BCryptVerifySignature" | "BCryptSecretAgreement" | "BCryptDeriveKey" | "BCryptDestroySecret" => Security, "rt_api_bcrypt_no_asymmetric_key", "STATUS_INVALID_HANDLE (no asymmetric provider)";
+    "crypt32": "CryptDecodeObjectEx" => Security, "rt_api_crypt_decode_object_ex", "DER sequences and unsigned integers";
+    "crypt32": "PFXIsPFXBlob" => Security, "rt_api_pfx_is_pfx_blob", "DER PFX version 3";
+    "crypt32": "PFXImportCertStore" => Security, "rt_api_pfx_import_cert_store", "ERROR_NOT_SUPPORTED";
+    // --- vcomp140.dll, the MSVC OpenMP runtime (vcomp_glue.rs) ---
+    "vcomp140": "_vcomp_fork" => OpenMp, "rt_api_vcomp_fork", "team of guest threads on pthreads";
+    "vcomp140": "_vcomp_barrier" => OpenMp, "rt_api_vcomp_barrier", "team barrier (mutex + condition)";
+    "vcomp140": "_vcomp_single_begin" => OpenMp, "rt_api_vcomp_single_begin", "first thread of the team runs it";
+    "vcomp140": "_vcomp_single_end" | "_vcomp_for_static_end" | "_vcomp_flush" => OpenMp, "rt_api_vcomp_nothing", "no work";
+    "vcomp140": "_vcomp_set_num_threads" => OpenMp, "rt_api_vcomp_set_num_threads", "num_threads clause";
+    "vcomp140": "_vcomp_for_static_simple_init" => OpenMp, "rt_api_vcomp_for_static_simple_init", "even static split";
+    "vcomp140": "_vcomp_for_static_simple_init_i8" => OpenMp, "rt_api_vcomp_for_static_simple_init_i8", "even static split";
+    "vcomp140": "_vcomp_for_static_init" => OpenMp, "rt_api_vcomp_for_static_init", "static chunks round robin";
+    "vcomp140": "_vcomp_for_static_init_i8" => OpenMp, "rt_api_vcomp_for_static_init_i8", "static chunks round robin";
+    "vcomp140": "_vcomp_for_dynamic_init" => OpenMp, "rt_api_vcomp_for_dynamic_init", "dynamic and guided schedules";
+    "vcomp140": "_vcomp_for_dynamic_init_i8" => OpenMp, "rt_api_vcomp_for_dynamic_init_i8", "dynamic and guided schedules";
+    "vcomp140": "_vcomp_for_dynamic_next" => OpenMp, "rt_api_vcomp_for_dynamic_next", "next chunk under the team lock";
+    "vcomp140": "_vcomp_for_dynamic_next_i8" => OpenMp, "rt_api_vcomp_for_dynamic_next_i8", "next chunk under the team lock";
+    "vcomp140": "_vcomp_reduction_r8" => OpenMp, "rt_api_vcomp_reduction_r8", "compare-and-swap loop";
+    "vcomp140": "_vcomp_atomic_add_i4" => OpenMp, "rt_api_vcomp_atomic_add_i4", "__atomic_fetch_add";
+    "vcomp140": "_vcomp_atomic_add_i8" => OpenMp, "rt_api_vcomp_atomic_add_i8", "__atomic_fetch_add";
+    "vcomp140": "_vcomp_enter_critsect" => OpenMp, "rt_api_vcomp_enter_critsect", "recursive pthread mutex made on first use";
+    "vcomp140": "_vcomp_leave_critsect" => OpenMp, "rt_api_vcomp_leave_critsect", "pthread_mutex_unlock";
+    "vcomp140": "omp_get_thread_num" | "_vcomp_get_thread_num" => OpenMp, "rt_api_omp_get_thread_num", "thread number in the team";
+    "vcomp140": "omp_get_num_threads" => OpenMp, "rt_api_omp_get_num_threads", "team size";
+    "vcomp140": "omp_get_max_threads" => OpenMp, "rt_api_omp_get_max_threads", "processor count or OMP_NUM_THREADS";
+    "vcomp140": "omp_get_num_procs" => OpenMp, "rt_api_omp_get_num_procs", "sysconf(_SC_NPROCESSORS_ONLN)";
+    "vcomp140": "omp_in_parallel" => OpenMp, "rt_api_omp_in_parallel", "inside a parallel region";
+    "vcomp140": "omp_set_nested" => OpenMp, "rt_api_omp_set_nested", "nested parallel regions";
+    "vcomp140": "omp_set_num_threads" => OpenMp, "rt_api_omp_set_num_threads", "default team size";
+    "vcomp140": "omp_init_lock" => OpenMp, "rt_api_omp_init_lock", "error-checking pthread mutex";
+    "vcomp140": "omp_destroy_lock" => OpenMp, "rt_api_omp_destroy_lock", "pthread_mutex_destroy";
+    "vcomp140": "omp_set_lock" => OpenMp, "rt_api_omp_set_lock", "pthread_mutex_lock";
+    "vcomp140": "omp_unset_lock" => OpenMp, "rt_api_omp_unset_lock", "pthread_mutex_unlock";
     "bcryptprimitives": "ProcessPrng" => Security, "rt_api_process_prng", "arc4random_buf / getrandom";
     "bcrypt": "BCryptGenRandom" => Security, "rt_api_bcrypt_gen_random", "arc4random_buf / getrandom";
     "bcrypt": "BCryptOpenAlgorithmProvider" => Security, "rt_api_bcrypt_open_algorithm_provider", "MD5, SHA-1, SHA-2, RNG";
@@ -833,6 +934,8 @@ sys_table! {
     "userenv": "GetProfilesDirectoryW" => Security, "rt_api_get_profiles_directory_w", "parent of $HOME as C:\\...";
     "dbghelp": "ImageNtHeader" => Security, "rt_api_image_nt_header", "PE header lookup";
     // --- secur32 (SSPI) and crypt32: no providers or stores ---
+    "secur32": "GetUserNameExW" => Security, "rt_api_get_user_name_ex_w", "COMPUTER\\user, or the full name from getpwuid";
+    "secur32": "GetUserNameExA" => Security, "rt_api_get_user_name_ex_a", "COMPUTER\\user, or the full name from getpwuid";
     "secur32": "InitSecurityInterfaceA" => Security, "rt_api_init_security_interface_a", "table of the imported SSPI calls";
     "secur32": "InitSecurityInterfaceW" => Security, "rt_api_init_security_interface_w", "table of the imported SSPI calls";
     "secur32": "AcquireCredentialsHandleA" => Security, "rt_api_sspi_no_package", "SEC_E_SECPKG_NOT_FOUND";
@@ -1040,6 +1143,9 @@ sys_table! {
 
     // --- oleaut32 BSTRs and VARIANTs, ole32 COM basics ---
     "oleaut32": "GetErrorInfo" => SystemInfo, "rt_api_get_error_info", "S_FALSE: no error object";
+    "oleaut32": "LoadTypeLib" => SystemInfo, "rt_api_load_type_lib", "TYPE_E_CANTLOADLIBRARY: no type library reader";
+    "oleaut32": "LoadTypeLibEx" => SystemInfo, "rt_api_load_type_lib_ex", "TYPE_E_CANTLOADLIBRARY: no type library reader";
+    "ole32": "CoRegisterMessageFilter" => SystemInfo, "rt_api_co_register_message_filter", "per-thread filter, swapped";
     "oleaut32": "SysAllocString" => SystemInfo, "rt_api_sys_alloc_string", "length-prefixed UTF-16 block";
     "oleaut32": "SysAllocStringLen" => SystemInfo, "rt_api_sys_alloc_string_len", "length-prefixed UTF-16 block";
     "oleaut32": "SysAllocStringByteLen" => SystemInfo, "rt_api_sys_alloc_string_byte_len", "length-prefixed byte block";
@@ -1057,6 +1163,7 @@ sys_table! {
     "oleaut32": "SafeArrayDestroy" => SystemInfo, "rt_api_safe_array_destroy", "release the elements, free the block";
     "ole32": "CoInitialize" => SystemInfo, "rt_api_co_initialize", "per-thread COM init count";
     "ole32": "CoInitializeEx" => SystemInfo, "rt_api_co_initialize_ex", "per-thread COM init count";
+    "ole32": "CoLockObjectExternal" => SystemInfo, "rt_api_co_lock_object_external", "a strong reference per lock";
     "ole32": "CoUninitialize" => SystemInfo, "rt_api_co_uninitialize", "per-thread COM init count";
     "combase": "RoInitialize" => SystemInfo, "rt_api_ro_initialize", "the COM apartment count";
     "combase": "RoUninitialize" => SystemInfo, "rt_api_ro_uninitialize", "the COM apartment count";

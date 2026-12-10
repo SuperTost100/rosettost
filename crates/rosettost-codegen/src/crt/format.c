@@ -669,10 +669,10 @@ static int rt_crt_vsnprintf_s(CpuState *c, void *buf, size_t size, size_t max, c
 }
 /* _sprintf_p / __stdio_common_vsprintf_p (positional): NULL with count 0 returns the length
    (how _scprintf_p is built); otherwise output that doesn't fit is cut with a terminator and the
-   call returns -1. */
+   call returns -1. A buffer with count 0 has no room for the terminator: EINVAL. */
 static int rt_crt_vsprintf_p(void *buf, size_t count, const void *fmt, unsigned flags, RtVaSrc va) {
     size_t unit = (flags & RT_PF_WIDE) ? 2 : 1;
-    if (!fmt || (!buf && count)) { rt_crt_fail(RT_WEINVAL); return -1; }
+    if (!fmt || (!buf && count) || (buf && !count)) { rt_crt_fail(RT_WEINVAL); return -1; }
     RtOut o = { 0 };
     int n = rt_crt_format(&o, fmt, flags | RT_PF_POSITIONAL, va);
     if (n < 0 || !buf) { if (buf && count) memset(buf, 0, unit); free(o.buf); return n; }

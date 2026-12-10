@@ -179,7 +179,8 @@ void rt_eh_frame_unlink(RtEhFrame *f) {
 }
 void rt_eh_no_resume_label(RtEhFrame *f, uint32_t fn_rva) {
     char at[160];
-    rt_x86_describe((uint32_t)f->resume, at, sizeof(at));
+    (void)f;
+    rt_x86_describe((uint32_t)rt_eh_resume_pc, at, sizeof(at));
     fflush(stdout);
     fprintf(stderr, "[rosettost trap] an exception handler continues at %s, which lifted function fn_%x has no resume point for\n", at, fn_rva);
     rt_run_exit_hook();
@@ -223,7 +224,7 @@ __attribute__((noreturn)) static void rt_x86_jump(uint32_t ctx, int by_ebp) {
 #ifdef RT_CRT_GLUE
     rt_sj_drop_below(limit);
 #endif
-    f->resume = eip;
+    rt_eh_resume_pc = eip;
     _longjmp(f->jb, 1);
 }
 /* Continue at ctx. When ctx is the state the exception lowering returns with (eip is its
@@ -380,7 +381,12 @@ static void rt_x86_unhandled(CpuState *w, uint32_t rec, uint32_t ctx) {
         wr32_x86(ptrs, rec);
         wr32_x86(ptrs + 4, ctx);
         int32_t r = (int32_t)rt_x86_eh_call(&v, filter, &ptrs, 1, 0, 0, RT_X86_GUARD_NONE, 0, NULL);
-        if (r == -1) return;
+        if (r == -1) {
+            /* RaiseException's documentation: any attempt to continue a noncontinuable
+               exception raises STATUS_NONCONTINUABLE_EXCEPTION, the top-level filter's too. */
+            if (RT_XR(rec, RT_XR_FLAGS) & RT_EH_NONCONTINUABLE) rt_x86_raise_status(w, RT_STATUS_NONCONTINUABLE, rec);
+            return;
+        }
         if (r == 1) {
             uint32_t code = RT_XR(rec, RT_XR_CODE);
             rt_x86_unwind(&v, 0, 0, rec, 0, 0);
@@ -397,6 +403,9 @@ static void rt_x86_unhandled(CpuState *w, uint32_t rec, uint32_t ctx) {
    ctx. */
 static void rt_x86_dispatch(CpuState *w, uint32_t rec, uint32_t ctx) {
     int handled = rt_x86_call_vectored(w, &g_eh_veh, rec, ctx);
+    /* RaiseException's documentation: any attempt to continue a noncontinuable exception
+       raises STATUS_NONCONTINUABLE_EXCEPTION, a vectored handler's included. */
+    if (handled && (RT_XR(rec, RT_XR_FLAGS) & RT_EH_NONCONTINUABLE)) rt_x86_raise_status(w, RT_STATUS_NONCONTINUABLE, rec);
     if (!handled) handled = rt_x86_dispatch_frames(w, rec, ctx);
     if (!handled) {
         rt_x86_unhandled(w, rec, ctx);
@@ -435,6 +444,9 @@ static void rt_x86_raise_record(CpuState *c, uint32_t here, uint32_t rec_in) {
 }
 /* Raises a noncontinuable status (an invalid disposition or unwind target) from the runtime. */
 __attribute__((noreturn)) static void rt_x86_raise_status(CpuState *w, uint32_t status, uint32_t nested_rec) {
+    /* A handler continued STATUS_NONCONTINUABLE_EXCEPTION itself: raising it again would reach
+       the same handler forever, so the process ends with that status. */
+    if (status == RT_STATUS_NONCONTINUABLE && nested_rec && RT_XR(nested_rec, RT_XR_CODE) == RT_STATUS_NONCONTINUABLE) rt_x86_die(nested_rec);
     CpuState v = *w;
     uint32_t ctx = rt_x86_alloca(&v, RT_XC_SIZE + 16u);
     uint32_t rec = rt_x86_alloca(&v, RT_XR_SIZE);
