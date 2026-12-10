@@ -164,6 +164,11 @@ static void bitmaps(void) {
     /* RotateFlip: Rotate90FlipNone turns a 2 x 1 image into 1 x 2, the left pixel on top */
     DWORD row[2] = { 0xFFFF0000, 0xFF0000FF };
     GdipCreateBitmapFromScan0(2, 1, 8, 0x0026200A, (BYTE *)row, &b);
+    /* not while the bits are locked: UnlockBits writes back with the locked layout */
+    GpRect one = { 0, 0, 2, 1 };
+    check("rotate_locked", GdipBitmapLockBits(b, &one, 3, 0x0026200A, &d) == 0 && GdipImageRotateFlip(b, 1) == 8 &&
+                           (GdipGetImageWidth(b, &w), w == 2));
+    GdipBitmapUnlockBits(b, &d);
     check("rotate_flip", GdipImageRotateFlip(b, 1) == 0 && (GdipGetImageWidth(b, &w), w == 1) &&
                          px_at(b, 0, 0) == 0xFFFF0000 && px_at(b, 0, 1) == 0xFF0000FF);
     GdipDisposeImage(b);

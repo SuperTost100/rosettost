@@ -468,6 +468,7 @@ RT_GUI_API(rt_api_gdip_image_rotate_flip) {
     uint32_t t = GU(1);
     if (!im || t > 7) { GP_RET(GP_INVALID_PARAMETER); return; }
     if (t == 0) { GP_RET(GP_OK); return; }
+    if (im->locked) { GP_RET(GP_WRONG_STATE); return; } /* UnlockBits writes back with the locked layout */
     int rot = (int)(t & 3), w = im->w, h = im->h;
     bool flip_x = (t & 4) != 0;
     int nw = (rot & 1) ? h : w, nh = (rot & 1) ? w : h;
