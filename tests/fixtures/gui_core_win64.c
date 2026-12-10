@@ -1059,6 +1059,23 @@ static void test_console_imports(void) {
     ReleaseDC(NULL, dc);
 }
 
+#ifdef _WIN64
+/* SetParent refuses the window itself and its descendants, and takes the desktop for none. */
+static void test_set_parent(void) {
+    HWND top = CreateWindowExW(0, L"STATIC", L"t", WS_OVERLAPPED, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    HWND kid = CreateWindowExW(0, L"STATIC", L"k", WS_CHILD, 0, 0, 10, 10, top, NULL, NULL, NULL);
+    HWND other = CreateWindowExW(0, L"STATIC", L"o", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    check("set_parent_self_refused", SetParent(top, top) == NULL && GetParent(top) == NULL);
+    check("set_parent_descendant_refused", SetParent(top, kid) == NULL && GetParent(kid) == top);
+    check("set_parent_other", SetParent(kid, other) == top && GetParent(kid) == other);
+    HWND old = SetParent(kid, GetDesktopWindow());
+    check_num("set_parent_desktop", old == other && !(GetWindowLongW(kid, GWL_STYLE) & WS_CHILD), GetLastError());
+    DestroyWindow(kid);
+    DestroyWindow(other);
+    DestroyWindow(top);
+}
+#endif
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     test_message_order();
@@ -1080,5 +1097,8 @@ void entry(void) {
 #endif
     test_helpers();
     test_console_imports();
+#ifdef _WIN64
+    test_set_parent(); /* x86 has no SetParent adapter yet */
+#endif
     finish("gui_core");
 }

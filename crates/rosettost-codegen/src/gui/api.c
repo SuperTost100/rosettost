@@ -280,7 +280,10 @@ static uint64_t rt_wnd_set_parent(RtWnd *w, uint64_t np) {
 RT_GUI_API(rt_api_set_parent) {
     RtWnd *w = rt_wnd(GA(0));
     uint64_t np = GA(1);
-    if (!w || (np && !rt_wnd(np))) { g_last_error = 1400; GRET(0); return; }
+    if (!w || (np && np != g_desktop_hwnd && !rt_wnd(np))) { g_last_error = 1400; GRET(0); return; }
+    /* the window can't become a child of itself or of one of its descendants */
+    for (RtWnd *p = rt_wnd(np); p; p = rt_wnd_is_child(p) ? rt_wnd(p->parent) : NULL)
+        if (p == w) { g_last_error = 87; GRET(0); return; }
     GRET(rt_wnd_set_parent(w, np));
 }
 RT_GUI_API(rt_api_get_window) { GRET(rt_wnd_get_rel(GA(0), GI(1))); }
