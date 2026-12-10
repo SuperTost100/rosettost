@@ -300,16 +300,19 @@ static void paint_without_dc(void) {
 /* List box edge cases: a simple combo's list click, item rectangles of an empty list, searches in
    lists without strings, LB_SETCOUNT, the extended-selection anchor after edits, and the sort
    comparison of an owner-drawn combo. */
-static int g_lb_selchange, g_lb_cmp_combo, g_lb_cmp_other;
+static int g_lb_selchange, g_lb_cmp_combo, g_lb_cmp_other, g_lb_cmp_max_id;
 static HWND g_lb_combo;
 static LRESULT CALLBACK lb_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == CBN_SELCHANGE) g_lb_selchange++;
     if (m == WM_COMPAREITEM) {
         COMPAREITEMSTRUCT *c = (COMPAREITEMSTRUCT *)l;
         if (c->CtlType == ODT_COMBOBOX && c->hwndItem == g_lb_combo) g_lb_cmp_combo++; else g_lb_cmp_other++;
-        return c->itemData1 < c->itemData2 ? -1 : c->itemData1 > c->itemData2;
+        if ((int)c->itemID1 > g_lb_cmp_max_id) g_lb_cmp_max_id = (int)c->itemID1;
+        ULONG_PTR k1 = c->itemData1 / 10, k2 = c->itemData2 / 10; /* the sort key: equal for 21 and 20 */
+        return k1 < k2 ? -1 : k1 > k2;
     }
-    if (m == WM_MEASUREITEM) { ((MEASUREITEMSTRUCT *)l)->itemHeight = 16; return TRUE; }
+    if (m == WM_MEASUREITEM) { ((MEASUREITEMSTRUCT *)l)->itemHeight = 21; return TRUE; }
+    if (m == WM_COMMAND && HIWORD(w) == CBN_CLOSEUP && LOWORD(w) == 14) DestroyWindow((HWND)l);
     return DefWindowProcW(h, m, w, l);
 }
 static void listbox_edges(void) {
@@ -373,11 +376,65 @@ static void listbox_edges(void) {
     DestroyWindow(x);
 
     /* a sorted owner-drawn combo asks its own parent to compare, as the combo */
+    g_lb_cmp_other = 0;
     g_lb_combo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_SORT, 0, 0, 120, 120, p, (HMENU)13, hi, NULL);
-    SendMessageW(g_lb_combo, CB_ADDSTRING, 0, 5);
-    SendMessageW(g_lb_combo, CB_ADDSTRING, 0, 3);
-    check_num("sorted_combo_compares_as_combo", g_lb_cmp_combo > 0 && g_lb_cmp_other == 0 && SendMessageW(g_lb_combo, CB_GETITEMDATA, 0, 0) == 3, (unsigned long long)g_lb_cmp_other);
+    SendMessageW(g_lb_combo, CB_ADDSTRING, 0, 50);
+    SendMessageW(g_lb_combo, CB_ADDSTRING, 0, 30);
+    check_num("sorted_combo_compares_as_combo", g_lb_cmp_combo > 0 && g_lb_cmp_other == 0 && SendMessageW(g_lb_combo, CB_GETITEMDATA, 0, 0) == 30, (unsigned long long)g_lb_cmp_other);
+    /* the dropped width has the combo's width as its minimum */
+    SendMessageW(g_lb_combo, CB_SETDROPPEDWIDTH, 240, 0);
+    LRESULT dw = SendMessageW(g_lb_combo, CB_GETDROPPEDWIDTH, 0, 0);
+    SendMessageW(g_lb_combo, CB_SETDROPPEDWIDTH, 50, 0);
+    check_num("combo_dropped_width", dw == 240 && SendMessageW(g_lb_combo, CB_GETDROPPEDWIDTH, 0, 0) == 120, (unsigned long long)dw);
     DestroyWindow(g_lb_combo);
+
+    /* the comparison names the row it compares against, and an exact search in a sorted list
+       without strings matches by that comparison */
+    HWND so = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED | LBS_SORT, 0, 0, 100, 100, p, (HMENU)15, hi, NULL);
+    g_lb_cmp_max_id = 0;
+    SendMessageW(so, LB_ADDSTRING, 0, 10);
+    SendMessageW(so, LB_ADDSTRING, 0, 20);
+    SendMessageW(so, LB_ADDSTRING, 0, 30);
+    check_num("sorted_compare_item_id", g_lb_cmp_max_id == 1, (unsigned long long)g_lb_cmp_max_id);
+    check_num("sorted_find_exact_compares", SendMessageW(so, LB_FINDSTRINGEXACT, (WPARAM)-1, 21) == 1, (unsigned long long)SendMessageW(so, LB_FINDSTRINGEXACT, (WPARAM)-1, 21));
+    DestroyWindow(so);
+
+    /* an empty fixed owner-drawn list already has the height its parent measured */
+    HWND fx = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, 0, 0, 100, 100, p, (HMENU)16, hi, NULL);
+    check_num("fixed_owner_measured_at_create", SendMessageW(fx, LB_GETITEMHEIGHT, 0, 0) == 21, (unsigned long long)SendMessageW(fx, LB_GETITEMHEIGHT, 0, 0));
+    DestroyWindow(fx);
+
+    /* LB_INSERTSTRING puts the row where asked, even in a sorted list; LB_GETLISTBOXINFO counts
+       rows per column; LB_INITSTORAGE refuses a count it can't add up */
+    HWND st = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_SORT, 0, 0, 100, 100, p, (HMENU)17, hi, NULL);
+    SendMessageW(st, LB_ADDSTRING, 0, (LPARAM)L"A");
+    SendMessageW(st, LB_INSERTSTRING, 0, (LPARAM)L"Z");
+    zero(t, sizeof t);
+    SendMessageW(st, LB_GETTEXT, 0, (LPARAM)t);
+    check("sorted_insert_keeps_index", wseq(t, L"Z"));
+    RECT sr; GetClientRect(st, &sr);
+    LRESULT per = SendMessageW(st, 0x01B2 /* LB_GETLISTBOXINFO */, 0, 0);
+    check_num("listbox_info_rows", per == sr.bottom / SendMessageW(st, LB_GETITEMHEIGHT, 0, 0), (unsigned long long)per);
+    check("init_storage_overflow", SendMessageW(st, LB_INITSTORAGE, 0x7FFFFFFF, 0) == LB_ERRSPACE);
+    DestroyWindow(st);
+
+    /* dragging over an LBS_NOSEL list selects nothing */
+    HWND ns = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | LBS_NOSEL, 0, 0, 100, 100, p, (HMENU)18, hi, NULL);
+    SendMessageW(ns, LB_ADDSTRING, 0, (LPARAM)L"a");
+    SendMessageW(ns, LB_ADDSTRING, 0, (LPARAM)L"b");
+    int nh = (int)SendMessageW(ns, LB_GETITEMHEIGHT, 0, 0);
+    SendMessageW(ns, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(4, 2));
+    SendMessageW(ns, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(4, nh + 2));
+    SendMessageW(ns, WM_LBUTTONUP, 0, MAKELPARAM(4, nh + 2));
+    check("nosel_drag_selects_nothing", SendMessageW(ns, LB_GETCURSEL, 0, 0) == LB_ERR);
+    DestroyWindow(ns);
+
+    /* a combo destroyed by its CBN_CLOSEUP handler stops the close there */
+    HWND dc = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 0, 0, 120, 120, p, (HMENU)14, hi, NULL);
+    SendMessageW(dc, CB_ADDSTRING, 0, (LPARAM)L"x");
+    SendMessageW(dc, CB_SHOWDROPDOWN, TRUE, 0);
+    SendMessageW(dc, CB_SHOWDROPDOWN, FALSE, 0);
+    check("combo_destroyed_on_closeup", !IsWindow(dc));
     DestroyWindow(p);
 }
 
