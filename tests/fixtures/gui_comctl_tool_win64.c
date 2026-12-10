@@ -704,6 +704,32 @@ static void test_rebar(HWND parent, HINSTANCE hinst) {
     DestroyWindow(rb);
 }
 
+/* The tooltip a TBSTYLE_TOOLTIPS toolbar makes for itself shows when the mouse rests on a button. */
+static void test_toolbar_tips(HWND parent, HINSTANCE hinst) {
+    HWND tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD | WS_VISIBLE | TBSTYLE_TOOLTIPS | CCS_NODIVIDER, 0, 0, 0, 0,
+                              parent, (HMENU)210, hinst, NULL);
+    CHECK(tb != NULL);
+    if (!tb) return;
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    TBBUTTON b;
+    set_btn(&b, 0, 102, TBSTATE_ENABLED, BTNS_BUTTON, -1);
+    CHECK(SendMessageW(tb, TB_ADDBUTTONSW, 1, (LPARAM)&b));
+    HWND tip = (HWND)SendMessageW(tb, TB_GETTOOLTIPS, 0, 0);
+    RECT r;
+    CHECK(tip != NULL && SendMessageW(tb, TB_GETITEMRECT, 0, (LPARAM)&r));
+    if (tip) {
+        SendMessageW(tb, WM_MOUSEMOVE, 0, MAKELPARAM((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+        DWORD start = GetTickCount();
+        MSG m;
+        while (!IsWindowVisible(tip) && GetTickCount() - start < 3000) {
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
+            Sleep(5);
+        }
+        CHECK(IsWindowVisible(tip));
+    }
+    DestroyWindow(tb);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     HINSTANCE hinst = GetModuleHandleW(NULL);
@@ -727,6 +753,7 @@ void entry(void) {
     CHECK(parent != NULL);
     if (parent) {
         test_toolbar(parent, hinst);
+        test_toolbar_tips(parent, hinst);
         test_text_toolbar(parent, hinst);
         test_bitmaps(parent, hinst);
         test_rebar(parent, hinst);

@@ -282,6 +282,7 @@ static void rt_tb_tool(RtToolbar *t, uint32_t msg, const RtTbBtn *b) {
     uint8_t ti[72];
     memset(ti, 0, sizeof(ti));
     rt_cc_set32(ti, 0, 72);
+    rt_cc_set32(ti, 4, 0x10u); /* TTF_SUBCLASS: the tooltip sees the toolbar's mouse messages */
     rt_cc_set64(ti, 8, t->b.hwnd);
     rt_cc_set64(ti, 16, (uint64_t)(int64_t)b->id);
     rt_rect_write(ti + 24, b->rc);
