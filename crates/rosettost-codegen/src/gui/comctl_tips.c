@@ -129,11 +129,30 @@ static void rt_tt_measure(RtTips *t, const uint16_t *s, int *cx, int *cy) {
     RtWnd *w = rt_wnd(t->b.hwnd);
     uint32_t fmt = RT_DT_CALCRECT | RT_DT_EXPANDTABS | (t->max_w > 0 ? RT_DT_WORDBREAK : RT_DT_SINGLELINE) | ((w && (w->style & RT_TTS_NOPREFIX)) ? RT_DT_NOPREFIX : 0);
     rt_gdi_draw_text(hdc, s, -1, &r, fmt, 0);
+    if (t->title) { /* the title line, drawn in the same font, may be the wider one */
+        RtRect tr = rt_rect(0, 0, 10000, 0);
+        rt_gdi_draw_text(hdc, t->title, -1, &tr, RT_DT_CALCRECT | RT_DT_SINGLELINE | RT_DT_NOPREFIX, 0);
+        if (tr.r - tr.l > r.r - r.l) r.r = r.l + (tr.r - tr.l);
+    }
     rt_gdi_lock(); rt_dc_free(hdc); rt_gdi_unlock();
     int title_h = t->title ? rt_cc_font_height(rt_cc_font(t->b.hwnd)) + 2 : 0;
     int pad = 1 + 2; /* the border and the text margin */
     *cx = (r.r - r.l) + 2 * pad + t->margin.l + t->margin.r;
     *cy = (r.b - r.t) + title_h + 2 * pad + t->margin.t + t->margin.b;
+}
+
+/* New text for the tool on show: draw it and fit the tip to it where it is. */
+static void rt_tt_refresh(RtTips *t, int i) {
+    uint64_t hwnd = t->b.hwnd;
+    uint16_t *s = rt_tt_text(t, i);
+    if (!(t = rt_tt_get(hwnd)) || !t->shown || t->cur != i) { free(s); return; }
+    free(t->shown_text);
+    t->shown_text = s;
+    int cx, cy;
+    rt_tt_measure(t, s, &cx, &cy);
+    RtWnd *w = rt_wnd(hwnd);
+    if (w) rt_wnd_set_pos(w, 0, 0, 0, cx, cy, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    rt_cc_invalidate(hwnd);
 }
 
 static void rt_tt_hide(RtTips *t) {
@@ -404,7 +423,7 @@ static uint64_t rt_tt_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         tool->hinst = rt_cc_u64(ti, 40);
         if (rt_cc_u32(ti, 0) >= 64) tool->lparam = rt_cc_u64(ti, 56);
         rt_tt_set_text(tool, rt_cc_u64(ti, 48), tool->hinst, wide);
-        if (t->shown && t->cur == i) rt_cc_invalidate(hwnd);
+        if (t->shown && t->cur == i) rt_tt_refresh(t, i);
         return 0;
     }
     case 0x40Au: wide = false; /* fall through: TTM_HITTESTA */
@@ -434,10 +453,7 @@ static uint64_t rt_tt_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         if (i < 0) return 0;
         t->tools[i].hinst = rt_cc_u64(ti, 40);
         rt_tt_set_text(&t->tools[i], rt_cc_u64(ti, 48), t->tools[i].hinst, wide);
-        if (t->shown && t->cur == i) {
-            uint16_t *s = rt_tt_text(t, i);
-            if ((t = rt_tt_get(hwnd))) { free(t->shown_text); t->shown_text = s; rt_cc_invalidate(hwnd); } else free(s);
-        }
+        if (t->shown && t->cur == i) rt_tt_refresh(t, i);
         return 0;
     }
     case 0x40Du: return (uint64_t)t->n; /* TTM_GETTOOLCOUNT */
@@ -466,6 +482,8 @@ static uint64_t rt_tt_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         if (wp) {
             if (i < 0 || !(t->tools[i].flags & RT_TTF_TRACK)) return 0;
             t->tracking = true;
+            t->hot = -1; /* a hover in progress must not replace the tracking tool */
+            rt_timer_kill(hwnd, 1, false);
             rt_tt_show(t, i, t->track_x, t->track_y, true);
         } else if (t->tracking) {
             t->tracking = false;
@@ -894,6 +912,7 @@ static uint64_t rt_tab_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t l
     }
     case 0x132Au: { /* TCM_REMOVEIMAGE: tabs using later images shift down */
         int k = (int)wp;
+        if (!rt_il_remove(t->himl, k)) return 0;
         for (int i = 0; i < t->n; i++) { if (t->items[i].image == k) t->items[i].image = -1; else if (t->items[i].image > k) t->items[i].image--; }
         rt_cc_invalidate(hwnd);
         return 0;

@@ -180,6 +180,16 @@ static void test_tooltips(HWND parent) {
     SendMessageW(tip, TTM_TRACKPOSITION, 0, MAKELPARAM(320, 210));
     GetWindowRect(tip, &wr);
     CHECK(wr.left == 320 && wr.top == 210);
+    /* new text for the tool on show resizes the tip */
+    int narrow = wr.right - wr.left;
+    ti.lpszText = (WCHAR *)L"Tracking tip, now with a much longer text";
+    SendMessageW(tip, TTM_SETTOOLINFOW, 0, (LPARAM)&ti);
+    GetWindowRect(tip, &wr);
+    CHECK(wr.right - wr.left > narrow + 40);
+    ti.lpszText = (WCHAR *)L"Tracking tip";
+    SendMessageW(tip, TTM_SETTOOLINFOW, 0, (LPARAM)&ti);
+    GetWindowRect(tip, &wr);
+    CHECK(wr.right - wr.left == narrow);
     UpdateWindow(tip);
     HDC dc = GetDC(tip);
     CHECK(GetPixel(dc, 0, 0) == GetSysColor(COLOR_WINDOWFRAME));
@@ -187,6 +197,38 @@ static void test_tooltips(HWND parent) {
     ReleaseDC(tip, dc);
     SendMessageW(tip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
     CHECK(!IsWindowVisible(tip) && note_count(TTN_POP) == 1);
+
+    /* a hover that started before the tracking tool was activated does not replace it */
+    SendMessageW(child, WM_MOUSEMOVE, 0, MAKELPARAM(5, 5));
+    SendMessageW(tip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&ti);
+    DWORD start = GetTickCount();
+    while (GetTickCount() - start < 1200) {
+        MSG pm;
+        while (PeekMessageW(&pm, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&pm); DispatchMessageW(&pm); }
+        Sleep(5);
+    }
+    TTTOOLINFOW cur;
+    tool_init(&cur, NULL, 0);
+    CHECK(SendMessageW(tip, TTM_GETCURRENTTOOLW, 0, (LPARAM)&cur) && cur.uId == 7);
+    SendMessageW(tip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
+
+    /* the tip is wide enough for its title */
+    static const WCHAR title[] = L"A long title over a short tip";
+    CHECK(SendMessageW(tip, TTM_SETTITLEW, TTI_NONE, (LPARAM)title));
+    ti.lpszText = (WCHAR *)L"x";
+    SendMessageW(tip, TTM_SETTOOLINFOW, 0, (LPARAM)&ti);
+    SendMessageW(tip, TTM_TRACKACTIVATE, TRUE, (LPARAM)&ti);
+    HDC tdc = GetDC(tip);
+    HFONT tf = (HFONT)SendMessageW(tip, WM_GETFONT, 0, 0);
+    HGDIOBJ of = SelectObject(tdc, tf ? (HGDIOBJ)tf : GetStockObject(DEFAULT_GUI_FONT)); /* no font set: the tip draws with DEFAULT_GUI_FONT */
+    SIZE ext;
+    GetTextExtentPoint32W(tdc, title, (int)(sizeof(title) / sizeof(title[0])) - 1, &ext);
+    SelectObject(tdc, of);
+    ReleaseDC(tip, tdc);
+    GetWindowRect(tip, &wr);
+    CHECK(wr.right - wr.left >= ext.cx + 6);
+    SendMessageW(tip, TTM_TRACKACTIVATE, FALSE, (LPARAM)&ti);
+    SendMessageW(tip, TTM_SETTITLEW, TTI_NONE, (LPARAM)L"");
 
     tool_init(&ti, parent, 1);
     SendMessageW(tip, TTM_DELTOOLW, 0, (LPARAM)&ti);
@@ -241,6 +283,16 @@ static void test_tabs(HWND parent) {
     CHECK(tab_insert(tab, 1, L"Two", 20) == 1);
     CHECK(SendMessageW(tab, TCM_GETITEMCOUNT, 0, 0) == 3);
     CHECK(SendMessageW(tab, TCM_GETCURSEL, 0, 0) == 0);  /* the first tab inserted is selected */
+    /* TCM_REMOVEIMAGE takes the image out of the list too */
+    HIMAGELIST il = ImageList_Create(16, 16, ILC_COLOR32, 2, 2);
+    HBITMAP two = CreateBitmap(32, 16, 1, 32, NULL);
+    CHECK(ImageList_Add(il, two, NULL) == 0 && ImageList_GetImageCount(il) == 2);
+    SendMessageW(tab, TCM_SETIMAGELIST, 0, (LPARAM)il);
+    SendMessageW(tab, TCM_REMOVEIMAGE, 0, 0);
+    CHECK(ImageList_GetImageCount(il) == 1);
+    SendMessageW(tab, TCM_SETIMAGELIST, 0, 0);
+    ImageList_Destroy(il);
+    DeleteObject(two);
     WCHAR buf[32];
     TCITEMW it;
     memset(&it, 0, sizeof(it));

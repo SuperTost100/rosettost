@@ -296,11 +296,10 @@ static void rt_il_truncate(uint64_t himl, int n) {
     pthread_mutex_unlock(&g_il_mu);
 }
 /* ImageList_Remove(himl, i): -1 removes all. */
-RT_GUI_API(rt_api_imagelist_remove) {
+static bool rt_il_remove(uint64_t himl, int i) {
     pthread_mutex_lock(&g_il_mu);
-    RtImageList *il = rt_il(GA(0));
-    int i = GI(1);
-    if (!il || i < -1 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; GRET(0); return; }
+    RtImageList *il = rt_il(himl);
+    if (!il || i < -1 || i >= il->n) { pthread_mutex_unlock(&g_il_mu); g_last_error = 87; return false; }
     if (i == -1) il->n = 0;
     else {
         size_t cell = (size_t)il->cx * (size_t)il->cy;
@@ -310,8 +309,9 @@ RT_GUI_API(rt_api_imagelist_remove) {
     }
     rt_il_drop_bitmaps(il);
     pthread_mutex_unlock(&g_il_mu);
-    GRET(1);
+    return true;
 }
+RT_GUI_API(rt_api_imagelist_remove) { GRET(rt_il_remove(GA(0), GI(1))); }
 RT_GUI_API(rt_api_imagelist_get_image_count) { RtImageList *il = rt_il(GA(0)); GRETI(il ? il->n : 0); }
 /* ImageList_SetImageCount(himl, n): new images are blank. */
 RT_GUI_API(rt_api_imagelist_set_image_count) {
