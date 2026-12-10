@@ -64,6 +64,11 @@ void entry(void) {
     check("wsprintfW_conversions", wseq(wbuf, L"k\u00e9y=12,n\u00e9,\u00e9,A") && n == 13);
     n = wsprintfA(buf, "%S", L"\u00e9t\u00e9");
     check("wsprintfA_wide_argument_in_utf8", seq(buf, "\xc3\xa9t\xc3\xa9") && n == 5);
+    /* An encoded surrogate (ED A0 80) or an overlong form (E0 80 80) is not UTF-8, so each of
+       its bytes stands for itself; ED 9F BF is U+D7FF. */
+    n = wsprintfW(wbuf, L"%S|%S|%S", "\xed\xa0\x80", "\xe0\x80\x80", "\xed\x9f\xbf");
+    check("wsprintfW_invalid_utf8_bytes_stand_for_themselves",
+          wseq(wbuf, L"\x00ed\x00a0\x0080|\x00e0\x0080\x0080|\xd7ff") && n == 9);
     n = wvs(buf, "%s-%d-%I64u", "va", 9, 18446744073709551615ULL);
     check("wvsprintfA_va_list", seq(buf, "va-9-18446744073709551615"));
 
