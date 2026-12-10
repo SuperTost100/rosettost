@@ -39,6 +39,8 @@ static int g_nnotes;
 static int g_veto_select;
 static const WCHAR *g_expect_text_w;
 static const char *g_expect_text_a;
+static int g_probe_visible;          /* TVN_DELETEITEM asks for TVGN_FIRSTVISIBLE */
+static HTREEITEM g_probe_result;
 
 static void notes_clear(void) { g_nnotes = 0; }
 static int note_count(UINT code) { int n = 0; for (int i = 0; i < g_nnotes; i++) if (g_notes[i].code == code) n++; return n; }
@@ -59,6 +61,8 @@ static LRESULT record_tree(LPARAM lp, int wide) {
             n->old_item = tv->itemOld.hItem;
             n->new_item = tv->itemNew.hItem;
             n->new_param = tv->itemNew.lParam;
+            if (g_probe_visible && h->code == TVN_DELETEITEMW && tv->itemOld.lParam == 2)
+                g_probe_result = (HTREEITEM)SendMessageW(h->hwndFrom, TVM_GETNEXTITEM, TVGN_FIRSTVISIBLE, 0);
             if ((tv->itemNew.mask & TVIF_TEXT) && tv->itemNew.pszText) {
                 if (wide && g_expect_text_w) n->text_ok = wcs_eq(tv->itemNew.pszText, g_expect_text_w);
                 if (!wide && g_expect_text_a) n->text_ok = str_eq((const char *)tv->itemNew.pszText, g_expect_text_a);
@@ -115,6 +119,23 @@ static int item_rect(HWND tv, HTREEITEM h, BOOL text_only, RECT *r) { *(HTREEITE
 static UINT item_state(HWND tv, HTREEITEM h, UINT mask) { return (UINT)SendMessageW(tv, TVM_GETITEMSTATE, (WPARAM)h, mask); }
 
 /* ---- the checks ---- */
+
+/* A TVN_DELETEITEM handler that asks for the first visible item while the root's children
+   are deleted one by one gets the item being deleted, not the one freed just before it. */
+static void test_tree_delete_notify(HWND parent) {
+    HWND tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 200, 220, parent, (HMENU)102, GetModuleHandleW(NULL), NULL);
+    CHECK(tv != NULL);
+    if (!tv) return;
+    insert_w(tv, TVI_ROOT, TVI_LAST, L"First", 1);
+    HTREEITEM second = insert_w(tv, TVI_ROOT, TVI_LAST, L"Second", 2);
+    CHECK(next_item(tv, NULL, TVGN_FIRSTVISIBLE) != NULL);
+    g_probe_visible = 1;
+    g_probe_result = NULL;
+    CHECK(SendMessageW(tv, TVM_DELETEITEM, 0, (LPARAM)TVI_ROOT));
+    g_probe_visible = 0;
+    CHECK(g_probe_result == second);
+    DestroyWindow(tv);
+}
 static void test_init(void) {
     INITCOMMONCONTROLSEX icc;
     icc.dwSize = sizeof(icc);
@@ -504,6 +525,7 @@ void entry(void) {
     if (parent) {
         CHECK(SendMessageW(parent, WM_NOTIFYFORMAT, (WPARAM)parent, NF_QUERY) == NFR_UNICODE);
         test_tree(parent);
+        test_tree_delete_notify(parent);
         DestroyWindow(parent);
     }
     test_tree_ansi(hinst);

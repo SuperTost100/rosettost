@@ -432,6 +432,7 @@ static void rt_tv_delete_one(RtTree *t, RtTvItem *it, bool notify) {
     rt_tv_delete_children(t, it, notify);
     if (notify) rt_tv_notify_tv(t, RT_TVN_DELETEITEM(t->b.unicode), RT_TVC_UNKNOWN, RT_TVIF_HANDLE | RT_TVIF_PARAM, it, NULL, 0, 0);
     rt_tv_unlink(it);
+    t->rows_dirty = true; /* the row cache must not hand a later TVN_DELETEITEM handler the freed item */
     rt_tv_free_item(t, it);
 }
 static void rt_tv_delete_children(RtTree *t, RtTvItem *it, bool notify) {
