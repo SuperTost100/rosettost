@@ -108,10 +108,7 @@ fn assert_all_checks_passed(out: &Output, done_marker: &str) {
 }
 
 fn run_headless(bin: &Path) -> Output {
-    Command::new(bin)
-        .env("ROSETTOST_HEADLESS_GUI", "1")
-        .output()
-        .unwrap()
+    common::output_within(Command::new(bin).env("ROSETTOST_HEADLESS_GUI", "1"), 120)
 }
 
 #[test]
@@ -231,13 +228,13 @@ fn shell_ole_and_user32_extras_behave_like_win32() {
     if !cfg!(target_os = "macos") {
         run.env("ROSETTOST_TEST_NO_ASSOC", "1");
     }
-    let out = run
-        .current_dir(&work)
-        .env("ROSETTOST_HEADLESS_GUI", "1")
-        .env("ROSETTOST_TEST_TRASH_DIR", &trash)
-        .env("HOME", &home)
-        .output()
-        .unwrap();
+    let out = common::output_within(
+        run.current_dir(&work)
+            .env("ROSETTOST_HEADLESS_GUI", "1")
+            .env("ROSETTOST_TEST_TRASH_DIR", &trash)
+            .env("HOME", &home),
+        120,
+    );
     set_writable(&ro, true);
     assert_all_checks_passed(&out, "gui_shell_ole=ok");
     let _ = fs::remove_dir_all(&tmp);
