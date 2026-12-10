@@ -2,8 +2,8 @@
    thread of this program and answers with fixed BER responses. Checks the encoded
    SearchRequest byte for byte (filter parsing included), the result chain, DNs, attribute
    iteration and values, the A and W variants, the error codes for a wrong password, a closed
-   port, a bad filter and a missing base, LdapGetLastError and the Win32 last error, and
-   ldap_err2string. */
+   port, a bad filter and a missing base, LdapGetLastError and the Win32 last error,
+   ldap_err2string and LdapMapErrorToWin32. */
 #define _WIN32_WINNT 0x0A00
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -128,6 +128,7 @@ static void serve(SOCKET c) {
         } else if (op == 0x63) {            /* SearchRequest */
             int base_s, base_l;
             tlv_at(body, &base_s, &base_l);
+            if (base_l == 7 && mem_eq(body + base_s, "dc=drop", 7)) break; /* the connection is lost */
             if (base_l != (int)slen(BASE) || !mem_eq(body + base_s, BASE, base_l)) {
                 send_result(c, id, 0x65, 0x20, BASE); /* noSuchObject, matched up to the base */
                 continue;
@@ -177,6 +178,57 @@ static int bv_is(struct berval *v, const char *s) {
     return v && v->bv_len == slen(s) && mem_eq((const unsigned char *)v->bv_val, s, (int)v->bv_len) && v->bv_val[v->bv_len] == 0;
 }
 
+/* LdapMapErrorToWin32 pairs, grouped by their source (see rt_ldap_map_win32): the table in
+   [MS-ERREF] 2.4 "LDAP Error to Win32 Error Mapping", with 0x5d and 0x5e taken by name; the
+   ADSI LDAP provider's "Win32 Error Codes" page for the codes MS-ERREF leaves blank; and
+   ERROR_DS_GENERIC_ERROR for codes neither page maps. */
+static const ULONG MAP_ERREF[][2] = {
+    {LDAP_SUCCESS, ERROR_SUCCESS}, {LDAP_OPERATIONS_ERROR, ERROR_OPEN_FAILED},
+    {LDAP_PROTOCOL_ERROR, ERROR_INVALID_LEVEL}, {LDAP_TIMELIMIT_EXCEEDED, ERROR_TIMEOUT},
+    {LDAP_SIZELIMIT_EXCEEDED, ERROR_MORE_DATA}, {LDAP_COMPARE_FALSE, ERROR_DS_GENERIC_ERROR},
+    {LDAP_COMPARE_TRUE, ERROR_DS_GENERIC_ERROR}, {LDAP_AUTH_METHOD_NOT_SUPPORTED, ERROR_ACCESS_DENIED},
+    {LDAP_STRONG_AUTH_REQUIRED, ERROR_ACCESS_DENIED}, {LDAP_PARTIAL_RESULTS, ERROR_MORE_DATA},
+    {LDAP_ADMIN_LIMIT_EXCEEDED, ERROR_NOT_ENOUGH_QUOTA}, {LDAP_UNAVAILABLE_CRIT_EXTENSION, ERROR_CAN_NOT_COMPLETE},
+    {LDAP_NO_SUCH_ATTRIBUTE, ERROR_INVALID_PARAMETER}, {LDAP_UNDEFINED_TYPE, ERROR_DS_GENERIC_ERROR},
+    {LDAP_INAPPROPRIATE_MATCHING, ERROR_INVALID_PARAMETER}, {LDAP_CONSTRAINT_VIOLATION, ERROR_INVALID_PARAMETER},
+    {LDAP_ATTRIBUTE_OR_VALUE_EXISTS, ERROR_ALREADY_EXISTS}, {LDAP_INVALID_SYNTAX, ERROR_INVALID_NAME},
+    {LDAP_NO_SUCH_OBJECT, ERROR_FILE_NOT_FOUND}, {LDAP_ALIAS_PROBLEM, ERROR_DS_GENERIC_ERROR},
+    {LDAP_INVALID_DN_SYNTAX, ERROR_INVALID_PARAMETER}, {LDAP_IS_LEAF, ERROR_DS_GENERIC_ERROR},
+    {LDAP_ALIAS_DEREF_PROBLEM, ERROR_DS_GENERIC_ERROR}, {LDAP_INAPPROPRIATE_AUTH, ERROR_ACCESS_DENIED},
+    {LDAP_INVALID_CREDENTIALS, ERROR_LOGON_FAILURE}, {LDAP_INSUFFICIENT_RIGHTS, ERROR_ACCESS_DENIED},
+    {LDAP_BUSY, ERROR_BUSY}, {LDAP_UNAVAILABLE, ERROR_DEV_NOT_EXIST},
+    {LDAP_UNWILLING_TO_PERFORM, ERROR_CAN_NOT_COMPLETE}, {LDAP_LOOP_DETECT, ERROR_DS_GENERIC_ERROR},
+    {LDAP_SORT_CONTROL_MISSING, ERROR_DS_SORT_CONTROL_MISSING}, {LDAP_OFFSET_RANGE_ERROR, ERROR_DS_OFFSET_RANGE_ERROR},
+    {LDAP_NAMING_VIOLATION, ERROR_INVALID_PARAMETER}, {LDAP_OBJECT_CLASS_VIOLATION, ERROR_INVALID_PARAMETER},
+    {LDAP_NOT_ALLOWED_ON_NONLEAF, ERROR_CAN_NOT_COMPLETE}, {LDAP_NOT_ALLOWED_ON_RDN, ERROR_ACCESS_DENIED},
+    {LDAP_ALREADY_EXISTS, ERROR_ALREADY_EXISTS}, {LDAP_NO_OBJECT_CLASS_MODS, ERROR_ACCESS_DENIED},
+    {LDAP_RESULTS_TOO_LARGE, ERROR_INSUFFICIENT_BUFFER}, {LDAP_AFFECTS_MULTIPLE_DSAS, ERROR_CAN_NOT_COMPLETE},
+    {LDAP_OTHER, ERROR_DS_GENERIC_ERROR}, {LDAP_SERVER_DOWN, ERROR_BAD_NET_RESP},
+    {LDAP_LOCAL_ERROR, ERROR_DS_GENERIC_ERROR}, {LDAP_ENCODING_ERROR, ERROR_UNEXP_NET_ERR},
+    {LDAP_DECODING_ERROR, ERROR_UNEXP_NET_ERR}, {LDAP_TIMEOUT, ERROR_SERVICE_REQUEST_TIMEOUT},
+    {LDAP_AUTH_UNKNOWN, ERROR_WRONG_PASSWORD}, {LDAP_FILTER_ERROR, ERROR_INVALID_PARAMETER},
+    {LDAP_USER_CANCELLED, ERROR_CANCELLED}, {LDAP_PARAM_ERROR, ERROR_INVALID_PARAMETER},
+    {LDAP_NO_MEMORY, ERROR_NOT_ENOUGH_MEMORY}, {LDAP_CONNECT_ERROR, ERROR_CONNECTION_REFUSED},
+    {LDAP_NOT_SUPPORTED, ERROR_CAN_NOT_COMPLETE}, {LDAP_MORE_RESULTS_TO_RETURN, ERROR_MORE_DATA},
+};
+static const ULONG MAP_BY_NAME[][2] = {
+    {LDAP_CONTROL_NOT_FOUND, ERROR_NOT_FOUND}, {LDAP_NO_RESULTS_RETURNED, ERROR_MORE_DATA},
+};
+static const ULONG MAP_ADSI[][2] = {
+    {LDAP_REFERRAL, ERROR_DS_REFERRAL}, {LDAP_CONFIDENTIALITY_REQUIRED, ERROR_DS_CONFIDENTIALITY_REQUIRED},
+    {LDAP_CLIENT_LOOP, ERROR_DS_CLIENT_LOOP}, {LDAP_REFERRAL_LIMIT_EXCEEDED, ERROR_DS_REFERRAL_LIMIT_EXCEEDED},
+};
+static const ULONG MAP_GENERIC[][2] = {
+    {LDAP_SASL_BIND_IN_PROGRESS, ERROR_DS_GENERIC_ERROR}, {LDAP_VIRTUAL_LIST_VIEW_ERROR, ERROR_DS_GENERIC_ERROR},
+    {0x0f, ERROR_DS_GENERIC_ERROR}, {0x1234, ERROR_DS_GENERIC_ERROR},
+};
+/* Checks every pair of a table and prints the first LDAP code that maps to something else. */
+static void check_map(const char *name, const ULONG (*t)[2], int n) {
+    int i = 0;
+    while (i < n && LdapMapErrorToWin32(t[i][0]) == t[i][1]) i++;
+    check_num(name, i == n, i < n ? t[i][0] : 0);
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     WSADATA wsa;
@@ -188,15 +240,21 @@ void entry(void) {
 
     /* Messages and the error mapping. */
     check("err2string_success", seq(ldap_err2string(LDAP_SUCCESS), "Success"));
-    check("err2string_credentials", seq(ldap_err2string(LDAP_INVALID_CREDENTIALS), "Invalid Credentials"));
-    check("err2string_server_down", seq(ldap_err2string(LDAP_SERVER_DOWN), "Server Down"));
-    check("err2string_filter", seq(ldap_err2string(LDAP_FILTER_ERROR), "Filter Error"));
-    check("err2string_unknown", seq(ldap_err2string(0x1234), "Local Error"));
-    check("err2string_w", wseq(ldap_err2stringW(LDAP_NO_SUCH_OBJECT), L"No Such Object"));
-    check("map_error", LdapMapErrorToWin32(LDAP_INVALID_CREDENTIALS) == ERROR_WRONG_PASSWORD
-                       && LdapMapErrorToWin32(LDAP_NO_SUCH_OBJECT) == ERROR_FILE_NOT_FOUND
-                       && LdapMapErrorToWin32(LDAP_PARAM_ERROR) == ERROR_INVALID_PARAMETER
-                       && LdapMapErrorToWin32(LDAP_SUCCESS) == ERROR_SUCCESS);
+    /* RFC 4511 also uses protocolError for a bind with an LDAP version the server doesn't
+       support, so the text names no cause. */
+    check("err2string_protocol", seq(ldap_err2string(LDAP_PROTOCOL_ERROR), "A protocol error occurred"));
+    check("err2string_credentials", seq(ldap_err2string(LDAP_INVALID_CREDENTIALS), "The credentials are not valid"));
+    check("err2string_server_down", seq(ldap_err2string(LDAP_SERVER_DOWN), "The LDAP server cannot be reached"));
+    check("err2string_filter", seq(ldap_err2string(LDAP_FILTER_ERROR), "The search filter is not valid"));
+    check("err2string_sort_control", seq(ldap_err2string(LDAP_SORT_CONTROL_MISSING), "The server requires a sort control for this search"));
+    check("err2string_referral_limit", seq(ldap_err2string(LDAP_REFERRAL_LIMIT_EXCEEDED), "The referral hop limit was exceeded"));
+    check("err2string_gap", seq(ldap_err2string(0x0f), "Unknown LDAP error"));
+    check("err2string_unknown", seq(ldap_err2string(0x1234), "Unknown LDAP error"));
+    check("err2string_w", wseq(ldap_err2stringW(LDAP_NO_SUCH_OBJECT), L"The object does not exist"));
+    check_map("map_error_erref", MAP_ERREF, sizeof(MAP_ERREF) / sizeof(MAP_ERREF[0]));
+    check_map("map_error_by_name", MAP_BY_NAME, sizeof(MAP_BY_NAME) / sizeof(MAP_BY_NAME[0]));
+    check_map("map_error_adsi", MAP_ADSI, sizeof(MAP_ADSI) / sizeof(MAP_ADSI[0]));
+    check_map("map_error_generic", MAP_GENERIC, sizeof(MAP_GENERIC) / sizeof(MAP_GENERIC[0]));
 
     /* A session connects on its first operation. */
     LDAP *ld = ldap_init("127.0.0.1", port);
@@ -211,7 +269,7 @@ void entry(void) {
     SetLastError(0);
     ULONG rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "wrong");
     check_num("bind_wrong_password", rc == LDAP_INVALID_CREDENTIALS, rc);
-    check("bind_wrong_last_error", LdapGetLastError() == LDAP_INVALID_CREDENTIALS && GetLastError() == ERROR_WRONG_PASSWORD
+    check("bind_wrong_last_error", LdapGetLastError() == LDAP_INVALID_CREDENTIALS && GetLastError() == ERROR_LOGON_FAILURE
                                    && ld->ld_errno == LDAP_INVALID_CREDENTIALS);
     rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "secret");
     check_num("bind", rc == LDAP_SUCCESS && LdapGetLastError() == LDAP_SUCCESS, rc);
@@ -299,11 +357,38 @@ void entry(void) {
     check("no_such_object_result", res != NULL && ldap_first_entry(ld, res) == NULL && res->lm_returncode == LDAP_NO_SUCH_OBJECT);
     ldap_msgfree(res);
     check("bad_scope", ldap_search_s(ld, (PCHAR)BASE, 7, NULL, NULL, 0, &res) == LDAP_PARAM_ERROR);
+
+    /* After losing the connection it bound, the session does not search again anonymously: it
+       fails until the caller binds again. */
+    res = NULL;
+    rc = ldap_search_s(ld, "dc=drop", LDAP_SCOPE_BASE, NULL, NULL, 0, &res);
+    check_num("search_connection_lost", rc == LDAP_SERVER_DOWN && res == NULL, rc);
+    rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);
+    check_num("search_after_lost_bind_needs_rebind", rc == LDAP_SERVER_DOWN && res == NULL, rc);
+    if (res) ldap_msgfree(res);
+    res = NULL;
+    rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "wrong");
+    check_num("rejected_rebind", rc == LDAP_INVALID_CREDENTIALS, rc);
+    rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);
+    check_num("search_after_rejected_rebind", rc == LDAP_SERVER_DOWN && res == NULL, rc);
+    if (res) ldap_msgfree(res);
+    res = NULL;
+    rc = ldap_simple_bind_s(ld, (PCHAR)ADMIN, "secret");
+    check_num("rebind_after_lost_connection", rc == LDAP_SUCCESS, rc);
+    rc = ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res);
+    check_num("search_after_rebind", rc == LDAP_SUCCESS && res != NULL, rc);
+    if (res) ldap_msgfree(res);
     check("unbind", ldap_unbind_s(ld) == LDAP_SUCCESS);
 
-    /* Anonymous binds: the SSPI bind with the current user's credentials binds anonymously. */
+    /* The SSPI methods are not available: a Negotiate or NTLM bind with the current user's
+       credentials fails instead of binding anonymously. An explicit anonymous simple bind works. */
     ld = ldap_initW(L"127.0.0.1", port);
-    check_num("bind_negotiate_anonymous", ld && ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NEGOTIATE) == LDAP_SUCCESS, LdapGetLastError());
+    rc = ld ? ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NEGOTIATE) : 0;
+    check_num("bind_negotiate_unsupported", rc == LDAP_AUTH_METHOD_NOT_SUPPORTED && LdapGetLastError() == LDAP_AUTH_METHOD_NOT_SUPPORTED, rc);
+    rc = ld ? ldap_bind_s(ld, NULL, NULL, LDAP_AUTH_NTLM) : 0;
+    check_num("bind_ntlm_unsupported", rc == LDAP_AUTH_METHOD_NOT_SUPPORTED && LdapGetLastError() == LDAP_AUTH_METHOD_NOT_SUPPORTED, rc);
+    rc = ld ? ldap_simple_bind_s(ld, NULL, NULL) : 0xFF;
+    check_num("bind_simple_anonymous", rc == LDAP_SUCCESS && LdapGetLastError() == LDAP_SUCCESS, rc);
     check("bind_simple_w", ld && ldap_simple_bind_sW(ld, L"cn=admin,dc=example,dc=org", L"secret") == LDAP_SUCCESS);
     check("bind_sasl_unsupported", ld && ldap_bind_s(ld, NULL, "x", LDAP_AUTH_SASL) == LDAP_AUTH_METHOD_NOT_SUPPORTED);
     /* Asking for SSL on the connected plaintext session must fail: there is no TLS to give. */
@@ -325,7 +410,7 @@ void entry(void) {
     SetLastError(0);
     rc = ld ? ldap_simple_bind_s(ld, NULL, NULL) : 0;
     check_num("closed_port_server_down", rc == LDAP_SERVER_DOWN && LdapGetLastError() == LDAP_SERVER_DOWN, rc);
-    check_num("closed_port_last_error", GetLastError() == LdapMapErrorToWin32(LDAP_SERVER_DOWN) && GetLastError() != 0, GetLastError());
+    check_num("closed_port_last_error", GetLastError() == ERROR_BAD_NET_RESP, GetLastError());
     res = (LDAPMessage *)1;
     rc = ld ? ldap_search_s(ld, (PCHAR)BASE, LDAP_SCOPE_SUBTREE, (PCHAR)FILTER, attrs, 0, &res) : 0;
     check_num("closed_port_search", rc == LDAP_SERVER_DOWN && res == NULL, rc);

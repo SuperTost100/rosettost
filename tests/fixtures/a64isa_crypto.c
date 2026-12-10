@@ -28,6 +28,9 @@ __declspec(dllimport) long __stdcall RegQueryValueExW(HANDLE, const u16 *, u32 *
 __declspec(dllimport) long __stdcall RegCloseKey(HANDLE);
 __declspec(dllimport) long __stdcall RegSetValueExW(HANDLE, const u16 *, u32, u32, const u8 *, u32);
 __declspec(dllimport) long __stdcall RegDeleteValueW(HANDLE, const u16 *);
+__declspec(dllimport) long __stdcall RegEnumValueW(HANDLE, u32, u16 *, u32 *, u32 *, u32 *, u8 *, u32 *);
+__declspec(dllimport) long __stdcall RegEnumKeyExW(HANDLE, u32, u16 *, u32 *, u32 *, u16 *, u32 *, void *);
+__declspec(dllimport) long __stdcall RegQueryInfoKeyW(HANDLE, u16 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, u32 *, void *);
 
 static HANDLE g_out;
 static void ws(const char *s) {
@@ -390,6 +393,28 @@ static void test_features(void) {
     size = sizeof(again);
     st = RegQueryValueExW(hk, (const u16 *)L"CP 4030", 0, &type, (u8 *)&again, &size);
     check("reg_cp4030_unchanged", again ^ ((u64)st << 63), isar0);
+
+    /* Enumeration lists the values a read by name finds, with their Windows spelling. */
+    u32 nvals = 0, nkeys = 0;
+    st = RegQueryInfoKeyW(hk, 0, 0, 0, &nkeys, 0, 0, &nvals, 0, 0, 0, 0);
+    check("reg_info_cpu0_values", (u64)st | ((u64)nvals << 8), 4u << 8);
+    u64 found = 0;
+    for (u32 i = 0; i < 8; i++) {
+        u16 name[64];
+        u32 cch = 64;
+        if (RegEnumValueW(hk, i, name, &cch, 0, 0, 0, 0) != 0) break;
+        static const u16 cp4030[] = { 'C', 'P', ' ', '4', '0', '3', '0', 0 };
+        u32 j = 0;
+        while (j < 8 && name[j] == cp4030[j] && name[j]) j++;
+        if (j == 7 && name[7] == 0 && cch == 7) found = 1;
+    }
+    check("reg_enum_finds_cp4030", found, 1);
+    RegCloseKey(hk);
+    st = RegOpenKeyExW((HANDLE)0x80000002ULL, (const u16 *)L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor", 0, 0x20019u, &hk);
+    u16 kname[16];
+    u32 kcch = 16;
+    st |= RegEnumKeyExW(hk, 0, kname, &kcch, 0, 0, 0, 0);
+    check("reg_enum_cpu_keys", (u64)st | ((u64)kcch << 8) | ((u64)kname[0] << 16), (1u << 8) | ((u64)'0' << 16));
     RegCloseKey(hk);
 }
 

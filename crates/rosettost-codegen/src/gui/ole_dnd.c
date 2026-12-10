@@ -39,7 +39,7 @@ RT_GUI_API(rt_api_ole_initialize) {
 RT_GUI_API(rt_api_ole_uninitialize) {
     if (!g_ole_inits) return;
     g_ole_inits--;
-    rt_co_uninitialize();
+    rt_co_uninitialize(c);
 }
 
 /* ---- drop target registrations ---- */

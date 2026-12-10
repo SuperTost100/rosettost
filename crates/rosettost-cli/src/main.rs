@@ -197,7 +197,10 @@ fn cmd_inspect(
             main_exe_name,
             &dlls,
             &app_name_for(input),
-            LiftOptions { allow_stubs: true },
+            LiftOptions {
+                allow_stubs: true,
+                resumable: resumable_requested(),
+            },
             &mut |f| {
                 scanner.add(&f);
                 Ok(())
@@ -401,7 +404,10 @@ fn cmd_convert(
         main_exe_name,
         &dlls,
         &app_name,
-        allow_stubs,
+        LiftOptions {
+            allow_stubs,
+            resumable: resumable_requested(),
+        },
         &staging_dir(output),
     )
     .with_context(|| format!("lifting {}", input.display()))?;
@@ -485,18 +491,13 @@ fn lift_to_code(
     main_exe_name: Option<&str>,
     dlls: &[(String, PeFile)],
     app_name: &str,
-    allow_stubs: bool,
+    options: LiftOptions,
     staging: &Path,
 ) -> Result<(TranslatedModule, LiftedCode), LiftError> {
     let mut writer = LiftedCodeWriter::new_in(staging).map_err(LiftError::Output)?;
-    let module = lift_pe_to_sink(
-        pe,
-        main_exe_name,
-        dlls,
-        app_name,
-        LiftOptions { allow_stubs },
-        &mut |f| writer.push(&f).map_err(LiftError::Output),
-    )?;
+    let module = lift_pe_to_sink(pe, main_exe_name, dlls, app_name, options, &mut |f| {
+        writer.push(&f).map_err(LiftError::Output)
+    })?;
     Ok((module, writer.finish().map_err(LiftError::Output)?))
 }
 
@@ -688,7 +689,10 @@ fn cmd_run(
             main_exe_name,
             &dlls,
             &app_name,
-            allow_stubs,
+            LiftOptions {
+                allow_stubs,
+                resumable: resumable_requested(),
+            },
             &staging_dir(&out),
         )
         .with_context(|| format!("lifting {}", input.display()))?;
@@ -735,6 +739,12 @@ fn exec_translated(exe_path: &Path, guest_exe_path: &Path, args: &[String]) -> R
         .unwrap_or(ExitCode::FAILURE))
 }
 
+/// `ROSETTOST_RESUMABLE=1` translates any x64 program so its code can continue at every return
+/// address, as programs that switch stacks themselves need.
+fn resumable_requested() -> bool {
+    std::env::var("ROSETTOST_RESUMABLE").as_deref() == Ok("1")
+}
+
 /// Per-user directory for `rosettost run` translations: `$ROSETTOST_CACHE_DIR` when set,
 /// else `~/Library/Caches/rosettost` on macOS and `$XDG_CACHE_HOME/rosettost` (or
 /// `~/.cache/rosettost`) elsewhere. `None` disables caching.
@@ -756,9 +766,9 @@ fn run_cache_root() -> Option<PathBuf> {
 }
 
 /// Hex key covering everything that changes the translated binary: the input and companion
-/// DLL bytes and names, the stub setting, `ROSETTOST_OPT_LEVEL`, the target platform, and the
-/// rosettost build itself (version plus the executable's size and modification time, so a
-/// rebuilt development binary doesn't reuse stale output).
+/// DLL bytes and names, the stub setting, `ROSETTOST_OPT_LEVEL`, `ROSETTOST_RESUMABLE`, the
+/// target platform, and the rosettost build itself (version plus the executable's size and
+/// modification time, so a rebuilt development binary doesn't reuse stale output).
 fn run_cache_key(
     exe_bytes: &[u8],
     exe_name: &str,
@@ -784,6 +794,7 @@ fn run_cache_key(
         std::env::consts::OS.hash(h);
         std::env::consts::ARCH.hash(h);
         std::env::var("ROSETTOST_OPT_LEVEL").ok().hash(h);
+        resumable_requested().hash(h);
         allow_stubs.hash(h);
         exe_name.hash(h);
         exe_bytes.hash(h);

@@ -52,7 +52,7 @@ void entry(void) {
 #endif
     n = wsprintfA(buf, "%.3d|%#x|%lu|%li", 5, 0, 4000000000u, -5);
     check("wsprintfA_precision_and_long", seq(buf, "005|0x0|4000000000|-5"));
-    /* user32 prints the letter of an unknown type (Wine's wsprintf.c: "print format as normal char") */
+    /* An unknown type prints its letter, and the rest of the format goes on as usual. */
     n = wsprintfA(buf, "a%qb");
     check("wsprintfA_unknown_type_prints_letter", seq(buf, "aqb") && n == 3);
     static char big[1300];

@@ -2,7 +2,8 @@
    (and aarch64 and i686) without the Windows SDK: imports resolve through eh_kernel32.def and eh_vcruntime.def.
    __try/__except/__finally compile to __C_specific_handler scope tables (vcruntime140.dll).
    Prints "ok <check>" or "FAIL <check>" per check and "eh_seh=ok" at the end. The harness also
-   runs it with "unhandled", "filter" and "breakpoint" to check how the process ends. */
+   runs it with "unhandled", "filter", "continue", "vectored" (and their "-always" forms) and
+   "breakpoint" to check how the process ends. */
 typedef unsigned long DWORD;
 #ifdef _WIN64
 typedef unsigned long long ULONG_PTR;
@@ -249,6 +250,21 @@ static LONG WINAPI top_filter(EXCEPTION_POINTERS *p) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+/* Continues the first exception it sees, then lets the next one end the process; with
+   `always_continue` it continues every one. */
+static int top_calls, always_continue;
+static LONG WINAPI top_continue(EXCEPTION_POINTERS *p) {
+    (void)p;
+    return always_continue || top_calls++ == 0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+/* The same, as a vectored handler. */
+static int veh_continue_calls;
+static LONG WINAPI veh_continue(EXCEPTION_POINTERS *p) {
+    (void)p;
+    return always_continue || veh_continue_calls++ == 0 ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
 static int is(const char *a, const char *b) {
     while (*a && *a == *b) a++, b++;
     return *a == *b;
@@ -278,6 +294,20 @@ void entry(void) {
             put("finally ran during the exit unwind\n");
         }
         put("not reached\n");
+        ExitProcess(0);
+    }
+    always_continue = is(mode, "continue-always") || is(mode, "vectored-always");
+    if (is(mode, "continue") || is(mode, "continue-always")) {
+        /* A noncontinuable exception can't be continued, by the top-level filter either. */
+        SetUnhandledExceptionFilter(top_continue);
+        RaiseException(0xE0000077, EXCEPTION_NONCONTINUABLE, 0, 0);
+        put("continued\n");
+        ExitProcess(0);
+    }
+    if (is(mode, "vectored") || is(mode, "vectored-always")) {
+        AddVectoredExceptionHandler(1, veh_continue);
+        RaiseException(0xE0000078, EXCEPTION_NONCONTINUABLE, 0, 0);
+        put("continued\n");
         ExitProcess(0);
     }
     if (is(mode, "breakpoint")) {

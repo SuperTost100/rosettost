@@ -254,6 +254,27 @@ static uint64_t rt_sd_field(const uint8_t *sd, int which) { /* 0 owner, 1 group,
     uint64_t p = 0; memcpy(&p, sd + 8 + 8 * which, 8); return p;
 }
 
+/* GetSecurityDescriptorLength, as RtlLengthSecurityDescriptor computes it: the header (20 bytes
+   self-relative, sizeof(SECURITY_DESCRIPTOR), which is 40, absolute) plus the owner, the group
+   and the ACLs the descriptor has, each rounded up to 4 bytes. It reads only the descriptor,
+   which may be a copy the program made (Go's x/sys/windows copies the one GetNamedSecurityInfo
+   returns). */
+static uint32_t rt_sd_length(const uint8_t *sd) {
+    uint16_t ctl = 0; memcpy(&ctl, sd + 2, 2);
+    uint32_t len = (ctl & 0x8000u) ? 20u : 40u; /* SE_SELF_RELATIVE */
+    for (int which = 0; which < 4; which++) {
+        if (which == 2 && !(ctl & 0x10u)) continue; /* SE_SACL_PRESENT */
+        if (which == 3 && !(ctl & 0x4u)) continue;  /* SE_DACL_PRESENT */
+        const uint8_t *p = (const uint8_t *)(uintptr_t)rt_sd_field(sd, which);
+        if (!p) continue;
+        uint32_t n = 0;
+        if (which < 2) n = (uint32_t)rt_sid_len(p);
+        else { uint16_t sz = 0; memcpy(&sz, p + 2, 2); n = sz; }
+        len += (n + 3u) & ~3u;
+    }
+    return len;
+}
+
 static uint64_t rt_win_sd_set(uint8_t *sd, int which, uint64_t value, uint16_t present_bit, bool present, uint16_t defaulted_bit, bool defaulted) {
     if (!sd || sd[0] != 1) { g_last_error = 1338; return 0; } /* ERROR_INVALID_SECURITY_DESCR */
     uint16_t ctl = 0; memcpy(&ctl, sd + 2, 2);
@@ -673,7 +694,7 @@ static const uint32_t g_calg_of[6] = { 0, 0x8003, 0x8004, 0x800C, 0x800D, 0x800E
 
 /* bcrypt algorithm providers: a tag word and the algorithm (6 is the RNG). */
 #define RT_BALG_MAGIC 0x5254424341554CULL
-typedef struct { uint64_t magic; int alg; bool hmac; } RtBAlg;
+typedef struct { uint64_t magic; int alg; bool hmac; int chain; /* block ciphers: 0 ECB, 1 CBC */ } RtBAlg;
 static RtBAlg *rt_balg(uint64_t h) { RtBAlg *a = (RtBAlg*)(uintptr_t)h; return (a && a->magic == RT_BALG_MAGIC) ? a : NULL; }
 
 static uint32_t rt_bcrypt_open(uint64_t *out, const uint16_t *walg, uint32_t flags) {
@@ -682,11 +703,13 @@ static uint32_t rt_bcrypt_open(uint64_t *out, const uint16_t *walg, uint32_t fla
     int a = 0;
     if (!strcmp(alg, "MD5")) a = 1; else if (!strcmp(alg, "SHA1")) a = 2; else if (!strcmp(alg, "SHA256")) a = 3;
     else if (!strcmp(alg, "SHA384")) a = 4; else if (!strcmp(alg, "SHA512")) a = 5; else if (!strcmp(alg, "RNG")) a = 6;
+    else if (!strcmp(alg, "AES")) a = 7; /* bcrypt_glue.rs */
     if (!a) return 0xC0000225u; /* STATUS_NOT_FOUND */
-    if ((flags & 8u) && a == 6) return 0xC000000Du;
+    if ((flags & 8u) && a >= 6) return 0xC000000Du;
     RtBAlg *p = (RtBAlg*)calloc(1, sizeof(RtBAlg));
     if (!p) return 0xC0000017u;
     p->magic = RT_BALG_MAGIC; p->alg = a; p->hmac = (flags & 8u) != 0; /* BCRYPT_ALG_HANDLE_HMAC_FLAG */
+    p->chain = 1; /* CBC, CNG's default for block ciphers */
     *out = (uint64_t)(uintptr_t)p;
     return 0;
 }
@@ -702,7 +725,7 @@ static uint32_t rt_bcrypt_property(uint64_t h, const uint16_t *wprop, uint8_t *o
     else if (!strcmp(prop, "HashDigestLength")) v = (uint32_t)rt_hash_digest_size(alg);
     else if (!strcmp(prop, "BlockLength") || !strcmp(prop, "HashBlockLength")) v = (uint32_t)rt_hash_block_size(alg);
     else return 0xC00000BBu; /* STATUS_NOT_SUPPORTED */
-    if (alg == 6) return 0xC00000BBu;
+    if (alg >= 6) return 0xC00000BBu;
     if (got) *got = 4;
     if (!out) return 0;
     if (cb < 4) return 0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
@@ -765,6 +788,37 @@ static uint64_t rt_win_user_name(void *buf, uint32_t *size, bool wide) {
     if (!buf || *size < need) { *size = (uint32_t)need; g_last_error = 122; return 0; }
     if (wide) rt_utf8_to_utf16_n(name, -1, (uint16_t*)buf, *size); else memcpy(buf, name, need);
     *size = (uint32_t)need;
+    return 1;
+}
+
+/* GetUserNameEx: NameSamCompatible (2) is COMPUTER\user, the domain LookupAccountSid gives this
+   user, and NameDisplay (3) the full name in the user database. The other formats name a domain
+   account and fail with ERROR_NONE_MAPPED, as for a local account on Windows. *size counts
+   characters: with the terminator when the buffer is too small (ERROR_MORE_DATA), without it on
+   success. */
+static uint64_t rt_win_user_name_ex(uint32_t fmt, void *buf, uint32_t *size, bool wide) {
+    if (!size) { g_last_error = 87; return 0; }
+    struct passwd *pw = getpwuid(geteuid());
+    char out[512];
+    if (fmt == 2) {
+        char dm[256];
+        rt_host_name(dm, sizeof(dm), 0);
+        for (char *p = dm; *p; p++) *p = (char)toupper((unsigned char)*p);
+        snprintf(out, sizeof(out), "%s\\%s", dm, pw && pw->pw_name ? pw->pw_name : "user");
+    } else if (fmt == 3) {
+        const char *g = pw ? pw->pw_gecos : NULL;
+        size_t n = 0;
+        while (g && g[n] && g[n] != ',' && n + 1 < sizeof(out)) { out[n] = g[n]; n++; }
+        out[n] = 0;
+        if (n == 0) { g_last_error = 1332; return 0; } /* ERROR_NONE_MAPPED: no full name */
+    } else {
+        g_last_error = 1332;
+        return 0;
+    }
+    size_t need = wide ? rt_utf8_to_utf16_n(out, -1, NULL, 0) : strlen(out) + 1;
+    if (!buf || *size < need) { *size = (uint32_t)need; g_last_error = 234; return 0; }
+    if (wide) rt_utf8_to_utf16_n(out, -1, (uint16_t*)buf, *size); else memcpy(buf, out, need);
+    *size = (uint32_t)(need - 1);
     return 1;
 }
 
@@ -1573,6 +1627,12 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_lookup_account_sid_a" => {
             "c->rax = rt_win_lookup_account_sid((const uint8_t*)(uintptr_t)c->rdx, (void*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30), false);"
         }
+        "rt_api_get_user_name_ex_w" => {
+            "c->rax = rt_win_user_name_ex((uint32_t)c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, true);"
+        }
+        "rt_api_get_user_name_ex_a" => {
+            "c->rax = rt_win_user_name_ex((uint32_t)c->rcx, (void*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8, false);"
+        }
         "rt_api_lookup_account_sid_w" => {
             "c->rax = rt_win_lookup_account_sid((const uint8_t*)(uintptr_t)c->rdx, (void*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9, (void*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t*)(uintptr_t)rd64(c->rsp + 0x30), true);"
         }
@@ -1655,12 +1715,18 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         "rt_api_get_security_descriptor_owner" => {
             "const uint8_t *_sd = (const uint8_t*)(uintptr_t)c->rcx; if (!_sd || _sd[0] != 1 || !c->rdx) { g_last_error = 1338; c->rax = 0; } else { wr64(c->rdx, rt_sd_field(_sd, 0)); if (c->r8) wr32(c->r8, (rd16(c->rcx + 2) & 1u) ? 1 : 0); c->rax = 1; }"
         }
+        "rt_api_get_security_descriptor_control" => {
+            "const uint8_t *_sd = (const uint8_t*)(uintptr_t)c->rcx; if (!_sd || _sd[0] != 1 || !c->rdx || !c->r8) { g_last_error = _sd && _sd[0] != 1 ? 1338 : 998; c->rax = 0; } else { wr16(c->rdx, rd16(c->rcx + 2)); wr32(c->r8, 1); c->rax = 1; }"
+        }
+        "rt_api_get_security_descriptor_sacl" => {
+            "const uint8_t *_sd = (const uint8_t*)(uintptr_t)c->rcx; if (!_sd || _sd[0] != 1 || !c->rdx || !c->r8) { g_last_error = 1338; c->rax = 0; } else { uint16_t _ctl = rd16(c->rcx + 2); wr32(c->rdx, (_ctl & 0x10u) ? 1 : 0); wr64(c->r8, (_ctl & 0x10u) ? rt_sd_field(_sd, 2) : 0); if (c->r9) wr32(c->r9, (_ctl & 0x20u) ? 1 : 0); c->rax = 1; }"
+        }
         "rt_api_get_security_descriptor_dacl" => {
             "const uint8_t *_sd = (const uint8_t*)(uintptr_t)c->rcx; if (!_sd || _sd[0] != 1 || !c->rdx || !c->r8) { g_last_error = 1338; c->rax = 0; } else { uint16_t _ctl = rd16(c->rcx + 2); wr32(c->rdx, (_ctl & 4u) ? 1 : 0); wr64(c->r8, (_ctl & 4u) ? rt_sd_field(_sd, 3) : 0); if (c->r9) wr32(c->r9, (_ctl & 8u) ? 1 : 0); c->rax = 1; }"
         }
         "rt_api_is_valid_security_descriptor" => "c->rax = (c->rcx && rd8(c->rcx) == 1) ? 1 : 0;",
         "rt_api_get_security_descriptor_length" => {
-            "const uint8_t *_sd = (const uint8_t*)(uintptr_t)c->rcx; c->rax = !_sd ? 0 : (rd16(c->rcx + 2) & 0x8000u) ? rt_win_heap_size((void*)(uintptr_t)c->rcx) : 40;"
+            "c->rax = c->rcx ? rt_sd_length((const uint8_t*)(uintptr_t)c->rcx) : 0;"
         }
         "rt_api_convert_string_sd_to_sd_a" => {
             "uint8_t *_sd = NULL; uint32_t _len = 0; c->rax = rt_win_sddl_to_sd((const char*)(uintptr_t)c->rcx, (uint32_t)c->rdx, &_sd, &_len); if (c->rax) { wr64(c->r8, (uint64_t)(uintptr_t)_sd); if (c->r9) wr32(c->r9, _len); }"
@@ -1727,10 +1793,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RtBAlg *_a = rt_balg(c->rcx); if (!_a) c->rax = 0xC0000008u; else { _a->magic = 0; free(_a); c->rax = 0; }"
         }
         "rt_api_bcrypt_get_property" => {
-            "c->rax = rt_bcrypt_property(c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
+            "c->rax = rt_bcrypt_get_property_any(c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t*)(uintptr_t)rd64(c->rsp + 0x20));"
         }
         "rt_api_bcrypt_create_hash" => {
-            "RtBAlg *_a = rt_balg(c->rcx); if (!_a || _a->alg == 6) c->rax = 0xC0000008u; else if (!c->rdx) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), _a->hmac); if (!_h) c->rax = 0xC0000017u; else { wr64(c->rdx, (uint64_t)(uintptr_t)_h); c->rax = 0; } } /* the caller's hash object buffer is not needed */"
+            "RtBAlg *_a = rt_balg(c->rcx); if (!_a || _a->alg >= 6) c->rax = 0xC0000008u; else if (!c->rdx) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (uint32_t)rd64(c->rsp + 0x28), _a->hmac); if (!_h) c->rax = 0xC0000017u; else { wr64(c->rdx, (uint64_t)(uintptr_t)_h); c->rax = 0; } } /* the caller's hash object buffer is not needed */"
         }
         "rt_api_bcrypt_hash_data" => {
             "RtHashObj *_h = rt_hash_obj(c->rcx); if (!_h || _h->done) c->rax = 0xC0000008u; else { rt_hash_update(&_h->inner, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8); c->rax = 0; }"
@@ -1742,7 +1808,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "RtHashObj *_h = rt_hash_obj(c->rcx); if (!_h) c->rax = 0xC0000008u; else { _h->magic = 0; free(_h); c->rax = 0; }"
         }
         "rt_api_bcrypt_hash" => {
-            "RtBAlg *_a = rt_balg(c->rcx); uint8_t *_out = (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28); uint32_t _ol = (uint32_t)rd64(c->rsp + 0x30); if (!_a || _a->alg == 6) c->rax = 0xC0000008u; else if (!_out || _ol != rt_hash_digest_size(_a->alg)) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, _a->hmac); if (!_h) c->rax = 0xC0000017u; else { rt_hash_update(&_h->inner, (const uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20)); rt_hash_obj_finish(_h); memcpy(_out, _h->digest, _ol); free(_h); c->rax = 0; } }"
+            "RtBAlg *_a = rt_balg(c->rcx); uint8_t *_out = (uint8_t*)(uintptr_t)rd64(c->rsp + 0x28); uint32_t _ol = (uint32_t)rd64(c->rsp + 0x30); if (!_a || _a->alg >= 6) c->rax = 0xC0000008u; else if (!_out || _ol != rt_hash_digest_size(_a->alg)) c->rax = 0xC000000Du; else { RtHashObj *_h = rt_hash_obj_new(_a->alg, (const uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, _a->hmac); if (!_h) c->rax = 0xC0000017u; else { rt_hash_update(&_h->inner, (const uint8_t*)(uintptr_t)c->r9, (uint32_t)rd64(c->rsp + 0x20)); rt_hash_obj_finish(_h); memcpy(_out, _h->digest, _ol); free(_h); c->rax = 0; } }"
         }
         // --- userenv, dbghelp, VEH ---
         "rt_api_get_user_profile_directory_w" => {

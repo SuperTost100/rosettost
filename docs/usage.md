@@ -22,6 +22,8 @@ rosettost inspect path/to/app.exe
 | `--load-dll <FILE>` | Also link a DLL the program only loads by name at run time. Repeatable. |
 | `--json`            | Print the report as JSON.                                               |
 
+The official `sqlite3.exe` reports `READY with 4 unsupported instruction sites in 1 functions`. The four are AVX-512 instructions, and a translated app reports a CPU without AVX-512, so code that checks the CPU first never runs them.
+
 ## run
 
 ```bash
@@ -35,7 +37,7 @@ The first run of an app translates it, which takes from a few seconds to a few m
 - macOS: `~/Library/Caches/rosettost`
 - Linux: `$XDG_CACHE_HOME/rosettost`, or `~/.cache/rosettost`
 
-The cache key covers the bytes of the `.exe` and its companion DLLs, the Rosettost build and `ROSETTOST_OPT_LEVEL`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
+The cache key covers the bytes of the `.exe` and its companion DLLs, the Rosettost build, `ROSETTOST_OPT_LEVEL` and `ROSETTOST_RESUMABLE`. Pass `--no-cache` to translate from scratch, set `ROSETTOST_CACHE_DIR` to use another folder, and delete the folder to clear it. If the cache folder can't be written, or another user could write to it, `run` prints a warning and translates into a temporary folder instead.
 
 | Option              | What it does                                                                                            |
 | ------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -88,6 +90,7 @@ Lifting is quick next to clang, and its memory grows with the size of the progra
 | `ROSETTOST_CACHE_DIR` | The per-user cache folder above           | Where `run` keeps translations.                                                                         |
 | `ROSETTOST_JOBS`      | One per core                              | The most clang processes that run at once.                                                              |
 | `ROSETTOST_OPT_LEVEL` | `1` for more than 256 functions, else `2` | The clang optimization level for the lifted code: `0`, `1` or `2`. `0` builds fastest and runs slowest. |
+| `ROSETTOST_RESUMABLE` | Unset                                     | `1` translates an x64 program so its code can continue at any return address, for programs that switch stacks themselves (coroutine libraries). See [Programs that switch stacks](stack.md#programs-that-switch-stacks). |
 
 These help when an app misbehaves after translation:
 
@@ -97,3 +100,14 @@ These help when an app misbehaves after translation:
 | `ROSETTOST_TRACE_EH=1`        | Prints every frame the exception dispatcher and the unwinder walk, and every resume.                                                                                                                                                   |
 | `ROSETTOST_GUI_TRACE=api`     | Prints each GUI API call with its first four arguments.                                                                                                                                                                                |
 | `ROSETTOST_GUI_SCRIPT=<file>` | On a Mac, drives a GUI app from a script of mouse and keyboard events, menu picks, dialog answers and PNG snapshots, sent to the app's own windows. The commands are listed at the top of `crates/rosettost-codegen/src/gui/script.c`. |
+
+## What a converted app can reach
+
+Rosettost has no account and no server, and it uploads nothing: the `.exe`, the generated C and the finished app stay on your disk. A converted app reaches the same things the original would on Windows:
+
+- **Files.** A converted app reads and writes the Mac's real disk with your permissions. `C:\Users\you\notes.txt` and `/Users/you/notes.txt` are the same file. Other drive letters and network paths fail with the usual Windows errors. The full mapping is in [scope.md](scope.md#macos-path-and-registry-mapping).
+- **Registry.** Keys the app writes under `HKEY_CURRENT_USER` go to a plist in `~/Library/Preferences/`.
+- **Translations.** `run` keeps its builds in the cache folder described under [run](#run). Delete the folder to clear it.
+- **Network.** Rosettost itself never connects anywhere. A converted app connects only where the original would, such as PuTTY to the server you type in.
+
+Rosettost has no telemetry.

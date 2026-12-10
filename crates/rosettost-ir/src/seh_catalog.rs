@@ -186,6 +186,11 @@ pub(crate) fn lookup(dll: &str, name: &str) -> Option<ApiSpec> {
     })
 }
 
+/// The API names of this catalog.
+pub(crate) fn entry_names() -> impl Iterator<Item = &'static str> {
+    ENTRIES.iter().map(|&(name, ..)| name)
+}
+
 /// True when the lowering `sym` reads the guest return address of its call from `rt_eh_ret`.
 pub fn eh_needs_return_address(sym: &str) -> bool {
     NEEDS_RETURN_ADDRESS.contains(&sym)
