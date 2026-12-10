@@ -533,6 +533,7 @@ static void test_pixels(void) {
                                       bits[6 * 8 + 6] == 0 && bits[1 * 8 + 1] == 0 && bits[2 * 8 + 6] == 0);
     check("get_pixel", GetPixel(dc, 3, 3) == RGB(255, 0, 0) && GetPixel(dc, 0, 0) == RGB(0, 0, 0));
     check("get_pixel_outside", GetPixel(dc, 8, 0) == CLR_INVALID);
+    check("set_pixel_outside", SetPixel(dc, 8, 0, RGB(1, 2, 3)) == (COLORREF)-1);
     SetPixel(dc, 0, 7, RGB(0, 0, 255));
     GdiFlush();
     check("set_pixel_bits", bits[7 * 8 + 0] == 0x000000FFu);

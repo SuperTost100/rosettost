@@ -585,8 +585,9 @@ static void rt_fill_spans(RtDC *dc, const RtSpan *sp, int n, const RtPaint *p, i
             dmg = rt_rect_union(dmg, rt_rect(x0, sp[k].y, x1, sp[k].y + 1));
         }
     }
-    if (locked) pthread_mutex_unlock(&s->mu);
+    /* the damage goes into s->dirty, which the surface lock protects */
     if (!rt_rect_empty(dmg)) rt_dc_damage(dc, dmg);
+    if (locked) pthread_mutex_unlock(&s->mu);
 }
 
 /* ---- polygons ----
@@ -1278,7 +1279,10 @@ static uint32_t rt_gdi_set_pixel(uint64_t hdc, int32_t x, int32_t y, uint32_t cr
     int32_t dx = rt_dc_lx(dc, x), dy = rt_dc_ly(dc, y);
     uint32_t px = rt_cr_to_px(cr);
     if (rt_dc_is_mono(dc)) px = (cr & 0xFFFFFFu) == 0 ? 0 : 0xFFFFFFu;
-    rt_fill_px_color(dc, rt_dc_dev_to_px(dc, rt_rect(dx, dy, dx + 1, dy + 1)), px, 13);
+    RtRect at = rt_dc_dev_to_px(dc, rt_rect(dx, dy, dx + 1, dy + 1));
+    /* -1 for a point outside the bitmap or the clip region, as Windows returns */
+    if (!rt_rgn_hits_rect(rt_dc_eff(dc), at)) { rt_gdi_unlock(); return 0xFFFFFFFFu; }
+    rt_fill_px_color(dc, at, px, 13);
     rt_gdi_unlock();
     return rt_px_to_cr(px);
 }
