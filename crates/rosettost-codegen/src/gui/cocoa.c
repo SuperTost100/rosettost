@@ -719,16 +719,22 @@ static void rt_input_key(RtWnd *top, NSEvent *ev, bool down, RtGuiView *view) {
     uint32_t scan = rt_mac_scan(kc);
     NSEventModifierFlags mf = [ev modifierFlags];
     if ([ev type] == NSEventTypeFlagsChanged) {
-        /* a modifier went down or up: compare with our state */
+        /* a modifier went down or up. The generic flag stays set while the key on the other
+           side is held, so the key's own side comes from the device-dependent bits (NX_DEVICE*
+           in IOLLEvent.h); without them, the generic flag. */
         bool now = false;
+        NSEventModifierFlags generic_flag = 0;
+        uint32_t own = 0, pair = 0;
         switch (kc) {
-        case 56: case 60: now = (mf & NSEventModifierFlagShift) != 0; break;
-        case 59: case 62: now = (mf & NSEventModifierFlagControl) != 0; break;
-        case 55: case 54: now = (mf & NSEventModifierFlagCommand) != 0; vk = (kc == 55) ? 0xA2 : 0xA3; scan = (kc == 55) ? 0x1D : 0x11D; break; /* Command acts as Control */
-        case 58: case 61: now = (mf & NSEventModifierFlagOption) != 0; break;
-        case 57: now = (mf & NSEventModifierFlagCapsLock) != 0; break;
+        case 56: case 60: generic_flag = NSEventModifierFlagShift; own = kc == 56 ? 0x02 : 0x04; pair = 0x06; break;
+        case 59: case 62: generic_flag = NSEventModifierFlagControl; own = kc == 59 ? 0x01 : 0x2000; pair = 0x2001; break;
+        case 55: case 54: generic_flag = NSEventModifierFlagCommand; own = kc == 55 ? 0x08 : 0x10; pair = 0x18;
+            vk = (kc == 55) ? 0xA2 : 0xA3; scan = (kc == 55) ? 0x1D : 0x11D; break; /* Command acts as Control */
+        case 58: case 61: generic_flag = NSEventModifierFlagOption; own = kc == 58 ? 0x20 : 0x40; pair = 0x60; break;
+        case 57: generic_flag = NSEventModifierFlagCapsLock; break;
         default: return;
         }
+        now = (mf & generic_flag) != 0 && (!(mf & pair) || (mf & own));
         if (!vk) return;
         down = now;
     }
