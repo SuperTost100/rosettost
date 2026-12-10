@@ -1119,6 +1119,11 @@ static uint64_t rt_def_nc_hittest(RtWnd *w, int x, int y) {
     /* window rectangle in client coordinates */
     int wl = w->wr.l - w->cr.l, wt = w->wr.t - w->cr.t, wr = w->wr.r - w->cr.l, wb = w->wr.b - w->cr.t;
     if (cx < wl || cy < wt || cx >= wr || cy >= wb) return 0; /* HTNOWHERE */
+    if (rt_wnd_is_child(w)) {
+        /* a child's own title bar and sizing border */
+        int h = rt_wnd_child_nc_hit(w, cx - wl, cy - wt);
+        if (h) return (uint64_t)h;
+    }
     if ((w->style & WS_VSCROLL) && cx >= cw && cy < ch) return 7;  /* HTVSCROLL */
     if ((w->style & WS_HSCROLL) && cy >= ch && cx < cw) return 6;  /* HTHSCROLL */
     if ((w->style & WS_VSCROLL) && (w->style & WS_HSCROLL) && cx >= cw && cy >= ch) return 4; /* HTSIZE (the corner) */
@@ -1139,19 +1144,32 @@ static uint64_t rt_def_set_cursor(RtWnd *w, uint64_t lp) {
         if (cur) { g_cursor_cur = cur; rt_platform_set_cursor(cur); }
         return 0;
     }
-    /* outside the client area: the arrow */
-    uint64_t arrow = 0x05000000ULL | 32512u;
+    /* outside the client area: the arrow, or the sizing arrows over a sizing border
+       (HTLEFT ... HTBOTTOMRIGHT: IDC_SIZEWE, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZENESW) */
+    static const uint16_t sizing[8] = { 32644, 32644, 32645, 32642, 32643, 32645, 32643, 32642 };
+    uint64_t arrow = 0x05000000ULL | (hit >= 10 && hit <= 17 ? sizing[hit - 10] : 32512u);
     g_cursor_cur = arrow; rt_platform_set_cursor(arrow);
     return 0;
 }
 
+static void rt_child_frame_track(RtWnd *w, int how, int x0, int y0); /* controls.c */
 static uint64_t rt_def_sys_command(RtWnd *w, uint64_t wp, uint64_t lp) {
-    (void)lp;
     switch (wp & 0xFFF0u) {
     case 0xF060: rt_msg_post(w->hwnd, WM_CLOSE, 0, 0); return 0;   /* SC_CLOSE (posted, as from the frame) */
     case 0xF020: rt_wnd_show(w, 6); return 0;                      /* SC_MINIMIZE */
     case 0xF030: rt_wnd_show(w, 3); return 0;                      /* SC_MAXIMIZE */
     case 0xF120: rt_wnd_show(w, 9); return 0;                      /* SC_RESTORE */
+    /* SC_MOVE from the title bar (HTCAPTION in the low bits) and SC_SIZE from a border
+       (WMSZ_LEFT ... WMSZ_BOTTOMRIGHT) drag a child window; a top-level one AppKit drags.
+       shortcut: the system menu's keyboard Move and Size do nothing; add the arrow-key loop
+       when an app's documents are moved from the keyboard. */
+    case 0xF010:                                                    /* SC_MOVE */
+        if ((wp & 0xFu) == 2 && rt_wnd_is_child(w) && !w->maximized) rt_child_frame_track(w, 0, RT_GET_X_LPARAM(lp), RT_GET_Y_LPARAM(lp));
+        return 0;
+    case 0xF000:                                                    /* SC_SIZE */
+        if ((wp & 0xFu) >= 1 && (wp & 0xFu) <= 8 && rt_wnd_is_child(w) && !w->maximized && !w->minimized)
+            rt_child_frame_track(w, (int)(wp & 0xFu), RT_GET_X_LPARAM(lp), RT_GET_Y_LPARAM(lp));
+        return 0;
     default: return 0;
     }
 }

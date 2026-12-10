@@ -12,11 +12,13 @@ static uint64_t rt_def_ctlcolor(uint32_t msg, uint64_t hdc) {
     return rt_gui_sys_color_brush(msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX ? 5 : 15);
 }
 static uint64_t rt_def_nc_mouse(RtWnd *w, uint32_t msg, uint64_t wp, uint64_t lp) { (void)w; (void)msg; (void)wp; (void)lp; return 0; }
+static void rt_child_frame_track(RtWnd *w, int how, int x0, int y0) { (void)w; (void)how; (void)x0; (void)y0; }
 #endif
 
 #ifndef RT_GUI_HAVE_MENUS
 static void rt_menu_window_gone(uint64_t hwnd) { (void)hwnd; }
 static uint64_t rt_menu_load_for_class(RtClass *k, uint64_t hinst) { (void)k; (void)hinst; return 0; }
+static bool rt_sysmenu_item_enabled(uint64_t hwnd, uint32_t sc) { (void)hwnd; (void)sc; return true; }
 #ifdef __APPLE__
 static void rt_platform_set_menu(RtWnd *w) { (void)w; }
 static void rt_platform_popup_menu(uint64_t hmenu, uint64_t hwnd, int x, int y, uint32_t flags, uint64_t *chosen) { (void)hmenu; (void)hwnd; (void)x; (void)y; (void)flags; *chosen = 0; }

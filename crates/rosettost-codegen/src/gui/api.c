@@ -205,7 +205,7 @@ static bool rt_adjust_window_rect(uint8_t *rc, uint32_t style, bool menu, uint32
     RtRect r = rt_rect_read(rc);
     if (style & WS_CHILD) {
         int b = rt_wnd_border(style, ex);
-        r = rt_rect(r.l - b, r.t - b, r.r + b, r.b + b);
+        r = rt_rect(r.l - b, r.t - b - rt_wnd_child_caption(style, ex), r.r + b, r.b + b);
     } else {
         r.t -= rt_gui_caption_height(style | ((style & WS_POPUP) ? 0 : WS_CAPTION), ex);
     }
