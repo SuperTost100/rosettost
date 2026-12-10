@@ -1105,12 +1105,18 @@ static void test_gdi_text_calls(void) {
     RECT tr = { 0, 0, 120, 20 };
     FillRect(dc, &tr, (HBRUSH)GetStockObject(WHITE_BRUSH));
     SetBkMode(dc, TRANSPARENT);
+    /* The underline spans the advances the x halves of the pairs give, six times 15 pixels, and
+       draws on every host, unlike the glyphs, which the Linux build doesn't render. */
+    HFONT ulf = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, TRUE, 0, DEFAULT_CHARSET, 0, 0, 0, 0, L"Arial");
+    HGDIOBJ oldf = SelectObject(dc, ulf);
     INT pairs[12] = { 15, 0, 15, 0, 15, 0, 15, 0, 15, 0, 15, 0 };
     ExtTextOutA(dc, 0, 0, ETO_PDY, NULL, "ooooox", 6, pairs);
     GdiFlush();
-    int ink = 0; /* the sixth character, at x = 75 */
-    for (int y = 0; y < 20; y++) for (int x = 75; x < 90; x++) if ((px[y * 120 + x] & 0xFFFFFF) != 0xFFFFFF) ink++;
-    check_num("ext_text_out_a_pdy_pairs", ink > 0, ink);
+    int right = -1;
+    for (int y = 0; y < 20; y++) for (int x = 0; x < 120; x++) if ((px[y * 120 + x] & 0xFFFFFF) != 0xFFFFFF && x > right) right = x;
+    check_num("ext_text_out_a_pdy_pairs", right == 89, (unsigned long long)(unsigned)right);
+    SelectObject(dc, oldf);
+    DeleteObject(ulf);
     SelectObject(dc, old);
     DeleteObject(t);
 
