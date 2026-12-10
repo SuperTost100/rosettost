@@ -8,7 +8,8 @@
    changes send LVN_ITEMCHANGING before and LVN_ITEMCHANGED after (Microsoft's pages for the
    two notifications), one pair per item; an item taking the focus takes it from the old one
    with its own pair in between. Owner-data lists (LVS_OWNERDATA) keep only the count and the
-   selection and focus states; everything else comes from LVN_GETDISPINFO.
+   selection and focus states, send only LVN_ITEMCHANGED (the LVN_ITEMCHANGING page says they
+   don't send it), and get everything else from LVN_GETDISPINFO.
 
    Win64 layouts (pointers 8 bytes, NMHDR 24 bytes), checked against MinGW's commctrl.h:
      HDITEM      mask 0, cxy 4, pszText 8, hbm 16, cchTextMax 24, fmt 28, lParam 32,

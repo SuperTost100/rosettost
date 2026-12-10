@@ -91,6 +91,23 @@ void entry(void) {
     check_num("search_path_mode_permanent_disable", !SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT) &&
               GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
     check("search_path_mode_not_locked", SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE));
+    /* SearchPath without a path finds a file in the current folder before the same name on
+       PATH ("sh.exe" is /bin/sh there), and in safe search mode after it */
+    {
+        WCHAR here[MAX_PATH], planted[MAX_PATH], found[MAX_PATH];
+        GetCurrentDirectoryW(MAX_PATH, here);
+        CreateDirectoryW(L"search_cwd", NULL);
+        SetCurrentDirectoryW(L"search_cwd");
+        CloseHandle(CreateFileW(L"sh.exe", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+        GetFullPathNameW(L"sh.exe", MAX_PATH, planted, NULL);
+        check("search_path_current_folder_first", SearchPathW(NULL, L"sh.exe", NULL, MAX_PATH, found, NULL) && wseq(found, planted));
+        SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE);
+        check("search_path_safe_mode_current_folder_last", SearchPathW(NULL, L"sh.exe", NULL, MAX_PATH, found, NULL) && !wseq(found, planted));
+        SetSearchPathMode(BASE_SEARCH_PATH_DISABLE_SAFE_SEARCHMODE);
+        DeleteFileW(L"sh.exe");
+        SetCurrentDirectoryW(here);
+        RemoveDirectoryW(L"search_cwd");
+    }
     check("search_path_mode_permanent", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
     check("search_path_mode_permanent_again", SetSearchPathMode(BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE | BASE_SEARCH_PATH_PERMANENT));
     SetLastError(0);
@@ -341,7 +358,10 @@ void entry(void) {
        returned. */
     MEMORY_BASIC_INFORMATION pmb;
     memset(&pmb, 0, sizeof(pmb));
-    char *one = (char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    /* a size that wraps around when rounded up to a page gets no memory */
+    void *huge = VirtualAlloc(NULL, (SIZE_T)-1, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    check_num("alloc_size_max_fails", huge == NULL, (unsigned long long)(ULONG_PTR)huge);
+    char *one =(char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     BOOL got = one && VirtualQuery(one, &pmb, sizeof(pmb));
     check_num("one_page_region", got && ((ULONG_PTR)one & 0xFFFF) == 0 && pmb.RegionSize == 4096 && pmb.State == MEM_COMMIT,
               (unsigned long long)pmb.RegionSize);

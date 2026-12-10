@@ -140,7 +140,7 @@ Programs that check for the policy, or whose JIT reports the failed allocation, 
 [rosettost trap] the program called code at 0x... that it wrote into executable memory while running, as a JIT compiler does. Rosettost translates a program's code before it runs, so code made at run time can't run.
 ```
 
-`inspect` warns about it in advance (`runtime_code`) when the program imports `FlushInstructionCache`, which programs call after writing such code. The warning doesn't block the conversion, because many programs only generate code on some paths, or only when a CPU feature check passes. 32-bit x86 guests run in one read-write arena without page protections, so there the call ends with the general "indirect call target outside guest image" trap instead.
+`inspect` warns about it in advance (`runtime_code`) when the program imports `FlushInstructionCache`, which programs call after writing such code. The warning doesn't block the conversion, because many programs only generate code on some paths, or only when a CPU feature check passes. A 32-bit x86 program that calls such code stops with the same message and exit code.
 
 ### Packed executables
 

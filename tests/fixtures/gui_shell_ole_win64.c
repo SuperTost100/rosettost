@@ -275,10 +275,12 @@ static DWORD sysil_attr_index(const WCHAR *name, UINT flags) {
     if (!SHGetFileInfoW(name, FILE_ATTRIBUTE_NORMAL, &f, sizeof f, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | flags)) return (DWORD)-1;
     return (DWORD)f.iIcon;
 }
-/* Looks up file types the list hasn't seen yet, which appends to both lists. */
-static volatile LONG g_sysil_adding;
+/* Looks up file types the list hasn't seen yet, which appends to both lists. It starts after
+   the main thread's first draw, so the two overlap however the threads are scheduled. */
+static volatile LONG g_sysil_adding, g_sysil_drawn;
 static DWORD WINAPI sysil_adder(void *arg) {
     (void)arg;
+    while (!g_sysil_drawn) Sleep(0);
     WCHAR name[32];
     for (int k = 0; k < 600; k++) {
         wsprintfW(name, L"f.grow%d", k);
@@ -365,13 +367,16 @@ static void test_system_image_list(void) {
     g_sysil_adding = 1;
     HANDLE t = CreateThread(NULL, 0, sysil_adder, NULL, 0, NULL);
     int draws = 0, wrong = 0;
-    while (g_sysil_adding) {
+    while (t && g_sysil_adding) {
         draw_cell(large, fd.iIcon, dc, px);
         draws++;
         if (bytes_differ(ref, px, sizeof ref)) wrong++;
+        InterlockedExchange(&g_sysil_drawn, 1);
     }
-    WaitForSingleObject(t, INFINITE);
-    CloseHandle(t);
+    if (t) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
     check_num("sysil_draws_while_growing", t && draws > 0 && wrong == 0, (unsigned)wrong);
     DeleteDC(dc);
     DeleteObject(bm);
