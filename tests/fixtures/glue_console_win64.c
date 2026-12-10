@@ -83,5 +83,17 @@ void entry(void) {
     got = 0;
     ok = ReadConsoleW(in, wb, 64, &got, NULL);
     check_num("read_after_progress", ok && got == 4, got);
+
+    /* A key typed next gives a key-down and a key-up record. Reading them one at a time leaves
+       the key-up queued after the first read. */
+    INPUT_RECORD rec;
+    DWORD nrec = 0, pending = 0;
+    ok = ReadConsoleInputW(in, &rec, 1, &nrec);
+    check("read_key_down_record", ok && nrec == 1 && rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown && rec.Event.KeyEvent.uChar.UnicodeChar == 'k');
+    check_num("key_up_record_still_queued", GetNumberOfConsoleInputEvents(in, &pending) && pending == 1, pending);
+    if (pending == 1) {
+        ok = ReadConsoleInputW(in, &rec, 1, &nrec);
+        check("read_key_up_record", ok && nrec == 1 && rec.EventType == KEY_EVENT && !rec.Event.KeyEvent.bKeyDown && rec.Event.KeyEvent.uChar.UnicodeChar == 'k');
+    }
     finish("glue_console");
 }

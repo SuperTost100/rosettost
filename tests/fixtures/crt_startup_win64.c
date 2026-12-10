@@ -172,6 +172,18 @@ int main(int argc, char **argv) {
         (void)code;
     }
     check_int("the thread ran", g_thread_value, 1234);
+    /* CREATE_SUSPENDED holds the thread until ResumeThread. */
+    g_thread_value = 0;
+    h = (HANDLE)_beginthreadex(NULL, 0, thread_ex, (void *)(intptr_t)5678, CREATE_SUSPENDED, &tid);
+    check("_beginthreadex CREATE_SUSPENDED", h != NULL);
+    if (h) {
+        check_int("a suspended thread does not run", WaitForSingleObject(h, 200), WAIT_TIMEOUT);
+        check_int("nor reach its start routine", g_thread_value, 0);
+        check_int("ResumeThread", ResumeThread(h), 1);
+        check_int("the resumed thread ends", WaitForSingleObject(h, 10000), 0);
+        CloseHandle(h);
+    }
+    check_int("the resumed thread ran", g_thread_value, 5678);
     uintptr_t ph = _beginthread(thread_plain, 0, NULL);
     check("_beginthread", ph != (uintptr_t)-1);
     /* The handle stays valid while the thread runs. */

@@ -410,6 +410,46 @@ RT_GUI_API(rt_api_get_prop_a) { uint16_t *n; uint64_t a = rt_prop_arg(GA(1), fal
 RT_GUI_API(rt_api_get_prop_w) { uint16_t *n; uint64_t a = rt_prop_arg(GA(1), true, &n); GRET(rt_prop_get(GA(0), n, (uint16_t)a, false)); free(n); }
 RT_GUI_API(rt_api_remove_prop_a) { uint16_t *n; uint64_t a = rt_prop_arg(GA(1), false, &n); GRET(rt_prop_get(GA(0), n, (uint16_t)a, true)); free(n); }
 RT_GUI_API(rt_api_remove_prop_w) { uint16_t *n; uint64_t a = rt_prop_arg(GA(1), true, &n); GRET(rt_prop_get(GA(0), n, (uint16_t)a, true)); free(n); }
+/* EnumProps(hwnd, func) and EnumPropsEx(hwnd, func, lParam): the callback gets each property
+   once, a string property by name and an integer atom as the atom, and stops the walk by
+   returning FALSE. The properties are copied first, so the callback may remove them. Returns the
+   callback's last result, or -1 for a window without properties.
+   shortcut: the callback gets host strings, so x86 guests have no adapter for these yet. */
+typedef struct { uint16_t atom; uint16_t *name; uint64_t data; } RtPropCopy;
+static int32_t rt_enum_props(uint64_t hwnd, uint64_t fn, bool ex, uint64_t lparam, bool wide) {
+    rt_wnd_lock();
+    RtWnd *w = rt_wnd(hwnd);
+    if (!w) { rt_wnd_unlock(); g_last_error = 1400; return -1; }
+    int n = 0;
+    for (RtProp *p = w->props; p; p = p->next) n++;
+    RtPropCopy *items = n ? (RtPropCopy *)rt_gui_xalloc((size_t)n * sizeof(RtPropCopy)) : NULL;
+    int k = 0;
+    for (RtProp *p = w->props; p; p = p->next, k++) {
+        items[k].atom = p->atom;
+        items[k].name = p->name ? rt_gui_wdup(p->name, -1) : NULL;
+        items[k].data = p->data;
+    }
+    rt_wnd_unlock();
+    int32_t r = -1;
+    for (int i = 0; i < n; i++) {
+        uint16_t buf[256];
+        const uint16_t *name = items[i].name;
+        if (!name && items[i].atom >= 0xC000 && rt_global_atom_name(items[i].atom, buf, 256) > 0) name = buf;
+        char *narrow = (name && !wide) ? rt_gui_w2a(name, -1) : NULL;
+        uint64_t sarg = !name ? (uint64_t)items[i].atom : wide ? (uint64_t)(uintptr_t)name : (uint64_t)(uintptr_t)narrow;
+        uint64_t args[4] = { hwnd, sarg, items[i].data, lparam };
+        r = (int32_t)rt_gui_call(fn, ex ? 4 : 3, args);
+        free(narrow);
+        if (!r) break;
+    }
+    for (int i = 0; i < n; i++) free(items[i].name);
+    free(items);
+    return r;
+}
+RT_GUI_API(rt_api_enum_props_a) { GRETI(rt_enum_props(GA(0), GA(1), false, 0, false)); }
+RT_GUI_API(rt_api_enum_props_w) { GRETI(rt_enum_props(GA(0), GA(1), false, 0, true)); }
+RT_GUI_API(rt_api_enum_props_ex_a) { GRETI(rt_enum_props(GA(0), GA(1), true, GA(2), false)); }
+RT_GUI_API(rt_api_enum_props_ex_w) { GRETI(rt_enum_props(GA(0), GA(1), true, GA(2), true)); }
 
 /* WINDOWPLACEMENT */
 RT_GUI_API(rt_api_get_window_placement) {
@@ -582,10 +622,28 @@ static bool rt_gui_window_server(void) {
 #endif
 }
 #define RT_HWINSTA 0x7F000C04u
+#define RT_HDESK 0x7F000C08u /* the desktop "Default" in WinSta0, every thread's */
 RT_GUI_API(rt_api_get_process_window_station) { GRET(RT_HWINSTA); }
+/* GetThreadDesktop(tid) for the calling thread, the main thread or a CreateThread thread that
+   has not ended.
+   shortcut: another thread made outside CreateThread counts only for itself; track those
+   threads when a program asks about one. */
+RT_GUI_API(rt_api_get_thread_desktop) {
+    uint32_t tid = GU(0);
+    bool live = tid && (tid == (uint32_t)rt_thread_id() || tid == g_main_tid);
+#ifdef RT_MAX_THREADS
+    pthread_mutex_lock(&g_threads_mu);
+    for (size_t i = 0; tid && i < RT_MAX_THREADS && !live; i++)
+        live = g_threads[i].in_use && !g_threads[i].finished && g_threads[i].win_tid == tid;
+    pthread_mutex_unlock(&g_threads_mu);
+#endif
+    if (!live) { g_last_error = 87; GRET(0); return; }
+    GRET(RT_HDESK);
+}
 /* GetUserObjectInformation(hObj, nIndex, pvInfo, nLength, lpnLengthNeeded) */
 static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_t len, uint8_t *needed, bool wide) {
-    if ((uint32_t)h != RT_HWINSTA || (h >> 32)) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
+    bool desk = (uint32_t)h == RT_HDESK;
+    if (((uint32_t)h != RT_HWINSTA && !desk) || (h >> 32)) { g_last_error = 6; return 0; } /* ERROR_INVALID_HANDLE */
     uint8_t buf[64];
     uint32_t n;
     const char *text = NULL;
@@ -595,8 +653,8 @@ static uint64_t rt_user_object_info(uint64_t h, int index, uint8_t *out, uint32_
         memcpy(buf, f, 12); n = 12;
         break;
     }
-    case 2: text = "WinSta0"; break;       /* UOI_NAME */
-    case 3: text = "WindowStation"; break; /* UOI_TYPE */
+    case 2: text = desk ? "Default" : "WinSta0"; break;       /* UOI_NAME */
+    case 3: text = desk ? "Desktop" : "WindowStation"; break; /* UOI_TYPE */
     case 4: n = 0; break;                  /* UOI_USER_SID: no user is tied to it */
     default: g_last_error = 87; return 0;
     }

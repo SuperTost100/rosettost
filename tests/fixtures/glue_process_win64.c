@@ -56,8 +56,88 @@ static DWORD WINAPI pipe_server(LPVOID p) {
     return 0;
 }
 
+/* A worker's first activation, before the main thread has any. */
+static ULONG_PTR g_worker_cookie;
+static DWORD WINAPI actctx_worker(LPVOID p) {
+    (void)p;
+    ACTIVATION_CONTEXT_BASIC_INFORMATION bi;
+    SIZE_T need = 0;
+    zero(&bi, sizeof bi);
+    if (QueryActCtxW(QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE, (HANDLE)GetModuleHandleW(NULL), NULL, ActivationContextBasicInformation, &bi, sizeof bi, &need) &&
+        ActivateActCtx(bi.hActCtx, &g_worker_cookie))
+        DeactivateActCtx(0, g_worker_cookie);
+    return 0;
+}
+
+/* Activation contexts, as the SDK's ISOLATION_AWARE_ENABLED wrappers use them: the module's
+   context from QueryActCtxW, activation and deactivation by cookie, contexts from a manifest. */
+static void activation_contexts(void) {
+    ACTIVATION_CONTEXT_BASIC_INFORMATION bi;
+    SIZE_T need = 0;
+    zero(&bi, sizeof bi);
+    check("query_module_actctx", QueryActCtxW(QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS | QUERY_ACTCTX_FLAG_NO_ADDREF, (HANDLE)GetModuleHandleW(NULL), NULL,
+                                              ActivationContextBasicInformation, &bi, sizeof bi, &need) &&
+                                     bi.hActCtx != NULL && need == sizeof bi);
+    SetLastError(0);
+    check_num("query_actctx_small_buffer", !QueryActCtxW(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, NULL, NULL, ActivationContextBasicInformation, &bi, 4, &need) &&
+              GetLastError() == ERROR_INSUFFICIENT_BUFFER && need == sizeof bi, GetLastError());
+    HANDLE cur = (HANDLE)1;
+    check("no_active_actctx", GetCurrentActCtx(&cur) && cur == NULL);
+    HANDLE w = CreateThread(NULL, 0, actctx_worker, NULL, 0, NULL);
+    check("actctx_worker", w && WaitForSingleObject(w, 5000) == WAIT_OBJECT_0 && g_worker_cookie != 0);
+    if (w) CloseHandle(w);
+    ULONG_PTR cookie = 0, cookie2 = 0;
+    check("activate_actctx", ActivateActCtx(bi.hActCtx, &cookie) && cookie != 0 && GetCurrentActCtx(&cur) && cur == bi.hActCtx);
+    check("cookies_unique_across_threads", cookie != g_worker_cookie);
+    zero(&bi, sizeof bi);
+    check("query_active_actctx", QueryActCtxW(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, NULL, NULL, ActivationContextBasicInformation, &bi, sizeof bi, NULL) && bi.hActCtx == cur);
+    check("activate_nested", ActivateActCtx(cur, &cookie2) && cookie2 != cookie);
+    check("deactivate_actctx", DeactivateActCtx(0, cookie2) && DeactivateActCtx(0, cookie) && GetCurrentActCtx(&cur) && cur == NULL);
+    /* a manifest that isn't there; one that is */
+    ACTCTXW ac;
+    zero(&ac, sizeof ac);
+    ac.cbSize = sizeof ac;
+    ac.lpSource = L"C:\\no\\such\\app.manifest";
+    SetLastError(0);
+    HANDLE missing = CreateActCtxW(&ac);
+    check_num("create_actctx_missing_file", missing == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND, GetLastError());
+    HANDLE mf = CreateFileA("app.manifest", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    DWORD wr;
+    static const char manifest[] = "<?xml version=\"1.0\"?><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"/>";
+    WriteFile(mf, manifest, sizeof manifest - 1, &wr, NULL);
+    CloseHandle(mf);
+    ac.lpSource = L"app.manifest";
+    HANDLE made = CreateActCtxW(&ac);
+    check("create_actctx", made != INVALID_HANDLE_VALUE && made != NULL && ActivateActCtx(made, &cookie) && DeactivateActCtx(0, cookie));
+    /* Contexts end in reverse order: an outer cookie ends the inner ones only when forced.
+       (Windows raises STATUS_SXS_EARLY_DEACTIVATION for the unforced call; this returns FALSE.) */
+    HANDLE module_ctx = bi.hActCtx;
+    check("activate_two", ActivateActCtx(module_ctx, &cookie) && ActivateActCtx(made, &cookie2));
+    SetLastError(0);
+    check_num("deactivate_outer_unforced", !DeactivateActCtx(0, cookie) && GetLastError() == ERROR_SXS_EARLY_DEACTIVATION && GetCurrentActCtx(&cur) && cur == made, GetLastError());
+    SetLastError(0);
+    check_num("deactivate_top_forced", !DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, cookie2) && GetLastError() == ERROR_INVALID_PARAMETER &&
+              GetCurrentActCtx(&cur) && cur == made, GetLastError());
+    check("deactivate_outer_forced", DeactivateActCtx(DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION, cookie) && GetCurrentActCtx(&cur) && cur == NULL);
+    if (made != INVALID_HANDLE_VALUE) ReleaseActCtx(made);
+    /* a module query needs a loaded module */
+    char on_stack = 0;
+    check("query_actctx_stack_address", !QueryActCtxW(QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS, (HANDLE)&on_stack, NULL, ActivationContextBasicInformation, &bi, sizeof bi, &need));
+    check("query_actctx_null_module", !QueryActCtxW(QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE, NULL, NULL, ActivationContextBasicInformation, &bi, sizeof bi, &need));
+    check("query_actctx_module", QueryActCtxW(QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE, (HANDLE)GetModuleHandleW(NULL), NULL, ActivationContextBasicInformation, &bi, sizeof bi, &need) &&
+                                     bi.hActCtx == module_ctx);
+    /* no assembly redirects a DLL here */
+    ACTCTX_SECTION_KEYED_DATA kd;
+    zero(&kd, sizeof kd);
+    kd.cbSize = sizeof kd;
+    SetLastError(0);
+    check_num("find_actctx_section_string", !FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"comctl32.dll", &kd) &&
+              GetLastError() == ERROR_SXS_KEY_NOT_FOUND, GetLastError());
+}
+
 void entry(void) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    activation_contexts();
     char out[512];
     DWORD broken = 0;
 

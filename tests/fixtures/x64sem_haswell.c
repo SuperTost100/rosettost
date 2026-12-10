@@ -138,7 +138,7 @@ __attribute__((noinline)) static u64 shifts(u64 x, int n) {
 }
 __attribute__((noinline)) static u64 bitcounts(const u32 *a, int n) {
     u64 r = 0;
-    for (int i = 0; i < n; i++) r += (u64)__builtin_popcount(a[i]) * 3 + (u64)__builtin_ctz(a[i] | 1) + (u64)__builtin_clz(a[i] | 1);
+    for (int i = 0; i < n; i++) r += (u64)__builtin_popcount(a[i]) * 3 + (u64)__builtin_ctz(a[i] | 1024u) + (u64)__builtin_clz(a[i] | 1);
     return r;
 }
 __attribute__((noinline)) static void insertion_sort(int *a, int n) {

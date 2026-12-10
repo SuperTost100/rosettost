@@ -24,6 +24,25 @@ void entry(void) {
     check("main_thread_id_distinct", main_tid != 0 && main_tid != tid && main_tid == GetCurrentThreadId());
     CloseHandle(t);
 
+    /* A suspended thread whose only handle is closed is still alive: OpenThread finds it by its
+       ID, and the new handle resumes it. */
+    g_inner_tid = 0;
+    t = CreateThread(NULL, 0, exits_early, NULL, CREATE_SUSPENDED, &tid);
+    CloseHandle(t);
+    HANDLE again = OpenThread(THREAD_ALL_ACCESS, FALSE, tid);
+    check("open_thread_after_last_handle_closed", again != NULL);
+    if (again) {
+        check_num("open_thread_resumes", ResumeThread(again) == 1, 0);
+        r = WaitForSingleObject(again, 5000);
+        check_num("reopened_thread_ends", r == WAIT_OBJECT_0 && g_inner_tid == tid, r);
+        CloseHandle(again);
+    }
+    /* A thread that has ended with no handle left is gone. */
+    t = CreateThread(NULL, 0, exits_early, NULL, 0, &tid);
+    WaitForSingleObject(t, 5000);
+    CloseHandle(t);
+    check("open_thread_of_a_reaped_thread_fails", OpenThread(THREAD_ALL_ACCESS, FALSE, tid) == NULL);
+
     put("glue_threads=");
     put(g_fails ? "fail\n" : "ok\n");
     /* puts buffers when stdout is a pipe; ExitProcess must still flush it. */

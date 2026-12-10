@@ -321,13 +321,10 @@ static uint64_t rt_crt_parse_int(const void *s, bool wide, int base, bool is_sig
                                   : (bits == 64 ? (uint64_t)INT64_MAX : 0x7FFFFFFFULL);
         return bits == 64 ? UINT64_MAX : 0xFFFFFFFFULL;
     }
-    if (is_signed) {
-        int64_t sv = neg ? -(int64_t)val : (int64_t)val;
-        if (neg && val == (uint64_t)INT64_MAX + 1u) sv = INT64_MIN;
-        return (uint64_t)sv;
-    }
-    if (neg) val = (bits == 64) ? (uint64_t)(-(int64_t)val) : (uint64_t)(uint32_t)(-(int64_t)val);
-    return val;
+    /* The sign is applied in unsigned arithmetic: negating 2^63 as an int64_t overflows. */
+    if (neg) val = 0u - val;
+    if (is_signed) return val;
+    return bits == 64 ? val : (uint64_t)(uint32_t)val;
 }
 /* Wrapper that also stores the end pointer (in units of the input). */
 static uint64_t rt_crt_strtoi(const void *s, uint64_t endp, int base, bool is_signed, int bits, bool wide) {
