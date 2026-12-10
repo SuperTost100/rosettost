@@ -1095,20 +1095,23 @@ static uint64_t rt_win_temp_file_name(const char *dir, const char *prefix, uint3
 
 /* SetSearchPathMode(flags): BASE_SEARCH_PATH_ENABLE_SAFE_SEARCHMODE (1) or ..._DISABLE_...
    (0x10000); BASE_SEARCH_PATH_PERMANENT (0x8000) goes only with enable and locks safe search
-   on, after which only disabling it fails. Safe search moves the current folder after the
-   system folders, which SearchPath has none of here, so the mode is checked and remembered but
-   changes no lookup. */
-static int g_search_mode_permanent = 0;
+   on, after which only disabling it fails. Safe search makes SearchPath look in the current
+   folder last, after PATH, which holds the host's program folders: Microsoft's SearchPath page
+   says it "first searches the folders that are specified in the system path, and then searches
+   the current working folder". */
+static int g_search_mode_safe = 0, g_search_mode_permanent = 0;
 static uint64_t rt_set_search_path_mode(uint32_t flags) {
     if (flags != 0x1u && flags != 0x8001u && flags != 0x10000u) { g_last_error = 87; return 0; }
     if (flags == 0x10000u && __atomic_load_n(&g_search_mode_permanent, __ATOMIC_SEQ_CST)) { g_last_error = 5; return 0; }
     if (flags & 0x8000u) __atomic_store_n(&g_search_mode_permanent, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_search_mode_safe, flags != 0x10000u, __ATOMIC_SEQ_CST);
     return 1;
 }
 
 /* SearchPath: a path searches only itself; a bare name searches the program's folder, the current
-   directory and PATH. ext is appended when the name has no extension. A native program "tool"
-   is found as "tool.exe" (rt_native_exe_alias), under its Windows name. */
+   directory and PATH, or in safe search mode the program's folder, PATH and the current
+   directory. ext is appended when the name has no extension. A native program "tool" is found
+   as "tool.exe" (rt_native_exe_alias), under its Windows name. */
 static uint64_t rt_win_search_path(const char *path, const char *file, const char *ext, uint32_t cap, void *buf, uint64_t *file_part, bool wide) {
     if (!file || !*file) { g_last_error = 87; return 0; }
     const char *base = file;
@@ -1122,17 +1125,18 @@ static uint64_t rt_win_search_path(const char *path, const char *file, const cha
     } else {
         const char *list = path;
         char exe[2048];
+        bool cwd_last = !path && __atomic_load_n(&g_search_mode_safe, __ATOMIC_SEQ_CST);
         if (!list) {
             rt_win_exe_path(exe, sizeof(exe));
             char *bs = strrchr(exe, '\\');
             if (bs) { *bs = '\0'; snprintf(dirs[nd++], sizeof(dirs[0]), "%s", exe); }
-            rt_win_cwd_copy(dirs[nd++], sizeof(dirs[0]));
+            if (!cwd_last) rt_win_cwd_copy(dirs[nd++], sizeof(dirs[0]));
             list = getenv("PATH");
         }
         /* An explicit path is a Windows list ("C:\a;D:\b"); only the host PATH is split on ':'. */
         char sep = (path || (list && strchr(list, ';'))) ? ';' : ':';
         bool host_list = (path == NULL && sep == ':');
-        while (list && *list && nd < 66) {
+        while (list && *list && nd < 66 - cwd_last) {
             const char *e = strchr(list, sep);
             size_t l = e ? (size_t)(e - list) : strlen(list);
             if (l > 0 && l < 1000) {
@@ -1142,6 +1146,7 @@ static uint64_t rt_win_search_path(const char *path, const char *file, const cha
             if (!e) break;
             list = e + 1;
         }
+        if (cwd_last) rt_win_cwd_copy(dirs[nd++], sizeof(dirs[0]));
     }
     for (int i = 0; i < nd; i++) {
         char cand[2048], host[2048], full[2048];

@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Returns true when `tool` can be run. A missing tool fails the test, so a machine without
 /// the cross toolchain can't report the end-to-end suite as passed. Set
@@ -65,4 +65,24 @@ pub fn mingw_msvcrt_flags(compiler: &str) -> Vec<&'static str> {
     } else {
         Vec::new()
     }
+}
+
+/// Runs `cmd` and returns its output, killing it if it runs longer than `secs` seconds, so a
+/// fixture that hangs fails its test instead of stalling the run.
+#[allow(dead_code)]
+pub fn output_within(cmd: &mut Command, secs: u64) -> Output {
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    child.wait_with_output().unwrap()
 }

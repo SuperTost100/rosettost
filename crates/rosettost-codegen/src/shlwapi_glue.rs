@@ -1310,14 +1310,15 @@ static int32_t rt_shl_cmp_logical(const uint16_t *a, const uint16_t *b) {
     return *a ? 1 : *b ? -1 : 0;
 }
 /* StrCmpICA/W: an ordinal comparison without case, folded by rt_shl_lower (ASCII letters for
-   StrCmpICA, also Latin-1, Latin Extended-A, Greek and Cyrillic for StrCmpICW); no locale. */
+   StrCmpICA, also Latin-1, Latin Extended-A, Greek and Cyrillic for StrCmpICW); no locale. The
+   result is the difference of the first unequal lowered characters, as Microsoft's page says. */
 static int32_t rt_shl_cmp_ic(const void *a, const void *b, bool w) {
     static const uint16_t empty = 0;
     if (!a) a = &empty;
     if (!b) b = &empty;
     for (size_t i = 0;; i++) {
         uint32_t ca = rt_shl_lower(RT_CU(a, i), w), cb = rt_shl_lower(RT_CU(b, i), w);
-        if (ca != cb) return ca < cb ? -1 : 1;
+        if (ca != cb) return (int32_t)ca - (int32_t)cb;
         if (!ca) return 0;
     }
 }
