@@ -169,12 +169,27 @@ static RtClipItem g_clip_items[32];
 static int g_clip_n = 0;
 static uint64_t g_clip_seq = 1;
 /* Text handles converted for GetClipboardData (CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT), kept until
-   the clipboard's contents change. */
+   the clipboard's contents change. Stale ones a caller may still hold wait in g_clip_old until the
+   clipboard is emptied or opened again. */
 static uint64_t g_clip_synth[3];
+static uint64_t *g_clip_old; static int g_clip_nold;
 static pthread_mutex_t g_clip_mu = PTHREAD_MUTEX_INITIALIZER;
 static int rt_clip_synth_slot(uint32_t fmt) { return fmt == 1 ? 0 : fmt == 7 ? 1 : fmt == 13 ? 2 : -1; }
 static void rt_clip_drop_synth(void) {
     for (int i = 0; i < 3; i++) if (g_clip_synth[i]) { rt_gui_global_free(g_clip_synth[i]); g_clip_synth[i] = 0; }
+    for (int i = 0; i < g_clip_nold; i++) rt_gui_global_free(g_clip_old[i]);
+    free(g_clip_old); g_clip_old = NULL; g_clip_nold = 0;
+}
+/* New text in `fmt` makes the converted handles stale. Setting a format ends only that format's
+   handle (GetClipboardData), so the other formats' handles stay valid at least until EmptyClipboard or
+   CloseClipboard. */
+static void rt_clip_retire_synth(uint32_t fmt) {
+    for (int i = 0; i < 3; i++) if (g_clip_synth[i]) {
+        uint64_t *o = i == rt_clip_synth_slot(fmt) ? NULL : (uint64_t *)realloc(g_clip_old, sizeof(uint64_t) * (size_t)(g_clip_nold + 1));
+        if (o) { g_clip_old = o; g_clip_old[g_clip_nold++] = g_clip_synth[i]; }
+        else rt_gui_global_free(g_clip_synth[i]);
+        g_clip_synth[i] = 0;
+    }
 }
 static int64_t g_clip_seen_change = -1;
 
@@ -269,8 +284,7 @@ static uint64_t rt_clip_set(uint32_t fmt, uint64_t hmem) {
         at = g_clip_n++;
     } else rt_gui_global_free(g_clip_items[at].hmem);
     g_clip_items[at].fmt = fmt; g_clip_items[at].hmem = hmem;
-    /* new text makes the converted handles stale; another format leaves the ones handed out valid */
-    if (rt_clip_synth_slot(fmt) >= 0) rt_clip_drop_synth();
+    if (rt_clip_synth_slot(fmt) >= 0) rt_clip_retire_synth(fmt);
     g_clip_seq++;
     if (hmem && (fmt == 13 || fmt == 1 || fmt == 7)) {
         size_t sz = 0;

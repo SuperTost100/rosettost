@@ -273,8 +273,8 @@ static uint64_t rt_lb_find(RtWnd *w, RtListbox *b, int start, const uint16_t *s,
         RtLbItem *it = &b->items[i];
         if (!rt_lb_strings(w)) {
             bool eq = exact && (w->style & LBS_SORT) ? rt_lb_cmp(w, b, i, NULL, data) == 0 : it->data == data;
-            if (eq) return (uint64_t)i;
             if (!rt_lb_alive(hwnd, b)) return LB_ERR; /* the comparison destroyed the list */
+            if (eq) return (uint64_t)i;
             continue;
         }
         if (!it->text) continue;

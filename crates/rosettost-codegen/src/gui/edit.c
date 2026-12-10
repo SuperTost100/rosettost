@@ -238,8 +238,13 @@ static void rt_edit_scroll_caret(RtWnd *w, RtEdit *e) {
     if (e->first_line != old_first || e->x_off != old_x) {
         rt_wnd_invalidate(w, NULL, true, false);
         rt_edit_update_scrollbars(w, e);
-        if (e->first_line != old_first) rt_ctl_notify(w, EN_VSCROLL);
-        if (e->x_off != old_x) rt_ctl_notify(w, EN_HSCROLL);
+        bool hs = e->x_off != old_x;
+        if (e->first_line != old_first) {
+            uint64_t hwnd = w->hwnd;
+            rt_ctl_notify(w, EN_VSCROLL);
+            if (!(w = rt_wnd(hwnd)) || w->ctl != e) return; /* the handler destroyed the edit */
+        }
+        if (hs) rt_ctl_notify(w, EN_HSCROLL);
     }
 }
 static void rt_edit_place_caret(RtWnd *w, RtEdit *e) {

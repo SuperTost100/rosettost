@@ -366,12 +366,13 @@ static void paint_without_dc(void) {
 /* List box edge cases: a simple combo's list click, item rectangles of an empty list, searches in
    lists without strings, LB_SETCOUNT, the extended-selection anchor after edits, and the sort
    comparison of an owner-drawn combo. */
-static int g_lb_selchange, g_lb_cmp_combo, g_lb_cmp_other, g_lb_cmp_max_id;
+static int g_lb_selchange, g_lb_cmp_combo, g_lb_cmp_other, g_lb_cmp_max_id, g_lb_cmp_destroy;
 static HWND g_lb_combo;
 static LRESULT CALLBACK lb_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COMMAND && HIWORD(w) == CBN_SELCHANGE) g_lb_selchange++;
     if (m == WM_COMPAREITEM) {
         COMPAREITEMSTRUCT *c = (COMPAREITEMSTRUCT *)l;
+        if (g_lb_cmp_destroy && c->hwndItem == g_lb_combo) { g_lb_cmp_destroy = 0; DestroyWindow(g_lb_combo); return 0; }
         if (c->CtlType == ODT_COMBOBOX && c->hwndItem == g_lb_combo) g_lb_cmp_combo++; else g_lb_cmp_other++;
         if ((int)c->itemID1 > g_lb_cmp_max_id) g_lb_cmp_max_id = (int)c->itemID1;
         ULONG_PTR k1 = c->itemData1 / 10, k2 = c->itemData2 / 10; /* the sort key: equal for 21 and 20 */
@@ -454,7 +455,10 @@ static void listbox_edges(void) {
     LRESULT dw = SendMessageW(g_lb_combo, CB_GETDROPPEDWIDTH, 0, 0);
     SendMessageW(g_lb_combo, CB_SETDROPPEDWIDTH, 50, 0);
     check_num("combo_dropped_width", dw == 240 && SendMessageW(g_lb_combo, CB_GETDROPPEDWIDTH, 0, 0) == 120, (unsigned long long)dw);
-    DestroyWindow(g_lb_combo);
+    /* a comparison that destroys the combo ends the search WM_SETTEXT makes, with no match */
+    g_lb_cmp_destroy = 1;
+    LRESULT stx = SendMessageW(g_lb_combo, WM_SETTEXT, 0, 50);
+    check_num("combo_settext_compare_destroys", stx == CB_ERR && !IsWindow(g_lb_combo), (unsigned long long)stx);
 
     /* the comparison names the row it compares against, and an exact search in a sorted list
        without strings matches by that comparison */
@@ -751,6 +755,11 @@ static void clipboard_edges(void) {
     WCHAR *wl = ul ? (WCHAR *)GlobalLock(ul) : NULL;
     check("clip_unicode_from_delayed_text", IsClipboardFormatAvailable(CF_UNICODETEXT) && wl && wseq(wl, L"later"));
     if (wl) GlobalUnlock(ul);
+    /* setting another text format leaves it valid as well */
+    SetClipboardData(CF_OEMTEXT, clip_text("other"));
+    WCHAR *wl2 = ul ? (WCHAR *)GlobalLock(ul) : NULL;
+    check_num("clip_converted_handle_survives_other_text", GlobalSize(ul) == 12 && wl2 && wseq(wl2, L"later"), (unsigned long long)GlobalSize(ul));
+    if (wl2) GlobalUnlock(ul);
     EmptyClipboard();
     CloseClipboard();
     DestroyWindow(o);

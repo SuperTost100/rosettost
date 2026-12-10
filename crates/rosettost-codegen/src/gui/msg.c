@@ -41,6 +41,7 @@ typedef struct RtQueue {
     bool quit; int quit_code;
     uint32_t msg_time; int32_t msg_x, msg_y; uint64_t extra_info;
     uint32_t qs_new;                 /* QS_* bits that arrived since GetQueueStatus */
+    uint64_t sent_runs;              /* rt_queue_deliver_sent calls that ran something; owner thread only */
     struct RtQueue *next;
 } RtQueue;
 
@@ -179,7 +180,7 @@ static bool rt_queue_deliver_sent(RtQueue *q) {
             free(d);
             continue;
         }
-        if (!s) return any;
+        if (!s) { if (any) q->sent_runs++; return any; }
         any = true;
         RtSentMsg *prev = q->cur_sent;
         uint32_t prev_ismex = q->cur_ismex;
@@ -1074,7 +1075,9 @@ static void rt_wait_message(void) {
     uint8_t tmp[48];
     for (;;) {
         rt_caret_tick();
-        if (rt_queue_deliver_sent(q) || rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
+        /* rt_peek_once delivers sent messages first, which its result doesn't report */
+        uint64_t runs = q->sent_runs;
+        if (rt_peek_once(q, tmp, 0, 0, 0, 0) || q->sent_runs != runs) return;
         rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
     }
 }
