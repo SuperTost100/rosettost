@@ -380,7 +380,7 @@ static void test_system_image_list(void) {
 static void test_file_operations(void) {
     make_file(L"a.txt", "hello");
     { WCHAR p[MAX_PATH]; in_dir(p, L"sub"); CreateDirectoryW(p, NULL); }
-    check_num("fileop_copy", fileop(FO_COPY, L"a.txt", L"b.txt", 0) == 0 && exists(L"b.txt") && exists(L"a.txt"), 0);
+    check_num("fileop_copy", fileop(FO_COPY, L"a.txt", L"b.txt", 0) == 0 && content_is(L"b.txt", "hello") && exists(L"a.txt"), 0);
     check_num("fileop_copy_onto_itself_renames", fileop(FO_COPY, L"a.txt", L"a.txt", FOF_RENAMEONCOLLISION) == 0 && exists(L"a - Copy.txt"), 0);
     check_num("fileop_copy_onto_itself_fails", fileop(FO_COPY, L"a.txt", L"a.txt", 0) == 0x71, 0); /* DE_SAMEFILE */
     check("fileop_move_into_folder", fileop(FO_MOVE, L"b.txt", L"sub", 0) == 0 && !exists(L"b.txt") && exists(L"sub\\b.txt"));
@@ -1018,17 +1018,19 @@ static void test_drag_drop(HWND main) {
     STGMEDIUM sm;
     zero(&sm, sizeof sm);
     sm.tymed = TYMED_HGLOBAL;
-    sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
+    HGLOBAL freed = sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
     ReleaseStgMedium(&sm);
-    check("releasestgmedium_hglobal", sm.tymed == TYMED_NULL && sm.hGlobal == NULL);
+    check("releasestgmedium_hglobal", sm.tymed == TYMED_NULL && sm.hGlobal == NULL && GlobalSize(freed) == 0);
     TestUnk owner;
     owner.u.lpVtbl = &g_tu_vtbl;
     owner.refs = 2;
     sm.tymed = TYMED_HGLOBAL;
-    sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
+    HGLOBAL kept = sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 16);
     sm.pUnkForRelease = &owner.u;
     ReleaseStgMedium(&sm);
-    check("releasestgmedium_unk_for_release", owner.refs == 1 && sm.pUnkForRelease == NULL);
+    /* the owner frees the block, so it is still there */
+    check("releasestgmedium_unk_for_release", owner.refs == 1 && sm.pUnkForRelease == NULL && GlobalSize(kept) == 16);
+    GlobalFree(kept);
     /* a stream is released even when pUnkForRelease is set */
     TestUnk stream;
     stream.u.lpVtbl = &g_tu_vtbl;

@@ -810,7 +810,8 @@ static int caret_changes_pixel(HWND h, int x, int y, DWORD ms) {
         MSG m;
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
         HDC dc = GetDC(h);
-        if (GetPixel(dc, x, y) != RGB(255, 255, 255)) changed = 1;
+        COLORREF c = GetPixel(dc, x, y);
+        if (c != CLR_INVALID && c != RGB(255, 255, 255)) changed = 1; /* a failed read is no blink */
         ReleaseDC(h, dc);
         Sleep(10);
     }
