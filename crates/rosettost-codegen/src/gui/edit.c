@@ -289,7 +289,7 @@ static void rt_edit_paint(RtWnd *w, RtEdit *e, uint64_t hdc) {
             rt_hdc_text_color(hdc, sel ? rt_sys_color(14) : tc);
             rt_hdc_bk_color(hdc, sel ? rt_sys_color(13) : bk);
             rt_hdc_bk_mode(hdc, sel ? 2 : 1);
-            RtRect clipr = rt_rect_isect(rr, rt_rect(f.l, f.t, f.r, c.b));
+            RtRect clipr = rt_rect_isect(rr, rt_rect(f.l, f.t, f.r, RT_MIN(f.b, c.b)));
             if (rt_rect_empty(clipr)) continue;
             if (w->style & ES_PASSWORD) {
                 uint16_t pc = e->pw_char ? e->pw_char : '*';
@@ -382,6 +382,7 @@ static void rt_edit_set_text(RtWnd *w, RtEdit *e, const uint16_t *s) {
     e->anchor = e->caret = 0;
     e->first_line = 0; e->x_off = 0;
     e->modified = false; e->can_undo = false;
+    rt_edit_update_scrollbars(w, e); /* replacing may have scrolled down; the bar follows the reset */
     rt_edit_scroll_caret(w, e);
     rt_edit_place_caret(w, e);
 }
@@ -681,7 +682,8 @@ static uint64_t rt_edit_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t 
         uint32_t s0 = (uint32_t)RT_MIN(e->anchor, e->caret), s1 = (uint32_t)RT_MAX(e->anchor, e->caret);
         if (wp) memcpy((void *)(uintptr_t)wp, &s0, 4);
         if (lp) memcpy((void *)(uintptr_t)lp, &s1, 4);
-        return RT_MAKELONG(RT_MIN(s0, 0xFFFFu), RT_MIN(s1, 0xFFFFu));
+        if (s0 > 0xFFFFu || s1 > 0xFFFFu) return (uint64_t)-1; /* offsets past 64K don't fit */
+        return RT_MAKELONG(s0, s1);
     }
     case 0x00B1: { /* EM_SETSEL */
         int a = (int)(int32_t)wp, b = (int)(int32_t)lp;
@@ -770,7 +772,12 @@ static uint64_t rt_edit_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t 
         e->lines_dirty = true;
         return 1;
     }
-    case 0x00CC: e->pw_char = (uint16_t)wp; rt_wnd_invalidate(w, NULL, true, false); return 0; /* EM_SETPASSWORDCHAR */
+    case 0x00CC: /* EM_SETPASSWORDCHAR: a character turns ES_PASSWORD on, zero turns it off */
+        e->pw_char = (uint16_t)wp;
+        if (!rt_edit_multi(w)) { if (wp) w->style |= ES_PASSWORD; else w->style &= ~ES_PASSWORD; }
+        e->lines_dirty = true; rt_edit_layout(w, e); rt_edit_scroll_caret(w, e); rt_edit_place_caret(w, e);
+        rt_wnd_invalidate(w, NULL, true, false);
+        return 0;
     case 0x00CD: e->can_undo = false; free(e->undo); e->undo = NULL; return 0; /* EM_EMPTYUNDOBUFFER */
     case 0x00CE: return (uint64_t)e->first_line; /* EM_GETFIRSTVISIBLELINE */
     case 0x00CF: if (wp) w->style |= ES_READONLY; else w->style &= ~ES_READONLY; rt_wnd_invalidate(w, NULL, true, false); return 1; /* EM_SETREADONLY */

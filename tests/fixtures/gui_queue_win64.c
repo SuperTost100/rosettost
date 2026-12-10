@@ -438,6 +438,60 @@ static void listbox_edges(void) {
     DestroyWindow(p);
 }
 
+/* Edit control edge cases: EM_SETPASSWORDCHAR switches the password style, WM_SETTEXT leaves
+   the scroll bar at the top, EM_GETSEL past 64K returns -1, and text stays inside the
+   formatting rectangle. */
+static void edit_edges(void) {
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND p = CreateWindowExW(0, L"STATIC", L"e", WS_POPUP | WS_VISIBLE, 0, 0, 300, 300, NULL, NULL, hi, NULL);
+    HWND e = CreateWindowExW(0, L"EDIT", L"secret", WS_CHILD | WS_VISIBLE, 0, 0, 100, 20, p, (HMENU)1, hi, NULL);
+    SendMessageW(e, EM_SETPASSWORDCHAR, '#', 0);
+    BOOL on = (GetWindowLongW(e, GWL_STYLE) & ES_PASSWORD) != 0;
+    SendMessageW(e, EM_SETPASSWORDCHAR, 0, 0);
+    BOOL off = (GetWindowLongW(e, GWL_STYLE) & ES_PASSWORD) == 0;
+    check_num("password_char_sets_style", on && off, (unsigned long long)(on * 2 + off));
+    DestroyWindow(e);
+
+    HWND m = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE, 0, 0, 100, 50, p, (HMENU)2, hi, NULL);
+    SendMessageW(m, WM_SETTEXT, 0, (LPARAM)L"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10");
+    check_num("settext_scroll_at_top", GetScrollPos(m, SB_VERT) == 0 && SendMessageW(m, EM_GETFIRSTVISIBLELINE, 0, 0) == 0, (unsigned long long)GetScrollPos(m, SB_VERT));
+
+    /* a formatting rectangle 10 pixels high shows no second row */
+    RECT fr = { 0, 0, 100, 10 };
+    SendMessageW(m, EM_SETRECTNP, 0, (LPARAM)&fr);
+    SendMessageW(m, WM_SETTEXT, 0, (LPARAM)L"WWWW\r\nWWWW\r\nWWWW");
+    BITMAPINFO bi; zero(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 100; bi.bmiHeader.biHeight = -50;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    DWORD *px = NULL;
+    HDC mdc = CreateCompatibleDC(NULL);
+    HBITMAP bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HGDIOBJ old = SelectObject(mdc, bmp);
+    for (int i = 0; i < 100 * 50; i++) px[i] = 0x00FFFFFF;
+    SendMessageW(m, WM_PAINT, (WPARAM)mdc, 0);
+    GdiFlush();
+    int dark_top = 0, dark_below = 0;
+    for (int y = 0; y < 50; y++)
+        for (int x = 0; x < 80; x++)
+            if ((px[y * 100 + x] & 0xFF) < 0x80) { if (y < 10) dark_top++; else dark_below++; }
+    check_num("edit_text_inside_format_rect", dark_top > 0 && dark_below == 0, (unsigned long long)dark_below);
+    SelectObject(mdc, old); DeleteObject(bmp); DeleteDC(mdc);
+    DestroyWindow(m);
+
+    /* a selection past 64K returns -1 and still writes the full offsets */
+    HWND big = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_MULTILINE, 0, 0, 100, 50, p, (HMENU)3, hi, NULL);
+    SendMessageW(big, EM_SETLIMITTEXT, 0, 0);
+    static WCHAR lots[70001];
+    for (int i = 0; i < 70000; i++) lots[i] = 'a';
+    SendMessageW(big, WM_SETTEXT, 0, (LPARAM)lots);
+    SendMessageW(big, EM_SETSEL, 0, -1);
+    DWORD s0 = 1, s1 = 0;
+    LRESULT gs = SendMessageW(big, EM_GETSEL, (WPARAM)&s0, (LPARAM)&s1);
+    check_num("getsel_past_64k", gs == -1 && s0 == 0 && s1 == 70000, (unsigned long long)gs);
+    DestroyWindow(big);
+    DestroyWindow(p);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -494,6 +548,7 @@ void entry(void) {
     scroll_tracking();
     paint_without_dc();
     listbox_edges();
+    edit_edges();
     timers();
     dialogs();
     quit_filter();
