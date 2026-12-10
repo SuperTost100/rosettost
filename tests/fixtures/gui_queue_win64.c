@@ -618,6 +618,40 @@ static void msgbox_help(void) {
     DestroyWindow(o);
 }
 
+/* Clipboard: text set as CF_TEXT reads back as CF_UNICODETEXT without a pasteboard, the
+   converted handles stay valid while the clipboard is open, only the thread that opened the
+   clipboard closes it, and a full format table refuses a new format. */
+static DWORD WINAPI clip_closer(void *p) { (void)p; return (DWORD)CloseClipboard(); }
+static void clipboard_edges(void) {
+    HWND o = CreateWindowExW(0, L"STATIC", L"clip", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    OpenClipboard(o);
+    EmptyClipboard();
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 3);
+    char *a = (char *)GlobalLock(g); a[0] = 'h'; a[1] = 'i'; a[2] = 0; GlobalUnlock(g);
+    SetClipboardData(CF_TEXT, g);
+    HANDLE u = GetClipboardData(CF_UNICODETEXT);
+    WCHAR *wu = u ? (WCHAR *)GlobalLock(u) : NULL;
+    check("clip_unicode_from_text", wu && wseq(wu, L"hi") && IsClipboardFormatAvailable(CF_UNICODETEXT));
+    if (wu) GlobalUnlock(u);
+    HANDLE oem = GetClipboardData(CF_OEMTEXT);
+    WCHAR *wu2 = u ? (WCHAR *)GlobalLock(u) : NULL;
+    check("clip_converted_handles_stay", oem && wu2 && wseq(wu2, L"hi"));
+    if (wu2) GlobalUnlock(u);
+    HANDLE th = CreateThread(NULL, 0, clip_closer, NULL, 0, NULL);
+    WaitForSingleObject(th, 5000);
+    DWORD ec = 1; GetExitCodeThread(th, &ec); CloseHandle(th);
+    check_num("clip_close_other_thread_fails", ec == 0 && GetClipboardData(CF_TEXT) != NULL, (unsigned long long)ec);
+    int stored = 0;
+    for (UINT f = 0; f < 40; f++) {
+        HGLOBAL x = GlobalAlloc(GMEM_MOVEABLE, 4);
+        if (SetClipboardData(0x200 + f, x)) stored++; else GlobalFree(x);
+    }
+    check_num("clip_full_table_refuses", stored == 31 && GetClipboardData(0x200 + 31) == NULL, (unsigned long long)stored);
+    EmptyClipboard();
+    CloseClipboard();
+    DestroyWindow(o);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -677,6 +711,7 @@ void entry(void) {
     edit_edges();
     menu_edges();
     msgbox_help();
+    clipboard_edges();
     timers();
     dialogs();
     quit_filter();
