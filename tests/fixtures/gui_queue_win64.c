@@ -18,8 +18,8 @@ static HWND g_worker_wnd;
 static DWORD g_worker_tid, g_main_tid;
 static HANDLE g_ready, g_go_on, g_hold;
 static volatile LONG g_paint_tid;
-static HANDLE g_painted; /* set after EndPaint */
 
+static HANDLE g_painted; /* set after EndPaint */
 static LRESULT CALLBACK worker_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CB: return 42;
