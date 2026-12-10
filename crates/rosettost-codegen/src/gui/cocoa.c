@@ -867,7 +867,7 @@ static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind) {
         if (ttop && ttop->hwnd != g_active && tw->tid == (uint32_t)rt_thread_id()) {
             uint64_t ma = rt_msg_send(target, WM_MOUSEACTIVATE, ttop->hwnd, RT_MAKELONG(hit, mm), true);
             if (ma == 1 || ma == 2) rt_wnd_activate(ttop->hwnd, true);
-            if (ma == 3 || ma == 4) return; /* MA_NOACTIVATEANDEAT, MA_ACTIVATEANDEAT */
+            if (ma == 2 || ma == 4) return; /* MA_ACTIVATEANDEAT, MA_NOACTIVATEANDEAT: no click */
         }
     }
     bool dbl = false;

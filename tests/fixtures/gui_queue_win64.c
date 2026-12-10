@@ -652,6 +652,66 @@ static void clipboard_edges(void) {
     DestroyWindow(o);
 }
 
+/* Scroll bars and timers: a disabled arrow sends nothing, a thumb grabbed and released in place
+   reports its own position, a huge page clamps to the range, SetScrollInfo on a custom control
+   sends it SBM_SETSCROLLINFO, and SetTimer(NULL, id) replaces that windowless timer. */
+static int g_sbe_lineup, g_sbe_thumbpos = -1, g_sbe_custom, g_sbe_ticks;
+static LRESULT CALLBACK sbe_parent_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_VSCROLL) {
+        if (LOWORD(w) == SB_LINEUP) g_sbe_lineup++;
+        if (LOWORD(w) == SB_THUMBPOSITION) g_sbe_thumbpos = HIWORD(w);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static LRESULT CALLBACK sbe_custom_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == SBM_SETSCROLLINFO && l && ((SCROLLINFO *)l)->nPos == 7) { g_sbe_custom++; return 7; }
+    return DefWindowProcW(h, m, w, l);
+}
+static void CALLBACK sbe_tick(HWND h, UINT m, UINT_PTR id, DWORD t) { (void)h; (void)m; (void)id; (void)t; g_sbe_ticks++; }
+static void scroll_edges(void) {
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = sbe_parent_proc; wc.hInstance = hi; wc.lpszClassName = L"RtSbeParent";
+    RegisterClassW(&wc);
+    wc.lpfnWndProc = sbe_custom_proc; wc.lpszClassName = L"RtSbeCustom";
+    RegisterClassW(&wc);
+    HWND p = CreateWindowExW(0, L"RtSbeParent", L"sb", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, hi, NULL);
+    HWND sb = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 16, 100, p, (HMENU)1, hi, NULL);
+    SetScrollRange(sb, SB_CTL, 0, 100, FALSE);
+    EnableScrollBar(sb, SB_CTL, ESB_DISABLE_UP);
+    PostMessageW(sb, WM_LBUTTONUP, 0, MAKELPARAM(8, 4));
+    SendMessageW(sb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 4));
+    check_num("disabled_arrow_sends_nothing", g_sbe_lineup == 0, (unsigned long long)g_sbe_lineup);
+    EnableScrollBar(sb, SB_CTL, ESB_ENABLE_BOTH);
+    SetScrollPos(sb, SB_CTL, 100, FALSE);
+    PostMessageW(sb, WM_LBUTTONUP, 0, MAKELPARAM(8, 76));
+    SendMessageW(sb, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 76)); /* on the thumb, at the bottom */
+    check_num("thumb_release_in_place", g_sbe_thumbpos == 100, (unsigned long long)g_sbe_thumbpos);
+
+    SCROLLINFO si; zero(&si, sizeof si);
+    si.cbSize = sizeof si; si.fMask = SIF_RANGE | SIF_PAGE; si.nMin = 0; si.nMax = 100; si.nPage = 0xFFFFFFFFu;
+    SetScrollInfo(sb, SB_CTL, &si, FALSE);
+    zero(&si, sizeof si); si.cbSize = sizeof si; si.fMask = SIF_PAGE;
+    GetScrollInfo(sb, SB_CTL, &si);
+    check_num("huge_page_clamps", si.nPage == 101, (unsigned long long)si.nPage);
+
+    HWND cu = CreateWindowExW(0, L"RtSbeCustom", L"", WS_CHILD | WS_VISIBLE, 20, 0, 16, 100, p, (HMENU)2, hi, NULL);
+    zero(&si, sizeof si); si.cbSize = sizeof si; si.fMask = SIF_POS; si.nPos = 7;
+    int r = SetScrollInfo(cu, SB_CTL, &si, FALSE);
+    check_num("custom_bar_gets_setscrollinfo", g_sbe_custom == 1 && r == 7, (unsigned long long)r);
+    DestroyWindow(p);
+
+    /* resetting a windowless timer by its ID replaces it */
+    UINT_PTR id = SetTimer(NULL, 0, 10, sbe_tick);
+    UINT_PTR id2 = SetTimer(NULL, id, 100000, sbe_tick);
+    g_sbe_ticks = 0;
+    MSG m;
+    for (int i = 0; i < 15; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
+    check_num("windowless_timer_reset", id2 == id && g_sbe_ticks == 0, (unsigned long long)g_sbe_ticks);
+    KillTimer(NULL, id);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -712,6 +772,7 @@ void entry(void) {
     menu_edges();
     msgbox_help();
     clipboard_edges();
+    scroll_edges();
     timers();
     dialogs();
     quit_filter();

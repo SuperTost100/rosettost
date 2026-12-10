@@ -333,7 +333,8 @@ static uint64_t rt_timer_set(uint64_t hwnd, uint64_t id, uint32_t ms, uint64_t p
     pthread_mutex_lock(&g_timer_mu);
     for (int i = 0; i < RT_MAX_TIMERS && !r; i++) {
         RtTimer *t = &g_timers[i];
-        if (t->used && t->hwnd == hwnd && hwnd && t->id == id && t->system == system) {
+        /* a window's timer matches by ID; a windowless one by ID on the same thread */
+        if (t->used && t->hwnd == hwnd && t->id == id && t->system == system && (hwnd || (id && t->tid == tid))) {
             t->interval_ns = (uint64_t)ms * 1000000ULL; t->due_ns = now + t->interval_ns; t->proc = proc;
             r = id;
         }
