@@ -17,6 +17,7 @@ static HWND g_worker_wnd;
 static DWORD g_worker_tid, g_main_tid;
 static HANDLE g_ready, g_go_on, g_hold;
 static volatile LONG g_paint_tid;
+static HANDLE g_painted; /* set after EndPaint */
 
 static LRESULT CALLBACK worker_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -31,6 +32,7 @@ static LRESULT CALLBACK worker_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_paint_tid = (LONG)GetCurrentThreadId();
         BeginPaint(h, &ps);
         EndPaint(h, &ps);
+        if (g_painted) SetEvent(g_painted);
         return 0;
     }
     case WM_HOLD: WaitForSingleObject(g_hold, 3000); return 0; /* busy, so it can't paint by itself */
@@ -117,12 +119,14 @@ static void cross_thread(void) {
     Sleep(50);
     InvalidateRect(g_worker_wnd, NULL, TRUE);
     g_paint_tid = 0;
+    g_painted = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE releaser = CreateThread(NULL, 0, release_hold, NULL, 0, NULL);
     UpdateWindow(g_worker_wnd);
-    /* the paint is done when UpdateWindow returns */
+    /* the paint is done, EndPaint included, when UpdateWindow returns */
+    BOOL done = WaitForSingleObject(g_painted, 0) == WAIT_OBJECT_0;
     LONG painted_by = g_paint_tid;
     WaitForSingleObject(releaser, 5000);
-    check_num("update_on_owner", painted_by == (LONG)g_worker_tid, (unsigned long long)painted_by);
+    check_num("update_on_owner", done && painted_by == (LONG)g_worker_tid, (unsigned long long)painted_by);
 
     /* a window remembers the instance it was created with */
     check("window_hinstance", (HINSTANCE)GetWindowLongPtrW(g_worker_wnd, GWLP_HINSTANCE) == GetModuleHandleW(NULL));
@@ -712,6 +716,25 @@ static void scroll_edges(void) {
     KillTimer(NULL, id);
 }
 
+/* Auto radio buttons: a click moves the group's tab stop with the check, and clears a checked
+   radio of the group even when it is disabled. */
+static void radio_group(void) {
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    HWND p = CreateWindowExW(0, L"STATIC", L"r", WS_POPUP, 0, 0, 200, 200, NULL, NULL, hi, NULL);
+    HWND a = CreateWindowExW(0, L"BUTTON", L"a", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON, 0, 0, 80, 20, p, (HMENU)1, hi, NULL);
+    HWND b = CreateWindowExW(0, L"BUTTON", L"b", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 20, 80, 20, p, (HMENU)2, hi, NULL);
+    SendMessageW(a, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(b, BM_CLICK, 0, 0);
+    BOOL a_tab = (GetWindowLongW(a, GWL_STYLE) & WS_TABSTOP) != 0, b_tab = (GetWindowLongW(b, GWL_STYLE) & WS_TABSTOP) != 0;
+    check_num("radio_click_moves_tabstop", !a_tab && b_tab && SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED, (unsigned long long)(a_tab * 2 + b_tab));
+    SendMessageW(b, BM_SETCHECK, BST_UNCHECKED, 0);
+    SendMessageW(a, BM_SETCHECK, BST_CHECKED, 0);
+    EnableWindow(a, FALSE);
+    SendMessageW(b, BM_CLICK, 0, 0);
+    check("radio_click_clears_disabled", SendMessageW(a, BM_GETCHECK, 0, 0) == BST_UNCHECKED && SendMessageW(b, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    DestroyWindow(p);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -773,6 +796,7 @@ void entry(void) {
     msgbox_help();
     clipboard_edges();
     scroll_edges();
+    radio_group();
     timers();
     dialogs();
     quit_filter();

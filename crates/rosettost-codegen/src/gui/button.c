@@ -287,7 +287,7 @@ static void rt_button_paint(RtWnd *w, uint64_t hdc) {
 }
 
 static bool rt_is_radio(RtWnd *w) { uint32_t t = w->style & BS_TYPEMASK; return t == BS_RADIOBUTTON || t == BS_AUTORADIOBUTTON; }
-static uint64_t rt_dlg_next_group_item(uint64_t hdlg, uint64_t hctl, bool prev); /* dialog.c */
+static int rt_dlg_controls(uint64_t hdlg, uint64_t *out, int max); /* dialog.c */
 
 /* A click: toggle auto buttons, then BN_CLICKED. */
 static void rt_button_click(RtWnd *w) {
@@ -299,24 +299,29 @@ static void rt_button_click(RtWnd *w) {
         uint32_t c = b->state & 3u; c = c == 0 ? 1 : c == 1 ? 2 : 0;
         b->state = (b->state & ~3u) | c; rt_wnd_invalidate(w, NULL, false, false);
     } else if (type == BS_AUTORADIOBUTTON) {
-        /* check this one, clear the other auto radio buttons of the group */
+        /* check this one and make it the group's tab stop; clear the other auto radio buttons of
+           the group, disabled or hidden ones too, as BM_SETCHECK would */
         if (rt_wnd_is_child(w)) {
-            uint64_t parent = w->parent;
-            uint64_t cur = hwnd;
-            for (int guard = 0; guard < 256; guard++) {
-                uint64_t n = rt_dlg_next_group_item(parent, cur, false);
-                if (!n || n == hwnd) break;
-                RtWnd *nw = rt_wnd(n);
-                if (nw && (nw->style & BS_TYPEMASK) == BS_AUTORADIOBUTTON && nw->ctl) {
+            uint64_t list[1024];
+            int n = rt_dlg_controls(w->parent, list, 1024), at = -1;
+            for (int i = 0; i < n; i++) if (list[i] == hwnd) at = i;
+            if (at >= 0) {
+                int start = at, end = at + 1;
+                while (start > 0 && !(rt_wnd(list[start]) && (rt_wnd(list[start])->style & WS_GROUP))) start--;
+                while (end < n && !(rt_wnd(list[end]) && (rt_wnd(list[end])->style & WS_GROUP))) end++;
+                for (int i = start; i < end; i++) {
+                    RtWnd *nw = i == at ? NULL : rt_wnd(list[i]);
+                    if (!nw || (nw->style & BS_TYPEMASK) != BS_AUTORADIOBUTTON || !nw->ctl) continue;
                     RtButton *nb = (RtButton *)nw->ctl;
                     if (nb->state & BST_CHECKED) { nb->state &= ~BST_CHECKED; rt_wnd_invalidate(nw, NULL, false, false); }
+                    nw->style &= ~WS_TABSTOP;
                 }
-                cur = n;
             }
         }
         w = rt_wnd(hwnd);
         if (!w) return;
         b = (RtButton *)w->ctl;
+        w->style |= WS_TABSTOP;
         if (!(b->state & BST_CHECKED)) { b->state |= BST_CHECKED; rt_wnd_invalidate(w, NULL, false, false); }
     }
     w = rt_wnd(hwnd);
