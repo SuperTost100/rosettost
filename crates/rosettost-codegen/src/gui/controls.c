@@ -234,21 +234,29 @@ static void rt_child_caption_redraw(uint64_t hwnd, int pushed) {
 
 /* The next mouse message, or key-down, of a modal non-client loop on `hwnd`, which holds the
    capture: its message, wParam and the screen point the cursor was at when it was posted.
-   False once the window or its capture is gone. */
+   Other messages are dispatched, as in Windows' move and size loop, so a key-up or a posted
+   message can't keep the loop from waiting for input. False once the window or its capture
+   is gone, and on WM_QUIT, which goes back on the queue for the outer message loop. */
 static bool rt_nc_loop_next(uint64_t hwnd, uint32_t *msg, uint64_t *wp, int *x, int *y) {
     RtQueue *q = rt_myq();
     for (;;) {
         if (!rt_wnd(hwnd) || g_capture != hwnd) return false;
         uint8_t m[48];
-        if (rt_peek_once(q, m, 0, WM_MOUSEMOVE, WM_MBUTTONDBLCLK, RT_PM_REMOVE) || rt_peek_once(q, m, 0, WM_NCMOUSEMOVE, 0x00A9u, RT_PM_REMOVE) ||
-            rt_peek_once(q, m, 0, WM_KEYDOWN, WM_KEYDOWN, RT_PM_REMOVE)) {
-            int32_t px, py;
-            memcpy(msg, m + 8, 4); memcpy(wp, m + 16, 8); memcpy(&px, m + 36, 4); memcpy(&py, m + 40, 4);
-            *x = px; *y = py;
-            rt_input_key_update(*msg, *wp);
-            return true;
+        if (!rt_peek_once(q, m, 0, 0, 0, RT_PM_REMOVE)) { rt_queue_wait(q, UINT64_MAX, 0, 0, 0); continue; }
+        memcpy(msg, m + 8, 4); memcpy(wp, m + 16, 8);
+        if (*msg == WM_QUIT) {
+            pthread_mutex_lock(&g_q_mu); q->quit = true; q->quit_code = (int)*wp; pthread_mutex_unlock(&g_q_mu);
+            return false;
         }
-        rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
+        rt_input_key_update(*msg, *wp);
+        bool mouse = (*msg >= WM_MOUSEMOVE && *msg <= WM_MBUTTONDBLCLK) || (*msg >= WM_NCMOUSEMOVE && *msg <= 0x00A9u);
+        if (!mouse && *msg != WM_KEYDOWN) { rt_translate_message(m); rt_dispatch_message(m, true); continue; }
+        /* a message another thread sent, delivered by the peek, may have closed the window */
+        if (!rt_wnd(hwnd) || g_capture != hwnd) return false;
+        int32_t px, py;
+        memcpy(&px, m + 36, 4); memcpy(&py, m + 40, 4);
+        *x = px; *y = py;
+        return true;
     }
 }
 static void rt_nc_loop_release(uint64_t hwnd, uint64_t old_capture) {

@@ -6,9 +6,10 @@
    tiling both ways and WM_CLOSE; and a child that joins its parent's child list only after
    WM_NCCREATE, which MFC's MDI frames rely on. Then the cases around those: a callback that
    activates another document mid-activation, a disabled Close item and Ctrl+F4, minimizing the
-   active document, documents created minimized or hidden, the window menu after the app adds
-   to it, and a document's own title bar (layout, hit codes, colors, dragging, sizing and its
-   buttons). Runs headless (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
+   active document, documents created minimized or hidden, the window menu after the app
+   adds to it, and a document's own title bar (layout, hit codes, colors, dragging, sizing,
+   its buttons, and the other messages and WM_QUIT during a press). Runs headless
+   (ROSETTOST_HEADLESS_GUI=1), built for x86-64 and for 32-bit x86. */
 #include "glue_common.h"
 
 #define FIRST_CHILD 50000
@@ -22,8 +23,10 @@ static LONG_PTR g_create_param;
 static int g_create_x;
 static DWORD g_create_style;
 static WPARAM g_last_syscmd;
-/* WM_NCACTIVATE(TRUE) on g_redirect_from activates g_redirect_to, once */
-static HWND g_redirect_from, g_redirect_to;
+/* WM_NCACTIVATE(TRUE) on the document lettered g_redirect_from activates g_redirect_to, once */
+static char g_redirect_from;
+static HWND g_redirect_to;
+static int g_keyups;
 static UINT g_child_cmd;
 static HWND g_child_cmd_hwnd;
 
@@ -65,13 +68,14 @@ static LRESULT CALLBACK child_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CHILDACTIVATE: logc(letter(h)); logs(":ca "); break;
     case WM_NCACTIVATE:
         logc(letter(h)); logs(w ? ":nc1 " : ":nc0 ");
-        if (w && h == g_redirect_from && g_redirect_to) {
+        if (w && letter(h) == g_redirect_from && g_redirect_to) {
             HWND to = g_redirect_to;
             g_redirect_to = NULL;
             SendMessageW(GetParent(h), WM_MDIACTIVATE, (WPARAM)to, 0);
         }
         break;
     case WM_SYSCOMMAND: g_last_syscmd = w; break;
+    case WM_KEYUP: g_keyups++; break;
     case WM_SETFOCUS: logc(letter(h)); logs(":sf "); break;
     case WM_KILLFOCUS: logc(letter(h)); logs(":kf "); break;
     case WM_MDIACTIVATE: logc(letter(h)); logs(":ma("); logc(letter((HWND)w)); logc(letter((HWND)l)); logs(") "); break;
@@ -276,10 +280,10 @@ void entry(void) {
     SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)a, 0);
     check("mdiactivate", active(NULL) == a && GetWindow(g_client, GW_CHILD) == a);
     /* B's WM_NCACTIVATE(TRUE) activates C: C stays active and focused, B is activated once */
-    g_redirect_from = b; g_redirect_to = c;
+    g_redirect_from = 'B'; g_redirect_to = c;
     log_reset();
     SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)b, 0);
-    g_redirect_from = NULL;
+    g_redirect_from = 0;
     check("activation_switched_by_callback", active(NULL) == c && GetFocus() == c && contains(g_log, "B:nc1 ") && !contains(g_log, "B:sf "));
     if (active(NULL) != c) put(g_log), put("\n");
     SendMessageW(g_client, WM_MDIACTIVATE, (WPARAM)a, 0);
@@ -435,7 +439,7 @@ void entry(void) {
     check("adjust_child_caption", adj.right - adj.left == 100 + 2 * bw && adj.bottom - adj.top == 100 + 2 * bw + cap);
     /* hit codes: the buttons from the right, the caption, the sizing borders and corners */
     LRESULT codes[8], left = 0;
-    int xs[8];
+    int xs[8] = { 0 };
     int nb = caption_scan(r, codes, xs, 8, &left);
     check("caption_buttons_right_to_left", nb == 3 && codes[0] == HTCLOSE && codes[1] == HTMAXBUTTON && codes[2] == HTMINBUTTON && left == HTCAPTION);
     int mx = (wr.left + wr.right) / 2, my = (wr.top + wr.bottom) / 2, cy = wr.top + bw + cap / 2;
@@ -496,6 +500,23 @@ void entry(void) {
     post_drag(r, xs[0], cy, xs[0], cy);
     SendMessageW(r, WM_NCLBUTTONDOWN, HTCLOSE, MAKELPARAM(xs[0], cy));
     check("close_button_closes", !IsWindow(r));
+
+    /* the modal loop of a title-bar press dispatches the messages it doesn't track */
+    HWND k = CreateMDIWindowW(L"RtMdiChild", L"K", WS_VISIBLE | WS_OVERLAPPEDWINDOW, 20, 20, 200, 150, g_client2, inst, 'K');
+    GetWindowRect(k, &wr);
+    cy = wr.top + bw + cap / 2;
+    ax = wr.left + bw + 6;
+    g_keyups = 0;
+    PostMessageW(k, WM_KEYUP, VK_SHIFT, 0);
+    post_drag(k, ax + 5, cy, ax + 10, cy);
+    SendMessageW(k, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(ax, cy));
+    check("drag_dispatches_other_messages", g_keyups == 1 && GetCapture() == NULL);
+    /* WM_QUIT ends the loop and stays queued for the outer message loop */
+    PostMessageW(k, WM_MOUSEMOVE, 0, 0);
+    PostQuitMessage(7);
+    SendMessageW(k, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(ax, cy));
+    MSG qm;
+    check("quit_ends_drag_and_stays_queued", GetCapture() == NULL && PeekMessageW(&qm, NULL, WM_QUIT, WM_QUIT, PM_REMOVE) && qm.wParam == 7);
 
     DestroyWindow(frame2);
     finish("gui_mdi");
