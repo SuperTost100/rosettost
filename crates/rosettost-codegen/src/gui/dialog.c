@@ -479,6 +479,8 @@ static bool rt_is_dialog_message(uint64_t hdlg, const uint8_t *m) {
         case 0x1B: { /* VK_ESCAPE */
             if (code & (DLGC_WANTALLKEYS | DLGC_WANTMESSAGE)) break;
             uint64_t btn = rt_dlg_item(hdlg, IDCANCEL);
+            RtWnd *bw = rt_wnd(btn);
+            if (bw && (bw->style & WS_DISABLED)) { rt_platform_beep(); return true; } /* as Enter on a disabled button */
             rt_msg_send(hdlg, WM_COMMAND, RT_MAKELONG(IDCANCEL, 0), btn, true);
             return true;
         }

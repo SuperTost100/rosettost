@@ -1156,6 +1156,41 @@ static void test_palette_entries(void) {
     DeleteObject(p);
 }
 
+static WORD g_esc_tmpl[64];
+static volatile LONG g_cancels;
+static INT_PTR CALLBACK esc_proc(HWND h, UINT m, WPARAM w, LPARAM l) { (void)h; (void)l; if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) g_cancels++; return m == WM_INITDIALOG; }
+/* SetWindowRgn on a bad window, GetKeyNameTextA for a scan code with no name, and Escape in a
+   dialog whose Cancel button is disabled. */
+static void test_user_calls(void) {
+    /* SetWindowRgn on a bad window leaves the region with the caller */
+    HRGN rg = CreateRectRgn(0, 0, 10, 10);
+    RECT box; zero(&box, sizeof box);
+    int set = SetWindowRgn((HWND)(ULONG_PTR)0x1234560, rg, FALSE);
+    check("set_window_rgn_bad_window_keeps_region", !set && GetRgnBox(rg, &box) == SIMPLEREGION && box.right == 10);
+    DeleteObject(rg);
+    /* GetKeyNameText for a scan code with no name */
+    char kn[64]; for (int i = 0; i < 64; i++) kn[i] = 'x';
+    int kl = GetKeyNameTextA(0x7F << 16, kn, 64);
+    check_num("key_name_unknown_empty", kl == 0 && kn[0] == 0, (unsigned long long)kl);
+    /* Escape doesn't press a disabled Cancel button */
+    zero(g_esc_tmpl, sizeof g_esc_tmpl);
+    DLGTEMPLATE *t = (DLGTEMPLATE *)g_esc_tmpl;
+    t->style = WS_POPUP; t->cdit = 1; t->cx = 100; t->cy = 50;
+    WORD *p = (WORD *)(t + 1);
+    *p++ = 0; *p++ = 0; *p++ = 0;
+    p = (WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+    DLGITEMTEMPLATE *it = (DLGITEMTEMPLATE *)p;
+    it->style = WS_CHILD | WS_VISIBLE | WS_DISABLED | BS_PUSHBUTTON; it->x = 1; it->y = 1; it->cx = 40; it->cy = 12; it->id = IDCANCEL;
+    p = (WORD *)(it + 1);
+    *p++ = 0xFFFF; *p++ = 0x0080; /* Button */
+    *p++ = 0; *p++ = 0;
+    g_cancels = 0;
+    HWND d = CreateDialogIndirectParamW(GetModuleHandleW(NULL), t, NULL, esc_proc, 0);
+    MSG m; zero(&m, sizeof m); m.hwnd = d; m.message = WM_KEYDOWN; m.wParam = VK_ESCAPE; m.lParam = 1;
+    BOOL handled = IsDialogMessageW(d, &m);
+    check_num("escape_disabled_cancel", d && handled && g_cancels == 0, (unsigned long long)g_cancels);
+    DestroyWindow(d);
+}
 /* GDI calls that x86 guests have no adapter for yet: GetCharacterPlacementA, SetDIBitsToDevice
    with a band (into a 24-bit DIB section, which FillRect also has to reach), a pattern brush
    from a BITMAPCOREHEADER DIB, SetBitmapDimensionEx and DPtoLP with a world transform. */
@@ -1255,10 +1290,11 @@ void entry(void) {
     test_gdi_text_calls();
     test_window_state();
 #ifdef _WIN64
-    /* x86 has no adapter yet for SetParent, GetPaletteEntries and the calls in test_gdi_calls */
+    /* x86 has no adapter yet for SetParent, GetPaletteEntries and the calls in test_gdi_calls and test_user_calls */
     test_set_parent();
     test_palette_entries();
     test_gdi_calls();
+    test_user_calls();
 #endif
     finish("gui_core");
 }

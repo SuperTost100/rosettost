@@ -556,8 +556,10 @@ RT_GUI_API(rt_api_lock_window_update) { GRET(1); }
 RT_GUI_API(rt_api_set_window_rgn) {
     /* shortcut: window shapes are not applied; the window stays rectangular. Upgrade with an
        NSWindow mask when an app depends on its shape. */
+    /* the system owns the region only when the call succeeds */
+    if (!rt_wnd(GA(0))) { g_last_error = 1400; GRET(0); return; }
     if (GA(1)) rt_gdi_delete(GA(1));
-    GRET(rt_wnd(GA(0)) != NULL);
+    GRET(1);
 }
 RT_GUI_API(rt_api_get_window_rgn) { GRET(0); /* ERROR: no region set */ }
 RT_GUI_API(rt_api_set_layered_window_attributes) {
@@ -1346,7 +1348,7 @@ static int rt_key_name(uint32_t lp, uint16_t *buf, int cap) {
 RT_GUI_API(rt_api_get_key_name_text_w) { GRET(rt_key_name(GU(0), (uint16_t *)GP(1), GI(2))); }
 RT_GUI_API(rt_api_get_key_name_text_a) {
     uint16_t w[64]; int n = rt_key_name(GU(0), w, 64);
-    (void)n;
+    if (n <= 0) { if (GP(1) && GI(2) > 0) *(char *)GP(1) = 0; GRET(0); return; } /* no name: w is unset */
     GRET(rt_gui_copy_a((char *)GP(1), GI(2), w));
 }
 
