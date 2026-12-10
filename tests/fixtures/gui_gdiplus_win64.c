@@ -37,6 +37,7 @@ GpStatus GP GdipGetImageWidth(void *, UINT *);
 GpStatus GP GdipGetImageHeight(void *, UINT *);
 GpStatus GP GdipGetImagePixelFormat(void *, INT *);
 GpStatus GP GdipImageRotateFlip(void *, int);
+GpStatus GP GdipCloneBitmapAreaI(INT, INT, INT, INT, INT, void *, void **);
 GpStatus GP GdipGetImageGraphicsContext(void *, void **);
 GpStatus GP GdipCreateFromHDC(HDC, void **);
 GpStatus GP GdipDeleteGraphics(void *);
@@ -169,6 +170,11 @@ static void bitmaps(void) {
     check("rotate_locked", GdipBitmapLockBits(b, &one, 3, 0x0026200A, &d) == 0 && GdipImageRotateFlip(b, 1) == 8 &&
                            (GdipGetImageWidth(b, &w), w == 2));
     GdipBitmapUnlockBits(b, &d);
+    /* rectangles whose far edge passes INT_MAX are refused, not wrapped */
+    GpRect huge = { 1, 0, 0x7FFFFFFF, 1 };
+    check("lock_huge_rect", GdipBitmapLockBits(b, &huge, 1, 0x0026200A, &d) == 2);
+    void *clone = NULL;
+    check("clone_huge_rect", GdipCloneBitmapAreaI(1, 0, 0x7FFFFFFF, 1, 0x0026200A, b, &clone) == 2 && !clone);
     check("rotate_flip", GdipImageRotateFlip(b, 1) == 0 && (GdipGetImageWidth(b, &w), w == 1) &&
                          px_at(b, 0, 0) == 0xFFFF0000 && px_at(b, 0, 1) == 0xFF0000FF);
     GdipDisposeImage(b);
