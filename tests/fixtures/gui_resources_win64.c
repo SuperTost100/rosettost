@@ -651,9 +651,16 @@ static void icon_files(void) {
 
 /* WinINet: a read before the request was sent clears the byte count, and HttpQueryInfo answers
    with the documented ids and the NUL-separated raw headers. RT_FIXTURE_HTTP_URL is a local
-   responder the test runner starts. */
+   responder the test runner starts. WinINet runs on NSURLSession, so off macOS every call
+   fails and the test runner sets ROSETTOST_TEST_NO_INET there. */
 static void inet(void) {
     HINTERNET s = InternetOpenW(L"rt-fixture", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    DWORD e = GetLastError();
+    if (GetEnvironmentVariableW(L"ROSETTOST_TEST_NO_INET", NULL, 0)) {
+        check_num("inet_open_refused", s == NULL && e == ERROR_INTERNET_INTERNAL_ERROR, e);
+        put("skip inet_read_unsent inet_open_url: no WinINet on this host\n");
+        return;
+    }
     HINTERNET c = s ? InternetConnectW(s, L"127.0.0.1", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0) : NULL;
     HINTERNET r = c ? HttpOpenRequestW(c, L"GET", L"/", NULL, NULL, NULL, 0, 0) : NULL;
     char b[8];

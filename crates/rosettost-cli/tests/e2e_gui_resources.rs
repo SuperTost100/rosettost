@@ -432,10 +432,12 @@ fn resources_dialogs_and_shell_folders() {
     });
     let mut run = Command::new(&bin);
     if cfg!(target_os = "macos") {
-        // An inherited setting would skip the PNG checks the Mac can run.
+        // An inherited setting would skip the PNG and WinINet checks the Mac can run.
         run.env_remove("ROSETTOST_TEST_NO_PNG");
+        run.env_remove("ROSETTOST_TEST_NO_INET");
     } else {
         run.env("ROSETTOST_TEST_NO_PNG", "1");
+        run.env("ROSETTOST_TEST_NO_INET", "1");
     }
     let out = run
         .current_dir(&dir)
