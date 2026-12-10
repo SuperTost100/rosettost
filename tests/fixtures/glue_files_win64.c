@@ -194,6 +194,54 @@ void entry(void) {
     check("replacement_survives_close", GetFileAttributesA("tree\\doc.tmp") != INVALID_FILE_ATTRIBUTES);
     DeleteFileA("tree\\doc.tmp");
     DeleteFileA("tree\\doc-moved.tmp");
+    /* A duplicate keeps a delete-on-close file until it closes too. */
+    f = CreateFileA("tree\\dup.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    HANDLE dupf = NULL;
+    check("duplicate_marked_file", f != INVALID_HANDLE_VALUE && DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &dupf, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CloseHandle(f);
+    check("duplicate_keeps_marked_file", GetFileAttributesA("tree\\dup.tmp") != INVALID_FILE_ATTRIBUTES);
+    CloseHandle(dupf);
+    check("last_handle_deletes_marked_file", GetFileAttributesA("tree\\dup.tmp") == INVALID_FILE_ATTRIBUTES);
+    /* A rename through the original moves the mark the duplicate shares. */
+    f = CreateFileA("tree\\dup.tmp", GENERIC_WRITE | DELETE, FILE_SHARE_DELETE, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    dupf = NULL;
+    DuplicateHandle(GetCurrentProcess(), f, GetCurrentProcess(), &dupf, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    zero(&rn, sizeof(rn));
+    newname = L"tree\\dup-moved.tmp";
+    nl = 0; while (newname[nl]) { rn.ri.FileName[nl] = newname[nl]; nl++; }
+    rn.ri.FileNameLength = nl * 2;
+    check("rename_marked_duplicate", SetFileInformationByHandle(f, FileRenameInfo, &rn, sizeof(rn)));
+    CloseHandle(f);
+    CloseHandle(dupf);
+    check("duplicate_deletes_the_renamed_file", GetFileAttributesA("tree\\dup-moved.tmp") == INVALID_FILE_ATTRIBUTES);
+    DeleteFileA("tree\\dup-moved.tmp");
+    /* Two names of one file, each opened with its own mark: both names go. */
+    touch("tree\\link-a.tmp", "x");
+    CreateHardLinkA("tree\\link-b.tmp", "tree\\link-a.tmp", NULL);
+    HANDLE la = CreateFileA("tree\\link-a.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    HANDLE lb = CreateFileA("tree\\link-b.tmp", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CloseHandle(la);
+    CloseHandle(lb);
+    check("independent_marks_delete_both_links", la != INVALID_HANDLE_VALUE && lb != INVALID_HANDLE_VALUE
+          && GetFileAttributesA("tree\\link-a.tmp") == INVALID_FILE_ATTRIBUTES && GetFileAttributesA("tree\\link-b.tmp") == INVALID_FILE_ATTRIBUTES);
+    DeleteFileA("tree\\link-a.tmp");
+    DeleteFileA("tree\\link-b.tmp");
+    /* FileRenameInfo resolves a relative name against RootDirectory. */
+    touch("tree\\rootsrc.txt", "r");
+    f = CreateFileA("tree\\rootsrc.txt", GENERIC_READ | DELETE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE dir = CreateFileA("tree", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    zero(&rn, sizeof(rn));
+    rn.ri.RootDirectory = dir;
+    newname = L"rooted.txt";
+    nl = 0; while (newname[nl]) { rn.ri.FileName[nl] = newname[nl]; nl++; }
+    rn.ri.FileNameLength = nl * 2;
+    check("rename_relative_to_root_directory", f != INVALID_HANDLE_VALUE && dir != INVALID_HANDLE_VALUE
+          && SetFileInformationByHandle(f, FileRenameInfo, &rn, sizeof(rn))
+          && GetFileAttributesA("tree\\rooted.txt") != INVALID_FILE_ATTRIBUTES && GetFileAttributesA("rooted.txt") == INVALID_FILE_ATTRIBUTES);
+    CloseHandle(f);
+    CloseHandle(dir);
+    DeleteFileA("tree\\rooted.txt");
+    DeleteFileA("rooted.txt");
 
     /* Paths. */
     static char tmpname[MAX_PATH], lp[MAX_PATH], found[MAX_PATH], full[MAX_PATH];
@@ -206,6 +254,19 @@ void entry(void) {
     char *part = NULL;
     DWORD sp = SearchPathA("tree", "a", ".txt", MAX_PATH, found, &part);
     check("search_path", sp > 0 && found[0] == 'C' && part && seq(part, "a.txt"));
+    /* An explicit "C:\..." directory is one directory: its drive letter is not a folder "C". */
+    {
+        static char tree_full[MAX_PATH];
+        GetFullPathNameA("tree", MAX_PATH, tree_full, NULL);
+        CreateDirectoryA("C", NULL);
+        touch("C\\probe.txt", "decoy");
+        touch("tree\\probe.txt", "real");
+        sp = SearchPathA(tree_full, "probe.txt", NULL, MAX_PATH, found, &part);
+        check("search_path_keeps_the_drive", sp > 0 && contains(found, "\\tree\\probe.txt"));
+        DeleteFileA("C\\probe.txt");
+        RemoveDirectoryA("C");
+        DeleteFileA("tree\\probe.txt");
+    }
 
     DWORD fl = GetFullPathNameA("tree\\..\\tree\\a.txt", MAX_PATH, full, &part);
     check("full_path_name_a", fl > 0 && full[0] == 'C' && full[1] == ':' && seq(part, "a.txt"));
@@ -223,6 +284,21 @@ void entry(void) {
     check("disk_free", GetDiskFreeSpaceW(L"C:\\", &spc, &bps, &fc, &tc) && bps == 512 && tc > 0);
     char volname[64], fsname[32]; DWORD serial = 0, maxlen = 0, fsflags = 0;
     check("volume_information", GetVolumeInformationA("C:\\", volname, 64, &serial, &maxlen, &fsflags, fsname, 32) && maxlen == 255 && fsname[0]);
+    /* rclone sizes its preallocation with NtQueryVolumeInformationFile, found with GetProcAddress. */
+    typedef LONG (WINAPI *NtQueryVolumeFn)(HANDLE, void *, void *, ULONG, int);
+    NtQueryVolumeFn qv = (NtQueryVolumeFn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryVolumeInformationFile");
+    HANDLE vf = CreateFileA("tree\\a.txt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    ULONG_PTR qiosb[2] = {0, 0};
+    struct { LONGLONG total, avail; ULONG spc, bps; } fsz = {0, 0, 0, 0};
+    LONG qst = qv ? qv(vf, qiosb, &fsz, sizeof(fsz), 3) : -1;
+    check_num("nt_volume_size", qst == 0 && fsz.bps == 512 && fsz.spc > 0 && fsz.total > 0 && fsz.avail <= fsz.total && qiosb[1] == sizeof(fsz), (DWORD)qst);
+    struct { ULONG attrs; LONG maxlen; ULONG namelen; WCHAR name[32]; } fat = {0, 0, 0, {0}};
+    qst = qv ? qv(vf, qiosb, &fat, sizeof(fat), 5) : -1;
+    check_num("nt_volume_attributes", qst == 0 && fat.maxlen == 255 && fat.namelen > 0 && fat.name[0] == (WCHAR)fsname[0], (DWORD)qst);
+    char qsmall[4];
+    qst = qv ? qv(vf, qiosb, qsmall, sizeof(qsmall), 3) : -1;
+    check_num("nt_volume_short_buffer", qst == (LONG)0xC0000004, (DWORD)qst);
+    CloseHandle(vf);
     check("logical_drives", GetLogicalDrives() == 4);
     check("drive_types", GetDriveTypeA("C:\\") == DRIVE_FIXED && GetDriveTypeA("D:\\") == DRIVE_NO_ROOT_DIR);
     WCHAR vol[64], vol2[64];

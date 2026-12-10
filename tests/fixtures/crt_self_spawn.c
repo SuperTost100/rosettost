@@ -6,10 +6,12 @@
    kernel32 process handle. */
 #include <windows.h>
 #include <process.h>
+#include <io.h>
 #include "crt_common.h"
 
 static int child_main(int argc, char **argv) {
-    /* argv: <argv0> map <handle> | argv0 args... */
+    /* argv: <argv0> map <handle> | <argv0> quiet | argv0 args... */
+    if (argc == 2 && strcmp(argv[1], "quiet") == 0) return 9;
     if (argc == 3 && strcmp(argv[1], "leak") == 0) {
         /* A handle the parent did not make inheritable must not reach this process. */
         HANDLE h = (HANDLE)(ULONG_PTR)strtoull(argv[2], NULL, 16);
@@ -26,6 +28,16 @@ static int child_main(int argc, char **argv) {
         UnmapViewOfFile(view);
         fflush(stdout);
         return 7;
+    }
+    if (argc == 3 && strcmp(argv[1], "openexec") == 0) {
+        /* An executable view of a named section another process made: 9 when it maps, 4 when
+           the section refuses it with ERROR_ACCESS_DENIED. */
+        HANDLE h = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_EXECUTE, FALSE, argv[2]);
+        void *view = h ? MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_EXECUTE, 0, 0, 0) : NULL;
+        DWORD err = GetLastError();
+        if (view) UnmapViewOfFile(view);
+        if (h) CloseHandle(h);
+        return view ? 9 : err == ERROR_ACCESS_DENIED ? 4 : 3;
     }
     printf("child argc=%d", argc);
     for (int i = 1; i < argc; i++) printf(" [%s]", argv[i]);
@@ -134,6 +146,25 @@ int main(int argc, char **argv) {
     CloseHandle(opened);
     CloseHandle(named);
 
+    /* 1e. A named section opened by name in another process keeps its creator's protection:
+       FILE_MAP_EXECUTE maps a view of a PAGE_EXECUTE_READWRITE section and not of a
+       PAGE_READWRITE one. */
+    HANDLE xsec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 4096, "rt_self_spawn_exec");
+    HANDLE dsec = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, "rt_self_spawn_data");
+    const char *names[2] = { "rt_self_spawn_exec", "rt_self_spawn_data" };
+    DWORD codes[2] = { 0, 0 };
+    for (int k = 0; k < 2; k++) {
+        sprintf(cmd, "kid openexec %s", names[k]);
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        started = CreateProcessA(self, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        if (started) { WaitForSingleObject(pi.hProcess, INFINITE); GetExitCodeProcess(pi.hProcess, &codes[k]); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+    }
+    check_int("opened_exec_section_maps_exec_view", codes[0], 9);
+    check_int("opened_data_section_refuses_exec_view", codes[1], 4);
+    CloseHandle(xsec);
+    CloseHandle(dsec);
+
     /* 2. _spawnv: arguments joined with spaces, split again by the child; a process handle. */
     fflush(stdout);
     const char *args[] = { "kid", "a b", "c", NULL };
@@ -148,6 +179,11 @@ int main(int argc, char **argv) {
     fflush(stdout);
     intptr_t rc = _spawnv(_P_WAIT, self, args);
     check_int("spawnv_wait_exit_code", rc, 5);
+
+    /* 2b. A parent that closed its standard input can still start a child. */
+    _close(0);
+    const char *quiet[] = { "kid", "quiet", NULL };
+    check_int("spawnv_with_stdin_closed", _spawnv(_P_WAIT, self, quiet), 9);
 
     /* 3. A Windows program that is not this one still fails as on a Mac. */
     errno = 0;

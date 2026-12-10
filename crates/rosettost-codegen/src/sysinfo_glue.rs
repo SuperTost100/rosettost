@@ -43,6 +43,32 @@ static bool rt_ver_cond(int cmp, uint32_t cond) {
     default: return false;
     }
 }
+/* GetProcessMitigationPolicy(process, policy, buffer, length) for this process: DEP (0) is on
+   and permanent, ProcessDynamicCodePolicy (2) has ProhibitDynamicCode (see
+   rt_dynamic_code_blocked), and the other policies are off. Every policy is a DWORD of flags
+   except DEP's 8 bytes and the options mask (5). */
+static uint64_t rt_get_process_mitigation_policy(uint64_t process, uint32_t policy, uint8_t *buf, uint64_t len) {
+    if (process != ~0ULL) { g_last_error = 5; return 0; } /* shortcut: this process's pseudo handle only */
+    if (policy > 18) { g_last_error = 87; return 0; }
+    if (policy == 5) {
+        /* ProcessMitigationOptionsMask: the PROCESS_CREATION_MITIGATION_POLICY_* bits that
+           Windows 10 22H2 knows, in one or two ULONG64s: DEP, ATL thunks and SEHOP, every
+           two-bit field of the first word, and the second word's fields up to CET user shadow
+           stacks. rt_win_create_process takes these bits in PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY
+           and doesn't apply them. */
+        static const uint64_t mask[2] = { 0x3333333333333307ULL, 0x33333330ULL };
+        if (!buf || (len != 8u && len != 16u)) { g_last_error = 87; return 0; }
+        memcpy(buf, mask, (size_t)len);
+        return 1;
+    }
+    uint64_t need = policy == 0 ? 8u : 4u;
+    if (!buf || len != need) { g_last_error = 87; return 0; }
+    memset(buf, 0, (size_t)need);
+    if (policy == 0) { buf[0] = 1; buf[4] = 1; } /* Enable, Permanent */
+    if (policy == 2) buf[0] = 1;                 /* ProhibitDynamicCode */
+    return 1;
+}
+
 static uint64_t rt_win_verify_version(const uint8_t *info, uint32_t mask, uint64_t cond, bool wide) {
     if (!info || !mask) { g_last_error = 87; return 0; }
     uint32_t base = wide ? 276u : 148u;
@@ -153,6 +179,18 @@ static uint64_t rt_win_memory_status(uint8_t *m, bool ex) {
     memcpy(m + 4, &load, 4);
     memcpy(m + 8, v, ex ? 56 : 48);
     return 1;
+}
+
+/* SetThreadLocale and GetThreadLocale: the calling thread's LCID, the user's (0x0409) until it is
+   set. LOCALE_USER_DEFAULT and LOCALE_SYSTEM_DEFAULT stand for it.
+   shortcut: any LCID with a primary language and a sort ID up to 5 is accepted; check it
+   against the locale table once there is one. */
+static _Thread_local uint32_t g_thread_lcid = 0;
+static bool rt_set_thread_locale(uint32_t lcid) {
+    if (lcid == 0x0400u || lcid == 0x0800u) lcid = 0x0409u; /* LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT */
+    if ((lcid & 0x3FFu) == 0 || ((lcid >> 16) & 0xFu) > 5u || (lcid >> 20) != 0) { g_last_error = 87; return false; }
+    g_thread_lcid = lcid;
+    return true;
 }
 
 /* --- Names and folders --- */
@@ -299,6 +337,92 @@ static uint64_t rt_win_dos_to_ft(uint16_t date, uint16_t timev, uint64_t *ft) {
     uint16_t st[8] = { (uint16_t)(1980 + (date >> 9)), (uint16_t)((date >> 5) & 15), 0, (uint16_t)(date & 31),
                        (uint16_t)(timev >> 11), (uint16_t)((timev >> 5) & 63), (uint16_t)((timev & 31) * 2), 0 };
     return rt_win_systime_to_ft(st, ft);
+}
+
+/* --- Activation contexts ---
+   What a context selects on Windows is side-by-side assemblies, chiefly common controls 6, which
+   every program gets here anyway. So contexts are handles with no content: CreateActCtxW gives one
+   for a manifest that exists, QueryActCtxW describes the active one or a module's
+   (ActivationContextBasicInformation), and ActivateActCtx/DeactivateActCtx keep a per-thread
+   stack of cookies. No assembly redirects a DLL, window class or COM server, so
+   FindActCtxSectionString finds nothing, as in a context without such entries. The SDK's
+   ISOLATION_AWARE_ENABLED wrappers, which MFC apps such as WinMerge use, need the first three.
+   shortcut: QueryActCtxW answers only ActivationContextBasicInformation; the detailed classes
+   need a manifest reader.
+   shortcut: a new thread starts with an empty stack, where Windows may start it in the context
+   its creator had active; nothing here looks up the active context, so only GetCurrentActCtx
+   in the new thread tells. Carry it in CreateThread when contexts redirect something. */
+#define RT_ACTCTX_MODULE 0x7FAC0000u /* the context of the program's own manifest */
+static uint32_t g_actctx_next = 1;
+static _Thread_local uint64_t g_actctx_handles[64], g_actctx_cookies[64];
+static _Thread_local int g_actctx_depth = 0;
+static uint64_t g_actctx_cookie_seq = 0; /* process-wide, so no two threads share a cookie */
+static bool rt_resource_find_s(uint64_t hmod, uint64_t type, const char *type_s, uint64_t name, const char *name_s, uint16_t lang, uint8_t **data, uint32_t *size, const uint8_t **entry_out);
+static bool rt_module_base(uint64_t hmod, uint64_t *base);
+static uint64_t rt_create_act_ctx(const uint8_t *ac) {
+    uint32_t cb = 0, flags = 0;
+    if (ac) { memcpy(&cb, ac, 4); memcpy(&flags, ac + 4, 4); }
+    if (!ac || cb < 16) { g_last_error = 87; return ~0ULL; }
+    uint64_t src = 0;
+    memcpy(&src, ac + 8, 8);
+    bool from_module = (flags & 0x80u) != 0; /* ACTCTX_FLAG_HMODULE_VALID: a manifest resource */
+    if (from_module && (flags & 0x8u)) {     /* ACTCTX_FLAG_RESOURCE_NAME_VALID: that RT_MANIFEST */
+        if (cb < 56) { g_last_error = 87; return ~0ULL; }
+        uint64_t name = 0, hmod = 0;
+        memcpy(&name, ac + 32, 8);
+        memcpy(&hmod, ac + 48, 8);
+        char name8[512];
+        if (name >= 0x10000 && !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)name, name8, sizeof(name8))) { g_last_error = 87; return ~0ULL; }
+        uint8_t *data;
+        uint32_t size;
+        if (!rt_resource_find_s(hmod, 24, NULL, name, name >= 0x10000 ? name8 : NULL, 0, &data, &size, NULL)) return ~0ULL;
+    } else if (!from_module) {
+        char path[2048], host[2048];
+        struct stat st;
+        if (!src || !rt_utf16_to_utf8((const uint16_t *)(uintptr_t)src, path, sizeof(path))) { g_last_error = 87; return ~0ULL; }
+        if (!rt_map_win_path(path, host, sizeof(host)) || stat(host, &st) != 0) { g_last_error = 2; return ~0ULL; }
+    }
+    return RT_ACTCTX_MODULE + __atomic_fetch_add(&g_actctx_next, 1u, __ATOMIC_SEQ_CST);
+}
+static uint64_t rt_query_act_ctx(uint32_t flags, uint64_t h, uint32_t info_class, uint8_t *buf, uint64_t cb, uint64_t needed) {
+    if (info_class != 1) { g_last_error = 87; return 0; } /* ActivationContextBasicInformation */
+    uint64_t base;
+    if (flags & 0x4u) h = g_actctx_depth ? g_actctx_handles[g_actctx_depth - 1] : 0; /* USE_ACTIVE_ACTCTX */
+    else if (flags & 0x18u) { /* IS_HMODULE, IS_ADDRESS: the context of the image it names */
+        bool in_image = (flags & 0x8u) ? h && rt_module_base(h, &base) : h >= g_image_base && h < g_image_base + g_pe_image_size;
+        if (!in_image) { g_last_error = 126; return 0; } /* ERROR_MOD_NOT_FOUND */
+        h = RT_ACTCTX_MODULE;
+    }
+    if (needed) wr64(needed, 16);
+    if (!buf || cb < 16) { g_last_error = 122; return 0; } /* ERROR_INSUFFICIENT_BUFFER */
+    memset(buf, 0, 16);
+    memcpy(buf, &h, 8);
+    return 1;
+}
+static uint64_t rt_activate_act_ctx(uint64_t h, uint64_t cookie_out) {
+    if (!cookie_out) { g_last_error = 87; return 0; }
+    if (g_actctx_depth == 64) { g_last_error = 8; return 0; }
+    uint64_t cookie = __atomic_add_fetch(&g_actctx_cookie_seq, 1u, __ATOMIC_SEQ_CST);
+    g_actctx_handles[g_actctx_depth] = h;
+    g_actctx_cookies[g_actctx_depth++] = cookie;
+    wr64(cookie_out, cookie);
+    return 1;
+}
+/* DeactivateActCtx(flags, cookie) pops the top frame. A lower one ends with the frames above it
+   only with DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION (1), which in turn refuses the top.
+   shortcut: where Windows raises STATUS_SXS_EARLY_DEACTIVATION or ..._INVALID_DEACTIVATION, this
+   returns FALSE with the matching error and leaves the stack alone; raise them when a caller
+   relies on the exception. */
+static uint64_t rt_deactivate_act_ctx(uint32_t flags, uint64_t cookie) {
+    if (flags & ~1u) { g_last_error = 87; return 0; }
+    int i = g_actctx_depth - 1;
+    while (i >= 0 && g_actctx_cookies[i] != cookie) i--;
+    if (i < 0) { g_last_error = 14085; return 0; } /* ERROR_SXS_INVALID_DEACTIVATION */
+    bool top = i == g_actctx_depth - 1;
+    if (top && (flags & 1u)) { g_last_error = 87; return 0; }
+    if (!top && !(flags & 1u)) { g_last_error = 14084; return 0; } /* ERROR_SXS_EARLY_DEACTIVATION */
+    g_actctx_depth = i;
+    return 1;
 }
 
 static void rt_win_get_local_time(uint16_t st[8]) {
@@ -1205,6 +1329,34 @@ static uint32_t rt_nt_status_to_dos(uint32_t st) {
     }
 }
 
+/* FILE_WRITE_TO_END_OF_FILE: the end is found and written in one step, so two handles appending
+   at once both keep their data. The write goes through a second descriptor of the same file
+   opened with O_APPEND, which leaves the handle's own flags (and its offset writes) alone; the
+   handle's position then moves to the end, as after any synchronous write. A file that can't be
+   reopened (a pipe, or one renamed in the meantime) falls back to seeking to the end. */
+static ssize_t rt_nt_append(int fd, const void *buf, uint32_t len) {
+    struct stat sb, ab;
+    int afd = -1;
+    if (fstat(fd, &sb) == 0 && S_ISREG(sb.st_mode)) {
+#ifdef __APPLE__
+        char p[MAXPATHLEN];
+        if (fcntl(fd, F_GETPATH, p) != -1) afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#else
+        char p[64];
+        snprintf(p, sizeof(p), "/proc/self/fd/%d", fd);
+        afd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+#endif
+        if (afd >= 0 && (fstat(afd, &ab) != 0 || ab.st_dev != sb.st_dev || ab.st_ino != sb.st_ino)) { close(afd); afd = -1; }
+    }
+    if (afd < 0) return (lseek(fd, 0, SEEK_END) < 0 && errno != ESPIPE) ? -1 : write(fd, buf, len);
+    ssize_t n = write(afd, buf, len);
+    int e = errno;
+    close(afd);
+    if (n >= 0) lseek(fd, 0, SEEK_END);
+    errno = e;
+    return n;
+}
+
 /* NtReadFile / NtWriteFile, completed synchronously: IO_STATUS_BLOCK {status, information}. */
 static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint32_t len, const int64_t *off, bool is_write) {
     int fd = rt_handle_to_fd(h);
@@ -1212,7 +1364,7 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     ssize_t n;
     bool use_off = off && *off >= 0;
     if (is_write) {
-        if (off && *off == -1) n = write(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
+        if (off && *off == -1) n = rt_nt_append(fd, buf, len); /* FILE_WRITE_TO_END_OF_FILE */
         else n = use_off ? pwrite(fd, buf, len, (off_t)*off) : write(fd, buf, len);
     } else {
         n = use_off ? pread(fd, buf, len, (off_t)*off) : read(fd, buf, len);
@@ -1231,6 +1383,19 @@ static uint32_t rt_nt_rw(uint64_t h, uint64_t ev, uint8_t *iosb, void *buf, uint
     }
     if (ev) rt_win_event_op(ev, 0);
     return st;
+}
+
+/* NtQueryInformationFile. Only FileModeInformation (16): FILE_SYNCHRONOUS_IO_NONALERT for a
+   handle opened without FILE_FLAG_OVERLAPPED. Other classes fail with STATUS_INVALID_INFO_CLASS. */
+static uint32_t rt_nt_query_information_file(uint64_t h, uint8_t *iosb, uint8_t *buf, uint32_t len, uint32_t cls) {
+    if (cls != 16u) return 0xC0000003u;
+    int fd = rt_handle_to_fd(h);
+    if (fd < 0) return 0xC0000008u; /* STATUS_INVALID_HANDLE */
+    if (!buf || len < 4) return 0xC0000004u; /* STATUS_INFO_LENGTH_MISMATCH */
+    uint32_t mode = g_rt_fd_async_hook && g_rt_fd_async_hook(fd) ? 0u : 0x20u;
+    memcpy(buf, &mode, 4);
+    if (iosb) { uint64_t st = 0, info = 4; memcpy(iosb, &st, 8); memcpy(iosb + 8, &info, 8); }
+    return 0;
 }
 
 static uint32_t g_wer_flags = 0, g_priority_boost_off = 0;
@@ -1274,6 +1439,13 @@ static void rt_win_raise_fail_fast(const uint8_t *record) {
     fflush(stderr);
     rt_run_exit_hook(); /* puts the terminal back; no guest exit routine runs */
     _exit((int)code);
+}
+
+/* The processors of group 0, the only group: at most 64, as many as a Windows group holds.
+   GetActiveProcessorCount reports the same number. */
+static int rt_group_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int)(n > 64 ? 64 : n) : 1;
 }
 "##;
 
@@ -1610,6 +1782,104 @@ static uint64_t rt_win_compare_ordinal(const uint16_t *a, int32_t na, const uint
     }
     return la == lb ? 2 : la < lb ? 1 : 3;
 }
+
+/* --- Locale names ---
+   The runtime's locale data is en-US, but the names and LCIDs of other locales are fixed facts,
+   so LocaleNameToLCID, LCIDToLocaleName, IsValidLocaleName and ResolveLocaleName know these.
+   shortcut: the common locales only (every language Notepad3 ships among them); take the full
+   NLS table when an app asks for one that's missing. */
+static const struct { const char *name; uint32_t lcid; } g_locale_names[] = {
+    { "en-US", 0x0409 }, { "en-GB", 0x0809 }, { "en-AU", 0x0C09 }, { "en-CA", 0x1009 }, { "af-ZA", 0x0436 },
+    { "ar-SA", 0x0401 }, { "be-BY", 0x0423 }, { "bg-BG", 0x0402 }, { "ca-ES", 0x0403 }, { "cs-CZ", 0x0405 },
+    { "da-DK", 0x0406 }, { "de-DE", 0x0407 }, { "de-AT", 0x0C07 }, { "de-CH", 0x0807 }, { "el-GR", 0x0408 },
+    { "es-ES", 0x0C0A }, { "es-MX", 0x080A }, { "et-EE", 0x0425 }, { "fa-IR", 0x0429 }, { "fi-FI", 0x040B },
+    { "fr-FR", 0x040C }, { "fr-CA", 0x0C0C }, { "he-IL", 0x040D }, { "hi-IN", 0x0439 }, { "hr-HR", 0x041A },
+    { "hu-HU", 0x040E }, { "id-ID", 0x0421 }, { "it-IT", 0x0410 }, { "ja-JP", 0x0411 }, { "ko-KR", 0x0412 },
+    { "lt-LT", 0x0427 }, { "lv-LV", 0x0426 }, { "nb-NO", 0x0414 }, { "nl-NL", 0x0413 }, { "pl-PL", 0x0415 },
+    { "pt-BR", 0x0416 }, { "pt-PT", 0x0816 }, { "ro-RO", 0x0418 }, { "ru-RU", 0x0419 }, { "sk-SK", 0x041B },
+    { "sl-SI", 0x0424 }, { "sr-Latn-RS", 0x241A }, { "sv-SE", 0x041D }, { "th-TH", 0x041E }, { "tr-TR", 0x041F },
+    { "uk-UA", 0x0422 }, { "vi-VN", 0x042A }, { "zh-CN", 0x0804 }, { "zh-TW", 0x0404 }, { "zh-HK", 0x0C04 },
+    { "", 0x007F }, /* LOCALE_NAME_INVARIANT, LOCALE_INVARIANT */
+};
+#define RT_NLOCALE_NAMES (sizeof(g_locale_names) / sizeof(g_locale_names[0]))
+/* The table index of a locale name (NULL, LOCALE_NAME_USER_DEFAULT, is en-US; the empty name is
+   the invariant locale), or -1. */
+static int rt_locale_name_index(const uint16_t *wname) {
+    char n[86];
+    if (!wname) return 0;
+    if (!rt_utf16_to_utf8(wname, n, sizeof(n))) return -1;
+    for (char *p = n; *p; p++) if (*p == '_') *p = '-';
+    for (size_t i = 0; i < RT_NLOCALE_NAMES; i++) if (strcasecmp(n, g_locale_names[i].name) == 0) return (int)i;
+    return -1;
+}
+/* The table index of an LCID; the default and neutral ones are en-US. */
+static int rt_locale_lcid_index(uint32_t lcid) {
+    if (lcid == 0x0400 || lcid == 0x0800 || lcid == 0) return 0; /* LOCALE_USER_DEFAULT, LOCALE_SYSTEM_DEFAULT, LOCALE_NEUTRAL */
+    for (size_t i = 0; i < RT_NLOCALE_NAMES; i++) if (g_locale_names[i].lcid == lcid) return (int)i;
+    return -1;
+}
+/* Writes `name` as UTF-16 into buf[cap]; the characters with the NUL, or 0 with
+   ERROR_INSUFFICIENT_BUFFER. A NULL buffer with cap 0 asks for the size. */
+static int32_t rt_locale_put(const char *name, uint16_t *buf, int32_t cap) {
+    int32_t need = (int32_t)strlen(name) + 1;
+    if (!buf && cap == 0) return need;
+    if (!buf || cap < need) { g_last_error = 122; return 0; }
+    rt_utf8_to_utf16_n(name, -1, buf, (size_t)cap);
+    return need;
+}
+/* ResolveLocaleName: the locale itself, or for a neutral name ("de") the first specific locale
+   of that language. */
+static int32_t rt_resolve_locale_name(const uint16_t *wname, uint16_t *buf, int32_t cap) {
+    int i = rt_locale_name_index(wname);
+    if (i < 0 && wname) {
+        char n[86];
+        if (!rt_utf16_to_utf8(wname, n, sizeof(n))) return 0;
+        size_t len = strlen(n);
+        for (size_t k = 0; k < RT_NLOCALE_NAMES && i < 0; k++)
+            if (strncasecmp(g_locale_names[k].name, n, len) == 0 && g_locale_names[k].name[len] == '-') i = (int)k;
+    }
+    if (i < 0) { g_last_error = 87; return 0; }
+    return rt_locale_put(g_locale_names[i].name, buf, cap);
+}
+
+/* SetProcessPreferredUILanguages(dwFlags, pwszLanguagesBuffer, pulNumLanguages): the list is
+   names (MUI_LANGUAGE_NAME 8) or hex IDs (MUI_LANGUAGE_ID 4), double-NUL-terminated, and
+   *pulNumLanguages takes how many of its languages are known, at most five; a NULL list clears
+   it and counts 0. shortcut: the list isn't kept, since resources load in en-US either way; keep
+   it for GetProcessPreferredUILanguages when an app reads it back. */
+static uint64_t rt_set_process_ui_languages(uint32_t flags, const uint16_t *list, uint32_t *num) {
+    if ((flags & ~0xCu) || (flags & 0x4u && flags & 0x8u)) { g_last_error = 87; return 0; }
+    uint32_t taken = 0;
+    for (const uint16_t *p = list; p && *p && taken < 5; p += rt_wlen(p) + 1) {
+        if (!(flags & 0x4u)) { taken += rt_locale_name_index(p) >= 0; continue; }
+        uint32_t id = 0;
+        size_t k = 0;
+        for (; p[k]; k++) {
+            uint32_t d = p[k] >= '0' && p[k] <= '9' ? p[k] - '0' : (p[k] | 0x20u) >= 'a' && (p[k] | 0x20u) <= 'f' ? (p[k] | 0x20u) - 'a' + 10 : 16;
+            if (d > 15 || k >= 4) break;
+            id = id * 16 + d;
+        }
+        taken += !p[k] && id && rt_locale_lcid_index(id) >= 0;
+    }
+    if (num) *num = taken;
+    return 1;
+}
+
+/* GetUserPreferredUILanguages(dwFlags, pulNumLanguages, pwszLanguagesBuffer, pcchLanguagesBuffer):
+   one language, en-US, as a name (MUI_LANGUAGE_NAME 8) or a hex ID (MUI_LANGUAGE_ID 4), in a
+   double-NUL-terminated list. */
+static uint64_t rt_get_preferred_ui_languages(uint32_t flags, uint32_t *num, uint16_t *buf, uint32_t *cch) {
+    if (!num || !cch || (flags & 0x4u && flags & 0x8u)) { g_last_error = 87; return 0; }
+    const char *lang = (flags & 0x4u) ? "0409" : "en-US";
+    uint32_t need = (uint32_t)strlen(lang) + 2;
+    *num = 1;
+    if (!buf) { *cch = need; return 1; }
+    if (*cch < need) { *cch = need; g_last_error = 122; return 0; }
+    rt_utf8_to_utf16_n(lang, -1, buf, *cch);
+    buf[need - 1] = 0;
+    *cch = need;
+    return 1;
+}
 "##;
 
 pub const GLUE_CONSOLE_EXT_C: &str = r##"
@@ -1821,6 +2091,8 @@ static uint64_t rt_win_set_buffer_size(uint64_t h, uint32_t coord) {
 typedef struct { uint16_t vk; uint16_t ch; uint32_t ctrl; } RtKey;
 static RtKey g_key_queue[256];
 static size_t g_key_head = 0, g_key_count = 0;
+/* The head key's key-down record was read and its key-up record is still queued. */
+static bool g_key_head_up_only = false;
 static pthread_mutex_t g_key_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void rt_key_push(uint16_t vk, uint16_t ch, uint32_t ctrl) {
@@ -1912,9 +2184,11 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
     else rt_fill_keys(fd, false);
     uint32_t n = 0;
     size_t idx = 0;
-    while (n + 1 < len + 1 && idx < g_key_count && recs && n < len) {
+    bool half = false; /* stopped after a key-down record */
+    while (idx < g_key_count && recs && n < len) {
         RtKey k = g_key_queue[(g_key_head + idx) % 256];
-        for (int down = 1; down >= 0 && n < len; down--) {
+        int down = (idx == 0 && g_key_head_up_only) ? 0 : 1;
+        for (; down >= 0 && n < len; down--) {
             uint8_t *r = recs + 20 * n;
             memset(r, 0, 20);
             uint16_t type = 1; uint32_t bdown = (uint32_t)down; uint16_t rep = 1;
@@ -1924,9 +2198,13 @@ static uint64_t rt_win_console_input(uint64_t h, uint8_t *recs, uint32_t len, ui
             memcpy(r + 16, &k.ctrl, 4);
             n++;
         }
+        if (down >= 0) { half = true; break; } /* the key-up did not fit */
         idx++;
     }
-    if (!peek) { g_key_head = (g_key_head + idx) % 256; g_key_count -= idx; }
+    if (!peek) {
+        g_key_head = (g_key_head + idx) % 256; g_key_count -= idx;
+        if (idx > 0 || half) g_key_head_up_only = half;
+    }
     pthread_mutex_unlock(&g_key_mu);
     if (got) *got = n;
     return 1;
@@ -1937,7 +2215,7 @@ static uint64_t rt_win_console_input_count(uint64_t h, uint32_t *count) {
     if (fd < 0 || !isatty(fd) || !count) { g_last_error = 6; return 0; }
     pthread_mutex_lock(&g_key_mu);
     rt_fill_keys(fd, false);
-    *count = (uint32_t)(g_key_count * 2);
+    *count = (uint32_t)(g_key_count * 2 - (g_key_count && g_key_head_up_only ? 1 : 0));
     pthread_mutex_unlock(&g_key_mu);
     return 1;
 }
@@ -1966,6 +2244,10 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_get_version_ex((uint8_t*)(uintptr_t)c->rcx, true);"
         }
         "rt_api_rtl_get_current_peb" => "rt_teb_base(); c->rax = (uint64_t)(uintptr_t)g_peb_buf;",
+        // The build number has the high nibble 0xF of a free (release) build.
+        "rt_api_rtl_get_nt_version_numbers" => {
+            "if (c->rcx) wr32(c->rcx, RT_WIN_MAJOR); if (c->rdx) wr32(c->rdx, RT_WIN_MINOR); if (c->r8) wr32(c->r8, 0xF0000000u | RT_WIN_BUILD);"
+        }
         "rt_api_rtl_get_version" => {
             "uint8_t *_i = (uint8_t*)(uintptr_t)c->rcx; uint32_t _sz = _i ? rd32(c->rcx) : 0; if (!_i) c->rax = 0xC000000Du; else { uint32_t _keep = _sz; if (_sz != 276u && _sz != 284u) { _sz = 276u; } memcpy(_i, &_sz, 4); rt_win_get_version_ex(_i, true); memcpy(_i, &_keep, 4); c->rax = 0; }"
         }
@@ -1977,6 +2259,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_ver_set_condition_mask" => {
             "c->rax = rt_ver_set_condition_mask(c->rcx, (uint32_t)c->rdx, (uint8_t)c->r8);"
+        }
+        "rt_api_get_process_mitigation_policy" => {
+            "c->rax = rt_get_process_mitigation_policy(c->rcx, (uint32_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, c->r9);"
         }
         "rt_api_get_product_info" => {
             "if (!rd64(c->rsp + 0x20)) { g_last_error = 87; c->rax = 0; } else { wr32(rd64(c->rsp + 0x20), 0x30u); c->rax = 1; } /* PRODUCT_PROFESSIONAL */"
@@ -1994,11 +2279,28 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         "rt_api_get_large_page_minimum" => "c->rax = 0; /* no large pages */",
         "rt_api_get_active_processor_count" => {
-            "uint32_t _g = (uint32_t)(uint16_t)c->rcx; long _n = sysconf(_SC_NPROCESSORS_ONLN); if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)(_n > 0 ? _n : 1);"
+            "uint32_t _g = (uint32_t)(uint16_t)c->rcx; if (_g != 0 && _g != 0xFFFFu) { g_last_error = 87; c->rax = 0; } else c->rax = (uint64_t)rt_group_cpus();"
         }
         "rt_api_get_active_processor_group_count" => "c->rax = 1;",
+        "rt_api_get_thread_locale" => "c->rax = g_thread_lcid ? g_thread_lcid : 0x0409u;",
+        "rt_api_set_thread_locale" => "c->rax = rt_set_thread_locale((uint32_t)c->rcx);",
         "rt_api_get_computer_name_a" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, false);"
+        }
+        "rt_api_create_act_ctx_w" => {
+            "c->rax = rt_create_act_ctx((const uint8_t*)(uintptr_t)c->rcx);"
+        }
+        "rt_api_query_act_ctx_w" => {
+            "c->rax = rt_query_act_ctx((uint32_t)c->rcx, c->rdx, (uint32_t)c->r9, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), rd64(c->rsp + 0x28), rd64(c->rsp + 0x30));"
+        }
+        "rt_api_activate_act_ctx" => "c->rax = rt_activate_act_ctx(c->rcx, c->rdx);",
+        "rt_api_deactivate_act_ctx" => "c->rax = rt_deactivate_act_ctx((uint32_t)c->rcx, c->rdx);",
+        "rt_api_get_current_act_ctx" => {
+            "if (!c->rcx) { g_last_error = 87; c->rax = 0; } else { wr64(c->rcx, g_actctx_depth ? g_actctx_handles[g_actctx_depth - 1] : 0); c->rax = 1; }"
+        }
+        "rt_api_release_act_ctx" => "(void)c;",
+        "rt_api_find_act_ctx_section_string_w" => {
+            "g_last_error = 14007; c->rax = 0; /* ERROR_SXS_KEY_NOT_FOUND */"
         }
         "rt_api_get_computer_name_w" => {
             "c->rax = rt_win_computer_name(0, (void*)(uintptr_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, true);"
@@ -2245,6 +2547,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_nt_rw(c->rcx, c->rdx, (uint8_t*)(uintptr_t)rd64(c->rsp + 0x20), (void*)(uintptr_t)rd64(c->rsp + 0x28), (uint32_t)rd64(c->rsp + 0x30), (const int64_t*)(uintptr_t)rd64(c->rsp + 0x38), true);"
         }
         "rt_api_rtl_nt_status_to_dos_error" => "c->rax = rt_nt_status_to_dos((uint32_t)c->rcx);",
+        "rt_api_nt_query_information_file" => {
+            "c->rax = rt_nt_query_information_file(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint8_t*)(uintptr_t)c->r8, (uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20));"
+        }
         // --- Code pages and locale ---
         "rt_api_mb_to_wc" => {
             "c->rax = rt_win_mb_to_wc_cp((uint32_t)c->rcx, (uint32_t)c->rdx, (const char*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint16_t*)(uintptr_t)rd64(c->rsp + 0x20), (int32_t)(uint32_t)rd64(c->rsp + 0x28));"
@@ -2275,6 +2580,32 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "int32_t _cap = (int32_t)(uint32_t)c->rdx; size_t _need = 6; if (!c->rcx || _cap < (int32_t)_need) { g_last_error = 122; c->rax = 0; } else { rt_utf8_to_utf16_n(\"en-US\", -1, (uint16_t*)(uintptr_t)c->rcx, (size_t)_cap); c->rax = _need; }"
         }
         "rt_api_get_lang_id" => "c->rax = 0x0409u;",
+        // GetUserPreferredUILanguages(dwFlags, pulNumLanguages, pwszLanguagesBuffer, pcchLanguagesBuffer)
+        "rt_api_get_user_preferred_ui_languages" => {
+            "c->rax = rt_get_preferred_ui_languages((uint32_t)c->rcx, (uint32_t*)(uintptr_t)c->rdx, (uint16_t*)(uintptr_t)c->r8, (uint32_t*)(uintptr_t)c->r9);"
+        }
+        // SetThreadUILanguage(LangId): the language set, or the current one for 0.
+        "rt_api_set_thread_ui_language" => {
+            "c->rax = (uint16_t)c->rcx ? (uint16_t)c->rcx : 0x0409u;"
+        }
+        // SetProcessPreferredUILanguages(dwFlags, pwszLanguagesBuffer, pulNumLanguages)
+        "rt_api_set_process_preferred_ui_languages" => {
+            "c->rax = rt_set_process_ui_languages((uint32_t)c->rcx, (const uint16_t*)(uintptr_t)c->rdx, (uint32_t*)(uintptr_t)c->r8);"
+        }
+        // LocaleNameToLCID(lpName, dwFlags), LCIDToLocaleName(Locale, lpName, cchName, dwFlags),
+        // IsValidLocaleName(lpLocaleName), ResolveLocaleName(lpNameToResolve, lpLocaleName, cchLocaleName)
+        "rt_api_locale_name_to_lcid" => {
+            "int _i = rt_locale_name_index((const uint16_t*)(uintptr_t)c->rcx); if (_i < 0) { g_last_error = 87; c->rax = 0; } else c->rax = g_locale_names[_i].lcid;"
+        }
+        "rt_api_lcid_to_locale_name" => {
+            "int _i = rt_locale_lcid_index((uint32_t)c->rcx); if (_i < 0) { g_last_error = 87; c->rax = 0; return; } c->rax = (uint32_t)rt_locale_put(g_locale_names[_i].name, (uint16_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8);"
+        }
+        "rt_api_is_valid_locale_name" => {
+            "c->rax = c->rcx && rt_locale_name_index((const uint16_t*)(uintptr_t)c->rcx) >= 0;"
+        }
+        "rt_api_resolve_locale_name" => {
+            "c->rax = (uint32_t)rt_resolve_locale_name((const uint16_t*)(uintptr_t)c->rcx, (uint16_t*)(uintptr_t)c->rdx, (int32_t)(uint32_t)c->r8);"
+        }
         "rt_api_compare_string_ordinal" => {
             "c->rax = rt_win_compare_ordinal((const uint16_t*)(uintptr_t)c->rcx, (int32_t)(uint32_t)c->rdx, (const uint16_t*)(uintptr_t)c->r8, (int32_t)(uint32_t)c->r9, (uint32_t)rd64(c->rsp + 0x20) != 0);"
         }
@@ -2386,7 +2717,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
             "c->rax = rt_win_console_input(c->rcx, (uint8_t*)(uintptr_t)c->rdx, (uint32_t)c->r8, (uint32_t*)(uintptr_t)c->r9, false, true);"
         }
         "rt_api_flush_console_input_buffer" => {
-            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
+            "pthread_mutex_lock(&g_key_mu); g_key_count = 0; g_key_head_up_only = false; pthread_mutex_unlock(&g_key_mu); int _fd = rt_handle_to_fd(c->rcx); if (_fd >= 0 && isatty(_fd)) tcflush(_fd, TCIFLUSH); c->rax = 1;"
         }
         "rt_api_beep" => "c->rax = rt_win_beep((uint32_t)c->rdx);",
         _ => return None,

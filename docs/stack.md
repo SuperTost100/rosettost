@@ -41,14 +41,14 @@ flowchart LR
 
 ## Programs that switch stacks
 
-A lifted function returns to the C function that called it, so by default translated code can only continue after a `call` in the C frame that made it. Programs that switch stacks themselves break that rule: the Go scheduler saves a goroutine's stack pointer and return address and later jumps back to them from another stack, and a coroutine library returns into another stack with a `ret`. Such programs can be translated **resumable**, which `ROSETTOST_RESUMABLE=1` asks for, for x64 programs so far.
+A lifted function returns to the C function that called it, so by default translated code can only continue after a `call` in the C frame that made it. Programs that switch stacks themselves break that rule: the Go scheduler saves a goroutine's stack pointer and return address and later jumps back to them from another stack, and a coroutine library returns into another stack with a `ret`. Such programs are translated **resumable**. Go programs are detected and translated that way automatically, and `ROSETTOST_RESUMABLE=1` asks for it for any other x64 program.
 
 In a resumable translation:
 
 - Every lifted function is `uint64_t fn_<rva>(CpuState *c, uint32_t at)`. It returns the guest address execution continues at, which for a `ret` is the address it popped, and `at` names the resume point to enter at (0 for the start).
 - A call site goes on only when the callee returned the call's own return address. Any other address means the guest went somewhere else, so the caller returns that address too, and the C stack unwinds until a frame expects it.
 - The unwinding ends in `rt_run_guest`, which every native entry into guest code goes through: the entry point, thread start routines, `DllMain` and callbacks from the glue. It looks the address up in a table of function starts and resume points, enters the function that holds it there, and loops until the guest returns to the native caller.
-- The resume points of a function are the return address of every call that pushes one.
+- The resume points of a function are the return address of every call that pushes one, plus addresses the Go runtime jumps to that aren't return addresses (`runtime.goexit+1` and each function's `CALL runtime.deferreturn`, read from the Go function table).
 - A jump through a register to a function's start is a tail call. A jump to a resume point (Go's `gogo`) returns the address like a mismatched `ret`. An exception handler that continues at another address (Go's `sigresume`) does the same, and one that continues at an exception resume point of a live function, such as a catch continuation, continues there as in other translations.
 - A function entered at its start checks the native stack pointer against a floor near the bottom of the thread's native stack. Below it, the function returns its own address instead, which unwinds every C frame to `rt_run_guest`, and that enters the function again on an empty native stack. A guest recursion as deep as its own stack allows therefore never overflows the native one.
 

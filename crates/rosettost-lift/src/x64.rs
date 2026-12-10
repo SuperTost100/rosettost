@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(crate) mod bitops;
 pub(crate) mod eh;
 pub(crate) mod guest;
-mod insn_runs;
+pub(crate) mod insn_runs;
 pub(crate) mod simd;
 pub(crate) mod x87;
 
@@ -87,6 +87,11 @@ impl Lifter for X64Lifter {
         for begin_rva in root_pdata_starts {
             enqueue(begin_rva, &mut func_queue, &mut known_funcs);
         }
+        // A Go module lists every function in its function table, assembly helpers without
+        // .pdata among them (runtime.goexit, the callback trampolines).
+        for f in &pe.go_funcs {
+            enqueue(f.entry_rva, &mut func_queue, &mut known_funcs);
+        }
         // Function pointers stored in .rdata/.data via DIR64 relocations (vtables, CRT init tables).
         for reloc in &pe.relocations {
             if reloc.kind == rosettost_pe::RelocationKind::Dir64
@@ -138,6 +143,17 @@ impl Lifter for X64Lifter {
         // Addresses exceptions resume at, per function: from the unwind data, and the catch
         // continuations funclets load with `lea` (collected while decoding).
         let mut resume: BTreeMap<u32, BTreeSet<u32>> = eh_tables.resume.clone();
+        // Code a Go function reaches only when a recovered panic continues there (its
+        // `CALL runtime.deferreturn`) is decoded from that address too.
+        let mut go_roots: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+        for f in &pe.go_funcs {
+            if f.deferreturn != 0 {
+                go_roots
+                    .entry(f.entry_rva)
+                    .or_default()
+                    .insert(f.entry_rva.saturating_add(f.deferreturn));
+            }
+        }
         let mut interior_refs: BTreeSet<u32> = BTreeSet::new();
         let mut seen_data_refs: BTreeSet<u32> = BTreeSet::new();
         let no_roots = BTreeSet::new();
@@ -147,8 +163,13 @@ impl Lifter for X64Lifter {
                     continue;
                 }
                 let region = code_region(pe, &pdata_ranges, fn_rva);
-                let extra = resume.get(&fn_rva).unwrap_or(&no_roots);
-                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, extra);
+                let extra: BTreeSet<u32> = resume
+                    .get(&fn_rva)
+                    .unwrap_or(&no_roots)
+                    .union(go_roots.get(&fn_rva).unwrap_or(&no_roots))
+                    .copied()
+                    .collect();
+                let d = decode_function(pe, fn_rva, region, &known_funcs, &pdata_ranges, &extra);
                 if weak {
                     if d.implausible {
                         rejected_weak.insert(fn_rva);
@@ -227,6 +248,7 @@ impl Lifter for X64Lifter {
         }
 
         // Second pass: lift every discovered function into C statements, one at a time.
+        let saved_pcs = go_saved_pcs(pe);
         let ctx = FnCtx {
             pe,
             rva_offset,
@@ -234,6 +256,7 @@ impl Lifter for X64Lifter {
             iat_lowerings,
             iat_thunks: &iat_thunks,
             resumable: self.resumable,
+            saved_pcs: &saved_pcs,
         };
         for (&fn_rva, func) in &decoded_funcs {
             let insns = func.insns.decode(pe);
@@ -304,8 +327,9 @@ fn rip_relative_rva(pe: &PeFile, instr: &Instruction) -> Option<u32> {
 struct DiscoveredFunction {
     insns: InsnRuns,
     local_switch_targets: BTreeSet<u32>,
-    /// The memory operand's RVA when the function starts with `jmp [rip + x]`: an IAT thunk
-    /// when `x` is an IAT slot.
+    /// The memory operand's RVA when the function starts with a near `jmp [rip + x]`: an IAT
+    /// thunk when `x` is an IAT slot. A far `jmp fword [rip + x]` is no thunk: its lifted body
+    /// reports the unsupported instruction.
     jmp_through: Option<u32>,
 }
 
@@ -318,7 +342,7 @@ impl DiscoveredFunction {
     ) -> Self {
         let jmp_through = insns
             .get(&fn_rva)
-            .filter(|first| first.mnemonic() == Mnemonic::Jmp && first.op0_kind() == OpKind::Memory)
+            .filter(|first| first.is_jmp_near_indirect() && first.op0_kind() == OpKind::Memory)
             .and_then(|first| rip_relative_rva(pe, first));
         DiscoveredFunction {
             insns: InsnRuns::new(insns),
@@ -848,7 +872,9 @@ fn jump_table_entry_count(
 /// ```
 ///
 /// The bounds check counts the byte table; the target table has one entry more than the
-/// largest byte in it.
+/// largest byte in it. The byte load may also read `[rax + r10*1 + bytes]`: with a scale of 1
+/// its two registers are interchangeable, and the bounded index is the one that isn't the image
+/// base the target load adds.
 fn two_level_table_count(
     pe: &PeFile,
     insns: &BTreeMap<u32, Instruction>,
@@ -863,6 +889,7 @@ fn two_level_table_count(
     };
     let mut cur = jmp_rva;
     let mut case_reg = None;
+    let mut base_reg = Register::None;
     for _ in 0..8 {
         let (rva, prev) = prev_of(cur)?;
         if prev.flow_control() != FlowControl::Next {
@@ -871,6 +898,7 @@ fn two_level_table_count(
         match case_reg {
             None if prev.memory_index_scale() == 4 && prev.memory_index() != Register::None => {
                 case_reg = Some(prev.memory_index().full_register());
+                base_reg = prev.memory_base().full_register();
             }
             Some(reg)
                 if prev.op_count() >= 1
@@ -888,8 +916,14 @@ fn two_level_table_count(
                     return None;
                 }
                 let bytes_rva = u32::try_from(prev.memory_displacement64()).ok()?;
-                let n =
-                    entry_count_from(insns, rva, vec![prev.memory_index().full_register()], false)?;
+                let index = if prev.memory_index().full_register() == base_reg
+                    && prev.memory_base() != Register::None
+                {
+                    prev.memory_base().full_register()
+                } else {
+                    prev.memory_index().full_register()
+                };
+                let n = entry_count_from(insns, rva, vec![index], false)?;
                 let off = pe.rva_to_offset(bytes_rva)?;
                 let bytes = pe.raw.get(off..off.checked_add(n)?)?;
                 return bytes.iter().max().map(|&m| usize::from(m) + 1);
@@ -1335,6 +1369,8 @@ struct FnCtx<'a> {
     iat_lowerings: &'a BTreeMap<u32, ResolvedImport>,
     iat_thunks: &'a BTreeMap<u32, &'a ResolvedImport>,
     resumable: bool,
+    /// Addresses other than return addresses that the program saves and jumps back to.
+    saved_pcs: &'a BTreeSet<u32>,
 }
 
 fn lift_function(
@@ -1351,6 +1387,7 @@ fn lift_function(
         iat_lowerings,
         iat_thunks,
         resumable,
+        saved_pcs,
     } = *ctx;
     let mut body = Vec::with_capacity(insns.len() * 2 + 2);
     let label_rvas: Vec<u32> = insns.keys().copied().collect();
@@ -1381,7 +1418,7 @@ fn lift_function(
         body.extend(eh::resume_prologue(combined_fn, &t));
     }
     let resume_points = if resumable {
-        let points = resume_labels(pe, insns, iat_lowerings, iat_thunks);
+        let points = resume_labels(pe, insns, iat_lowerings, iat_thunks, saved_pcs);
         body.push(resumable_entry(rva_offset, fn_rva, &points));
         points
             .into_iter()
@@ -1434,7 +1471,8 @@ fn lift_function(
         // The frame record setjmp registers in; it unregisters when this function returns.
         body.insert(
             0,
-            "RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };".to_string(),
+            "volatile RtSjFrame _sjf __attribute__((cleanup(rt_sj_frame_end))) = { 0 };"
+                .to_string(),
         );
     }
     if let Some(push) = body.iter().position(|s| s.starts_with("rt_eh_frame_push(")) {
@@ -1457,16 +1495,17 @@ fn lift_function(
 }
 
 /// The labels a resumable function can be entered at: the return address of every call that
-/// pushes one (a call to a lifted function or through a pointer, not an API lowered in place).
-/// A program that switches stacks saves such an address and later jumps back to it, possibly
-/// on another stack, when no C frame that made the call is left.
+/// pushes one (a call to a lifted function or through a pointer, not an API lowered in place),
+/// and the decoded `saved_pcs`. The Go scheduler saves such an address and later jumps back to
+/// it, possibly on another stack, when no C frame that made the call is left.
 fn resume_labels(
     pe: &PeFile,
     insns: &BTreeMap<u32, Instruction>,
     iat_lowerings: &BTreeMap<u32, ResolvedImport>,
     iat_thunks: &BTreeMap<u32, &ResolvedImport>,
+    saved_pcs: &BTreeSet<u32>,
 ) -> Vec<u32> {
-    let labels: BTreeSet<u32> = insns
+    let mut labels: BTreeSet<u32> = insns
         .iter()
         .filter(|(_, i)| {
             i.mnemonic() == Mnemonic::Call
@@ -1476,7 +1515,26 @@ fn resume_labels(
         .map(|(&rva, i)| rva.saturating_add(i.len() as u32))
         .filter(|r| insns.contains_key(r))
         .collect();
+    if let (Some((&lo, _)), Some((&hi, _))) = (insns.first_key_value(), insns.last_key_value()) {
+        labels.extend(saved_pcs.range(lo..=hi).filter(|r| insns.contains_key(r)));
+    }
     labels.into_iter().collect()
+}
+
+/// The places in a Go module that the runtime jumps to other than return addresses:
+/// `runtime.goexit+1`, the return address `newproc` gives every goroutine's function, and each
+/// function's `CALL runtime.deferreturn`, where a recovered panic continues.
+fn go_saved_pcs(pe: &PeFile) -> BTreeSet<u32> {
+    let mut pcs = BTreeSet::new();
+    for f in &pe.go_funcs {
+        if f.deferreturn != 0 {
+            pcs.insert(f.entry_rva.saturating_add(f.deferreturn));
+        }
+        if f.name == "runtime.goexit" {
+            pcs.insert(f.entry_rva.saturating_add(1));
+        }
+    }
+    pcs
 }
 
 /// The entry of a resumable function: `at` names a resume point to continue at, or is 0 for
@@ -1589,6 +1647,7 @@ fn lift_instruction(
         iat_lowerings,
         iat_thunks,
         resumable,
+        ..
     } = *ctx;
     let next_rva = rva.saturating_add(instr.len() as u32);
     let m = instr.mnemonic();
@@ -3735,6 +3794,26 @@ fn write_reg(reg: Register, val: &str, out: &mut Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a near `jmp [rip + x]` makes a function an IAT thunk that call sites lower inline.
+    #[test]
+    fn far_indirect_jump_is_no_iat_thunk() {
+        // 0x1000: jmp qword [rip + 0xfa]; 0x1010: rex.w jmp fword [rip + 0xe9]. Both read 0x1100.
+        let mut code = vec![0xff, 0x25, 0xfa, 0x00, 0x00, 0x00];
+        code.resize(0x10, 0xcc);
+        code.extend_from_slice(&[0x48, 0xff, 0x2d, 0xe9, 0x00, 0x00, 0x00]);
+        let pe = insn_runs::tests::image_with_code(&code);
+        let first = |rva| BTreeMap::from([(rva, insn_runs::decode_at(&pe, rva).unwrap())]);
+        let near = DiscoveredFunction::new(&pe, 0x1000, &first(0x1000), BTreeSet::new());
+        assert_eq!(near.jmp_through, Some(0x1100));
+        assert!(
+            insn_runs::decode_at(&pe, 0x1010)
+                .unwrap()
+                .is_jmp_far_indirect()
+        );
+        let far = DiscoveredFunction::new(&pe, 0x1010, &first(0x1010), BTreeSet::new());
+        assert_eq!(far.jmp_through, None);
+    }
 
     /// The jump table reader skips a candidate for a jump when its leading entries say no
     /// reading can find a table there. That must never skip a table `recover_jump_table`

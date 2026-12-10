@@ -124,7 +124,17 @@ Rosettost translates the machine code a program contains when it is converted. C
 
 ### Code generated at run time
 
-JIT compilers (V8 and Node.js, LuaJIT, the .NET and Java runtimes, browser JavaScript engines) write machine code into memory and then run it. When a translated program calls or jumps into memory it made executable with `VirtualAlloc` or `VirtualProtect` (`PAGE_EXECUTE*`), whether it allocated that memory or it is a buffer in the program's own data, it stops with this message and exit code 125:
+JIT compilers (V8 and Node.js, LuaJIT, the .NET and Java runtimes, PCRE2's regex JIT, browser JavaScript engines) write machine code into memory and then run it. That code has no translation, so every translated program runs under Windows' dynamic code policy (`ProcessDynamicCodePolicy` with `ProhibitDynamicCode`), the policy Windows applies to hardened processes such as browser sandboxes:
+
+- `VirtualAlloc`, `VirtualAllocEx` and `VirtualProtect` refuse every `PAGE_EXECUTE*` protection with `ERROR_DYNAMIC_CODE_BLOCKED` (1655), and the memory keeps its old protection.
+- `GetProcessMitigationPolicy(ProcessDynamicCodePolicy)` reports `ProhibitDynamicCode`.
+- The first refusal prints one note on stderr:
+
+  ```text
+  [rosettost] note: the program asked for executable memory, which Windows' dynamic code policy (ProhibitDynamicCode) refuses; Rosettost applies it because code made at run time can't run
+  ```
+
+Programs that check for the policy, or whose JIT reports the failed allocation, fall back to interpreting: PCRE2's `pcre2_jit_compile` fails and its interpreter runs the pattern, as Notepad3 does for its hyperlink, color and occurrence highlighting. A program that executes code it generated anyway, through a file mapping viewed with `FILE_MAP_EXECUTE`, which the policy leaves alone, stops with this message and exit code 125:
 
 ```text
 [rosettost trap] the program called code at 0x... that it wrote into executable memory while running, as a JIT compiler does. Rosettost translates a program's code before it runs, so code made at run time can't run.
@@ -161,9 +171,29 @@ An x64 executable linked without relocations (`/fixed`, or an old MinGW build su
 
 The image only moves when nothing can be read in its old range, so that such a pointer faults: on a Mac the range is in the reserved low 4 GB, and elsewhere it has to be free, and the loader reserves it without access. When other memory holds it, the program stops at start, as before. On Linux the preferred base is free, so nothing moves. `ROSETTOST_TEST_MOVE_IMAGE=1` moves the image anyway, which the tests use to cover both cases.
 
-### Go programs
+## Go programs
 
-Go programs are refused for now. `inspect` reports them as `BLOCKED` (`go_runtime`) when the executable or a companion DLL has Go's build information record, and `convert` says why and names the DLL. The Go scheduler switches goroutines, and moves a goroutine to a larger stack when it grows, by jumping to a saved address in the middle of a function on another stack (`runtime.gogo`). A translated function can only be entered at its start, and its C frame lives on the host stack of the call that entered it, so there is nowhere to jump to. Supporting Go needs the lifter to generate resumable continuation points at call sites and to switch host stacks with the guest stack. Translated without this check, a Go 1.27 hello world got through the runtime's start-up and stopped at its first stack growth.
+x64 Go programs run. Rosettost recognizes one by the build information record every Go module carries (`inspect` lists it as `go_runtime`), and translates it resumable, as [Programs that switch stacks](stack.md#programs-that-switch-stacks) describes: the Go scheduler switches goroutines, and moves a goroutine to a larger stack when it grows, by jumping to a saved return address on another stack. The function table in every Go binary (`runtime.pclntab`) gives the translator all the functions, and the two kinds of address the runtime continues at that aren't return addresses: `runtime.goexit+1`, where every goroutine's function returns, and each function's `CALL runtime.deferreturn`, where a recovered panic continues.
+
+A Go program gets these defaults in its environment, unless the user set the variable. Child processes see them too, as they would see a variable the user set:
+
+| Variable | Default | Why |
+| --- | --- | --- |
+| `GODEBUG` | `asyncpreemptoff=1` | The runtime preempts a goroutine that runs too long by suspending its thread and changing its registers, and `SuspendThread` fails here with `ERROR_NOT_SUPPORTED`. Goroutines are still preempted at function calls. A loop without calls keeps its thread until it ends, and because the garbage collector's stop-the-world phases wait for it, every other goroutine waits too. |
+| `PATHEXT` | `;` | os/exec on Windows only starts a file whose extension `PATHEXT` lists, and Mac programs have none. With an empty list, `exec.Command("/bin/echo")` starts `/bin/echo`, and `exec.Command("echo")` finds it on the `PATH`. |
+| `USERPROFILE` | `$HOME`, as `C:\...` | `os.UserHomeDir` reads it. |
+| `APPDATA` and `LOCALAPPDATA` | `$HOME/Library/Application Support`, as `C:\...` | `os.UserConfigDir` and `os.UserCacheDir` read them, and programs that keep settings or a cache stop without them (restic with `%LocalAppData% is not defined`). It is the folder `SHGetFolderPath` gives for both. |
+
+Go reaches most Windows APIs through `LoadLibrary` and `GetProcAddress`, with names it keeps in Go strings, which have no terminator. For a Go program, Rosettost links every lowered API whose name appears anywhere in the image, the registry and GUI ones included: Go reads the time zone names and the MIME types from the registry, and a clipboard package looks up the user32 clipboard calls when it starts. Sockets work through overlapped Winsock calls (`WSARecv`, `WSASend`, `AcceptEx`, `ConnectEx`) completed on the I/O completion port Go's network poller waits on, and host names resolve, `localhost` included.
+
+These parts don't work yet:
+
+- ARM64 and x86 Go programs are refused, because only the x64 lifter generates resumable code.
+- Go programs built with Go before 1.18 are refused, because the translator reads the function table (`runtime.pclntab`) that Go 1.18 and later write to find where the runtime continues.
+- HTTPS: `crypto/x509` verifies certificates with the Windows chain engine (`CertGetCertificateChain`), which Rosettost doesn't have, so the program panics with `Failed to find CertGetCertificateChain procedure in crypt32.dll` when it first verifies a certificate.
+- A nil pointer dereference ends the program as an unhandled access violation instead of a Go panic, because a host `SIGSEGV` has no precise guest instruction (see [Exceptions](#exceptions)). An integer divided by zero panics as on Windows.
+- `AcceptEx` that also reads the first data and `ConnectEx` that also sends some fail with `WSAEOPNOTSUPP`. Go uses neither.
+- Translating a big Go program takes long. restic (40 MB) is about 600 MB of C, which took 16 minutes at the default `-O1` with three clang jobs on a busy 6-core Linux machine, and 4 minutes with `ROSETTOST_OPT_LEVEL=0`. rclone (86 MB) took 10 minutes at `-O0`.
 
 ## Milestones
 

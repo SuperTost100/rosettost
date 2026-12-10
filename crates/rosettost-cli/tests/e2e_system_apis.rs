@@ -635,7 +635,22 @@ fn registry_enumeration_and_trees() {
 #[test]
 fn shlwapi_paths_and_strings() {
     let tmp = fresh_dir("shlwapi");
-    let Some(bin) = build_fixture(&tmp, "glue_shlwapi_win64", &["-lshlwapi", "-lpathcch"]) else {
+    if !common::require_tool("x86_64-w64-mingw32-dlltool") {
+        return;
+    }
+    // StrCmpICA, as Notepad3 imports it: by ordinal.
+    let implib = tmp.join("libshlwapi_ord.a");
+    let status = Command::new("x86_64-w64-mingw32-dlltool")
+        .arg("-d")
+        .arg(repo_root().join("tests/fixtures/glue_shlwapi_ordinals.def"))
+        .arg("-l")
+        .arg(&implib)
+        .status()
+        .unwrap();
+    assert!(status.success(), "dlltool failed");
+    let implib = implib.to_string_lossy().into_owned();
+    let libs = [implib.as_str(), "-lshlwapi", "-lpathcch", "-lole32"];
+    let Some(bin) = build_fixture(&tmp, "glue_shlwapi_win64", &libs) else {
         return;
     };
     let work = tmp.join("work");

@@ -1,6 +1,6 @@
 //! Programs Rosettost can't translate ahead of time must fail with an explanation, not crash:
-//! code generated at run time (JIT compilers), packed executables and Go programs. Each fixture
-//! in `tests/fixtures/limit_*.c` is cross-compiled with MinGW.
+//! code generated at run time (JIT compilers), packed executables, and Go code without a Go
+//! function table. Each fixture in `tests/fixtures/limit_*.c` is cross-compiled with MinGW.
 
 mod common;
 
@@ -32,11 +32,15 @@ fn build_exe(dir: &Path, fixture: &str) -> Option<PathBuf> {
 
 /// Compiles a fixture with extra gcc arguments into `dir/out`.
 fn build(dir: &Path, fixture: &str, out: &str, args: &[&str]) -> Option<PathBuf> {
-    if !common::require_tool("x86_64-w64-mingw32-gcc") {
+    build_with("x86_64-w64-mingw32-gcc", dir, fixture, out, args)
+}
+
+fn build_with(cc: &str, dir: &Path, fixture: &str, out: &str, args: &[&str]) -> Option<PathBuf> {
+    if !common::require_tool(cc) {
         return None;
     }
     let path = dir.join(out);
-    let status = Command::new("x86_64-w64-mingw32-gcc")
+    let status = Command::new(cc)
         .args(["-O2", "-nostdlib"])
         .args(args)
         .arg(repo_root().join(format!("tests/fixtures/{fixture}.c")))
@@ -82,19 +86,34 @@ fn code_generated_at_run_time_stops_with_an_explanation() {
     let bin = tmp.join("jit");
     let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
     assert!(conv.status.success(), "convert failed: {}", text(&conv));
-    // Code in memory from VirtualAlloc, then in a buffer of the program's own data.
-    for args in [&[][..], &["static"][..]] {
+    // The dynamic code policy refuses executable memory from VirtualProtect and VirtualAlloc
+    // (exit 3 is ERROR_DYNAMIC_CODE_BLOCKED), with one note on stderr.
+    for args in [&[][..], &["alloc"][..]] {
         let run = Command::new(&bin).args(args).output().unwrap();
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(
-            run.status.code() == Some(125)
-                && stderr.contains("wrote into executable memory while running"),
+            run.status.code() == Some(3)
+                && stderr
+                    .matches("dynamic code policy (ProhibitDynamicCode)")
+                    .count()
+                    == 1,
             "{args:?}: exit {:?}, stderr: {stderr}",
             run.status.code()
         );
     }
+    // Code written into an executable file mapping, which the policy leaves alone, still stops
+    // with the explanation.
+    let run = Command::new(&bin).arg("mapping").output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.code() == Some(125)
+            && stderr.contains("wrote into executable memory while running"),
+        "mapping: exit {:?}, stderr: {stderr}",
+        run.status.code()
+    );
     // The explanation goes through the same trap as others, so the backtrace still comes.
     let run = Command::new(&bin)
+        .arg("mapping")
         .env("ROSETTOST_TRACE_CRASH", "1")
         .output()
         .unwrap();
@@ -102,6 +121,45 @@ fn code_generated_at_run_time_stops_with_an_explanation() {
     assert!(
         stderr.contains("wrote into executable memory") && stderr.lines().count() > 2,
         "{stderr}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn code_generated_at_run_time_stops_with_an_explanation_on_x86() {
+    let tmp = fresh_dir("jit_x86");
+    let Some(exe) = build_with(
+        "i686-w64-mingw32-gcc",
+        &tmp,
+        "limit_jit_win64",
+        "jit.exe",
+        &["-e", "_entry"],
+    ) else {
+        return;
+    };
+    let bin = tmp.join("jit");
+    let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&bin));
+    assert!(conv.status.success(), "convert failed: {}", text(&conv));
+    for args in [&[][..], &["alloc"][..]] {
+        let run = Command::new(&bin).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            run.status.code() == Some(3)
+                && stderr
+                    .matches("dynamic code policy (ProhibitDynamicCode)")
+                    .count()
+                    == 1,
+            "{args:?}: exit {:?}, stderr: {stderr}",
+            run.status.code()
+        );
+    }
+    let run = Command::new(&bin).arg("mapping").output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.code() == Some(125)
+            && stderr.contains("wrote into executable memory while running"),
+        "mapping: exit {:?}, stderr: {stderr}",
+        run.status.code()
     );
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -152,13 +210,17 @@ fn a_packer_section_name_alone_only_warns() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-/// A packed or Go companion DLL blocks the program too, and the message names the DLL.
+/// A packed companion DLL, or one with Go code but no Go function table, blocks the program
+/// too, and the message names the DLL.
 #[test]
-fn packed_and_go_dlls_are_named() {
+fn packed_and_tableless_go_dlls_are_named() {
     let tmp = fresh_dir("dlls");
     for (define, want) in [
         ("-DPACKED_DLL", "limitlib.dll is packed with UPX"),
-        ("-DGO_DLL", "limitlib.dll has Go code"),
+        (
+            "-DGO_DLL",
+            "Go 1.18 or later is needed (limitlib.dll has Go code)",
+        ),
     ] {
         let Some(_) = build(
             &tmp,
@@ -192,20 +254,24 @@ fn packed_and_go_dlls_are_named() {
 }
 
 #[test]
-fn go_programs_are_refused_with_the_reason() {
+fn go_programs_are_recognized_by_their_build_information() {
     let tmp = fresh_dir("go");
     let Some(exe) = build_exe(&tmp, "limit_go_marker_win64") else {
         return;
     };
+    // The record alone, without a Go function table, is refused with the reason. Real Go
+    // programs, which have both, run (e2e_go).
     let report = text(&rosettost(&["inspect"], &exe, None));
     assert!(
-        report.contains("go_runtime") && report.trim_end().ends_with("Status: BLOCKED"),
+        report.contains("go_runtime")
+            && report.contains("go_no_function_table")
+            && report.trim_end().ends_with("Status: BLOCKED"),
         "{report}"
     );
     let conv = rosettost(&["convert", "--host-binary"], &exe, Some(&tmp.join("go")));
     let msg = text(&conv);
     assert!(
-        !conv.status.success() && msg.contains("Go programs are not supported yet"),
+        !conv.status.success() && msg.contains("Go 1.18 or later is needed: no Go function table"),
         "{msg}"
     );
 

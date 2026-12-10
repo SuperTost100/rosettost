@@ -112,8 +112,9 @@ static size_t rt_ws_text(const void *s, bool s_wide, bool out_wide, size_t max_u
    c C d i u x X s S p and %%; no floating point and no '*'. In the narrow functions %s and %c
    take narrow arguments and %S and %C wide ones, the other way round in the wide functions, and
    h or l/w picks one explicitly. %p prints the pointer as zero-padded upper-case hex. An unknown
-   type prints its letter, as Wine's user32 does. A precision limits the characters a string
-   reads, so %.8s never reads a ninth. Returns the characters written without the terminator. */
+   type prints its letter and formatting goes on after it (glue_console_apps_win64.c checks
+   that "a%qb" gives "aqb"). A precision limits the characters a string reads, so %.8s never
+   reads a ninth. Returns the characters written without the terminator. */
 static int rt_wsprintf_core(void *dst, bool wide, const void *fmt, RtWsVa va) {
     /* Narrow output collects bytes in the same buffer. */
     uint16_t buf16[RT_WS_MAX];

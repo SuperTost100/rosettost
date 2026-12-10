@@ -82,6 +82,55 @@ static COLORREF draw_and_read(HICON h, int cx, int cy, UINT flags, COLORREF bg, 
     return c;
 }
 
+/* The calls Notepad3 makes on the window system: the uxtheme dark-mode exports (by ordinal), its
+   AppUserModelID, the composition attribute for dark title bars, and the property store. */
+HTHEME WINAPI OpenNcThemeData(HWND hwnd, LPCWSTR classes);
+void WINAPI RefreshImmersiveColorPolicyState(void);
+BOOL WINAPI GetIsImmersiveColorUsingHighContrast(int mode);
+BOOL WINAPI ShouldAppsUseDarkMode(void);
+BOOL WINAPI AllowDarkModeForWindow(HWND hwnd, BOOL allow);
+int WINAPI SetPreferredAppMode(int mode);
+void WINAPI FlushMenuThemes(void);
+BOOL WINAPI IsDarkModeAllowedForWindow(HWND hwnd);
+typedef struct { DWORD Attrib; PVOID pvData; SIZE_T cbData; } RtWcaData;
+BOOL WINAPI SetWindowCompositionAttribute(HWND hwnd, RtWcaData *data);
+static void dark_mode_and_shell(void) {
+    HWND h = CreateWindowExW(0, L"STATIC", L"dm", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_inst, NULL);
+    RefreshImmersiveColorPolicyState();
+    FlushMenuThemes();
+    check("dark_mode_off", !ShouldAppsUseDarkMode() && !GetIsImmersiveColorUsingHighContrast(0) && OpenNcThemeData(h, L"ScrollBar") == NULL);
+    check("preferred_app_mode", SetPreferredAppMode(1) == 0 && SetPreferredAppMode(0) == 1);
+    check("allow_dark_mode_for_window", !IsDarkModeAllowedForWindow(h) && AllowDarkModeForWindow(h, TRUE) && IsDarkModeAllowedForWindow(h)
+          && AllowDarkModeForWindow(h, FALSE) && !IsDarkModeAllowedForWindow(h));
+    /* The permission belongs to the window: it ends with it, and any number of windows hold one. */
+    static HWND many[80];
+    BOOL all = TRUE;
+    for (int i = 0; i < 80; i++) {
+        many[i] = CreateWindowExW(0, L"STATIC", L"dm", WS_POPUP, 0, 0, 10, 10, NULL, NULL, g_inst, NULL);
+        all = all && many[i] && AllowDarkModeForWindow(many[i], TRUE);
+    }
+    for (int i = 0; i < 80; i++) all = all && IsDarkModeAllowedForWindow(many[i]);
+    for (int i = 0; i < 80; i++) DestroyWindow(many[i]);
+    check("dark_mode_per_window", all && !IsDarkModeAllowedForWindow(many[0]) && !IsDarkModeAllowedForWindow(many[79]));
+    BOOL dark = FALSE;
+    RtWcaData d = { 26, &dark, sizeof dark };
+    check("composition_light_colors", SetWindowCompositionAttribute(h, &d));
+    dark = TRUE;
+    SetLastError(0);
+    check("composition_dark_refused", !SetWindowCompositionAttribute(h, &d) && GetLastError() == ERROR_NOT_SUPPORTED);
+    check("lock_set_foreground", LockSetForegroundWindow(LSFW_LOCK) && LockSetForegroundWindow(LSFW_UNLOCK) && !LockSetForegroundWindow(7));
+    PWSTR id = NULL;
+    check("app_user_model_id_unset", GetCurrentProcessExplicitAppUserModelID(&id) == E_FAIL && id == NULL);
+    check("app_user_model_id", SetCurrentProcessExplicitAppUserModelID(L"Rosettost.Demo") == S_OK
+          && GetCurrentProcessExplicitAppUserModelID(&id) == S_OK && id && wseq(id, L"Rosettost.Demo"));
+    CoTaskMemFree(id);
+    void *store = (void *)1;
+    static const GUID iid_unknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    check("property_store_for_window", SHGetPropertyStoreForWindow(h, &iid_unknown, &store) == E_NOINTERFACE && store == NULL);
+    InitMUILanguage(0x0407);
+    DestroyWindow(h);
+}
+
 static void icons(void) {
     /* LoadIcon: the 32 x 32 image (green: opaque left half, alpha 128 right half), shared */
     HICON a = LoadIconW(g_inst, MAKEINTRESOURCEW(IDI_SIZES));
@@ -264,6 +313,44 @@ static OPENFILENAMEW ofn_w(WCHAR *buf, DWORD cap, DWORD flags) {
     o.Flags = flags;
     buf[0] = 0;
     return o;
+}
+
+/* GetRandomRgn(CLIPRGN) gives the clip region the app selected, as GetClipRgn does, not its
+   intersection with the visible region, and 0 when there is none. */
+#ifndef CLIPRGN
+#define CLIPRGN 1 /* MinGW's wingdi.h only defines SYSRGN */
+#endif
+static void clip_regions(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bm = CreateBitmap(40, 40, 1, 32, NULL);
+    HGDIOBJ old = SelectObject(dc, bm);
+    HRGN got = CreateRectRgn(0, 0, 1, 1);
+    check("cliprgn_none", GetRandomRgn(dc, got, CLIPRGN) == 0);
+    HRGN clip = CreateRectRgn(30, 30, 60, 60);
+    SelectClipRgn(dc, clip);
+    RECT box = {0, 0, 0, 0};
+    int n = GetRandomRgn(dc, got, CLIPRGN);
+    GetRgnBox(got, &box);
+    check("cliprgn_is_the_selected_region", n == 1 && box.left == 30 && box.top == 30 && box.right == 60 && box.bottom == 60);
+    /* A first RGN_DIFF on a DC without a clip starts from the device: the bitmap's bounds. */
+    SelectClipRgn(dc, NULL);
+    HRGN empty = CreateRectRgn(0, 0, 0, 0);
+    ExtSelectClipRgn(dc, empty, RGN_DIFF);
+    n = GetRandomRgn(dc, got, CLIPRGN);
+    GetRgnBox(got, &box);
+    check("cliprgn_diff_is_the_bitmap", n == 1 && box.left == 0 && box.top == 0 && box.right == 40 && box.bottom == 40);
+    /* IntersectClipRect on a DC without a clip takes the rectangle as it is. */
+    SelectClipRgn(dc, NULL);
+    IntersectClipRect(dc, -10, -10, 50, 50);
+    n = GetClipRgn(dc, got);
+    GetRgnBox(got, &box);
+    check("cliprgn_intersect_is_the_rect", n == 1 && box.left == -10 && box.top == -10 && box.right == 50 && box.bottom == 50);
+    DeleteObject(empty);
+    DeleteObject(clip);
+    DeleteObject(got);
+    SelectObject(dc, old);
+    DeleteObject(bm);
+    DeleteDC(dc);
 }
 
 static void dialogs(void) {
@@ -542,8 +629,10 @@ void entry(void) {
     icons();
     icon_files();
     bitmaps();
+    dark_mode_and_shell();
     strings();
     dialogs();
+    clip_regions();
     shell();
     windowed();
     finish("gui_res");

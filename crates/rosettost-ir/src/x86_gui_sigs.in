@@ -29,6 +29,7 @@
     ("rt_api_create_caret", "h,h,i,i>u"),
     ("rt_api_create_compatible_bitmap", "h,i,i>h"),
     ("rt_api_create_compatible_dc", "h>h"),
+    ("rt_api_create_dc_a", "s,s,s,a>h"),
     ("rt_api_create_dialog_param_a", "m,so,h,cb,i>h"),
     ("rt_api_create_dialog_param_w", "m,wo,h,cb,i>h"),
     ("rt_api_create_dib_section", "h,a,u,po,h,u>h"),
@@ -300,4 +301,5 @@
     ("rt_api_unregister_class_w", "wo,m>u"),
     ("rt_api_update_colors", "h>u"),
     ("rt_api_update_window", "h>u"),
+    ("rt_api_window_from_dc", "h>h"),
 ]

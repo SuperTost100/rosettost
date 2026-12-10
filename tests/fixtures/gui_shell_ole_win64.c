@@ -155,6 +155,32 @@ static void test_crack_url(void) {
 }
 
 /* ---- GUIDs ---- */
+/* The desktop is the root of the shell namespace: its location is the empty item ID list, whose
+   path is the desktop folder. */
+static void test_desktop_location(void) {
+    LPITEMIDLIST desk = NULL;
+    check_hr("folderlocation_desktop", SHGetFolderLocation(NULL, CSIDL_DESKTOP, NULL, 0, &desk), S_OK);
+    check("desktop_is_empty_id_list", desk && desk->mkid.cb == 0);
+    /* The test sets HOME; its Desktop is HOME's Windows path plus \Desktop, C:\Desktop for "/" */
+    static WCHAR from_pidl[MAX_PATH], want[MAX_PATH];
+    static char home[MAX_PATH];
+    DWORD hn = GetEnvironmentVariableA("HOME", home, MAX_PATH);
+    while (hn && home[hn - 1] == '/') hn--;
+    int i = 0;
+    want[i++] = 'C'; want[i++] = ':';
+    for (DWORD k = 0; k < hn; k++) want[i++] = home[k] == '/' ? '\\' : (WCHAR)home[k];
+    want[i] = 0;
+    wcat(want, L"\\Desktop");
+    from_pidl[0] = 0;
+    if (desk) SHGetPathFromIDListW(desk, from_pidl);
+    check_w("desktop_id_list_path", from_pidl, want);
+    CoTaskMemFree(desk);
+    desk = NULL;
+    check_hr("special_folderlocation_desktop", SHGetSpecialFolderLocation(NULL, CSIDL_DESKTOP, &desk), S_OK);
+    check("special_desktop_is_empty", desk && desk->mkid.cb == 0);
+    CoTaskMemFree(desk);
+}
+
 static void test_guids(void) {
     static const GUID g = { 0x6B29FC40, 0xCA47, 0x1067, { 0xB3, 0x1D, 0x00, 0xDD, 0x01, 0x06, 0x62, 0xDA } };
     WCHAR b[64];
@@ -221,6 +247,134 @@ static int fileop(UINT func, const WCHAR *from, const WCHAR *to, FILEOP_FLAGS fl
     op.pTo = to ? t : NULL;
     op.fFlags = flags | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
     return SHFileOperationW(&op);
+}
+
+/* Draws image i of il at (0, 0) of the 32x32 DIB px selected into dc, over a fill color. */
+static void draw_cell(HIMAGELIST il, int i, HDC dc, DWORD *px) {
+    for (int k = 0; k < 32 * 32; k++) px[k] = 0x00123456u;
+    ImageList_Draw(il, i, dc, 0, 0, ILD_NORMAL);
+    GdiFlush();
+}
+static HDC new_dib_dc(DWORD **px, HBITMAP *bm) {
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO bi;
+    zero(&bi, sizeof bi);
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader;
+    bi.bmiHeader.biWidth = 32;
+    bi.bmiHeader.biHeight = -32;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    *px = NULL;
+    *bm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)px, NULL, 0);
+    SelectObject(dc, *bm);
+    return dc;
+}
+static DWORD sysil_attr_index(const WCHAR *name, UINT flags) {
+    SHFILEINFOW f;
+    zero(&f, sizeof f);
+    if (!SHGetFileInfoW(name, FILE_ATTRIBUTE_NORMAL, &f, sizeof f, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | flags)) return (DWORD)-1;
+    return (DWORD)f.iIcon;
+}
+/* Looks up file types the list hasn't seen yet, which appends to both lists. */
+static volatile LONG g_sysil_adding;
+static DWORD WINAPI sysil_adder(void *arg) {
+    (void)arg;
+    WCHAR name[32];
+    for (int k = 0; k < 600; k++) {
+        wsprintfW(name, L"f.grow%d", k);
+        sysil_attr_index(name, 0);
+    }
+    InterlockedExchange(&g_sysil_adding, 0);
+    return 0;
+}
+
+/* The system image list: SHGetFileInfo(SHGFI_SYSICONINDEX) returns the process's small or large
+   list and the item's index in it, the same in both and the same for items of one kind, as file
+   managers such as 7-Zip's use it for their list views. */
+static void test_system_image_list(void) {
+    make_file(L"sysil_a.txt", "a");
+    make_file(L"sysil_b.txt", "b");
+    static WCHAR a[MAX_PATH], b[MAX_PATH];
+    in_dir(a, L"sysil_a.txt");
+    in_dir(b, L"sysil_b.txt");
+    /* the first lookup finds one image-list slot free, too few for both lists; once more are free,
+       lookups work */
+    static HIMAGELIST fill[1100];
+    int nfill = 0;
+    while (nfill < 1100 && (fill[nfill] = ImageList_Create(1, 1, ILC_COLOR32, 1, 1))) nfill++;
+    if (nfill) ImageList_Destroy(fill[--nfill]);
+    static SHFILEINFOW fp, fi;
+    zero(&fp, sizeof fp);
+    SHGetFileInfoW(a, 0, &fp, sizeof fp, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    while (nfill) ImageList_Destroy(fill[--nfill]);
+    static SHFILEINFOW fa, fb, fd, fl, fv;
+    zero(&fa, sizeof fa); zero(&fb, sizeof fb); zero(&fd, sizeof fd); zero(&fl, sizeof fl); zero(&fv, sizeof fv);
+    HIMAGELIST small = (HIMAGELIST)SHGetFileInfoW(a, 0, &fa, sizeof fa, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST small2 = (HIMAGELIST)SHGetFileInfoW(b, 0, &fb, sizeof fb, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST small3 = (HIMAGELIST)SHGetFileInfoW(g_dir, 0, &fd, sizeof fd, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
+    HIMAGELIST large = (HIMAGELIST)SHGetFileInfoW(a, 0, &fl, sizeof fl, SHGFI_SYSICONINDEX);
+    HIMAGELIST virt = (HIMAGELIST)SHGetFileInfoW(L"nowhere.txt", FILE_ATTRIBUTE_NORMAL, &fv, sizeof fv,
+                                                SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES);
+    check("sysil_small", small != NULL && small2 == small && small3 == small && virt == small && large != NULL && large != small);
+    int cx = 0, cy = 0, lx = 0, ly = 0;
+    check("sysil_sizes", ImageList_GetIconSize(small, &cx, &cy) && cx == GetSystemMetrics(SM_CXSMICON) && cy == GetSystemMetrics(SM_CYSMICON) &&
+                             ImageList_GetIconSize(large, &lx, &ly) && lx == GetSystemMetrics(SM_CXICON));
+    check("sysil_same_kind_same_index", fa.iIcon == fb.iIcon && fv.iIcon == fa.iIcon && fl.iIcon == fa.iIcon);
+    check("sysil_folder_differs", fd.iIcon != fa.iIcon);
+    check_num("sysil_indexes_in_list", ImageList_GetImageCount(small) > fa.iIcon && ImageList_GetImageCount(small) > fd.iIcon &&
+              ImageList_GetImageCount(large) == ImageList_GetImageCount(small), (unsigned)ImageList_GetImageCount(small));
+    /* asking for the icon too keeps the index */
+    zero(&fi, sizeof fi);
+    SHGetFileInfoW(g_dir, 0, &fi, sizeof fi, SHGFI_SYSICONINDEX | SHGFI_ICON | SHGFI_SMALLICON);
+    check_num("sysil_icon_keeps_index", fi.iIcon == fd.iIcon && fi.hIcon != NULL, (unsigned)fi.iIcon);
+    if (fi.hIcon) DestroyIcon(fi.hIcon);
+    /* the type comes from the last path component, whichever slash ends the folder */
+    DWORD s1 = sysil_attr_index(L"more.files\\noext", SHGFI_SMALLICON), s2 = sysil_attr_index(L"more.files/noext", SHGFI_SMALLICON);
+    check_num("sysil_last_component", s1 != (DWORD)-1 && s1 == s2 && s2 == sysil_attr_index(L"plain", SHGFI_SMALLICON), s2);
+    /* the icon draws */
+    static DWORD ref[32 * 32];
+    DWORD *px;
+    HBITMAP bm;
+    HDC dc = new_dib_dc(&px, &bm);
+    draw_cell(small, fd.iIcon, dc, px);
+    int changed = 0;
+    for (int i = 0; i < 32 * 32; i++) if ((px[i] & 0xFFFFFFu) != 0x00123456u) changed++;
+    check_num("sysil_icon_draws", changed > 20, (unsigned)changed);
+    /* attribute-only lookups (7-Zip's) show the type's icon, where the host has file types */
+    if (!GetEnvironmentVariableW(L"ROSETTOST_TEST_NO_ASSOC", NULL, 0)) {
+        draw_cell(small, (int)sysil_attr_index(L"pic.png", SHGFI_SMALLICON), dc, px);
+        for (int i = 0; i < 32 * 32; i++) ref[i] = px[i];
+        draw_cell(small, (int)sysil_attr_index(L"doc.rtf", SHGFI_SMALLICON), dc, px);
+        check("sysil_type_icons_by_extension", bytes_differ(ref, px, sizeof ref));
+    }
+    /* a type whose icon can't be made in one size is added to neither list, and the next ones
+       still get the same index in both */
+    static HICON icons[8300];
+    BYTE andb[4] = {0xFF, 0xFF, 0xFF, 0xFF}, xorb[4] = {0, 0, 0, 0};
+    int nic = 0;
+    while (nic < 8300 && (icons[nic] = CreateIcon(NULL, 1, 1, 1, 1, andb, xorb))) nic++;
+    if (nic) DestroyIcon(icons[--nic]);
+    sysil_attr_index(L"x.sysilfull", SHGFI_SMALLICON);
+    while (nic) DestroyIcon(icons[--nic]);
+    DWORD next = sysil_attr_index(L"x.sysilnext", SHGFI_SMALLICON);
+    check_num("sysil_counts_stay_equal", next != (DWORD)-1 && ImageList_GetImageCount(small) == ImageList_GetImageCount(large) &&
+              (int)next < ImageList_GetImageCount(small), next);
+    /* drawing from the list while another thread grows it */
+    draw_cell(large, fd.iIcon, dc, px);
+    for (int i = 0; i < 32 * 32; i++) ref[i] = px[i];
+    g_sysil_adding = 1;
+    HANDLE t = CreateThread(NULL, 0, sysil_adder, NULL, 0, NULL);
+    int draws = 0, wrong = 0;
+    while (g_sysil_adding) {
+        draw_cell(large, fd.iIcon, dc, px);
+        draws++;
+        if (bytes_differ(ref, px, sizeof ref)) wrong++;
+    }
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    check_num("sysil_draws_while_growing", t && draws > 0 && wrong == 0, (unsigned)wrong);
+    DeleteDC(dc);
+    DeleteObject(bm);
 }
 
 static void test_file_operations(void) {
@@ -621,6 +775,28 @@ static HWND make_window(const WCHAR *cls, WNDPROC proc, DWORD style, HWND owner,
     return CreateWindowExW(0, cls, L"w", style, x, 100, 300, 200, owner, NULL, GetModuleHandleW(NULL), NULL);
 }
 
+static DWORD WINAPI desktop_worker(LPVOID go) { WaitForSingleObject((HANDLE)go, 5000); return 0; }
+
+/* The thread's desktop, "Default" in WinSta0, as MFC asks for it at startup. */
+static void test_thread_desktop(void) {
+    HDESK d = GetThreadDesktop(GetCurrentThreadId());
+    static WCHAR name[64], type[64];
+    DWORD need = 0;
+    check("thread_desktop", d != NULL && GetUserObjectInformationW(d, UOI_NAME, name, sizeof name, &need) && wseq(name, L"Default") &&
+                                GetUserObjectInformationW(d, UOI_TYPE, type, sizeof type, &need) && wseq(type, L"Desktop"));
+    SetLastError(0);
+    check_num("thread_desktop_bad_thread", GetThreadDesktop(0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, GetLastError());
+    /* a worker has the desktop while it runs, and its ID names no thread once it has ended */
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    DWORD tid = 0;
+    HANDLE t = CreateThread(NULL, 0, desktop_worker, go, 0, &tid);
+    check("thread_desktop_worker", t && GetThreadDesktop(tid) == d);
+    SetEvent(go);
+    if (t) { WaitForSingleObject(t, 5000); CloseHandle(t); }
+    CloseHandle(go);
+    check("thread_desktop_ended_thread", GetThreadDesktop(tid) == NULL);
+}
+
 static void test_windows(HWND main) {
     HMENU bar = CreateMenu();
     AppendMenuW(bar, MF_STRING, 1, L"&File");
@@ -730,6 +906,45 @@ static ULONG STDMETHODCALLTYPE tu_addref(IUnknown *u) { return ++((TestUnk *)u)-
 static ULONG STDMETHODCALLTYPE tu_release(IUnknown *u) { return --((TestUnk *)u)->refs; }
 static IUnknownVtbl g_tu_vtbl = { tu_qi, tu_addref, tu_release };
 
+/* EnumProps and EnumPropsEx: every property once, string properties by name and integer atoms
+   as atoms; the callback may stop the walk, and a window without properties gives -1. The LCL
+   walks a window's properties when it destroys the window. */
+static int g_props_seen, g_props_sum;
+static BOOL CALLBACK enum_props_w(HWND h, LPCWSTR name, HANDLE data) {
+    (void)h;
+    g_props_seen++;
+    if (IS_INTRESOURCE(name)) { if ((ULONG_PTR)name == 0x1234) g_props_sum += (int)(INT_PTR)data * 100; }
+    else if (wseq(name, L"alpha") || wseq(name, L"beta")) g_props_sum += (int)(INT_PTR)data;
+    return TRUE;
+}
+static BOOL CALLBACK enum_props_a(HWND h, LPCSTR name, HANDLE data) {
+    (void)h; (void)data;
+    if (!IS_INTRESOURCE(name) && name[0] == 'a' && name[1] == 'l' && name[5] == 0) g_props_seen += 10;
+    return TRUE;
+}
+static BOOL CALLBACK enum_props_stop(HWND h, LPWSTR name, HANDLE data, ULONG_PTR param) {
+    (void)h; (void)name; (void)data;
+    g_props_seen++;
+    return param == 7 ? FALSE : TRUE;
+}
+static void test_enum_props(HWND main) {
+    HWND w = make_window(L"RtProps", DefWindowProcW, WS_POPUP, main, 40);
+    check("enum_props_none", EnumPropsW(w, enum_props_w) == -1);
+    SetPropW(w, L"alpha", (HANDLE)1);
+    SetPropW(w, L"beta", (HANDLE)2);
+    SetPropW(w, MAKEINTRESOURCEW(0x1234), (HANDLE)3);
+    g_props_seen = g_props_sum = 0;
+    check_num("enum_props_w", EnumPropsW(w, enum_props_w) == TRUE && g_props_seen == 3 && g_props_sum == 303, (unsigned)(g_props_seen * 1000 + g_props_sum));
+    g_props_seen = 0;
+    check_num("enum_props_a_names", EnumPropsA(w, enum_props_a) == TRUE && g_props_seen == 10, (unsigned)g_props_seen);
+    g_props_seen = 0;
+    check_num("enum_props_ex_stops", EnumPropsExW(w, enum_props_stop, 7) == FALSE && g_props_seen == 1, (unsigned)g_props_seen);
+    RemovePropW(w, L"alpha");
+    RemovePropW(w, L"beta");
+    RemovePropW(w, MAKEINTRESOURCEW(0x1234));
+    DestroyWindow(w);
+}
+
 static void test_drag_drop(HWND main) {
     TestTarget tt;
     zero(&tt, sizeof tt);
@@ -829,7 +1044,11 @@ static void test_drag_drop(HWND main) {
     /* SHAutoComplete needs the AutoComplete COM class, which is not registered */
     HWND edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD, 0, 0, 100, 20, main, NULL, GetModuleHandleW(NULL), NULL);
     check_hr("shautocomplete_no_class", SHAutoComplete(edit, SHACF_FILESYSTEM), REGDB_E_CLASSNOTREG);
+    /* the last OleUninitialize closes the apartment and releases its message filter */
+    TestUnk filter = { { &g_tu_vtbl }, 1 };
+    check_hr("message_filter", CoRegisterMessageFilter((LPMESSAGEFILTER)&filter.u, NULL), S_OK);
     OleUninitialize();
+    check_num("message_filter_released_by_oleuninitialize", filter.refs == 1, (unsigned long)filter.refs);
     check_hr("shautocomplete_without_com", SHAutoComplete(edit, SHACF_FILESYSTEM), CO_E_NOTINITIALIZED);
     DestroyWindow(edit);
 }
@@ -930,8 +1149,10 @@ void entry(void) {
         if (wstarts(p, L"--child")) ExitProcess(7);
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     GetCurrentDirectoryW(MAX_PATH, g_dir);
+    test_thread_desktop();
     test_wsprintf();
     test_crack_url();
+    test_desktop_location();
     test_guids();
     test_file_operations();
     test_shell_folder();
@@ -939,8 +1160,10 @@ void entry(void) {
     test_frame_controls();
     HWND main = make_window(L"RtMain", main_proc, WS_OVERLAPPEDWINDOW | WS_VISIBLE, NULL, 100);
     test_windows(main);
+    test_enum_props(main);
     test_drag_drop(main);
     test_system();
+    test_system_image_list();
     DestroyWindow(main);
     finish("gui_shell_ole");
 }

@@ -14,6 +14,10 @@
    on them; the content view registers for file URLs. In tests, ROSETTOST_TEST_DROP_FILES (host
    paths separated by '|') makes DragAcceptFiles post one such drop at client point (10, 20). */
 
+#if defined(__APPLE__) && defined(__OBJC__)
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#endif
+
 #define RT_S_OK_HR 0x00000000u
 #define RT_S_FALSE_HR 0x00000001u
 #define RT_E_FAIL_HR 0x80004005u
@@ -468,19 +472,23 @@ static uint32_t rt_drag_query_file(uint64_t hdrop, uint32_t idx, void *buf, uint
 #define RT_SHGFI_PIDL 0x8u
 #define RT_SHGFI_USEFILEATTRIBUTES 0x10u
 
-/* The generic icon for a file or folder, at size s. */
-static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, int s) {
+/* The icon for a file or folder at size s: the file's own when it exists, else its type's from
+   the extension of `name`, else the generic one. */
+static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, const char *name, int s) {
     RtIcon *ic = NULL;
 #ifdef __APPLE__
     @autoreleasepool {
         NSImage *im = nil;
+        const char *dot = dir ? NULL : strrchr(name, '.');
+        UTType *ut = (dot && dot[1]) ? [UTType typeWithFilenameExtension:[NSString stringWithUTF8String:dot + 1]] : nil;
         if (exists) im = [[NSWorkspace sharedWorkspace] iconForFile:[NSString stringWithUTF8String:host]];
         else if (dir) im = [NSImage imageNamed:NSImageNameFolder];
+        else if (ut && ![ut isDynamic]) im = [[NSWorkspace sharedWorkspace] iconForContentType:ut];
         else im = [[NSImage alloc] initWithContentsOfFile:@"/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericDocumentIcon.icns"];
         ic = rt_icon_from_nsimage(im, s, s);
     }
 #else
-    (void)host; (void)exists;
+    (void)host; (void)exists; (void)name;
 #endif
     if (!ic) {
         /* a page or a folder in plain colors */
@@ -498,12 +506,13 @@ static uint64_t rt_shell_icon(const char *host, bool exists, bool dir, int s) {
     return rt_icon_register(ic);
 }
 
+static int rt_sys_image_index(const char *host, bool exists, bool dir, const char *name, uint64_t *small, uint64_t *large);
+
 static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sfi, uint32_t cb, uint32_t flags, bool wide) {
     uint16_t *wpath = (flags & RT_SHGFI_PIDL) ? rt_pidl_dup_path((const uint8_t *)(uintptr_t)path_p) : (path_p ? rt_arg_wstr(path_p, wide) : NULL);
     if (!wpath) { g_last_error = 87; return 0; }
-    if (flags & (RT_SHGFI_SYSICONINDEX | RT_SHGFI_EXETYPE)) {
-        /* shortcut: there is no system image list (comctl32 image lists of shell icons) and no
-           executable-type probe; both requests fail until an app needs them */
+    if (flags & RT_SHGFI_EXETYPE) {
+        /* shortcut: no executable-type probe; the request fails until an app needs it */
         free(wpath);
         g_last_error = 50; /* ERROR_NOT_SUPPORTED */
         return 0;
@@ -520,14 +529,27 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
     bool exists = mapped && !use_attrs && stat(host, &st) == 0;
     if (!this_pc && !use_attrs && !exists) { free(p8); g_last_error = 2; return 0; }
     bool dir = this_pc || (use_attrs ? (attrs & 0x10u) != 0 : S_ISDIR(st.st_mode));
-    const char *base = strrchr(p8, '\\');
-    base = this_pc ? "This PC" : (base && base[1]) ? base + 1 : p8;
+    /* the last component, after either slash as PathFindFileName finds it */
+    const char *base = p8;
+    for (const char *q = p8; *q; q++)
+        if ((*q == '\\' || *q == '/') && q[1]) base = q + 1;
+    if (this_pc) base = "This PC";
+    uint64_t result = 1;
+    if (flags & RT_SHGFI_SYSICONINDEX) {
+        /* the system image list's handle, small or large, and the item's index in it */
+        uint64_t small = 0, large = 0;
+        int32_t idx = rt_sys_image_index(host, exists, dir, base, &small, &large);
+        if (idx < 0) { free(p8); return 0; }
+        result = (flags & RT_SHGFI_SMALLICON) ? small : large;
+        if (sfi) memcpy(sfi + 8, &idx, 4);
+    }
     if (sfi) {
         if (flags & RT_SHGFI_ICON) {
             int s = (flags & RT_SHGFI_SMALLICON) ? rt_sys_metric(49) : rt_sys_metric(11);
-            uint64_t hi = rt_shell_icon(host, exists, dir, s);
+            uint64_t hi = rt_shell_icon(host, exists, dir, base, s);
             int32_t zero = 0;
-            memcpy(sfi, &hi, 8); memcpy(sfi + 8, &zero, 4);
+            memcpy(sfi, &hi, 8);
+            if (!(flags & RT_SHGFI_SYSICONINDEX)) memcpy(sfi + 8, &zero, 4);
         }
         if (flags & RT_SHGFI_DISPLAYNAME) {
             char disp[1024];
@@ -577,7 +599,7 @@ static uint64_t rt_sh_get_file_info(uint64_t path_p, uint32_t attrs, uint8_t *sf
         }
     }
     free(p8);
-    return 1;
+    return result;
 }
 
 /* SHCreateDirectoryEx: the folder and the ones above it. Returns a Win32 error code. */
@@ -766,6 +788,11 @@ RT_GUI_API(rt_api_sh_get_known_folder_path) {
 static uint32_t rt_sh_folder_location(int csidl, uint64_t *out) {
     if (!out) return RT_E_INVALIDARG_HR;
     *out = 0;
+    if ((csidl & 0xFF) == 0) { /* CSIDL_DESKTOP: the namespace root, the empty item ID list */
+        uint8_t *root = (uint8_t *)(uintptr_t)rt_win_heap_alloc(8, 2);
+        *out = (uint64_t)(uintptr_t)root;
+        return root ? RT_S_OK_HR : RT_E_OUTOFMEMORY_HR;
+    }
     if ((csidl & 0xFF) == 0x11) { /* CSIDL_DRIVES */
         *out = rt_pidl_from_win(k_this_pc);
         return *out ? RT_S_OK_HR : RT_E_OUTOFMEMORY_HR;
@@ -1048,3 +1075,42 @@ RT_GUI_API(rt_api_drag_query_point) {
     GRET(!nc);
 }
 RT_GUI_API(rt_api_drag_finish) { rt_gui_global_free(GA(0)); }
+
+/* ---- the process's AppUserModelID ----
+   SetCurrentProcessExplicitAppUserModelID keeps the ID, and GetCurrent... returns a
+   CoTaskMemAlloc'd copy (E_FAIL before one is set, as on Windows). */
+static uint16_t *g_app_user_model_id;
+static uint32_t rt_set_app_user_model_id(const uint16_t *id) {
+    if (!id || !id[0] || rt_wcslen16(id) > 128) return RT_E_INVALIDARG_HR;
+    uint16_t *copy = rt_gui_wdup(id, -1);
+    if (!copy) return RT_E_OUTOFMEMORY_HR;
+    rt_wnd_lock();
+    uint16_t *old = g_app_user_model_id;
+    g_app_user_model_id = copy;
+    rt_wnd_unlock();
+    free(old);
+    return RT_S_OK_HR;
+}
+static uint32_t rt_get_app_user_model_id(uint64_t *out) {
+    if (!out) return RT_E_INVALIDARG_HR;
+    *out = 0;
+    rt_wnd_lock();
+    uint32_t hr = RT_E_FAIL_HR;
+    if (g_app_user_model_id) {
+        size_t n = rt_wcslen16(g_app_user_model_id);
+        uint16_t *r = (uint16_t *)(uintptr_t)rt_win_heap_alloc(0, (n + 1) * 2);
+        if (r) { memcpy(r, g_app_user_model_id, (n + 1) * 2); *out = (uint64_t)(uintptr_t)r; hr = RT_S_OK_HR; }
+        else hr = RT_E_OUTOFMEMORY_HR;
+    }
+    rt_wnd_unlock();
+    return hr;
+}
+
+RT_GUI_API(rt_api_set_current_process_explicit_app_user_model_id) { GRET(rt_set_app_user_model_id((const uint16_t *)GP(0))); }
+RT_GUI_API(rt_api_get_current_process_explicit_app_user_model_id) { GRET(rt_get_app_user_model_id((uint64_t *)GP(0))); }
+/* SHGetPropertyStoreForWindow(hwnd, riid, ppv): the taskbar reads a window's relaunch and
+   grouping properties from this store. The Dock has no such properties, so there is no store. */
+RT_GUI_API(rt_api_sh_get_property_store_for_window) {
+    if (GP(2)) memset(GP(2), 0, 8);
+    GRET(rt_wnd(GA(0)) ? RT_E_NOINTERFACE_HR : RT_E_INVALIDARG_HR);
+}

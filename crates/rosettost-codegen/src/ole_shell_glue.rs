@@ -143,6 +143,66 @@ static uint32_t rt_variant_clear(CpuState *c, uint64_t v) {
     return RT_S_OK;
 }
 
+/* PropVariantClear(pvar): frees what the PROPVARIANT owns, then zeroes it. Beyond VARIANT's types
+   it holds CoTaskMemAlloc'd strings, CLSIDs, blobs and clipboard data, stream and storage
+   objects, and counted vectors (VT_VECTOR) of them. A NULL pointer is fine, and an array or a type
+   PROPVARIANT doesn't have is refused with DISP_E_BADVARTYPE and left as it is. */
+static void rt_propvariant_free_elem(CpuState *c, uint16_t t, uint64_t at) {
+    if (t == RT_VT_BSTR) rt_bstr_free(RT_OLE_RDP(at));
+    else if (t == 30 || t == 31 || t == 72) { uint64_t p = RT_OLE_RDP(at); if (p) RT_OLE_FREE(p); } /* VT_LPSTR, VT_LPWSTR, VT_CLSID */
+    else if (t == RT_VT_UNKNOWN || t == RT_VT_DISPATCH) { uint64_t p = RT_OLE_RDP(at); if (p) rt_com_call(c, p, 2); }
+}
+static uint32_t rt_propvariant_clear(CpuState *c, uint64_t v) {
+    if (!v) return RT_S_OK;
+    uint16_t vt = RT_OLE_RD16(v);
+    uint64_t val = v + 8u;
+    const size_t size = RT_OLE_PTRSZ == 8 ? 24u : 16u;
+    uint16_t base = vt & 0x0FFFu;
+    bool known = base <= 31u || (base >= 64u && base <= 72u);
+    if (!known || (vt & 0x8000u) || ((vt & RT_VT_BYREF) && (vt & 0x1000u))) return RT_DISP_E_BADVARTYPE;
+    if (vt & RT_VT_BYREF) { memset((void*)(uintptr_t)v, 0, size); return RT_S_OK; }
+    if (vt & RT_VT_ARRAY) return RT_DISP_E_BADVARTYPE;
+    if (vt & 0x1000u) { /* VT_VECTOR: { ULONG cElems; T *pElems } */
+        uint32_t n = RT_OLE_RD32(val);
+        uint64_t elems = RT_OLE_RDP(val + RT_OLE_PTRSZ);
+        size_t es = (base == RT_VT_BSTR || base == 30 || base == 31 || base == RT_VT_UNKNOWN || base == RT_VT_DISPATCH) ? RT_OLE_PTRSZ : 0;
+        for (uint32_t i = 0; es && elems && i < n; i++) rt_propvariant_free_elem(c, base, elems + (uint64_t)i * es);
+        /* VT_VARIANT: each element is a PROPVARIANT of its own; VT_CF: CLIPDATA { ULONG cbSize;
+           LONG ulClipFmt; BYTE *pClipData } held by value. */
+        for (uint32_t i = 0; base == 12 && elems && i < n; i++) rt_propvariant_clear(c, elems + (uint64_t)i * size);
+        for (uint32_t i = 0; base == 71 && elems && i < n; i++) {
+            uint64_t p = RT_OLE_RDP(elems + (uint64_t)i * (8u + RT_OLE_PTRSZ) + 8u);
+            if (p) RT_OLE_FREE(p);
+        }
+        if (elems) RT_OLE_FREE(elems);
+    } else switch (base) {
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 10: case 11: case 14:
+    case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 64: /* scalars, FILETIME */
+        break;
+    case RT_VT_BSTR: case 30: case 31: case 72: case RT_VT_UNKNOWN: case RT_VT_DISPATCH:
+        rt_propvariant_free_elem(c, base, val);
+        break;
+    case 66: case 67: case 68: case 69: { /* VT_STREAM, VT_STORAGE, VT_STREAMED_OBJECT, VT_STORED_OBJECT */
+        uint64_t p = RT_OLE_RDP(val);
+        if (p) rt_com_call(c, p, 2);
+        break;
+    }
+    case 65: case 70: { /* VT_BLOB, VT_BLOB_OBJECT: { ULONG cbSize; BYTE *pBlobData } */
+        uint64_t p = RT_OLE_RDP(val + RT_OLE_PTRSZ);
+        if (p) RT_OLE_FREE(p);
+        break;
+    }
+    case 71: { /* VT_CF: CLIPDATA * { ULONG cbSize; LONG ulClipFmt; BYTE *pClipData } */
+        uint64_t cd = RT_OLE_RDP(val);
+        if (cd) { uint64_t p = RT_OLE_RDP(cd + 8u); if (p) RT_OLE_FREE(p); RT_OLE_FREE(cd); }
+        break;
+    }
+    default: return RT_DISP_E_BADVARTYPE;
+    }
+    memset((void*)(uintptr_t)v, 0, size);
+    return RT_S_OK;
+}
+
 /* Clears dst, copies src into it, then gives dst its own BSTR or its own object reference. */
 static uint32_t rt_variant_copy(CpuState *c, uint64_t dst, uint64_t src) {
     if (!dst || !src) return RT_OLE_E_INVALIDARG;
@@ -271,6 +331,7 @@ static uint32_t rt_sa_destroy(CpuState *c, uint64_t sa) {
 static _Thread_local uint32_t g_com_inits;
 static _Thread_local bool g_com_sta;
 static uint32_t g_com_mta_threads;
+static _Thread_local uint64_t g_msg_filter = 0; /* CoRegisterMessageFilter's, while the STA lasts */
 
 static uint32_t rt_co_initialize_ex(uint32_t flags) {
     bool sta = (flags & 2u) != 0; /* COINIT_APARTMENTTHREADED */
@@ -285,9 +346,14 @@ static uint32_t rt_co_initialize_ex(uint32_t flags) {
     return RT_S_OK;
 }
 
-static void rt_co_uninitialize(void) {
+/* The last CoUninitialize closes the apartment and releases the message filter it holds. */
+static void rt_co_uninitialize(CpuState *c) {
     if (!g_com_inits) return;
-    if (--g_com_inits == 0 && !g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    if (--g_com_inits) return;
+    if (!g_com_sta) __atomic_sub_fetch(&g_com_mta_threads, 1u, __ATOMIC_SEQ_CST);
+    uint64_t filter = g_msg_filter;
+    g_msg_filter = 0;
+    if (filter) rt_com_call(c, filter, 2);
 }
 
 /* RoInitialize(RO_INIT_SINGLETHREADED 0 or RO_INIT_MULTITHREADED 1) enters a COM apartment. */
@@ -313,6 +379,54 @@ static uint32_t rt_co_create_instance(uint64_t ppv) {
     return RT_REGDB_E_CLASSNOTREG;
 }
 
+/* CoLockObjectExternal(punk, fLock, fLastUnlockReleases): a lock holds a strong reference on the
+   object until the matching unlock; an unlock without a lock changes nothing. The last unlock
+   gives back the last reference held, as fLastUnlockReleases asks. An object is known by its COM
+   identity, the IUnknown pointer that QueryInterface returns for every interface on the same
+   object (Microsoft's "Rules for Implementing QueryInterface"), so a lock taken through one
+   interface is undone through another. The reference that QueryInterface takes is the lock's
+   own, held before the count says the object is locked.
+   shortcut: locks are counted for up to 256 objects at once. */
+typedef struct { uint64_t obj; uint32_t locks; } RtComLock;
+static RtComLock g_com_locks[256];
+static pthread_mutex_t g_com_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static const uint8_t k_iid_iunknown[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46 };
+/* The object's IUnknown identity, with a reference taken on it; the pointer itself (with a
+   reference taken) when QueryInterface refuses IUnknown, which a COM object never should. */
+static uint64_t rt_com_identity(CpuState *c, uint64_t obj) {
+    uint64_t out = 0;
+    uint64_t qi = RT_OLE_RDP(RT_OLE_RDP(obj));
+    uint32_t hr = (uint32_t)rt_guest_call4(c, qi, obj, (uint64_t)(uintptr_t)k_iid_iunknown, (uint64_t)(uintptr_t)&out, 0);
+    if ((hr & 0x80000000u) || !out) {
+        rt_com_call(c, obj, 1);
+        return obj;
+    }
+    return out;
+}
+static uint32_t rt_co_lock_object_external(CpuState *c, uint64_t obj, bool lock) {
+    if (!obj) return RT_OLE_E_INVALIDARG;
+    uint64_t id = rt_com_identity(c, obj);
+    pthread_mutex_lock(&g_com_lock_mu);
+    RtComLock *e = NULL, *free_slot = NULL;
+    for (int i = 0; i < 256 && !e; i++) {
+        if (g_com_locks[i].obj == id) e = &g_com_locks[i];
+        else if (!g_com_locks[i].obj && !free_slot) free_slot = &g_com_locks[i];
+    }
+    if (lock) {
+        if (!e) e = free_slot;
+        if (e) { e->obj = id; e->locks++; }
+        pthread_mutex_unlock(&g_com_lock_mu);
+        if (!e) { rt_com_call(c, id, 2); return RT_OLE_E_OUTOFMEMORY; }
+        return RT_S_OK; /* the identity's reference is the lock's */
+    }
+    bool held = e && e->locks;
+    if (held && --e->locks == 0) e->obj = 0;
+    pthread_mutex_unlock(&g_com_lock_mu);
+    rt_com_call(c, id, 2); /* the reference rt_com_identity took */
+    if (held) rt_com_call(c, id, 2); /* the lock's */
+    return RT_S_OK;
+}
+
 /* StringFromGUID2(rguid, buf, cch): "{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}", 39 units with the
    NUL, or 0 when the buffer is smaller. */
 static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cch) {
@@ -323,6 +437,20 @@ static uint32_t rt_string_from_guid2(const uint8_t *g, uint16_t *out, int32_t cc
     snprintf(s, sizeof(s), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3, g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
     for (int i = 0; i < 39; i++) out[i] = (uint16_t)(unsigned char)s[i];
     return 39;
+}
+
+/* CoRegisterMessageFilter(new, &old): the calling thread's message filter. The new one is held,
+   and the old one goes to the caller, or is released when it doesn't ask for it. Only a thread
+   in a single-threaded apartment has one; elsewhere nothing changes. No call ever waits on
+   another apartment here, so the filter is never consulted. */
+static uint32_t rt_co_register_message_filter(CpuState *c, uint64_t filter, uint64_t old_out) {
+    if (!g_com_inits || !g_com_sta) return 0x80004021u; /* CO_E_NOT_SUPPORTED */
+    if (filter) rt_com_call(c, filter, 1);
+    uint64_t old = g_msg_filter;
+    g_msg_filter = filter;
+    if (old_out) RT_OLE_WRP(old_out, old);
+    else if (old) rt_com_call(c, old, 2);
+    return RT_S_OK;
 }
 
 /* CoCreateGuid: a random (version 4, RFC 4122 variant) GUID from the system's random source. */
@@ -626,6 +754,17 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
     Some(match sym {
         // BSTRs. SysAllocString(psz), SysAllocStringLen(str, cch), SysAllocStringByteLen(psz, cb).
         // No COM object sets error information, so there is never any to return.
+        // shortcut: there is no type library reader, so every type library fails to load as one
+        // that isn't there would; MFC and ATL apps check the result.
+        "rt_api_load_type_lib" => {
+            "if (!c->rdx) c->rax = RT_OLE_E_INVALIDARG; else { RT_OLE_WRP(c->rdx, 0); c->rax = 0x80029C4Au; } /* TYPE_E_CANTLOADLIBRARY */"
+        }
+        "rt_api_load_type_lib_ex" => {
+            "if (!c->r8) c->rax = RT_OLE_E_INVALIDARG; else { RT_OLE_WRP(c->r8, 0); c->rax = 0x80029C4Au; }"
+        }
+        "rt_api_co_register_message_filter" => {
+            "c->rax = rt_co_register_message_filter(c, c->rcx, c->rdx);"
+        }
         "rt_api_get_error_info" => {
             "uint64_t *_pp = (uint64_t*)(uintptr_t)c->rdx; if ((uint32_t)c->rcx != 0 || !_pp) c->rax = 0x80070057u; /* E_INVALIDARG */ else { *_pp = 0; c->rax = 1; /* S_FALSE */ }"
         }
@@ -650,6 +789,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // VariantInit(pvarg), VariantClear(pvarg), VariantCopy(pvargDest, pvargSrc).
         "rt_api_variant_init" => "if (c->rcx) RT_OLE_WR16(c->rcx, RT_VT_EMPTY);",
         "rt_api_variant_clear" => "c->rax = rt_variant_clear(c, c->rcx);",
+        "rt_api_prop_variant_clear" => "c->rax = rt_propvariant_clear(c, c->rcx);",
         "rt_api_variant_copy" => "c->rax = rt_variant_copy(c, c->rcx, c->rdx);",
         // SafeArrayCreateVector(vt, lLbound, cElements), SafeArrayPutElement(psa, rgIndices, pv),
         // SafeArrayDestroy(psa).
@@ -662,7 +802,7 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv at [rsp+0x20]).
         "rt_api_co_initialize" => "c->rax = rt_co_initialize_ex(2u);",
         "rt_api_co_initialize_ex" => "c->rax = rt_co_initialize_ex((uint32_t)c->rdx);",
-        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize();",
+        "rt_api_co_uninitialize" | "rt_api_ro_uninitialize" => "rt_co_uninitialize(c);",
         "rt_api_ro_initialize" => "c->rax = rt_ro_initialize((uint32_t)c->rcx);",
         "rt_api_ro_activate_instance" => "c->rax = rt_ro_activate(c->rcx, c->rdx);",
         "rt_api_ro_get_activation_factory" => "c->rax = rt_ro_activate(c->rcx, c->r8);",
@@ -687,6 +827,9 @@ pub fn api_body(sym: &str) -> Option<&'static str> {
         }
         // OleInitialize lives in the GUI glue. CLSIDFromProgID(progid, clsid),
         // StringFromGUID2(rguid, lpsz, cchMax), CoCreateGuid(pguid).
+        "rt_api_co_lock_object_external" => {
+            "c->rax = rt_co_lock_object_external(c, c->rcx, (uint32_t)c->rdx != 0);"
+        }
         "rt_api_clsid_from_prog_id" => {
             "c->rax = rt_clsid_from_progid(c->rcx, (uint8_t*)(uintptr_t)c->rdx);"
         }

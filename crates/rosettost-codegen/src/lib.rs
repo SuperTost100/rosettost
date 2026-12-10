@@ -891,6 +891,31 @@ static inline void rt_x87_fprem(void) {
 }
 "#;
 
+/// Environment defaults of a Go program, set in `main` unless the user set the variable (the
+/// guest's environment is the process's own, so child processes see them too):
+/// - `GODEBUG=asyncpreemptoff=1`: the runtime preempts a goroutine asynchronously by suspending
+///   its thread and changing its context, which `SuspendThread` can't do here, so it only
+///   preempts goroutines at function calls.
+/// - `PATHEXT=;`: os/exec on Windows only starts a file whose extension PATHEXT lists, and Mac
+///   programs have none. An empty list makes it start `/bin/echo` as given.
+const GO_ENV_DEFAULTS_C: &str =
+    "    setenv(\"GODEBUG\", \"asyncpreemptoff=1\", 0);\n    setenv(\"PATHEXT\", \";\", 0);\n";
+
+/// The profile folders Go's `os.UserHomeDir`, `os.UserConfigDir` and `os.UserCacheDir` read from
+/// the environment on Windows: `USERPROFILE` is `$HOME`, and `APPDATA` and `LOCALAPPDATA` are
+/// `$HOME/Library/Application Support`, the folder `SHGetFolderPath` gives for both, all in
+/// Windows form and unless the user set them.
+const GO_PROFILE_DEFAULTS_C: &str = r#"    {
+        const char *home = getenv("HOME");
+        char host[2048], win[2048];
+        if (home && rt_host_to_win_path(home, win, sizeof(win))) setenv("USERPROFILE", win, 0);
+        if (home && snprintf(host, sizeof(host), "%s/Library/Application Support", home) < (int)sizeof(host) && rt_host_to_win_path(host, win, sizeof(win))) {
+            setenv("APPDATA", win, 0);
+            setenv("LOCALAPPDATA", win, 0);
+        }
+    }
+"#;
+
 /// What lifted code in a resumable module calls (see `TranslatedModule::resumable`).
 const RESUMABLE_H: &str = r#"/* The native stack pointer, which the entry of a lifted function compares with host_floor. */
 #if defined(__x86_64__)
@@ -1494,6 +1519,12 @@ static uint64_t rt_find_module_by_address(uint64_t addr) {\n\
         out.push_str("    rt_x86_peb_fill();\n");
     }
     out.push_str("    rt_eh_install_fault_handler();\n");
+    if module.report.is_go {
+        out.push_str(GO_ENV_DEFAULTS_C);
+        if module.required_features.contains(&Feature::FileIo) {
+            out.push_str(GO_PROFILE_DEFAULTS_C);
+        }
+    }
     if module.required_features.contains(&Feature::ProcessEnv) {
         out.push_str("    rt_init_cmdline(argc, argv);\n");
         if x86 {
@@ -1784,6 +1815,8 @@ fn emit_indirect_dispatcher(out: &mut String, module: &TranslatedModule, tail: b
         out.push_str(
             "    if (t32 < g_x86_img_va || t32 >= g_x86_img_va + (uint32_t)g_pe_image_size) {\n",
         );
+        // The hooks take the guest address and find its host memory themselves.
+        out.push_str("        rt_foreign_code_check(t32);\n");
     } else {
         out.push_str(
             "    if (target < g_image_base || target >= g_image_base + g_pe_image_size) {\n",
@@ -2205,6 +2238,8 @@ mod tests {
                 packed_module: None,
                 is_go: false,
                 go_module: None,
+                go_without_table: false,
+                go_without_table_module: None,
                 relocs_stripped: false,
                 relocs_stripped_unsupported: false,
                 has_tls: false,

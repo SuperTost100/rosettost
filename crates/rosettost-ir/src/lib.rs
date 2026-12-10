@@ -109,11 +109,18 @@ pub struct CompatibilityReport {
     pub packer: Option<String>,
     /// The companion DLL that is packed, when it isn't the main executable.
     pub packed_module: Option<String>,
-    /// Go code in the main executable or a companion DLL, whose runtime switches stacks in a
-    /// way translated code can't follow yet.
+    /// Go code in the main executable or a companion DLL. Its runtime switches goroutine
+    /// stacks by jumping to saved addresses, so the program is translated as resumable
+    /// (`TranslatedModule::resumable`), which only the x64 lifter does so far.
     pub is_go: bool,
     /// The companion DLL with Go code, when it isn't the main executable.
     pub go_module: Option<String>,
+    /// A module with Go code but no Go function table (`runtime.pclntab`, which Go 1.18 and
+    /// later write). Without it the translator doesn't know where the runtime continues, so
+    /// the program is refused.
+    pub go_without_table: bool,
+    /// That module, when it isn't the main executable.
+    pub go_without_table_module: Option<String>,
     pub relocs_stripped: bool,
     /// A module without relocations can't be placed at its preferred base. A main executable
     /// without relocations is supported: an x64 one is mapped at its preferred base when the
@@ -138,7 +145,8 @@ impl CompatibilityReport {
         self.architecture_supported
             && !self.is_dotnet
             && self.packer.is_none()
-            && !self.is_go
+            && !(self.is_go && self.architecture != Architecture::X64)
+            && !self.go_without_table
             && !self.is_dll
             && self.entry_point_executable
             && !self.relocs_stripped_unsupported
@@ -256,14 +264,46 @@ fn crt_starts_processes(name: &str) -> bool {
     n.starts_with("spawn") || n.starts_with("exec")
 }
 
-/// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime.
+/// True for the C runtime DLLs: msvcrt and its older versions, the UCRT and vcruntime. Only
+/// their real names count, so a program's own `msvcr_helper.dll` keeps its exports.
 pub(crate) fn is_crt_dll(dll_lower: &str) -> bool {
     dll_lower.starts_with("api-ms-win-crt-")
         || dll_lower == "ucrtbase.dll"
-        || dll_lower == "msvcrt.dll"
         || dll_lower == "crtdll.dll"
-        || (dll_lower.starts_with("msvcr") && dll_lower.ends_with(".dll"))
-        || dll_lower.starts_with("vcruntime")
+        || is_msvcrt_dll(dll_lower)
+        || is_vcruntime_dll(dll_lower)
+}
+
+/// msvcrt.dll and the versioned Visual C++ runtimes: msvcrt20.dll, msvcrt40.dll, msvcr70.dll
+/// to msvcr120.dll, and their debug builds (msvcrtd.dll, msvcr90d.dll).
+pub(crate) fn is_msvcrt_dll(dll_lower: &str) -> bool {
+    let Some(rest) = dll_lower
+        .strip_prefix("msvcr")
+        .and_then(|r| r.strip_suffix(".dll"))
+    else {
+        return false;
+    };
+    let (t, rest) = match rest.strip_prefix('t') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let digits = rest.strip_suffix('d').unwrap_or(rest);
+    digits.bytes().all(|b| b.is_ascii_digit()) && (t || !digits.is_empty())
+}
+
+/// vcruntime140.dll, vcruntime140_1.dll and their debug builds (vcruntime140d.dll).
+fn is_vcruntime_dll(dll_lower: &str) -> bool {
+    let Some(rest) = dll_lower
+        .strip_prefix("vcruntime")
+        .and_then(|r| r.strip_suffix(".dll"))
+    else {
+        return false;
+    };
+    let rest = rest.strip_suffix('d').unwrap_or(rest);
+    let (version, part) = rest.split_once('_').unwrap_or((rest, "0"));
+    [version, part]
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn normalize_dll(dll_lower: &str) -> &str {
@@ -663,7 +703,7 @@ fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<A
             "normalized C:\\ path UTF-16",
             "rt_api_get_full_path_name_w"
         ),
-        ("kernel32.dll", "GetTempPathW") => glue!(
+        ("kernel32.dll", "GetTempPathW" | "GetTempPath2W") => glue!(
             "kernel32!GetTempPathW",
             Feature::FileIo,
             "host $TMPDIR as C:\\..., UTF-16",
@@ -768,6 +808,12 @@ fn lookup_dll_api(dll_lower: &str, dll: &str, symbol: &ImportSymbol) -> Option<A
             Feature::Heap,
             "mmap(MAP_ANON | MAP_PRIVATE)",
             "rt_api_virtual_alloc"
+        ),
+        ("kernel32.dll", "VirtualAllocEx") => glue!(
+            "kernel32!VirtualAllocEx",
+            Feature::Heap,
+            "VirtualAlloc for this process",
+            "rt_api_virtual_alloc_ex"
         ),
         ("kernel32.dll", "VirtualFree") => glue!(
             "kernel32!VirtualFree",
@@ -1310,6 +1356,9 @@ pub fn audit_pe_graph(
     let (is_go, go_module) = modules()
         .find(|(_, m)| m.is_go)
         .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
+    let (go_without_table, go_without_table_module) = modules()
+        .find(|(_, m)| m.is_go && m.go_funcs.is_empty())
+        .map_or((false, None), |(name, _)| (true, name.map(str::to_string)));
     let any_relocs_stripped =
         pe.relocs_stripped || companion_dlls.iter().any(|(_, d)| d.relocs_stripped);
     let relocs_stripped_unsupported = companion_dlls.iter().any(|(_, d)| d.relocs_stripped)
@@ -1337,6 +1386,8 @@ pub fn audit_pe_graph(
         packed_module,
         is_go,
         go_module,
+        go_without_table,
+        go_without_table_module,
         relocs_stripped: any_relocs_stripped,
         relocs_stripped_unsupported,
         has_tls: any_tls,
@@ -1418,6 +1469,25 @@ fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
     Some((dll_lower, sym))
 }
 
+// `CORE_API_NAMES`: the names the `match` in `lookup_api` lowers, listed by build.rs.
+include!(concat!(env!("OUT_DIR"), "/core_api_names.rs"));
+
+/// Every API name some catalog lowers, without the DLL (some names are in several DLLs). The
+/// C runtime is left out.
+pub fn api_names() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = CORE_API_NAMES
+        .iter()
+        .filter(|(dll, _)| *dll != "crt")
+        .map(|&(_, name)| name)
+        .chain(sys_catalog::all_entries().into_iter().map(|(_, name)| name))
+        .chain(seh_catalog::entry_names())
+        .chain(gui_catalog::entry_names())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 /// The lowering for an import in a guest of architecture `arch`. x86 guests get the x86
 /// variant of the export when it differs (msvcrt's 32-bit `time_t` functions, x86-only exports)
 /// and only lowerings that have an x86 adapter.
@@ -1455,7 +1525,10 @@ fn audit_import_with_dlls(
         };
     }
 
+    // A lowered API this architecture can't call yet stays unresolved even when a companion
+    // DLL exports it, as in the lifter's resolver.
     if depth < 8
+        && lookup_api(&imp.dll_lower, &imp.symbol).is_none()
         && let Some(dll) = dll_map.get(&imp.dll_lower)
         && let Some(exp) = find_export(dll, &imp.symbol)
     {
@@ -1507,6 +1580,77 @@ fn audit_import_with_dlls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crt_dlls_are_known_by_their_real_names() {
+        for crt in [
+            "msvcrt.dll",
+            "msvcrtd.dll",
+            "msvcrt20.dll",
+            "msvcr71.dll",
+            "msvcr90d.dll",
+            "msvcr120.dll",
+            "crtdll.dll",
+            "ucrtbase.dll",
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "vcruntime140d.dll",
+        ] {
+            assert!(is_crt_dll(crt), "{crt}");
+        }
+        for other in [
+            "msvcr_helper.dll",
+            "msvcr.dll",
+            "msvcrtx.dll",
+            "vcruntime_shim.dll",
+            "vcruntime.dll",
+        ] {
+            assert!(!is_crt_dll(other), "{other}");
+        }
+        // The debug UCRT is not the UCRT: its imports must not reach the msvcrt-style entries
+        // (two-argument wcstok) that the catalog picks for non-UCRT names.
+        assert!(!is_crt_dll("ucrtbased.dll"));
+        assert!(lookup_api("ucrtbased.dll", &ImportSymbol::ByName("wcstok".into())).is_none());
+        // A companion named like a CRT no longer takes the host's strlen.
+        let strlen = ImportSymbol::ByName("strlen".into());
+        assert!(lookup_api("msvcr_helper.dll", &strlen).is_none());
+        assert!(lookup_api("msvcr100.dll", &strlen).is_some());
+    }
+
+    #[test]
+    fn the_names_build_rs_lists_are_the_ones_lookup_api_lowers() {
+        // build.rs reads the patterns of the match; each must resolve, and the list must be
+        // complete enough to include the arms on several lines and with alternatives.
+        assert!(CORE_API_NAMES.len() > 150, "{}", CORE_API_NAMES.len());
+        for &(dll, name) in CORE_API_NAMES {
+            assert!(
+                lookup_api(dll, &ImportSymbol::ByName(name.to_string())).is_some(),
+                "{dll}!{name}"
+            );
+        }
+        for name in [
+            "CreateFileW",
+            "DecodePointer",
+            "GetTempPath2W",
+            "__C_specific_handler",
+        ] {
+            assert!(
+                CORE_API_NAMES.iter().any(|&(_, n)| n == name),
+                "{name} is missing"
+            );
+        }
+        let all = api_names();
+        for name in [
+            "RtlGetVersion",
+            "WSAStartup",
+            "socket",
+            "MessageBoxW",
+            "RaiseException",
+        ] {
+            assert!(all.contains(&name), "{name} is missing");
+        }
+    }
 
     #[test]
     fn resolves_direct_and_glue_apis() {
