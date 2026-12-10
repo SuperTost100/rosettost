@@ -538,6 +538,10 @@ static bool rt_choose_font(uint8_t *cf, bool wide) {
     uint64_t lfp; memcpy(&lfp, cf + 24, 8);
     uint8_t *lf = (uint8_t *)(uintptr_t)lfp;
     if (!lf) { g_cdlg_error = RT_CDERR_INITIALIZATION; return false; }
+    if (flags & 0x2000u) { /* CF_LIMITSIZE with the maximum below the minimum */
+        int32_t mn, mx; memcpy(&mn, cf + 92, 4); memcpy(&mx, cf + 96, 4);
+        if (mn > 0 && mx > 0 && mx < mn) { g_cdlg_error = 0x2002u; /* CFERR_MAXLESSTHANMIN */ return false; }
+    }
     /* the starting font */
     char family_buf[256] = "Helvetica";
     char *family = family_buf; /* blocks capture the pointer and write through it */

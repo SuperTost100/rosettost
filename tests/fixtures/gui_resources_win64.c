@@ -353,6 +353,9 @@ static void dialogs(void) {
     CHOOSEFONTW cf; zero(&cf, sizeof(cf));
     cf.lStructSize = sizeof(cf); cf.lpLogFont = &lf; cf.Flags = CF_SCREENFONTS;
     check("choose_font", ChooseFontW(&cf) && wseq(lf.lfFaceName, L"Menlo") && lf.lfWeight == 700 && lf.lfHeight == -17 && cf.iPointSize == 130);
+    cf.Flags = CF_SCREENFONTS | CF_LIMITSIZE;
+    cf.nSizeMin = 20; cf.nSizeMax = 10;
+    check("choose_font_inverted_limits", !ChooseFontW(&cf) && CommDlgExtendedError() == CFERR_MAXLESSTHANMIN);
 
     PRINTDLGW pd; zero(&pd, sizeof(pd));
     pd.lStructSize = sizeof(pd);
@@ -498,6 +501,20 @@ static void windowed(void) {
     nid.uVersion = NOTIFYICON_VERSION_4;
     check("tray_modify", Shell_NotifyIconW(NIM_MODIFY, &nid) && Shell_NotifyIconW(NIM_SETVERSION, &nid));
     check("tray_delete", Shell_NotifyIconW(NIM_DELETE, &nid) && !Shell_NotifyIconW(NIM_DELETE, &nid));
+    /* a first-layout NOTIFYICONDATAW (64-character tip) ending at an inaccessible page: only
+       its own tip is read */
+    BYTE *pages = (BYTE *)VirtualAlloc(NULL, 0x8000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD oldp;
+    /* 16 KiB: the host page size on Apple silicon */
+    check("tray_v1_pages", pages && VirtualProtect(pages + 0x4000, 0x4000, PAGE_NOACCESS, &oldp));
+    if (pages) {
+        NOTIFYICONDATAW *v1 = (NOTIFYICONDATAW *)(pages + 0x4000 - NOTIFYICONDATAW_V1_SIZE);
+        zero(v1, NOTIFYICONDATAW_V1_SIZE);
+        v1->cbSize = NOTIFYICONDATAW_V1_SIZE; v1->hWnd = hwnd; v1->uID = 8; v1->uFlags = NIF_TIP;
+        for (int k = 0; k < 63; k++) v1->szTip[k] = 'a';
+        check("tray_v1_tip", Shell_NotifyIconW(NIM_ADD, v1) && Shell_NotifyIconW(NIM_DELETE, v1));
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
     DestroyWindow(hwnd);
 }
 

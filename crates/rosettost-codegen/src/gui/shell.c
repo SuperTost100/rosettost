@@ -1014,7 +1014,10 @@ static bool rt_shell_notify_icon(uint32_t op, const uint8_t *nid, bool wide) {
         if (flags & 1u) t->cbmsg = cbmsg;          /* NIF_MESSAGE */
         if (flags & 2u) t->hicon = hicon;          /* NIF_ICON */
         if (flags & 4u) {                          /* NIF_TIP */
-            uint16_t *w = wide ? rt_gui_wdup((const uint16_t *)(nid + 40), 127) : rt_gui_a2w((const char *)(nid + 40), (int)strnlen((const char *)(nid + 40), 127));
+            /* szTip holds 64 characters in the first layout and 128 from version 2, which ends at state_off */
+            int cap = cb >= state_off ? 127 : 63, n = 0;
+            if (wide) { const uint16_t *tw = (const uint16_t *)(nid + 40); while (n < cap && tw[n]) n++; }
+            uint16_t *w = wide ? rt_gui_wdup((const uint16_t *)(nid + 40), n) : rt_gui_a2w((const char *)(nid + 40), (int)strnlen((const char *)(nid + 40), (size_t)cap));
             rt_gui_copy_w(t->tip, 128, w);
             free(w);
         }
