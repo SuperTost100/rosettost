@@ -585,6 +585,7 @@ RT_GUI_API(rt_api_send_message_callback_a) { GRET(rt_msg_send_notify(GA(0), GU(1
 RT_GUI_API(rt_api_send_message_callback_w) { GRET(rt_msg_send_notify(GA(0), GU(1), GA(2), GA(3), true, GA(4), GA(5))); }
 RT_GUI_API(rt_api_post_message) {
     uint32_t m = GU(1);
+    if (rt_msg_sync_only(m)) { GRET(0); return; }
     GRET(rt_msg_post(GA(0), m, GA(2), GA(3)));
 }
 /* SetWindowCompositionAttribute(hwnd, WINDOWCOMPOSITIONATTRIBDATA *): { Attrib, pvData, cbData }.
@@ -608,6 +609,7 @@ RT_GUI_API(rt_api_lock_set_foreground_window) {
     GRET(1);
 }
 RT_GUI_API(rt_api_post_thread_message) {
+    if (rt_msg_sync_only(GU(1))) { GRET(0); return; }
     RtQueue *q = rt_queue_of(GU(0), false);
     if (!q) { g_last_error = 1444; GRET(0); return; } /* ERROR_INVALID_THREAD_ID */
     GRET(rt_msg_post_to(q, 0, GU(1), GA(2), GA(3), false));
@@ -767,13 +769,14 @@ RT_GUI_API(rt_api_register_window_message_w) {
 /* MsgWaitForMultipleObjects[Ex]: the queue counts as handle n, so it returns WAIT_OBJECT_0 + n
    when no handle is signaled and the queue holds input that `wake_mask` selects; otherwise it
    behaves like WaitForMultipleObjectsEx. With MWMO_WAITALL it returns once every object is
-   signaled and input is queued, and takes no signal before then.
-   shortcut: waits in slices of at most 15 ms and checks the queue between them (and counts
-   input already queued as new, as MWMO_INPUTAVAILABLE does). Upgrade by waking the kernel-object
-   wait when a message is queued. */
+   signaled and input is queued, and takes no signal before then. Input counts when it is new
+   since the queue was last read, or with MWMO_INPUTAVAILABLE when any is queued.
+   shortcut: waits in slices of at most 15 ms and checks the queue between them. Upgrade by
+   waking the kernel-object wait when a message is queued. */
 static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, bool wait_all, uint32_t ms, uint32_t wake_mask, uint32_t flags) {
     bool alertable = (flags & 2u) != 0;
     uint64_t deadline = rt_deadline_after_ms(ms);
+    if (n > 63) { g_last_error = 87; return RT_WAIT_FAILED; } /* MAXIMUM_WAIT_OBJECTS - 1: the queue takes the last slot */
     if (wait_all && !rt_ko_wait_valid(n, hs, true)) return RT_WAIT_FAILED;
     RtQueue *q = rt_myq();
     for (;;) {
@@ -781,7 +784,7 @@ static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, boo
         if (q->is_main && rt_platform_active()) rt_platform_pump(0);
         /* The queue and the handles are checked after every slice, the last one included, so
            input or a timer that comes due just before the deadline still counts. */
-        bool input = rt_gui_queue_has_input(wake_mask);
+        bool input = rt_gui_queue_has_input(wake_mask, (flags & 4u) != 0); /* MWMO_INPUTAVAILABLE */
         uint32_t r;
         if (!wait_all) {
             r = rt_ko_wait(c, n, hs, false, 0, alertable); /* signaled handles come first */
@@ -793,7 +796,11 @@ static uint32_t rt_win_msg_wait(CpuState *c, uint32_t n, const uint64_t *hs, boo
             if (r != RT_WAIT_TIMEOUT) return r;
         }
         uint64_t now = rt_monotonic_ns();
-        if (now >= deadline) return RT_WAIT_TIMEOUT;
+        if (now >= deadline) {
+            /* Wait-all without input took no look at the handles, so run a queued APC here. */
+            if (wait_all && !input && alertable) return rt_ko_wait(c, 0, NULL, false, 0, true);
+            return RT_WAIT_TIMEOUT;
+        }
         uint64_t left_ms = (deadline - now + 999999ULL) / 1000000ULL;
         uint32_t slice = left_ms > 15 ? 15 : (uint32_t)left_ms;
         /* Wait-all only sleeps here: waiting on its handles would take their signals before
@@ -1571,12 +1578,11 @@ RT_GUI_API(rt_api_is_clipboard_format_available) { GRET(rt_clip_available(GU(0))
 RT_GUI_API(rt_api_get_clipboard_owner) { GRET(g_clip_owner); }
 RT_GUI_API(rt_api_get_open_clipboard_window) { GRET(g_clip_is_open ? g_clip_open : 0); }
 RT_GUI_API(rt_api_get_clipboard_sequence_number) { GRET((uint32_t)g_clip_seq); }
-RT_GUI_API(rt_api_count_clipboard_formats) { GRET(g_clip_n + ((rt_clip_available(13) && !g_clip_n) ? 3 : 0)); }
+RT_GUI_API(rt_api_count_clipboard_formats) { uint32_t fmts[35]; GRET(rt_clip_formats(fmts)); }
 RT_GUI_API(rt_api_enum_clipboard_formats) {
     uint32_t prev = GU(0);
-    uint32_t fmts[40]; int n = 0;
-    for (int i = 0; i < g_clip_n; i++) fmts[n++] = g_clip_items[i].fmt;
-    if (rt_clip_available(13)) { bool has = false; for (int i = 0; i < n; i++) if (fmts[i] == 13) has = true; if (!has) { fmts[n++] = 13; fmts[n++] = 1; fmts[n++] = 7; } }
+    uint32_t fmts[35];
+    int n = rt_clip_formats(fmts);
     if (!prev) { g_last_error = 0; GRET(n ? fmts[0] : 0); return; }
     for (int i = 0; i + 1 < n; i++) if (fmts[i] == prev) { GRET(fmts[i + 1]); return; }
     g_last_error = 0;

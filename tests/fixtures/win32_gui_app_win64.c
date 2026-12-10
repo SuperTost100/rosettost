@@ -243,6 +243,8 @@ void entry(void) {
         && WaitForSingleObject(sem, 0) == WAIT_OBJECT_0;
     SetEvent(auto_ev);
     ReleaseSemaphore(sem, 1, NULL);
+    /* new input: the PeekMessage above read the queue, so WM_APP + 7 no longer counts */
+    PostMessageW(hwnd, WM_APP + 7, 0, 0);
     all_ok = all_ok && MsgWaitForMultipleObjects(2, pair, TRUE, 0, QS_POSTMESSAGE) == WAIT_OBJECT_0
         && WaitForSingleObject(auto_ev, 0) == WAIT_TIMEOUT
         && WaitForSingleObject(sem, 0) == WAIT_TIMEOUT;

@@ -646,8 +646,16 @@ static void rt_platform_make_key(RtWnd *w) {
 
 /* ---- cursors ---- */
 static NSCursor *rt_res_ns_cursor(uint64_t h); /* res.c: cursors loaded from resources and files */
+static bool g_cursor_set_hidden = false; /* SetCursor(NULL) hid the cursor; ShowCursor counts apart */
 static void rt_platform_set_cursor(uint64_t hcur) {
     if (rt_gui_headless() || ![NSThread isMainThread]) return;
+    /* [NSCursor hide] and unhide nest, and [NSCursor set] doesn't undo a hide: SetCursor hides
+       once for any number of NULL cursors and unhides when it sets a cursor again. */
+    if (hcur == 0) {
+        if (!g_cursor_set_hidden) { [NSCursor hide]; g_cursor_set_hidden = true; }
+        return;
+    }
+    if (g_cursor_set_hidden) { [NSCursor unhide]; g_cursor_set_hidden = false; }
     uint32_t id = (uint32_t)(hcur & 0xFFFFu);
     NSCursor *c = [NSCursor arrowCursor];
     if ((hcur & 0xFF000000ULL) == 0x05000000ULL) {
@@ -665,9 +673,6 @@ static void rt_platform_set_cursor(uint64_t hcur) {
     } else if ((hcur & 0xFF000000ULL) == 0x07000000ULL) {
         NSCursor *rc = rt_res_ns_cursor(hcur);
         if (rc) c = rc;
-    } else if (hcur == 0) {
-        [NSCursor hide];
-        return;
     }
     [c set];
 }
@@ -714,16 +719,22 @@ static void rt_input_key(RtWnd *top, NSEvent *ev, bool down, RtGuiView *view) {
     uint32_t scan = rt_mac_scan(kc);
     NSEventModifierFlags mf = [ev modifierFlags];
     if ([ev type] == NSEventTypeFlagsChanged) {
-        /* a modifier went down or up: compare with our state */
+        /* a modifier went down or up. The generic flag stays set while the key on the other
+           side is held, so the key's own side comes from the device-dependent bits (NX_DEVICE*
+           in IOLLEvent.h); without them, the generic flag. */
         bool now = false;
+        NSEventModifierFlags generic_flag = 0;
+        uint32_t own = 0, pair = 0;
         switch (kc) {
-        case 56: case 60: now = (mf & NSEventModifierFlagShift) != 0; break;
-        case 59: case 62: now = (mf & NSEventModifierFlagControl) != 0; break;
-        case 55: case 54: now = (mf & NSEventModifierFlagCommand) != 0; vk = (kc == 55) ? 0xA2 : 0xA3; scan = (kc == 55) ? 0x1D : 0x11D; break; /* Command acts as Control */
-        case 58: case 61: now = (mf & NSEventModifierFlagOption) != 0; break;
-        case 57: now = (mf & NSEventModifierFlagCapsLock) != 0; break;
+        case 56: case 60: generic_flag = NSEventModifierFlagShift; own = kc == 56 ? 0x02 : 0x04; pair = 0x06; break;
+        case 59: case 62: generic_flag = NSEventModifierFlagControl; own = kc == 59 ? 0x01 : 0x2000; pair = 0x2001; break;
+        case 55: case 54: generic_flag = NSEventModifierFlagCommand; own = kc == 55 ? 0x08 : 0x10; pair = 0x18;
+            vk = (kc == 55) ? 0xA2 : 0xA3; scan = (kc == 55) ? 0x1D : 0x11D; break; /* Command acts as Control */
+        case 58: case 61: generic_flag = NSEventModifierFlagOption; own = kc == 58 ? 0x20 : 0x40; pair = 0x60; break;
+        case 57: generic_flag = NSEventModifierFlagCapsLock; break;
         default: return;
         }
+        now = (mf & generic_flag) != 0 && (!(mf & pair) || (mf & own));
         if (!vk) return;
         down = now;
     }
@@ -780,11 +791,15 @@ static uint64_t rt_input_hit(RtWnd *top, int sx, int sy, int *hit) {
             RtWnd *ch = &g_wnds[c];
             if (!(ch->style & WS_VISIBLE)) continue;
             if (!rt_rect_has(ch->wr, x - cx, y - cy)) continue;
+            uint64_t chh = ch->hwnd;
             rt_wnd_unlock();
-            int64_t h = (int64_t)rt_msg_send(ch->hwnd, WM_NCHITTEST, 0, RT_MAKELONG(x, y), true);
+            int64_t h = (int64_t)rt_msg_send(chh, WM_NCHITTEST, 0, RT_MAKELONG(x, y), true);
             rt_wnd_lock();
+            /* The window procedure may have destroyed the child, or its parent, and a new window
+               may hold the slot: then the point stays with `w`, and the sibling links are stale. */
+            if (ch->hwnd != chh || !ch->used || ch->parent != cur || w->hwnd != cur || !w->used) break;
             if (h == -1) continue; /* HTTRANSPARENT */
-            child = ch->hwnd;
+            child = chh;
             break;
         }
         rt_wnd_unlock();
@@ -874,7 +889,7 @@ static void rt_input_mouse(RtWnd *top, NSEvent *ev, uint32_t kind) {
         if (ttop && ttop->hwnd != g_active && tw->tid == (uint32_t)rt_thread_id()) {
             uint64_t ma = rt_msg_send(target, WM_MOUSEACTIVATE, ttop->hwnd, RT_MAKELONG(hit, mm), true);
             if (ma == 1 || ma == 2) rt_wnd_activate(ttop->hwnd, true);
-            if (ma == 3 || ma == 4) return; /* MA_NOACTIVATEANDEAT, MA_ACTIVATEANDEAT */
+            if (ma == 2 || ma == 4) return; /* MA_ACTIVATEANDEAT, MA_NOACTIVATEANDEAT: no click */
         }
     }
     bool dbl = false;

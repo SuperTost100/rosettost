@@ -246,6 +246,13 @@ static void *rt_script_thread(void *arg) {
     if (!f) { fprintf(stderr, "[rosettost script] can't open %s\n", (const char *)arg); return NULL; }
     char line[1024];
     while (fgets(line, sizeof(line), f)) {
+        if (!strchr(line, '\n') && !feof(f)) {
+            /* longer than the buffer: skip the whole line rather than run its pieces */
+            fprintf(stderr, "[rosettost script] line too long, skipped\n");
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+            continue;
+        }
         line[strcspn(line, "\r\n")] = 0;
         char *cmd = line;
         while (*cmd == ' ' || *cmd == '\t') cmd++;
@@ -261,7 +268,9 @@ static void *rt_script_thread(void *arg) {
             int timeout = 10000;
             if (!strcmp(cmd, "waitwin")) {
                 char *sp = strrchr(want, ' ');
-                if (sp && sp[1] >= '0' && sp[1] <= '9') { timeout = atoi(sp + 1); *sp = 0; }
+                /* a trailing word of digits only is the timeout in ms; "Report 2.txt" is a title */
+                size_t nd = sp ? strspn(sp + 1, "0123456789") : 0;
+                if (nd && nd <= 9 && sp[1 + nd] == 0) { timeout = atoi(sp + 1); *sp = 0; }
             } else {
                 timeout = 0;
             }

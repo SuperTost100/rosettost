@@ -168,7 +168,29 @@ typedef struct { uint32_t fmt; uint64_t hmem; } RtClipItem;
 static RtClipItem g_clip_items[32];
 static int g_clip_n = 0;
 static uint64_t g_clip_seq = 1;
-static uint64_t g_clip_hglobal_text = 0; /* the HGLOBAL we last returned for text */
+/* Text handles converted for GetClipboardData (CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT), kept until
+   the clipboard's contents change. Stale ones a caller may still hold wait in g_clip_old until the
+   clipboard is emptied or opened again. */
+static uint64_t g_clip_synth[3];
+static uint64_t *g_clip_old; static int g_clip_nold;
+static pthread_mutex_t g_clip_mu = PTHREAD_MUTEX_INITIALIZER;
+static int rt_clip_synth_slot(uint32_t fmt) { return fmt == 1 ? 0 : fmt == 7 ? 1 : fmt == 13 ? 2 : -1; }
+static void rt_clip_drop_synth(void) {
+    for (int i = 0; i < 3; i++) if (g_clip_synth[i]) { rt_gui_global_free(g_clip_synth[i]); g_clip_synth[i] = 0; }
+    for (int i = 0; i < g_clip_nold; i++) rt_gui_global_free(g_clip_old[i]);
+    free(g_clip_old); g_clip_old = NULL; g_clip_nold = 0;
+}
+/* New text in `fmt` makes the converted handles stale. Setting a format ends only that format's
+   handle (GetClipboardData), so the other formats' handles stay valid at least until EmptyClipboard or
+   CloseClipboard. */
+static void rt_clip_retire_synth(uint32_t fmt) {
+    for (int i = 0; i < 3; i++) if (g_clip_synth[i]) {
+        uint64_t *o = i == rt_clip_synth_slot(fmt) ? NULL : (uint64_t *)realloc(g_clip_old, sizeof(uint64_t) * (size_t)(g_clip_nold + 1));
+        if (o) { g_clip_old = o; g_clip_old[g_clip_nold++] = g_clip_synth[i]; }
+        else rt_gui_global_free(g_clip_synth[i]);
+        g_clip_synth[i] = 0;
+    }
+}
 static int64_t g_clip_seen_change = -1;
 
 
@@ -214,8 +236,11 @@ static void rt_pb_set_text(const uint16_t *w, size_t n) {
 }
 
 static bool rt_clip_open(uint64_t hwnd) {
-    if (g_clip_is_open && g_clip_open_tid != (uint32_t)rt_thread_id()) { g_last_error = 5; return false; }
+    pthread_mutex_lock(&g_clip_mu);
+    if (g_clip_is_open && g_clip_open_tid != (uint32_t)rt_thread_id()) { pthread_mutex_unlock(&g_clip_mu); g_last_error = 5; return false; }
     g_clip_is_open = true; g_clip_open = hwnd; g_clip_open_tid = (uint32_t)rt_thread_id();
+    pthread_mutex_unlock(&g_clip_mu);
+    rt_clip_drop_synth(); /* the pasteboard may have changed since the last session */
 #ifdef __APPLE__
     /* Another app changed the pasteboard: our private formats are stale. */
     NSInteger ch = rt_pb_change();
@@ -229,15 +254,20 @@ static bool rt_clip_open(uint64_t hwnd) {
     return true;
 }
 static bool rt_clip_close(void) {
-    if (!g_clip_is_open) { g_last_error = 1418; return false; } /* ERROR_CLIPBOARD_NOT_OPEN */
-    g_clip_is_open = false;
-    return true;
+    pthread_mutex_lock(&g_clip_mu);
+    /* only the thread that opened the clipboard closes it */
+    bool ok = g_clip_is_open && g_clip_open_tid == (uint32_t)rt_thread_id();
+    if (ok) g_clip_is_open = false;
+    pthread_mutex_unlock(&g_clip_mu);
+    if (!ok) g_last_error = 1418; /* ERROR_CLIPBOARD_NOT_OPEN */
+    return ok;
 }
 static bool rt_clip_empty(void) {
     if (!g_clip_is_open) { g_last_error = 1418; return false; }
     if (g_clip_owner && g_clip_owner != g_clip_open && rt_wnd(g_clip_owner)) rt_msg_send(g_clip_owner, WM_DESTROYCLIPBOARD, 0, 0, true);
     for (int i = 0; i < g_clip_n; i++) rt_gui_global_free(g_clip_items[i].hmem);
     g_clip_n = 0;
+    rt_clip_drop_synth();
     g_clip_owner = g_clip_open;
     g_clip_seq++;
 #ifdef __APPLE__
@@ -247,8 +277,14 @@ static bool rt_clip_empty(void) {
 }
 static uint64_t rt_clip_set(uint32_t fmt, uint64_t hmem) {
     if (!g_clip_is_open) { g_last_error = 1418; return 0; }
-    for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == fmt) { rt_gui_global_free(g_clip_items[i].hmem); g_clip_items[i] = g_clip_items[--g_clip_n]; break; }
-    if (g_clip_n < 32) { g_clip_items[g_clip_n].fmt = fmt; g_clip_items[g_clip_n].hmem = hmem; g_clip_n++; }
+    int at = -1;
+    for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == fmt) at = i;
+    if (at < 0) {
+        if (g_clip_n >= 32) { g_last_error = 8; return 0; } /* table full: the caller keeps the memory */
+        at = g_clip_n++;
+    } else rt_gui_global_free(g_clip_items[at].hmem);
+    g_clip_items[at].fmt = fmt; g_clip_items[at].hmem = hmem;
+    if (rt_clip_synth_slot(fmt) >= 0) rt_clip_retire_synth(fmt);
     g_clip_seq++;
     if (hmem && (fmt == 13 || fmt == 1 || fmt == 7)) {
         size_t sz = 0;
@@ -260,6 +296,23 @@ static uint64_t rt_clip_set(uint32_t fmt, uint64_t hmem) {
     }
     return hmem ? hmem : 1;
 }
+static uint64_t rt_clip_get(uint32_t fmt);
+/* The text of a local CF_UNICODETEXT, CF_TEXT or CF_OEMTEXT item, as UTF-16 (malloc'd). An item
+   the owner renders only on request is rendered first. */
+static uint16_t *rt_clip_local_text(void) {
+    static const uint32_t order[3] = { 13, 1, 7 };
+    for (int k = 0; k < 3; k++) for (int i = 0; i < g_clip_n; i++) {
+        if (g_clip_items[i].fmt != order[k]) continue;
+        uint64_t h = g_clip_items[i].hmem ? g_clip_items[i].hmem : rt_clip_get(order[k]);
+        if (!h) continue;
+        size_t sz = 0;
+        const void *p = rt_gui_global_lock(h, &sz);
+        if (!p) continue;
+        if (order[k] == 13) { size_t n = 0; const uint16_t *w = (const uint16_t *)p; while (n * 2 + 1 < sz && w[n]) n++; return rt_gui_wdup(w, (int)n); }
+        return rt_gui_a2w((const char *)p, (int)strnlen((const char *)p, sz));
+    }
+    return NULL;
+}
 static uint64_t rt_clip_get(uint32_t fmt) {
     if (!g_clip_is_open) { g_last_error = 1418; return 0; }
     for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == fmt) {
@@ -270,11 +323,13 @@ static uint64_t rt_clip_get(uint32_t fmt) {
         }
         return g_clip_items[i].hmem;
     }
-    if (fmt == 13 || fmt == 1 || fmt == 7) {
-        uint16_t *w = rt_pb_get_text();
+    int slot = rt_clip_synth_slot(fmt);
+    if (slot >= 0) {
+        if (g_clip_synth[slot]) return g_clip_synth[slot];
+        uint16_t *w = rt_clip_local_text();
+        if (!w) w = rt_pb_get_text();
         if (!w) { g_last_error = 0; return 0; }
         size_t n = rt_wcslen16(w);
-        if (g_clip_hglobal_text) { rt_gui_global_free(g_clip_hglobal_text); g_clip_hglobal_text = 0; }
         uint64_t h;
         if (fmt == 13) {
             h = rt_gui_global_alloc((n + 1) * 2);
@@ -289,15 +344,32 @@ static uint64_t rt_clip_get(uint32_t fmt) {
             free(a);
         }
         free(w);
-        g_clip_hglobal_text = h;
+        g_clip_synth[slot] = h;
         return h;
     }
     g_last_error = 0;
     return 0;
 }
+/* The formats on the clipboard, each once, in EnumClipboardFormats order: the ones set, then the
+   text formats converted from them. `fmts` holds 35. Returns the count. */
+static bool rt_clip_available(uint32_t fmt);
+static int rt_clip_formats(uint32_t *fmts) {
+    int n = 0;
+    for (int i = 0; i < g_clip_n; i++) fmts[n++] = g_clip_items[i].fmt;
+    if (rt_clip_available(13)) {
+        static const uint32_t text[3] = { 13, 1, 7 };
+        for (int k = 0; k < 3; k++) {
+            bool has = false;
+            for (int i = 0; i < n; i++) if (fmts[i] == text[k]) has = true;
+            if (!has) fmts[n++] = text[k];
+        }
+    }
+    return n;
+}
 static bool rt_clip_available(uint32_t fmt) {
     for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == fmt) return true;
     if (fmt == 13 || fmt == 1 || fmt == 7) {
+        for (int i = 0; i < g_clip_n; i++) if (g_clip_items[i].fmt == 13 || g_clip_items[i].fmt == 1 || g_clip_items[i].fmt == 7) return true;
 #ifdef __APPLE__
         if (!rt_gui_headless()) return [rt_pb() stringForType:NSPasteboardTypeString] != nil;
 #endif
