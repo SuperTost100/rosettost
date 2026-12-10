@@ -568,6 +568,56 @@ static void menu_edges(void) {
     DestroyMenu(m);
 }
 
+/* Message box Help: WM_HELP carries a HELPINFO, MessageBoxIndirect's callback gets it when
+   set, and Escape closes an OK box that also has Help. A thread timer drives the boxes. */
+static int g_mb_mode, g_mb_help_ok, g_mb_cancel_closed, g_mb_cb;
+static LRESULT CALLBACK mb_owner_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_HELP) {
+        HELPINFO *hi = (HELPINFO *)l;
+        if (hi && hi->cbSize == sizeof(HELPINFO) && hi->iContextType == HELPINFO_WINDOW) g_mb_help_ok++;
+        return TRUE;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static void CALLBACK mb_help_cb(LPHELPINFO hi) { if (hi && hi->cbSize == sizeof(HELPINFO) && hi->dwContextId == 4242) g_mb_cb++; }
+static void CALLBACK mb_tick(HWND h, UINT m, UINT_PTR id, DWORD t) {
+    (void)h; (void)m; (void)t;
+    HWND d = FindWindowW(NULL, L"rtmb");
+    if (!d) return; /* not up yet: the timer fires again */
+    KillTimer(NULL, id);
+    if (g_mb_mode == 1) {
+        SendMessageW(d, WM_COMMAND, IDCANCEL, 0);
+        g_mb_cancel_closed = !IsWindowVisible(d);
+        if (!g_mb_cancel_closed) SendMessageW(d, WM_COMMAND, IDOK, 0);
+    } else {
+        SendMessageW(d, WM_COMMAND, IDHELP, 0);
+        SendMessageW(d, WM_COMMAND, IDOK, 0);
+    }
+}
+static void msgbox_help(void) {
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = mb_owner_proc; wc.hInstance = hi; wc.lpszClassName = L"RtMbOwner";
+    RegisterClassW(&wc);
+    HWND o = CreateWindowExW(0, L"RtMbOwner", L"owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 200, NULL, NULL, hi, NULL);
+    g_mb_mode = 2;
+    SetTimer(NULL, 0, 20, mb_tick);
+    int r = MessageBoxW(o, L"help", L"rtmb", MB_OK | MB_HELP);
+    check_num("msgbox_help_info", r == IDOK && g_mb_help_ok == 1, (unsigned long long)g_mb_help_ok);
+    g_mb_mode = 1;
+    SetTimer(NULL, 0, 20, mb_tick);
+    r = MessageBoxW(o, L"escape", L"rtmb", MB_OK | MB_HELP);
+    check_num("msgbox_ok_help_escape", r == IDOK && g_mb_cancel_closed, (unsigned long long)r);
+    g_mb_mode = 2;
+    MSGBOXPARAMSW mp; zero(&mp, sizeof mp);
+    mp.cbSize = sizeof mp; mp.hInstance = hi; mp.lpszText = L"callback"; mp.lpszCaption = L"rtmb";
+    mp.dwStyle = MB_OK | MB_HELP; mp.dwContextHelpId = 4242; mp.lpfnMsgBoxCallback = mb_help_cb;
+    SetTimer(NULL, 0, 20, mb_tick);
+    r = MessageBoxIndirectW(&mp);
+    check_num("msgbox_indirect_help_callback", r == IDOK && g_mb_cb == 1, (unsigned long long)g_mb_cb);
+    DestroyWindow(o);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -626,6 +676,7 @@ void entry(void) {
     listbox_edges();
     edit_edges();
     menu_edges();
+    msgbox_help();
     timers();
     dialogs();
     quit_filter();
