@@ -108,6 +108,7 @@ typedef struct {
     uint64_t selected_dc;  /* the memory DC it is selected into, or 0 */
     uint64_t section;      /* file-mapping handle given to CreateDIBSection */
     int width_bytes;
+    int32_t dimension[2];  /* SetBitmapDimensionEx */
 } RtBitmap;
 
 typedef struct { int n; uint32_t entries[256]; } RtPalette;
@@ -360,15 +361,17 @@ static inline int32_t rt_dc_ly(const RtDC *dc, double y) {
     double d = (y - s->win_org_y) * (double)s->vp_ext_y / (double)(s->win_ext_y ? s->win_ext_y : 1) + s->vp_org_y;
     return (int32_t)floor(d + 0.5);
 }
-/* Device -> logical (DPtoLP). */
+/* Device -> logical (DPtoLP): the mapping mode, then the world transform's scale and translation. */
 static inline int32_t rt_dc_dx_to_l(const RtDC *dc, int32_t x) {
     const RtDCState *s = &dc->st;
     double d = (double)(x - s->vp_org_x) * (double)s->win_ext_x / (double)(s->vp_ext_x ? s->vp_ext_x : 1) + s->win_org_x;
+    if (s->gfx_mode == 2 && s->xform[0] != 0) d = (d - s->xform[4]) / s->xform[0];
     return (int32_t)floor(d + 0.5);
 }
 static inline int32_t rt_dc_dy_to_l(const RtDC *dc, int32_t y) {
     const RtDCState *s = &dc->st;
     double d = (double)(y - s->vp_org_y) * (double)s->win_ext_y / (double)(s->vp_ext_y ? s->vp_ext_y : 1) + s->win_org_y;
+    if (s->gfx_mode == 2 && s->xform[3] != 0) d = (d - s->xform[5]) / s->xform[3];
     return (int32_t)floor(d + 0.5);
 }
 /* A logical length in x (pen widths, font sizes) to device units. */
@@ -1282,6 +1285,8 @@ static uint32_t rt_gdi_set_pixel(uint64_t hdc, int32_t x, int32_t y, uint32_t cr
 
 /* FillRect with a brush (or a COLOR_* index + 1). */
 static uint64_t rt_gui_sys_color_brush(int index); /* sys.c */
+static RtBitmap *rt_dc_dib_begin(RtDC *dc);
+static void rt_dc_dib_end(RtBitmap *b);
 static bool rt_gdi_fill_rect(uint64_t hdc, RtRect r, uint64_t hbr) {
     if (hbr && hbr <= 31) hbr = rt_gui_sys_color_brush((int)hbr - 1);
     rt_gdi_lock();
@@ -1293,7 +1298,9 @@ static bool rt_gdi_fill_rect(uint64_t hdc, RtRect r, uint64_t hbr) {
     RtPaint p = rt_dc_brush_paint(dc);
     dc->st.brush = saved;
     RtRect d = rt_rect(rt_dc_lx(dc, r.l), rt_dc_ly(dc, r.t), rt_dc_lx(dc, r.r), rt_dc_ly(dc, r.b));
+    RtBitmap *dib = rt_dc_dib_begin(dc); /* a DIB section the surface only shadows */
     rt_fill_px(dc, rt_dc_dev_to_px(dc, d), &p, 13);
+    rt_dc_dib_end(dib);
     rt_gdi_unlock();
     return true;
 }

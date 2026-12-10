@@ -22,7 +22,7 @@ RT_GUI_API(rt_api_create_pattern_brush) { GRET(rt_brush_from_bitmap(GA(0))); }
 static uint64_t rt_brush_from_dib(const uint8_t *bi, uint32_t usage) {
     RtDibInfo di;
     if (!rt_dib_parse(bi, usage, &di)) { g_last_error = 87; return 0; }
-    int hdr = di.hdr + (di.comp == 3 && di.hdr == 40 ? 12 : 0) + (di.bpp <= 8 ? di.npal * (usage == 1 ? 2 : 4) : 0);
+    int hdr = di.hdr + (di.comp == 3 && di.hdr == 40 ? 12 : 0) + (di.bpp <= 8 ? di.npal * (usage == 1 ? 2 : di.hdr == 12 ? 3 : 4) : 0); /* RGBTRIPLE after a BITMAPCOREHEADER */
     const uint8_t *bits = bi + hdr;
     RtSurf *p = rt_surf_new(di.w, di.h, 1);
     for (int y = 0; y < di.h; y++) for (int x = 0; x < di.w; x++) rt_surf_row(p, y)[x] = rt_dib_get(&di, bits, x, y);
@@ -776,13 +776,20 @@ RT_GUI_API(rt_api_set_dibits_to_device) {
         int y = di.top_down ? scan : di.h - 1 - scan;
         for (int x = 0; x < di.w; x++) rt_surf_row(tmp, y)[x] = rt_dib_get(&dk, GP(9), x, (int)k);
     }
+    /* Only the band's rows go to the device: the source rectangle (top-down rows) cut to them. */
+    int last = (int)RT_MIN((uint64_t)start + lines, (uint64_t)di.h);
+    int b0 = di.top_down ? (int)start : di.h - last, b1 = di.top_down ? last : di.h - (int)start;
+    int32_t sy = di.top_down ? GI(6) : di.h - GI(6) - GI(4);
+    int y0 = RT_MAX(sy, b0), y1 = RT_MIN(sy + GI(4), b1);
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(GA(0));
-    if (dc) {
+    if (dc && y1 > y0) {
+        RtBitmap *dib = rt_dc_dib_begin(dc);
         RtDC src; memset(&src, 0, sizeof(src)); src.kind = RT_DC_INFO; src.surf = tmp; rt_dc_state_default(&src.st);
-        int32_t sy = di.top_down ? GI(6) : di.h - GI(6) - GI(4);
-        RtRect dd = rt_rect(rt_dc_lx(dc, GI(1)), rt_dc_ly(dc, GI(2)), rt_dc_lx(dc, GI(1) + GI(3)), rt_dc_ly(dc, GI(2) + GI(4)));
-        rt_gdi_stretch_blt(dc, dd.l, dd.t, dd.r - dd.l, dd.b - dd.t, &src, GI(5), sy, GI(3), GI(4), 0x00CC0020u);
+        int32_t yd = GI(2) + (y0 - sy);
+        RtRect dd = rt_rect(rt_dc_lx(dc, GI(1)), rt_dc_ly(dc, yd), rt_dc_lx(dc, GI(1) + GI(3)), rt_dc_ly(dc, yd + (y1 - y0)));
+        rt_gdi_stretch_blt(dc, dd.l, dd.t, dd.r - dd.l, dd.b - dd.t, &src, GI(5), y0, GI(3), y1 - y0, 0x00CC0020u);
+        rt_dc_dib_end(dib);
     }
     rt_gdi_unlock();
     rt_surf_free(tmp);
@@ -818,8 +825,24 @@ RT_GUI_API(rt_api_set_bitmap_bits) {
     rt_gdi_unlock();
     GRET(GU(1));
 }
-RT_GUI_API(rt_api_get_bitmap_dimension_ex) { if (GP(1)) memset(GP(1), 0, 8); GRET(1); }
-RT_GUI_API(rt_api_set_bitmap_dimension_ex) { if (GP(3)) memset(GP(3), 0, 8); GRET(1); }
+/* The dimensions are only stored (in 0.1 mm), as on Windows. */
+RT_GUI_API(rt_api_get_bitmap_dimension_ex) {
+    rt_gdi_lock();
+    RtBitmap *b = rt_bmp_get(GA(0));
+    if (b && GP(1)) memcpy(GP(1), b->dimension, 8);
+    rt_gdi_unlock();
+    GRET(b != NULL);
+}
+RT_GUI_API(rt_api_set_bitmap_dimension_ex) {
+    rt_gdi_lock();
+    RtBitmap *b = rt_bmp_get(GA(0));
+    if (b) {
+        if (GP(3)) memcpy(GP(3), b->dimension, 8);
+        b->dimension[0] = GI(1); b->dimension[1] = GI(2);
+    }
+    rt_gdi_unlock();
+    GRET(b != NULL);
+}
 
 /* ---- regions ---- */
 static uint64_t rt_rgn_new(RtRect r) {
@@ -1220,15 +1243,19 @@ RT_GUI_API(rt_api_ext_text_out_a) {
     int32_t *dx = NULL;
     const int32_t *sdx = (const int32_t *)GP(7);
     if (sdx && s) {
-        dx = (int32_t *)rt_gui_xalloc(sizeof(int32_t) * (size_t)(nw + 1));
+        /* with ETO_PDY each byte has an (x, y) pair, and so does each character */
+        int per = (GU(3) & 0x2000u) ? 2 : 1;
+        dx = (int32_t *)rt_gui_xalloc(sizeof(int32_t) * (size_t)(nw + 1) * (size_t)per);
         int bi = 0, wi = 0;
         while (bi < nb && wi < nw) {
             unsigned char b = (unsigned char)s[bi];
             int len = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : 4;
-            int32_t sum = 0;
-            for (int k = 0; k < len && bi + k < nb; k++) sum += sdx[bi + k];
-            dx[wi] = sum;
-            if (len == 4 && wi + 1 < nw) { wi++; dx[wi] = 0; }
+            for (int j = 0; j < per; j++) {
+                int32_t sum = 0;
+                for (int k = 0; k < len && bi + k < nb; k++) sum += sdx[(bi + k) * per + j];
+                dx[wi * per + j] = sum;
+            }
+            if (len == 4 && wi + 1 < nw) { wi++; for (int j = 0; j < per; j++) dx[wi * per + j] = 0; }
             bi += len; wi++;
         }
     }
@@ -1348,7 +1375,9 @@ RT_GUI_API(rt_api_get_char_abc_widths_i) {
 }
 /* GetCharacterPlacementW: one glyph per character, our glyph "indices" being the characters
    (ExtTextOut with ETO_GLYPH_INDEX takes them back). */
-static uint32_t rt_char_placement(uint64_t hdc, const uint16_t *s, int n, uint8_t *res) {
+/* `ansi`: `res` is a GCP_RESULTSA, whose lpOutString takes the bytes of `ansi` (one per character:
+   shortcut: assumes a single-byte code page; upgrade by mapping characters back to their bytes). */
+static uint32_t rt_char_placement(uint64_t hdc, const uint16_t *s, int n, uint8_t *res, const char *ansi) {
     rt_gdi_lock();
     RtDC *dc = rt_dc_get(hdc);
     if (!dc || n < 0) { rt_gdi_unlock(); return 0; }
@@ -1364,7 +1393,8 @@ static uint32_t rt_char_placement(uint64_t hdc, const uint16_t *s, int n, uint8_
     for (int i = 0; i < n; i++) {
         int a = f ? rt_font_glyph(f, s[i]).adv : 0;
         if (i < lim) {
-            if (out_s) ((uint16_t *)(uintptr_t)out_s)[i] = s[i];
+            if (out_s && ansi) ((char *)(uintptr_t)out_s)[i] = ansi[i];
+            else if (out_s) ((uint16_t *)(uintptr_t)out_s)[i] = s[i];
             if (order) ((uint32_t *)(uintptr_t)order)[i] = (uint32_t)i;
             if (dx) ((int32_t *)(uintptr_t)dx)[i] = a;
             if (caret) ((int32_t *)(uintptr_t)caret)[i] = total;
@@ -1378,10 +1408,12 @@ static uint32_t rt_char_placement(uint64_t hdc, const uint16_t *s, int n, uint8_
     rt_gdi_unlock();
     return RT_MAKELONG(total, h);
 }
-RT_GUI_API(rt_api_get_character_placement_w) { GRET(rt_char_placement(GA(0), (const uint16_t *)GP(1), GI(2), GP(5))); }
+/* GetCharacterPlacement(hdc, lpString, nCount, nMaxExtent, lpResults, dwFlags) */
+RT_GUI_API(rt_api_get_character_placement_w) { GRET(rt_char_placement(GA(0), (const uint16_t *)GP(1), GI(2), GP(4), NULL)); }
 RT_GUI_API(rt_api_get_character_placement_a) {
     uint16_t *w = rt_gui_a2w((const char *)GP(1), GI(2));
-    GRET(rt_char_placement(GA(0), w, (int)rt_wcslen16(w), NULL));
+    int n = (int)rt_wcslen16(w);
+    GRET(rt_char_placement(GA(0), w, n, GP(4), (const char *)GP(1)));
     free(w);
 }
 RT_GUI_API(rt_api_get_glyph_indices_w) {

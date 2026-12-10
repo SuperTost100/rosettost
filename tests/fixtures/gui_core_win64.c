@@ -1059,6 +1059,31 @@ static void test_console_imports(void) {
     ReleaseDC(NULL, dc);
 }
 
+/* GetCharacterPlacementW fills the caller's GCP_RESULTS, and ExtTextOutA with ETO_PDY takes
+   one (x, y) advance pair per character. */
+static void test_gdi_text_calls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    int dxw[4] = { -1, -1, -1, -1 };
+    GCP_RESULTSW rw; zero(&rw, sizeof rw); rw.lStructSize = sizeof rw; rw.lpDx = dxw; rw.nGlyphs = 4;
+    DWORD ew = GetCharacterPlacementW(dc, L"abc", 3, 0, &rw, 0);
+    check_num("char_placement_w_results", ew && dxw[0] > 0 && dxw[2] > 0 && dxw[3] == -1 && rw.nGlyphs == 3, (unsigned long long)(unsigned)dxw[0]);
+    DWORD *px = NULL;
+    HBITMAP t = make_dib(120, -20, &px);
+    HGDIOBJ old = SelectObject(dc, t);
+    RECT tr = { 0, 0, 120, 20 };
+    FillRect(dc, &tr, (HBRUSH)GetStockObject(WHITE_BRUSH));
+    SetBkMode(dc, TRANSPARENT);
+    INT pairs[12] = { 15, 0, 15, 0, 15, 0, 15, 0, 15, 0, 15, 0 };
+    ExtTextOutA(dc, 0, 0, ETO_PDY, NULL, "ooooox", 6, pairs);
+    GdiFlush();
+    int ink = 0; /* the sixth character, at x = 75 */
+    for (int y = 0; y < 20; y++) for (int x = 75; x < 90; x++) if ((px[y * 120 + x] & 0xFFFFFF) != 0xFFFFFF) ink++;
+    check_num("ext_text_out_a_pdy_pairs", ink > 0, ink);
+    SelectObject(dc, old);
+    DeleteObject(t);
+    DeleteDC(dc);
+}
+
 #ifdef _WIN64
 /* SetParent refuses the window itself and its descendants, and takes the desktop for none. */
 static void test_set_parent(void) {
@@ -1088,6 +1113,80 @@ static void test_palette_entries(void) {
     check_num("palette_set_clipped", tail == 2 && size == 4, tail * 100 + size);
     DeleteObject(p);
 }
+
+/* GDI calls that x86 guests have no adapter for yet: GetCharacterPlacementA, SetDIBitsToDevice
+   with a band (into a 24-bit DIB section, which FillRect also has to reach), a pattern brush
+   from a BITMAPCOREHEADER DIB, SetBitmapDimensionEx and DPtoLP with a world transform. */
+static void test_gdi_calls(void) {
+    HDC dc = CreateCompatibleDC(NULL);
+    int dxw[4] = { -1, -1, -1, -1 }, dxa[4] = { -1, -1, -1, -1 };
+    GCP_RESULTSW rw; zero(&rw, sizeof rw); rw.lStructSize = sizeof rw; rw.lpDx = dxw; rw.nGlyphs = 4;
+    GetCharacterPlacementW(dc, L"abc", 3, 0, &rw, 0);
+    char outa[4] = { 0 };
+    GCP_RESULTSA ra; zero(&ra, sizeof ra); ra.lStructSize = sizeof ra; ra.lpDx = dxa; ra.lpOutString = outa; ra.nGlyphs = 4;
+    DWORD ea = GetCharacterPlacementA(dc, "abc", 3, 0, &ra, 0);
+    check_num("char_placement_a_results", ea && dxa[0] == dxw[0] && dxa[2] == dxw[2] && outa[0] == 'a' && outa[2] == 'c' && outa[3] == 0, (unsigned long long)(unsigned)dxa[0]);
+
+    BITMAPINFO b24; zero(&b24, sizeof b24);
+    b24.bmiHeader.biSize = sizeof b24.bmiHeader; b24.bmiHeader.biWidth = 4; b24.bmiHeader.biHeight = -4;
+    b24.bmiHeader.biPlanes = 1; b24.bmiHeader.biBitCount = 24; b24.bmiHeader.biCompression = BI_RGB;
+    BYTE *d24 = NULL;
+    HBITMAP h24 = CreateDIBSection(NULL, &b24, DIB_RGB_COLORS, (void **)&d24, NULL, 0);
+    HGDIOBJ old = SelectObject(dc, h24);
+    RECT all = { 0, 0, 4, 4 };
+    HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
+    FillRect(dc, &all, red);
+    GdiFlush();
+    check_num("fill_rect_dib24", d24[2] == 0xFF && d24[0] == 0 && d24[3 * 12 + 2] == 0xFF, d24[2]);
+    BITMAPINFO src; zero(&src, sizeof src);
+    src.bmiHeader.biSize = sizeof src.bmiHeader; src.bmiHeader.biWidth = 4; src.bmiHeader.biHeight = 4;
+    src.bmiHeader.biPlanes = 1; src.bmiHeader.biBitCount = 32; src.bmiHeader.biCompression = BI_RGB;
+    DWORD blue_row[4] = { 0xFF, 0xFF, 0xFF, 0xFF };
+    int lines = SetDIBitsToDevice(dc, 0, 0, 4, 4, 0, 0, 1, 1, blue_row, &src, DIB_RGB_COLORS);
+    GdiFlush();
+    int band_ok = lines == 1; /* bottom-up scan line 1 is the third row from the top */
+    for (int y = 0; y < 4; y++) {
+        BYTE *p = d24 + y * 12;
+        band_ok = band_ok && (y == 2 ? (p[0] == 0xFF && p[2] == 0) : (p[0] == 0 && p[2] == 0xFF));
+    }
+    check("dibits_to_device_band_only", band_ok);
+    SelectObject(dc, old);
+    DeleteObject(h24);
+    DeleteObject(red);
+
+    struct { BITMAPCOREHEADER h; RGBTRIPLE pal[2]; BYTE bits[8][4]; } core;
+    zero(&core, sizeof core);
+    core.h.bcSize = sizeof core.h; core.h.bcWidth = 8; core.h.bcHeight = 8; core.h.bcPlanes = 1; core.h.bcBitCount = 1;
+    core.pal[0].rgbtRed = 0xFF; core.pal[1].rgbtGreen = 0xFF;
+    core.bits[0][0] = 0xFF; /* the bottom row uses entry 1 (green), the others entry 0 (red) */
+    HBRUSH pb = CreateDIBPatternBrushPt(&core, DIB_RGB_COLORS);
+    DWORD *pp = NULL;
+    HBITMAP pbm = make_dib(8, -8, &pp);
+    old = SelectObject(dc, pbm);
+    RECT r8 = { 0, 0, 8, 8 };
+    FillRect(dc, &r8, pb);
+    GdiFlush();
+    check_num("core_header_pattern_brush", pb && pp[7 * 8] == 0x0000FF00u && pp[0] == 0x00FF0000u, pp[7 * 8]);
+    SelectObject(dc, old);
+    DeleteObject(pb);
+
+    SIZE prev = { -1, -1 }, got = { 0, 0 };
+    SetBitmapDimensionEx(pbm, 200, 100, NULL);
+    SetBitmapDimensionEx(pbm, 30, 40, &prev);
+    GetBitmapDimensionEx(pbm, &got);
+    check("bitmap_dimension_kept", prev.cx == 200 && prev.cy == 100 && got.cx == 30 && got.cy == 40);
+    DeleteObject(pbm);
+
+    SetGraphicsMode(dc, GM_ADVANCED);
+    XFORM xf = { 2, 0, 0, 2, 10, 20 };
+    SetWorldTransform(dc, &xf);
+    POINT p = { 1, 2 };
+    LPtoDP(dc, &p, 1);
+    POINT q = p;
+    DPtoLP(dc, &q, 1);
+    check_num("dp_to_lp_world_transform", p.x == 12 && p.y == 24 && q.x == 1 && q.y == 2, (unsigned long long)q.x);
+    DeleteDC(dc);
+}
 #endif
 
 void entry(void) {
@@ -1111,10 +1210,12 @@ void entry(void) {
 #endif
     test_helpers();
     test_console_imports();
+    test_gdi_text_calls();
 #ifdef _WIN64
-    /* x86 has no SetParent or GetPaletteEntries adapter yet */
+    /* x86 has no adapter yet for SetParent, GetPaletteEntries and the calls in test_gdi_calls */
     test_set_parent();
     test_palette_entries();
+    test_gdi_calls();
 #endif
     finish("gui_core");
 }
