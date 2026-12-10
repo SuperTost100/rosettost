@@ -109,9 +109,25 @@ static RtMenuItem *rt_menu_find(RtMenu *m, uint64_t id, bool by_pos, RtMenu **ow
     return NULL;
 }
 
+/* Whether `target` is `h` or one of its submenus, at any depth. */
+static bool rt_menu_reaches(uint64_t h, uint64_t target, int depth) {
+    if (h == target) return true;
+    RtMenu *m = rt_menu(h);
+    if (!m || depth > 64) return depth > 64; /* deeper than any real menu: treat as a loop */
+    for (int i = 0; i < m->n; i++) if (m->items[i].sub && rt_menu_reaches(m->items[i].sub, target, depth + 1)) return true;
+    return false;
+}
+/* Whether attaching `sub` under `m` would make a menu its own descendant. */
+static bool rt_menu_would_loop(RtMenu *m, uint64_t sub) {
+    if (!m || !sub) return false;
+    if (rt_menu_reaches(sub, rt_menu_handle((int)(m - g_menus)), 0)) { g_last_error = 87; return true; }
+    return false;
+}
+
 /* Insert an item before position `pos` (-1: at the end). */
 static bool rt_menu_insert(RtMenu *m, int pos, uint32_t flags, uint64_t id_or_sub, const uint16_t *text) {
     if (!m) { g_last_error = 1401; return false; } /* ERROR_INVALID_MENU_HANDLE */
+    if ((flags & MF_POPUP) && rt_menu_would_loop(m, id_or_sub)) return false;
     if (m->n == m->cap) { m->cap = m->cap ? m->cap * 2 : 8; m->items = (RtMenuItem *)realloc(m->items, sizeof(RtMenuItem) * (size_t)m->cap); }
     if (pos < 0 || pos > m->n) pos = m->n;
     memmove(m->items + pos + 1, m->items + pos, sizeof(RtMenuItem) * (size_t)(m->n - pos));
@@ -540,10 +556,15 @@ static bool rt_translate_accel(uint64_t hwnd, uint64_t hacc, const uint8_t *msg)
         /* a disabled menu item with the same command swallows the key */
         RtWnd *w = rt_wnd(hwnd);
         RtWnd *top = w ? rt_wnd_top(w) : NULL;
-        RtMenuItem *it = top ? rt_menu_find(rt_menu(top->hmenu), a->cmd, false, NULL, NULL) : NULL;
-        if (top && top->hmenu) rt_msg_send(top->hwnd, WM_INITMENU, top->hmenu, 0, true);
+        uint16_t cmd = a->cmd; /* the handler below may destroy the table or edit the menu */
+        if (top && top->hmenu) {
+            uint64_t th = top->hwnd;
+            rt_msg_send(th, WM_INITMENU, top->hmenu, 0, true);
+            top = rt_wnd(th);
+        }
+        RtMenuItem *it = top ? rt_menu_find(rt_menu(top->hmenu), cmd, false, NULL, NULL) : NULL;
         if (it && (it->state & (MF_GRAYED | MF_DISABLED))) return true;
-        rt_msg_send(hwnd, WM_COMMAND, RT_MAKELONG(a->cmd, 1), 0, true);
+        rt_msg_send(hwnd, WM_COMMAND, RT_MAKELONG(cmd, 1), 0, true);
         return true;
     }
     return false;
@@ -579,14 +600,17 @@ static bool rt_modify_menu(uint64_t hm, uint32_t pos, uint32_t flags, uint64_t i
     RtMenu *owner = NULL; int idx = 0;
     RtMenuItem *it = rt_menu_find(rt_menu(hm), pos, (flags & MF_BYPOSITION) != 0, &owner, &idx);
     if (!it) { g_last_error = 1456; return false; } /* ERROR_MENU_ITEM_NOT_FOUND */
+    if ((flags & MF_POPUP) && rt_menu_would_loop(owner, id)) return false;
+    uint64_t old_sub = it->sub;
     free(it->text); it->text = NULL;
     it->line = false;
     it->type = flags & (MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR | MF_MENUBREAK | MF_MENUBARBREAK | MF_RIGHTJUSTIFY | MFT_RADIOCHECK | MF_POPUP);
     it->state = flags & (MF_GRAYED | MF_DISABLED | MF_CHECKED | MF_DEFAULT);
-    if (flags & MF_POPUP) it->sub = id;
+    it->sub = (flags & MF_POPUP) ? id : 0;
     it->id = id;
     if (flags & (MF_OWNERDRAW | MF_BITMAP)) it->data = item;
     else if (!(flags & MF_SEPARATOR)) it->text = rt_arg_wstr(item, wide);
+    if (old_sub && old_sub != it->sub) rt_menu_destroy(old_sub); /* the replaced submenu goes, as on Windows */
     return true;
 }
 RT_GUI_API(rt_api_modify_menu_a) { GRET(rt_modify_menu(GA(0), GU(1), GU(2), GA(3), GA(4), false)); }
@@ -716,24 +740,33 @@ RT_GUI_API(rt_api_set_menu_info) {
 static bool rt_menu_item_info(uint64_t hm, uint32_t item, bool by_pos, uint8_t *p, bool set, bool insert, bool wide) {
     RtMenu *m = rt_menu(hm);
     if (!m || !p) { g_last_error = m ? 87 : 1401; return false; }
-    uint32_t mask; memcpy(&mask, p + 4, 4);
+    uint32_t cb, mask; memcpy(&cb, p, 4); memcpy(&mask, p + 4, 4);
+    /* the current structure, or the older one that ends before hbmpItem */
+    if (cb != 80 && cb != 72) { g_last_error = 87; return false; }
+    if (cb < 80) mask &= ~MIIM_BITMAP;
+    uint32_t type = 0, state = 0; uint64_t id = 0, sub = 0, data = 0, text = 0, bmp = 0;
+    if (set || insert) {
+        memcpy(&type, p + 8, 4); memcpy(&state, p + 12, 4); memcpy(&id, p + 16, 4); id &= 0xFFFFFFFFu;
+        memcpy(&sub, p + 24, 8); memcpy(&data, p + 48, 8); memcpy(&text, p + 56, 8);
+        if (mask & MIIM_BITMAP) memcpy(&bmp, p + 72, 8);
+    }
     RtMenuItem *it;
+    RtMenu *owner = m;
     if (insert) {
         int at = -1;
-        RtMenu *owner = m;
         if (by_pos) at = item == 0xFFFFFFFFu ? -1 : (int)item;
         else { int idx; if (rt_menu_find(m, item, false, &owner, &idx)) at = idx; else owner = m; }
+        if ((mask & MIIM_SUBMENU) && rt_menu_would_loop(owner, sub)) return false;
+        if (at < 0 || at > owner->n) at = owner->n; /* past the end appends */
         if (!rt_menu_insert(owner, at, 0, 0, NULL)) return false;
-        it = &owner->items[at < 0 ? owner->n - 1 : at];
+        it = &owner->items[at];
         set = true;
     } else {
-        it = rt_menu_find(m, item, by_pos, NULL, NULL);
+        it = rt_menu_find(m, item, by_pos, &owner, NULL);
         if (!it) { g_last_error = 1456; return false; }
+        if (set && (mask & MIIM_SUBMENU) && rt_menu_would_loop(owner, sub)) return false;
     }
     if (set) {
-        uint32_t type, state; uint64_t id, sub, data, text, bmp;
-        memcpy(&type, p + 8, 4); memcpy(&state, p + 12, 4); memcpy(&id, p + 16, 4); id &= 0xFFFFFFFFu;
-        memcpy(&sub, p + 24, 8); memcpy(&data, p + 48, 8); memcpy(&text, p + 56, 8); memcpy(&bmp, p + 72, 8);
         if (mask & (MIIM_FTYPE | MIIM_TYPE)) {
             it->type = (it->type & MF_POPUP) | (type & ~MF_POPUP);
             /* MFT_SEPARATOR makes the item a line until a string or bitmap type, or a new caption */
@@ -805,7 +838,7 @@ RT_GUI_API(rt_api_track_popup_menu) {
     uint64_t chosen = 0;
     rt_platform_popup_menu(GA(0), GA(5), GI(2), GI(3), GU(1), &chosen);
     if (GU(1) & 0x100u) { GRET(chosen); return; } /* TPM_RETURNCMD */
-    if (chosen) {
+    if (chosen && !(GU(1) & 0x80u)) { /* TPM_NONOTIFY */
         if (m->sysmenu) rt_msg_post(GA(5), WM_SYSCOMMAND, chosen, 0);
         else rt_msg_post(GA(5), WM_COMMAND, RT_MAKELONG(chosen, 0), 0);
     }
@@ -817,7 +850,7 @@ RT_GUI_API(rt_api_track_popup_menu_ex) {
     uint64_t chosen = 0;
     rt_platform_popup_menu(GA(0), GA(4), GI(2), GI(3), GU(1), &chosen);
     if (GU(1) & 0x100u) { GRET(chosen); return; }
-    if (chosen) {
+    if (chosen && !(GU(1) & 0x80u)) { /* TPM_NONOTIFY */
         if (m->sysmenu) rt_msg_post(GA(4), WM_SYSCOMMAND, chosen, 0);
         else rt_msg_post(GA(4), WM_COMMAND, RT_MAKELONG(chosen, 0), 0);
     }

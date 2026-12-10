@@ -492,6 +492,82 @@ static void edit_edges(void) {
     DestroyWindow(p);
 }
 
+/* Menu edge cases: an accelerator checks the item as the WM_INITMENU handler left it, inserting
+   past the end appends, a MENUITEMINFO without hbmpItem is read only as far as it goes,
+   ModifyMenu replacing a popup drops the submenu, and a menu can't contain itself. */
+static HMENU g_acc_menu;
+static int g_acc_cmd;
+static LRESULT CALLBACK acc_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_INITMENU) {
+        /* delete the item before 300, then enable 300, which moves down a slot */
+        DeleteMenu(g_acc_menu, 1, MF_BYCOMMAND);
+        EnableMenuItem(g_acc_menu, 300, MF_BYCOMMAND | MF_ENABLED);
+        return 0;
+    }
+    if (m == WM_COMMAND && LOWORD(w) == 300) g_acc_cmd++;
+    return DefWindowProcW(h, m, w, l);
+}
+static void menu_edges(void) {
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSW wc; zero(&wc, sizeof wc);
+    wc.lpfnWndProc = acc_proc; wc.hInstance = hi; wc.lpszClassName = L"RtAccWnd";
+    RegisterClassW(&wc);
+    g_acc_menu = CreateMenu();
+    AppendMenuW(g_acc_menu, MF_STRING, 1, L"one");
+    AppendMenuW(g_acc_menu, MF_STRING | MF_GRAYED, 300, L"three hundred");
+    HWND h = CreateWindowExW(0, L"RtAccWnd", L"acc", WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, NULL, g_acc_menu, hi, NULL);
+    ACCEL a = { FVIRTKEY, 'K', 300 };
+    HACCEL t = CreateAcceleratorTableW(&a, 1);
+    MSG msg; zero(&msg, sizeof msg);
+    msg.hwnd = h; msg.message = WM_KEYDOWN; msg.wParam = 'K';
+    TranslateAcceleratorW(h, t, &msg);
+    check_num("accel_rechecks_after_initmenu", g_acc_cmd == 1, (unsigned long long)g_acc_cmd);
+    DestroyAcceleratorTable(t);
+    DestroyWindow(h);
+
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 10, L"ten");
+    MENUITEMINFOW mi; zero(&mi, sizeof mi);
+    mi.cbSize = sizeof mi; mi.fMask = MIIM_ID | MIIM_STRING; mi.wID = 77; mi.dwTypeData = (LPWSTR)L"seventy-seven";
+    BOOL ins = InsertMenuItemW(m, 5, TRUE, &mi);
+    check_num("insert_item_past_end_appends", ins && GetMenuItemCount(m) == 2 && GetMenuItemID(m, 1) == 77, (unsigned long long)GetMenuItemID(m, 1));
+
+    /* the older structure ends where hbmpItem would start: put it against an inaccessible page */
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    DWORD pg = si.dwPageSize < 16384 ? 16384 : si.dwPageSize;
+    BYTE *two = (BYTE *)VirtualAlloc(NULL, 2 * pg, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    DWORD oldp; VirtualProtect(two + pg, pg, PAGE_NOACCESS, &oldp);
+    MENUITEMINFOW *old = (MENUITEMINFOW *)(void *)(two + pg - offsetof(MENUITEMINFOW, hbmpItem));
+    old->cbSize = offsetof(MENUITEMINFOW, hbmpItem); old->fMask = MIIM_ID; old->wID = 88;
+    BOOL ins2 = InsertMenuItemW(m, 0, TRUE, old);
+    old->fMask = MIIM_ID | MIIM_BITMAP; old->wID = 0;
+    BOOL got = GetMenuItemInfoW(m, 0, TRUE, old);
+    check_num("old_menuiteminfo_size", ins2 && got && old->wID == 88, (unsigned long long)old->wID);
+    mi.cbSize = 12;
+    check("bad_menuiteminfo_size", !InsertMenuItemW(m, 0, TRUE, &mi) && GetMenuItemCount(m) == 3);
+    VirtualFree(two, 0, MEM_RELEASE);
+
+    /* ModifyMenu turning a popup into a command destroys the old submenu */
+    HMENU sub = CreatePopupMenu();
+    AppendMenuW(sub, MF_STRING, 20, L"twenty");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"sub");
+    int last = GetMenuItemCount(m) - 1;
+    ModifyMenuW(m, last, MF_BYPOSITION | MF_STRING, 99, L"command");
+    check_num("modify_popup_to_command", GetSubMenu(m, last) == NULL && GetMenuItemID(m, last) == 99 && !IsMenu(sub), (unsigned long long)GetMenuItemID(m, last));
+
+    /* a menu can't become its own descendant */
+    HMENU inner = CreatePopupMenu();
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)inner, L"inner");
+    BOOL loop1 = AppendMenuW(inner, MF_POPUP, (UINT_PTR)m, L"loop");
+    BOOL loop2 = InsertMenuW(m, 0, MF_BYPOSITION | MF_POPUP, (UINT_PTR)m, L"self");
+    MENUITEMINFOW li; zero(&li, sizeof li);
+    li.cbSize = sizeof li; li.fMask = MIIM_SUBMENU; li.hSubMenu = m;
+    AppendMenuW(inner, MF_STRING, 30, L"thirty");
+    BOOL loop3 = SetMenuItemInfoW(inner, 30, FALSE, &li);
+    check_num("menu_cycle_rejected", !loop1 && !loop2 && !loop3 && GetMenuState(m, 12345, MF_BYCOMMAND) == (UINT)-1, (unsigned long long)(loop1 | loop2 << 1 | loop3 << 2));
+    DestroyMenu(m);
+}
+
 static void timers(void) {
     UINT_PTR a = SetTimer(NULL, 0, 1000, NULL), b = SetTimer(NULL, 0, 1000, NULL);
     check_num("timer_ids_differ", a && b && a != b, (unsigned long long)b);
@@ -549,6 +625,7 @@ void entry(void) {
     paint_without_dc();
     listbox_edges();
     edit_edges();
+    menu_edges();
     timers();
     dialogs();
     quit_filter();
