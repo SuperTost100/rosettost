@@ -103,10 +103,18 @@ static uint64_t rt_def_ctlcolor(uint32_t msg, uint64_t hdc) {
 #define RT_SB_W 17
 
 typedef struct { RtScroll s; bool vert; int hot; int pressed; } RtScrollCtl;
+/* The scroll bar's ctl_free, which also marks a window whose ctl is an RtScrollCtl (a
+   superclassed SCROLLBAR included). */
+static void rt_scrollctl_free(void *p) { free(p); }
 
 static RtScroll *rt_scroll_of(RtWnd *w, int bar) {
     if (!w) return NULL;
-    if (bar == SB_CTL) { RtScrollCtl *sc = (RtScrollCtl *)w->ctl; return sc ? &sc->s : NULL; }
+    if (bar == SB_CTL) {
+        /* only the built-in scroll bar keeps its state here; other controls' state is their own */
+        if (w->ctl_free != rt_scrollctl_free) return NULL;
+        RtScrollCtl *sc = (RtScrollCtl *)w->ctl;
+        return sc ? &sc->s : NULL;
+    }
     if (bar != SB_HORZ && bar != SB_VERT) return NULL;
     return &w->sb[bar];
 }
@@ -410,8 +418,9 @@ static int rt_scroll_set(uint64_t hwnd, int bar, const uint8_t *si, bool redraw)
     int32_t mn, mx, pos; uint32_t page;
     memcpy(&mn, si + 8, 4); memcpy(&mx, si + 12, 4); memcpy(&page, si + 16, 4); memcpy(&pos, si + 20, 4);
     if (mask & SIF_RANGE) { s->min = mn; s->max = mx; }
-    if (mask & SIF_PAGE) s->page = (int)page;
-    if (s->page > s->max - s->min + 1) s->page = s->max - s->min + 1;
+    if (mask & SIF_PAGE) s->page = (int)RT_MIN(page, 0x7FFFFFFFu);
+    int64_t span = (int64_t)s->max - s->min + 1;
+    if (s->page > span) s->page = (int)RT_MAX(span, 0);
     if (s->page < 0) s->page = 0;
     if (mask & SIF_POS) s->pos = pos;
     if (s->pos < s->min) s->pos = s->min;
@@ -469,6 +478,8 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
     else if (g.has_thumb) part = 4;
     else return;
     if (s->disabled) return;
+    if ((part == 1 && (s->arrows_disabled & 1u)) || (part == 2 && (s->arrows_disabled & 2u))) return; /* ESB_DISABLE_LTUP / _RTDN */
+    if (part == 5) s->track = s->pos; /* a release without a move reports the thumb where it was */
     int thumb_grab = vert ? start_y - g.thumb.t : start_x - g.thumb.l;
     uint64_t old_capture = g_capture;
     rt_wnd_set_capture(hwnd);
@@ -486,11 +497,24 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
         uint64_t hdc = rt_wnd_get_dc(hwnd, bar != SB_CTL, NULL, false);
         if (hdc) { rt_sb_draw(hdc, area, vert, s, part == 5 ? 0 : part); rt_wnd_release_dc(hwnd, hdc); }
         uint8_t m[48];
-        bool got = rt_peek_once(q, m, 0, WM_MOUSEMOVE, WM_MBUTTONDBLCLK, RT_PM_REMOVE);
-        if (!got) got = rt_peek_once(q, m, 0, WM_NCMOUSEMOVE, 0x00A9u, RT_PM_REMOVE);
-        if (got) {
+        rt_caret_tick();
+        if (rt_peek_once(q, m, 0, 0, 0, RT_PM_REMOVE)) {
             uint32_t msg; uint64_t lp, mh; memcpy(&mh, m, 8); memcpy(&msg, m + 8, 4); memcpy(&lp, m + 24, 8);
-            rt_input_key_update(msg, 0);
+            if (msg == WM_QUIT) {
+                /* for the outer loop, as a modal loop does */
+                uint64_t code; memcpy(&code, m + 16, 8);
+                pthread_mutex_lock(&g_q_mu); q->quit = true; q->quit_code = (int)code; pthread_mutex_unlock(&g_q_mu);
+                break;
+            }
+            uint64_t mwp; memcpy(&mwp, m + 16, 8);
+            rt_input_key_update(msg, mwp);
+            /* Messages other than the mouse's go to their windows, translated as a message loop
+               would, so none stays queued and ends every wait at once. */
+            if (!((msg >= WM_MOUSEMOVE && msg <= WM_MBUTTONDBLCLK) || (msg >= WM_NCMOUSEMOVE && msg <= 0x00A9u))) {
+                rt_translate_message(m);
+                rt_dispatch_message(m, true);
+                continue;
+            }
             /* positions of mouse messages are client coordinates of the capture window */
             RtWnd *cw = rt_wnd(mh);
             int px = RT_GET_X_LPARAM(lp), py = RT_GET_Y_LPARAM(lp);
@@ -522,7 +546,8 @@ static void rt_scroll_track(RtWnd *w, int bar, RtRect area, int start_x, int sta
             if (still) rt_msg_send(target, smsg, (uint64_t)code, ctl_lp, true);
             next = now + 50000000ULL;
         }
-        rt_queue_wait(q, next, 0, 0, 0);
+        /* a held thumb only moves with the mouse; arrows and the track repeat */
+        rt_queue_wait(q, part == 5 ? UINT64_MAX : next, 0, 0, 0);
     }
     w = rt_wnd(hwnd);
     s = w ? rt_scroll_of(w, bar) : NULL;
@@ -562,7 +587,7 @@ static uint64_t rt_scrollbar_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint
     RtScrollCtl *sc = (RtScrollCtl *)w->ctl;
     switch (msg) {
     case WM_NCCREATE:
-        if (!sc) { sc = (RtScrollCtl *)rt_gui_xalloc(sizeof(RtScrollCtl)); sc->vert = (w->style & 1u) != 0; sc->s.max = 100; w->ctl = sc; w->ctl_free = rt_gui_free; }
+        if (!sc) { sc = (RtScrollCtl *)rt_gui_xalloc(sizeof(RtScrollCtl)); sc->vert = (w->style & 1u) != 0; sc->s.max = 100; w->ctl = sc; w->ctl_free = rt_scrollctl_free; }
         return rt_def_window_proc(hwnd, msg, wp, lp, true);
     case WM_PAINT: {
         uint8_t ps[72];
@@ -616,8 +641,16 @@ static uint64_t rt_scrollbar_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint
 }
 
 /* ---- scroll bar lowerings ---- */
-RT_GUI_API(rt_api_set_scroll_info) { GRETI(rt_scroll_set(GA(0), GI(1), GP(2), GI(3) != 0)); }
-RT_GUI_API(rt_api_get_scroll_info) { GRET(rt_scroll_get(GA(0), GI(1), GP(2))); }
+/* SB_CTL on a control other than the built-in scroll bar goes through its SBM_* messages. */
+static bool rt_scroll_custom_ctl(uint64_t hwnd, int bar) { RtWnd *w = rt_wnd(hwnd); return bar == SB_CTL && w && !rt_scroll_of(w, SB_CTL); }
+RT_GUI_API(rt_api_set_scroll_info) {
+    if (rt_scroll_custom_ctl(GA(0), GI(1))) { GRETI((int)rt_msg_send(GA(0), 0x00E9, GI(3) != 0, GA(2), true)); return; } /* SBM_SETSCROLLINFO */
+    GRETI(rt_scroll_set(GA(0), GI(1), GP(2), GI(3) != 0));
+}
+RT_GUI_API(rt_api_get_scroll_info) {
+    if (rt_scroll_custom_ctl(GA(0), GI(1))) { GRET(rt_msg_send(GA(0), 0x00EA, 0, GA(2), true) != 0); return; } /* SBM_GETSCROLLINFO */
+    GRET(rt_scroll_get(GA(0), GI(1), GP(2)));
+}
 RT_GUI_API(rt_api_set_scroll_pos) {
     RtWnd *w = rt_wnd(GA(0));
     RtScroll *s = rt_scroll_of(w, GI(1));
@@ -690,7 +723,7 @@ RT_GUI_API(rt_api_get_scroll_bar_info) {
     int sx = 0, sy = 0; rt_wnd_client_to_screen(w, &sx, &sy);
     if (bar != SB_CTL) { sx -= w->cr.l - w->wr.l; sy -= w->cr.t - w->wr.t; }
     rt_rect_write(p + 4, rt_rect_offset(area, sx, sy));
-    bool vert = bar == SB_VERT || (bar == SB_CTL && w->ctl && ((RtScrollCtl *)w->ctl)->vert);
+    bool vert = bar == SB_VERT || (bar == SB_CTL && s && ((RtScrollCtl *)w->ctl)->vert);
     RtSbGeom g = rt_sb_geom(area, vert, s ? s : &w->sb[0]);
     int32_t line = RT_SB_W, tt = vert ? g.thumb.t - area.t : g.thumb.l - area.l, tb = vert ? g.thumb.b - area.t : g.thumb.r - area.l;
     memcpy(p + 20, &line, 4); memcpy(p + 24, &tt, 4); memcpy(p + 28, &tb, 4);

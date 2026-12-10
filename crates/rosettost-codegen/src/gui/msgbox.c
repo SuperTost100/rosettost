@@ -21,7 +21,7 @@
 
 static void rt_fill_logfont(uint8_t *lf, int height, int weight, bool wide); /* api.c */
 
-typedef struct { uint32_t style; int ids[4]; int nbtn; bool has_cancel; uint64_t icon_hinst; uint64_t icon_name; } RtMsgBox;
+typedef struct { uint32_t style; int ids[4]; int nbtn; bool has_cancel; uint64_t icon_hinst; uint64_t icon_name; uint64_t help_ctx, help_cb; } RtMsgBox;
 
 static void rt_msgbox_buttons(uint32_t style, int *ids, int *n) {
     switch (style & MB_TYPEMASK) {
@@ -102,11 +102,27 @@ RT_GUI_API(rt_msgbox_dlgproc) {
     case WM_COMMAND: {
         int id = RT_LOWORD(wp);
         if (id == 2 && !mb->has_cancel) {
-            /* Esc and the close box: IDOK for a lone OK button, nothing otherwise */
-            if (mb->nbtn == 1 && mb->ids[0] == 1) id = 1; else { GRET(1); return; }
+            /* Esc and the close box: IDOK for an OK button with at most Help beside it, nothing otherwise */
+            if (mb->ids[0] == 1 && (mb->nbtn == 1 || (mb->nbtn == 2 && mb->ids[1] == 9))) id = 1; else { GRET(1); return; }
         }
         for (int i = 0; i < mb->nbtn; i++) if (mb->ids[i] == id) { RtWnd *dw = rt_wnd(hwnd); if (dw) { RtDialog *dl = rt_dlg(dw); dl->ended = true; dl->result = (uint64_t)id; rt_wnd_show(dw, 0); rt_msg_post(hwnd, WM_NULL, 0, 0); } }
-        if (id == 9) { RtWnd *dw = rt_wnd(hwnd); if (dw && dw->owner) rt_msg_send(dw->owner, WM_HELP, 0, 0, true); }
+        if (id == 9) {
+            /* HELPINFO: cbSize, iContextType (HELPINFO_WINDOW), iCtrlId, hItemHandle 16, dwContextId 24, MousePos 32 */
+            uint8_t hi[40]; memset(hi, 0, sizeof(hi));
+            uint32_t cb = sizeof(hi), type = 1, ctl = 9;
+            memcpy(hi, &cb, 4); memcpy(hi + 4, &type, 4); memcpy(hi + 8, &ctl, 4); memcpy(hi + 16, &hwnd, 8); memcpy(hi + 24, &mb->help_ctx, 8);
+            int32_t pt[2] = { (int32_t)g_cursor_x, (int32_t)g_cursor_y }; memcpy(hi + 32, pt, 8);
+            RtWnd *dw = rt_wnd(hwnd);
+            if (mb->help_cb) { /* MessageBoxIndirect's callback */
+#ifdef RT_ARCH_X86
+                rt_x86_gui_call_struct(mb->help_cb, "Sddhzdd", (uint64_t)(uintptr_t)hi); /* the WM_HELP layout */
+#else
+                uint64_t a = (uint64_t)(uintptr_t)hi;
+                rt_gui_call(mb->help_cb, 1, &a);
+#endif
+            }
+            else if (dw && dw->owner) rt_msg_send(dw->owner, WM_HELP, 0, (uint64_t)(uintptr_t)hi, true);
+        }
         GRET(1);
         return;
     }
@@ -114,7 +130,7 @@ RT_GUI_API(rt_msgbox_dlgproc) {
     }
 }
 
-static int rt_msgbox(uint64_t owner, const uint16_t *text, const uint16_t *caption, uint32_t style, uint64_t icon_hinst, uint64_t icon_name) {
+static int rt_msgbox_help(uint64_t owner, const uint16_t *text, const uint16_t *caption, uint32_t style, uint64_t icon_hinst, uint64_t icon_name, uint64_t help_ctx, uint64_t help_cb) {
     if (getenv("ROSETTOST_HEADLESS_MSGBOX")) {
         char *t = rt_gui_w2a(text ? text : (const uint16_t *)u"", -1);
         char *cap = caption ? rt_gui_w2a(caption, -1) : NULL;
@@ -126,7 +142,7 @@ static int rt_msgbox(uint64_t owner, const uint16_t *text, const uint16_t *capti
     }
     if (owner && !rt_wnd(owner)) owner = 0;
     RtMsgBox mb; memset(&mb, 0, sizeof(mb));
-    mb.style = style; mb.icon_hinst = icon_hinst; mb.icon_name = icon_name;
+    mb.style = style; mb.icon_hinst = icon_hinst; mb.icon_name = icon_name; mb.help_ctx = help_ctx; mb.help_cb = help_cb;
     rt_msgbox_buttons(style, mb.ids, &mb.nbtn);
     if (style & MB_HELP) mb.ids[mb.nbtn++] = 9;
     for (int i = 0; i < mb.nbtn; i++) if (mb.ids[i] == 2) mb.has_cancel = true;
@@ -216,6 +232,10 @@ static int rt_msgbox(uint64_t owner, const uint16_t *text, const uint16_t *capti
     return r;
 }
 
+static int rt_msgbox(uint64_t owner, const uint16_t *text, const uint16_t *caption, uint32_t style, uint64_t icon_hinst, uint64_t icon_name) {
+    return rt_msgbox_help(owner, text, caption, style, icon_hinst, icon_name, 0, 0);
+}
+
 /* Overrides of the alert MessageBox (used when the app has windows). */
 RT_GUI_API(rt_api_message_box_a) {
     uint16_t *t = rt_arg_wstr(GA(1), false), *cap = rt_arg_wstr(GA(2), false);
@@ -236,9 +256,10 @@ static int rt_msgbox_indirect(const uint8_t *p, bool wide) {
     uint64_t owner, hinst, text, cap, icon; uint32_t style;
     memcpy(&owner, p + 8, 8); memcpy(&hinst, p + 16, 8); memcpy(&text, p + 24, 8); memcpy(&cap, p + 32, 8);
     memcpy(&style, p + 40, 4); memcpy(&icon, p + 48, 8);
+    uint64_t help_ctx, help_cb; memcpy(&help_ctx, p + 56, 8); memcpy(&help_cb, p + 64, 8);
     uint16_t *t = rt_arg_wstr(text, wide), *c = rt_arg_wstr(cap, wide);
     if (style & MB_USERICON) style = (style & ~MB_ICONMASK) | MB_ICONASTERISK; /* shortcut: a user icon shows the information icon; draw the resource icon once DrawIconEx can */
-    int r = rt_msgbox(owner, t, c, style, hinst, icon);
+    int r = rt_msgbox_help(owner, t, c, style, hinst, icon, help_ctx, help_cb);
     free(t); free(c);
     return r;
 }

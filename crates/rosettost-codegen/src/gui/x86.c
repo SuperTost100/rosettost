@@ -877,6 +877,19 @@ static uint64_t rt_x86_gui_call_mem(uint64_t fn, int nargs, uint64_t *args, uint
     return r;
 }
 
+/* A callback whose one argument points to the native structure `desc` describes (the HELPINFO of
+   MessageBoxIndirect's help callback): an x86 guest gets it in its own 32-bit layout. */
+static uint64_t rt_x86_gui_call_struct(uint64_t fn, const char *desc, uint64_t n) {
+    if (!n || rt_gui_native_entry(fn) || !rt_x86_is_host_ptr(n)) return rt_x86_gui_call(fn, 1, &n);
+    int mark = rt_x86_scr_mark();
+    uint8_t *g = (uint8_t *)rt_x86_scr_alloc(rt_x86_desc_layout(desc).gsize);
+    rt_x86_cv_struct(desc, RT_X86_N2G, g, (uint8_t *)(uintptr_t)n, NULL, true, true);
+    uint32_t a = rt_x86_va_of(g);
+    uint32_t r = rt_x86_guest_call((uint32_t)fn, 1, &a);
+    rt_x86_scr_release(mark);
+    return (uint64_t)(int64_t)(int32_t)r;
+}
+
 /* A WH_CBT hook's HCBT_CREATEWND: lParam is a CBT_CREATEWND { CREATESTRUCT *lpcs;
    HWND hwndInsertAfter }, both of which the hook may change. */
 static uint64_t rt_x86_call_cbt_create(uint64_t proc, int code, uint64_t wp, uint64_t lp) {

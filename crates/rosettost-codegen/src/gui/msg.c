@@ -41,6 +41,7 @@ typedef struct RtQueue {
     bool quit; int quit_code;
     uint32_t msg_time; int32_t msg_x, msg_y; uint64_t extra_info;
     uint32_t qs_new;                 /* QS_* bits that arrived since GetQueueStatus */
+    uint64_t sent_runs;              /* rt_queue_deliver_sent calls that ran something; owner thread only */
     struct RtQueue *next;
 } RtQueue;
 
@@ -179,7 +180,7 @@ static bool rt_queue_deliver_sent(RtQueue *q) {
             free(d);
             continue;
         }
-        if (!s) return any;
+        if (!s) { if (any) q->sent_runs++; return any; }
         any = true;
         RtSentMsg *prev = q->cur_sent;
         uint32_t prev_ismex = q->cur_ismex;
@@ -268,6 +269,28 @@ static uint64_t rt_msg_send(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t l
     return rt_msg_send_ex(hwnd, msg, wp, lp, unicode, 0xFFFFFFFFu, NULL, false);
 }
 
+/* System messages (below WM_USER) whose wParam or lParam points at the caller's memory. The
+   asynchronous calls (PostMessage, PostThreadMessage, and SendNotifyMessage or
+   SendMessageCallback to another thread's window) return before the receiver reads it, so, as
+   on Windows, they refuse these with ERROR_MESSAGE_SYNC_ONLY. Returns true when `msg` is one.
+   shortcut: the general window messages only; the string and rectangle messages of edit, list
+   box and combo box controls still go through. Add them when a program posts one. */
+static bool rt_msg_sync_only(uint32_t msg) {
+    switch (msg) {
+    case 0x0001: case 0x0081:            /* WM_CREATE, WM_NCCREATE */
+    case 0x000C: case 0x000D:            /* WM_SETTEXT, WM_GETTEXT */
+    case 0x0024: case 0x0083:            /* WM_GETMINMAXINFO, WM_NCCALCSIZE */
+    case 0x002B: case 0x002C: case 0x002D: case 0x0039: /* WM_DRAWITEM, WM_MEASUREITEM, WM_DELETEITEM, WM_COMPAREITEM */
+    case 0x0046: case 0x0047:            /* WM_WINDOWPOSCHANGING, WM_WINDOWPOSCHANGED */
+    case 0x004A: case 0x004E: case 0x0053: /* WM_COPYDATA, WM_NOTIFY, WM_HELP */
+    case 0x007C: case 0x007D:            /* WM_STYLECHANGING, WM_STYLECHANGED */
+    case 0x0214: case 0x0216: case 0x0220: /* WM_SIZING, WM_MOVING, WM_MDICREATE */
+        g_last_error = 1159; /* ERROR_MESSAGE_SYNC_ONLY */
+        return true;
+    default: return false;
+    }
+}
+
 /* SendNotifyMessage / SendMessageCallback: no waiting for another thread's window. */
 static bool rt_msg_send_notify(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp, bool unicode, uint64_t cb, uint64_t data) {
     RtWnd *w = rt_wnd(hwnd);
@@ -278,6 +301,8 @@ static bool rt_msg_send_notify(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_
         if (cb) rt_gui_call4(cb, hwnd, msg, data, r);
         return true;
     }
+    /* the runtime's own notifications are private messages, above WM_USER */
+    if (rt_msg_sync_only(msg)) return false;
     RtQueue *tq = rt_queue_of(w->tid, true);
     RtSentMsg *s = (RtSentMsg *)rt_gui_xalloc(sizeof(RtSentMsg));
     s->hwnd = hwnd; s->msg = msg; s->wp = wp; s->lp = lp; s->unicode = unicode; s->notify = true;
@@ -310,7 +335,8 @@ static uint64_t rt_timer_set(uint64_t hwnd, uint64_t id, uint32_t ms, uint64_t p
     pthread_mutex_lock(&g_timer_mu);
     for (int i = 0; i < RT_MAX_TIMERS && !r; i++) {
         RtTimer *t = &g_timers[i];
-        if (t->used && t->hwnd == hwnd && hwnd && t->id == id && t->system == system) {
+        /* a window's timer matches by ID; a windowless one by ID on the same thread */
+        if (t->used && t->hwnd == hwnd && t->id == id && t->system == system && (hwnd || (id && t->tid == tid))) {
             t->interval_ns = (uint64_t)ms * 1000000ULL; t->due_ns = now + t->interval_ns; t->proc = proc;
             r = id;
         }
@@ -516,8 +542,18 @@ static uint64_t rt_wnd_begin_paint(uint64_t hwnd, uint8_t *ps) {
     rt_wnd_unlock();
     RtRect bounds = rt_rgn_bounds(&upd);
     uint64_t hdc = rt_wnd_get_dc(hwnd, false, &upd, true);
+    if (!hdc) {
+        /* No DC (the GDI table is full): the window still needs this paint, together with
+           anything invalidated meanwhile. */
+        rt_wnd_lock();
+        if ((w = rt_wnd(hwnd)) != NULL) { rt_rgn_add(&w->upd, &upd); w->upd_erase |= erase; }
+        rt_wnd_unlock();
+        rt_rgn_free(&upd);
+        if (g_caret.hwnd == hwnd && g_caret.hide > 0) g_caret.hide--;
+        memset(ps, 0, 72); /* EndPaint, which programs call anyway, then has nothing to undo */
+        return 0;
+    }
     rt_rgn_free(&upd);
-    if (!hdc) return 0;
     if (erase) erase = rt_msg_send(hwnd, WM_ERASEBKGND, hdc, 0, true) == 0;
     memset(ps, 0, 72);
     memcpy(ps, &hdc, 8);
@@ -527,7 +563,10 @@ static uint64_t rt_wnd_begin_paint(uint64_t hwnd, uint8_t *ps) {
     return hdc;
 }
 static void rt_wnd_end_paint(uint64_t hwnd, const uint8_t *ps) {
-    if (ps) { uint64_t hdc; memcpy(&hdc, ps, 8); rt_wnd_release_dc(hwnd, hdc); }
+    uint64_t hdc = 0;
+    if (ps) { memcpy(&hdc, ps, 8); rt_wnd_release_dc(hwnd, hdc); }
+    /* a failed BeginPaint left no DC and already showed the caret again */
+    if (ps && !hdc) return;
     if (g_caret.hwnd == hwnd && g_caret.hide > 0) g_caret.hide--;
 }
 
@@ -875,6 +914,9 @@ static bool rt_peek_once(RtQueue *q, uint8_t *out, uint64_t fh, uint32_t lo, uin
     uint32_t qs = flags >> 16; /* PM_QS_* */
     rt_queue_deliver_sent(q);
     pthread_mutex_lock(&g_q_mu);
+    /* What is queued now is no longer new (GetQueueStatus, MsgWaitForMultipleObjects); only a
+       read without filters clears QS_ALLPOSTMESSAGE. */
+    q->qs_new &= (fh || lo || hi) ? 0x100u : 0u;
     RtQMsg *m = NULL;
     if (!qs || (qs & 0x8u)) m = rt_take_from(&q->post_h, &q->post_t, fh, lo, hi, remove);
     /* WM_QUIT comes back whatever range and window the call filters on */
@@ -934,7 +976,11 @@ static bool rt_queue_ready_locked(RtQueue *q, uint64_t fh, uint32_t lo, uint32_t
    take. */
 static void rt_queue_wait(RtQueue *q, uint64_t deadline, uint64_t fh, uint32_t lo, uint32_t hi) {
     uint64_t t = rt_timer_next_due(q->tid);
-    if (g_caret.hwnd && g_caret.next_ns && g_caret.next_ns < t) t = g_caret.next_ns;
+    /* the caret's next blink, when it shows and this thread blinks it (rt_caret_tick) */
+    if (g_caret.hwnd && !g_caret.hide && g_caret.next_ns && g_caret.next_ns < t) {
+        RtWnd *cw = rt_wnd(g_caret.hwnd);
+        if (cw && cw->tid == q->tid) t = g_caret.next_ns;
+    }
     if (t < deadline) deadline = t;
     /* AppKit starts when the main thread first waits: a worker creating the first window waits
        for the main thread to run AppKit's queue */
@@ -1020,16 +1066,25 @@ static bool rt_peek_message(uint8_t *out, uint64_t fh, uint32_t lo, uint32_t hi,
     return false;
 }
 
-/* WaitMessage: until something arrives. */
+/* WaitMessage: until a message is there, or one another thread sent (a non-queued message) has
+   been delivered. rt_queue_wait also returns without either (its fallback deadline, a caret
+   blink, a wake for another reason), so it loops.
+   shortcut: a message PeekMessage(PM_NOREMOVE) already saw ends the wait at once, where Windows
+   waits for a new one. Upgrade with a wait on the queue's new-input bits (qs_new). */
 static void rt_wait_message(void) {
     RtQueue *q = rt_myq();
     uint8_t tmp[48];
-    if (rt_peek_once(q, tmp, 0, 0, 0, 0)) return;
-    rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
+    for (;;) {
+        rt_caret_tick();
+        /* rt_peek_once delivers sent messages first, which its result doesn't report */
+        uint64_t runs = q->sent_runs;
+        if (rt_peek_once(q, tmp, 0, 0, 0, 0) || q->sent_runs != runs) return;
+        rt_queue_wait(q, UINT64_MAX, 0, 0, 0);
+    }
 }
 
-/* GetQueueStatus / GetInputState */
-static uint32_t rt_queue_status(uint32_t flags) {
+/* GetQueueStatus / GetInputState. `clear`: the "new" bits it reports stop being new. */
+static uint32_t rt_queue_status_ex(uint32_t flags, bool clear) {
     RtQueue *q = rt_myq();
     rt_queue_deliver_sent(q);
     pthread_mutex_lock(&g_q_mu);
@@ -1042,12 +1097,13 @@ static uint32_t rt_queue_status(uint32_t flags) {
     }
     if (q->sent_h) cur |= 0x40u;
     uint32_t nw = q->qs_new;
-    q->qs_new &= ~flags;
+    if (clear) q->qs_new &= ~flags;
     pthread_mutex_unlock(&g_q_mu);
     if (rt_find_paint(q->tid, 0)) cur |= 0x20u;
     if (rt_timer_next_due(q->tid) <= rt_monotonic_ns()) cur |= 0x10u;
     return ((cur & flags) << 16) | (nw & flags); /* high word: in the queue; low word: new since the last call */
 }
+static uint32_t rt_queue_status(uint32_t flags) { return rt_queue_status_ex(flags, true); }
 
 /* ROSETTOST_GUI_DUMP=<dir>: after each WM_PAINT, write the top-level window's surface to
    <dir>/<hwnd>.ppm, a debugging aid that also works headless. */
@@ -1273,7 +1329,13 @@ static bool rt_caret_show(uint64_t hwnd, bool show) {
     return true;
 }
 
-/* ---- MsgWaitForMultipleObjects ---- */
-static bool rt_gui_queue_has_input(uint32_t wake_mask) {
-    return (rt_queue_status(wake_mask) >> 16) != 0;
+/* ---- MsgWaitForMultipleObjects ----
+   Whether input that `wake_mask` selects arrived since the thread last read its queue, or, with
+   `available` (MWMO_INPUTAVAILABLE), whether any is queued at all.
+   shortcut: a due timer and a window that needs painting count for as long as they last, not
+   only when they are new. Upgrade by setting QS_TIMER in qs_new when a timer comes due. */
+static bool rt_gui_queue_has_input(uint32_t wake_mask, bool available) {
+    uint32_t st = rt_queue_status_ex(wake_mask, false);
+    uint32_t queued = st >> 16, fresh = st & 0xFFFFu;
+    return (available ? queued : (fresh | (queued & 0x30u))) != 0; /* QS_TIMER | QS_PAINT */
 }
