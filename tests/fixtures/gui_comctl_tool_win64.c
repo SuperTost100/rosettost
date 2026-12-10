@@ -675,6 +675,15 @@ static void test_rebar(HWND parent, HINSTANCE hinst) {
     CHECK(SendMessageW(rb, RB_GETBARHEIGHT, 0, 0) == 40);
     CHECK(SendMessageW(rb, RB_SHOWBAND, 3, TRUE));
     CHECK(SendMessageW(rb, RB_GETROWCOUNT, 0, 0) == 2 && IsWindowVisible(c[2]));
+    /* the same through the band's style */
+    REBARBANDINFOW st;
+    memset(&st, 0, sizeof(st));
+    st.cbSize = sizeof(st); st.fMask = RBBIM_STYLE;
+    CHECK(SendMessageW(rb, RB_GETBANDINFOW, 3, (LPARAM)&st));
+    st.fStyle |= RBBS_HIDDEN;
+    CHECK(SendMessageW(rb, RB_SETBANDINFOW, 3, (LPARAM)&st) && !IsWindowVisible(c[2]));
+    st.fStyle &= ~RBBS_HIDDEN;
+    CHECK(SendMessageW(rb, RB_SETBANDINFOW, 3, (LPARAM)&st) && IsWindowVisible(c[2]));
     CHECK(SendMessageW(rb, RB_DELETEBAND, 0, 0));
     CHECK(!SendMessageW(rb, RB_DELETEBAND, 7, 0));
     CHECK(SendMessageW(rb, RB_GETBANDCOUNT, 0, 0) == 3 && SendMessageW(rb, RB_IDTOINDEX, 11, 0) == 0);
@@ -726,8 +735,31 @@ static void test_toolbar_tips(HWND parent, HINSTANCE hinst) {
             Sleep(5);
         }
         CHECK(IsWindowVisible(tip));
+        /* a new command id moves the button's tool to that id */
+        CHECK(SendMessageW(tb, TB_SETCMDID, 0, 120));
+        TTTOOLINFOW ti;
+        memset(&ti, 0, sizeof(ti));
+        ti.cbSize = sizeof(ti); ti.hwnd = tb; ti.uId = 120;
+        CHECK(SendMessageW(tip, TTM_GETTOOLINFOW, 0, (LPARAM)&ti));
+        ti.uId = 102;
+        CHECK(!SendMessageW(tip, TTM_GETTOOLINFOW, 0, (LPARAM)&ti));
+        CHECK(SendMessageW(tip, TTM_GETTOOLCOUNT, 0, 0) == 1);
     }
     DestroyWindow(tb);
+
+    /* TB_ADDBITMAP adds the same bitmap again after TB_SETIMAGELIST replaced list 0 */
+    tb = CreateWindowExW(0, TOOLBARCLASSNAMEW, NULL, WS_CHILD | CCS_NODIVIDER, 0, 0, 0, 0, parent, (HMENU)211, hinst, NULL);
+    SendMessageW(tb, TB_BUTTONSTRUCTSIZE, sizeof(TBBUTTON), 0);
+    static const DWORD red[1] = { 0x00FF0000u };
+    HBITMAP strip = make_strip(16, 16, red, NULL);
+    TBADDBITMAP ab = { NULL, (UINT_PTR)strip };
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 1, (LPARAM)&ab) == 0);
+    HIMAGELIST fresh = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 1, 1);
+    SendMessageW(tb, TB_SETIMAGELIST, 0, (LPARAM)fresh);
+    CHECK(SendMessageW(tb, TB_ADDBITMAP, 1, (LPARAM)&ab) == 0 && ImageList_GetImageCount(fresh) == 1);
+    DestroyWindow(tb);
+    ImageList_Destroy(fresh);
+    DeleteObject(strip);
 }
 
 void entry(void) {

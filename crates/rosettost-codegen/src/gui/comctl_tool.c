@@ -289,6 +289,14 @@ static void rt_tb_tool(RtToolbar *t, uint32_t msg, const RtTbBtn *b) {
     rt_cc_set64(ti, 48, RT_TEXTCALLBACK);
     rt_msg_send(t->tooltips, msg, 0, (uint64_t)(uintptr_t)ti, true);
 }
+/* Move button `i`'s tool from command id `old_id` to its current id. */
+static void rt_tb_retool(RtToolbar *t, int i, int old_id) {
+    if (t->btn[i].id == old_id) return;
+    RtTbBtn prev = t->btn[i];
+    prev.id = old_id;
+    rt_tb_tool(t, 0x433u /* TTM_DELTOOLW */, &prev);
+    rt_tb_tool(t, 0x432u /* TTM_ADDTOOLW */, &t->btn[i]);
+}
 static void rt_tb_update_tips(RtToolbar *t) {
     if (!t->own_tips) return;
     for (int i = 0; i < t->n; i++) rt_tb_tool(t, 0x434u /* TTM_NEWTOOLRECTW */, &t->btn[i]);
@@ -468,7 +476,7 @@ static int rt_tb_button_info(RtToolbar *t, uint64_t wp, uint8_t *bi, bool wide, 
     if (i < 0 || i >= t->n) return -1;
     RtTbBtn *b = &t->btn[i];
     if (set) {
-        if (m & RT_TBIF_COMMAND) b->id = rt_cc_i32(bi, 8);
+        if (m & RT_TBIF_COMMAND) { int old = b->id; b->id = rt_cc_i32(bi, 8); rt_tb_retool(t, i, old); }
         if (m & RT_TBIF_IMAGE) b->image = rt_cc_i32(bi, 12);
         if (m & RT_TBIF_STATE) b->state = bi[16];
         if (m & RT_TBIF_STYLE) b->style = bi[17];
@@ -1051,6 +1059,7 @@ static uint64_t rt_tb_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         if (wp >= RT_TB_NIL) return 0;
         uint64_t old = t->himl[wp];
         t->himl[wp] = lp;
+        if (wp == 0 && lp != old) t->nbmps = 0; /* TB_ADDBITMAP's cache holds indexes into the old list */
         RtImageList *il = rt_il(lp);
         if (wp == 0 && il) { t->bmp_cx = il->cx; t->bmp_cy = il->cy; }
         rt_tb_changed(t);
@@ -1167,7 +1176,13 @@ static uint64_t rt_tb_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         rt_cc_invalidate_rect(hwnd, t->btn[i].rc);
         return 1;
     }
-    case 0x042Au: if ((int)wp < 0 || (int)wp >= t->n) return 0; t->btn[wp].id = (int)lp; return 1; /* TB_SETCMDID */
+    case 0x042Au: { /* TB_SETCMDID */
+        if ((int)wp < 0 || (int)wp >= t->n) return 0;
+        int old = t->btn[wp].id;
+        t->btn[wp].id = (int)lp;
+        rt_tb_retool(t, (int)wp, old);
+        return 1;
+    }
     case 0x0439u: return w->style; /* TB_GETSTYLE */
     case 0x0438u: w->style = (uint32_t)lp; rt_tb_changed(t); return 0; /* TB_SETSTYLE */
     case 0x041Bu: /* TB_CUSTOMIZE */
@@ -1675,8 +1690,12 @@ static uint64_t rt_rb_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
         const uint8_t *bi = (const uint8_t *)(uintptr_t)lp;
         uint32_t sz = bi ? rt_cc_u32(bi, 0) : 0;
         if ((int)wp < 0 || (int)wp >= r->n || sz < 76) return 0;
+        bool was_hidden = !rt_rb_visible(&r->band[wp]);
         rt_rb_apply(r, &r->band[wp], bi, sz, wide);
-        rt_rb_update(r);
+        /* a band shown again shows its child, as RB_SHOWBAND does */
+        RtWnd *cw = was_hidden && rt_rb_visible(&r->band[wp]) ? rt_wnd(r->band[wp].child) : NULL;
+        if (cw && cw->parent == hwnd) rt_wnd_show(cw, 4);
+        if ((r = rt_rb_get(hwnd))) rt_rb_update(r);
         return 1;
     }
     case 0x0405u: case 0x041Du: wide = false; /* fall through: RB_GETBANDINFO (pre-IE4), RB_GETBANDINFOA */
