@@ -623,6 +623,10 @@ static void test_list_mode(HWND parent, HINSTANCE hinst) {
     /* the list scrolls by columns */
     CHECK(SendMessageW(lv, LVM_SCROLL, 1, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == per);
     CHECK(lv_rect(lv, per, LVIR_BOUNDS).left == 0);
+    /* dx is in pixels, rounded up to whole 90-pixel columns */
+    CHECK(SendMessageW(lv, LVM_SCROLL, -90, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == 0);
+    CHECK(SendMessageW(lv, LVM_SCROLL, 90, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == per);
+    CHECK(SendMessageW(lv, LVM_SCROLL, -1, 0) && SendMessageW(lv, LVM_GETTOPINDEX, 0, 0) == 0);
     CHECK(!SendMessageW(lv, LVM_SCROLL, 0, 5));
     /* switching to report view shows the header */
     CHECK(SendMessageW(lv, LVM_SETVIEW, LV_VIEW_DETAILS, 0) == 1 && SendMessageW(lv, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS);
@@ -756,6 +760,16 @@ static void test_list_edges(HWND parent, HINSTANCE hinst) {
     MapWindowPoints(NULL, lv, (POINT *)&r, 2);
     CHECK(r.left == -40);
     SendMessageW(lv, LVM_SCROLL, -40, 0);
+
+    /* a column change the header's parent vetoes leaves the column as it was */
+    LVCOLUMNW fc;
+    memset(&fc, 0, sizeof(fc));
+    fc.mask = LVCF_FMT; fc.fmt = LVCFMT_RIGHT;
+    g_veto_hd = 1;
+    CHECK(!SendMessageW(lv, LVM_SETCOLUMNW, 1, (LPARAM)&fc));
+    g_veto_hd = 0;
+    fc.fmt = -1;
+    CHECK(SendMessageW(lv, LVM_GETCOLUMNW, 1, (LPARAM)&fc) && (fc.fmt & LVCFMT_JUSTIFYMASK) == LVCFMT_LEFT);
 
     HWND e = (HWND)SendMessageW(lv, LVM_EDITLABELW, 0, 0);
     CHECK(e != NULL);

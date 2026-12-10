@@ -135,6 +135,15 @@ static void test_tree_delete_notify(HWND parent) {
     g_probe_visible = 0;
     CHECK(g_probe_result == second);
     DestroyWindow(tv);
+
+    /* Page Down with no selection in a one-row tree selects the first row */
+    tv = CreateWindowExW(0, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 10, 10, 200, 20, parent, (HMENU)103, GetModuleHandleW(NULL), NULL);
+    HTREEITEM first = insert_w(tv, TVI_ROOT, TVI_LAST, L"First", 1);
+    insert_w(tv, TVI_ROOT, TVI_LAST, L"Second", 2);
+    CHECK(SendMessageW(tv, TVM_GETVISIBLECOUNT, 0, 0) == 1 && next_item(tv, NULL, TVGN_CARET) == NULL);
+    SendMessageW(tv, WM_KEYDOWN, VK_NEXT, 0);
+    CHECK(next_item(tv, NULL, TVGN_CARET) == first);
+    DestroyWindow(tv);
 }
 static void test_init(void) {
     INITCOMMONCONTROLSEX icc;

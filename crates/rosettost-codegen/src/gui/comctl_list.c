@@ -1612,14 +1612,18 @@ static bool rt_lv_set_col(RtList *l, int idx, const uint8_t *col, bool wide) {
     RtHeader *h = rt_hd_get(l->header);
     if (!h || !col || idx < 0 || idx >= rt_lv_ncols(l)) return false;
     uint32_t mask = rt_cc_u32(col, 0);
-    if (mask & RT_LVCF_FMT) l->cols[idx].fmt = rt_cc_u32(col, 4);
-    if (mask & RT_LVCF_MINWIDTH) l->cols[idx].cxmin = rt_cc_i32(col, 40);
     RtHdSpec s;
     rt_lv_col_spec(col, wide, idx, h->items[idx].fmt & (RT_HDF_SORTUP | RT_HDF_SORTDOWN | RT_HDF_OWNERDRAW | RT_HDF_BITMAP), &s);
     bool ok = s.mask ? rt_hd_set(h, idx, &s) : true;
     free(s.text);
-    RtList *again = rt_lv_get(l->b.hwnd);
-    if (again == l) { rt_lv_update_scroll(l); rt_cc_invalidate(l->b.hwnd); }
+    if (rt_lv_get(l->b.hwnd) != l) return ok;
+    /* the list's own copy changes only when the header took the change */
+    if (ok && idx < rt_lv_ncols(l)) {
+        if (mask & RT_LVCF_FMT) l->cols[idx].fmt = rt_cc_u32(col, 4);
+        if (mask & RT_LVCF_MINWIDTH) l->cols[idx].cxmin = rt_cc_i32(col, 40);
+    }
+    rt_lv_update_scroll(l);
+    rt_cc_invalidate(l->b.hwnd);
     return ok;
 }
 /* The width LVSCW_AUTOSIZE gives column `col`: its widest text; with `header`, at least
@@ -2553,7 +2557,10 @@ static uint64_t rt_lv_proc(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp
             rt_lv_scroll_to(l, l->top + rows, l->xoff + dx);
         } else {
             if (dy) return 0;
-            rt_lv_scroll_to(l, l->top + dx, 0); /* list view scrolls by columns */
+            /* list view scrolls by whole columns: dx pixels rounded up to columns */
+            int cx = RT_MAX(rt_lv_list_cx(l), 1);
+            int cols = dx > 0 ? (dx + cx - 1) / cx : dx < 0 ? -((-dx + cx - 1) / cx) : 0;
+            rt_lv_scroll_to(l, l->top + cols, 0);
         }
         return 1;
     }

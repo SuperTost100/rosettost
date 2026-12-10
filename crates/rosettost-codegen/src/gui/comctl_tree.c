@@ -982,7 +982,7 @@ static void rt_tv_key(RtTree *t, uint32_t vk) {
     case RT_VK_HOME: target = t->nrows ? t->rows[0] : NULL; break;
     case RT_VK_END: target = t->nrows ? t->rows[t->nrows - 1] : NULL; break;
     case RT_VK_PRIOR: if (t->nrows) target = t->rows[RT_MAX(0, row - (page - 1))]; break;
-    case RT_VK_NEXT: if (t->nrows) target = t->rows[RT_MIN(t->nrows - 1, row + (page - 1))]; break;
+    case RT_VK_NEXT: if (t->nrows) target = t->rows[RT_MIN(t->nrows - 1, RT_MAX(row, 0) + (page - 1))]; break;
     case RT_VK_LEFT:
         if (!s) break;
         if (s->state & RT_TVIS_EXPANDED) rt_tv_expand(t, s, RT_TVE_COLLAPSE, true);
